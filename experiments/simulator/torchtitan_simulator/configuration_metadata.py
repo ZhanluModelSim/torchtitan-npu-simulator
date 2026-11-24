@@ -47,7 +47,13 @@ _GROUPS = {
         "memory_offload_ac_saved_tensors",
         "memory_offload_optimizer_states",
     ),
-    "execution": ("optimizer_name", "muon_ns_steps", "muon_bucket_count", "enable_sla2_fusion", "target_npu_device_type"),
+    "execution": (
+        "optimizer_name",
+        "muon_ns_steps",
+        "muon_bucket_count",
+        "enable_sla2_fusion",
+        "target_npu_device_type",
+    ),
     "capture": ("selective_ac_save_ops", "enable_fsdp_allgather_fp8", "enable_ep_dispatch_fp8"),
 }
 
@@ -86,7 +92,11 @@ def _field(path: list[str], annotation: str, default: object, group: str) -> dic
         "kind": kind,
         "default": default,
         "choices": choices,
-        "help": "Inherited from the native preset when absent.",
+        "help": (
+            "When absent, use the minimum number of buckets allowed by the transport groups."
+            if path == ["muon_bucket_count"]
+            else "Inherited from the native preset when absent."
+        ),
     }
 
 
