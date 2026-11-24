@@ -47,7 +47,7 @@ _GROUPS = {
         "memory_offload_ac_saved_tensors",
         "memory_offload_optimizer_states",
     ),
-    "execution": ("optimizer_name", "muon_ns_steps", "enable_sla2_fusion", "target_npu_device_type"),
+    "execution": ("optimizer_name", "muon_ns_steps", "muon_bucket_count", "enable_sla2_fusion", "target_npu_device_type"),
     "capture": ("selective_ac_save_ops", "enable_fsdp_allgather_fp8", "enable_ep_dispatch_fp8"),
 }
 
