@@ -560,16 +560,33 @@ _KIMI_CONFIG_FILTERS = {
     "routed_expert": match_config_fqn_suffix(*_ROUTED_EXPERT_SCOPE_SUFFIXES),
 }
 
-_ModelType = Literal["v4", "v41", "kimi_k3"]
+def _match_any_config(config: Module.Config, fqn: str) -> bool:
+    """Tier-0 generic family: match every config node.
+
+    The param swap only quantizes modules the TorchAO-NPU swap machinery
+    recognizes (standard Linear projections), so a match-all filter quantizes
+    the model's full standard-Linear inventory without per-family suffix
+    lists. Model-specific fused operators are not touched until per-op fp8
+    variants land.
+    """
+    return True
+
+
+_ModelType = Literal["v4", "v41", "kimi_k3", "generic"]
 _CONFIG_FILTERS_BY_MODEL_TYPE: dict[_ModelType, dict[str, ConfigFilterFn]] = {
     "v4": _DSV4_CONFIG_FILTERS,
     "v41": _DSV41_CONFIG_FILTERS,
     "kimi_k3": _KIMI_CONFIG_FILTERS,
+    "generic": {"dense": _match_any_config, "routed_expert": _match_any_config},
 }
 _MODEL_TYPE_BY_MODEL_NAME: dict[str, _ModelType] = {
     "deepseek_v4": "v4",
     "deepseek_v4_1": "v41",
     "kimi_k3": "kimi_k3",
+    "multi_head_moe": "generic",
+    "system3": "generic",
+    "sys2mot": "generic",
+    "qwen3_5": "generic",
 }
 
 
@@ -653,8 +670,9 @@ def _model_type_for_spec(model_spec: ModelSpec) -> _ModelType:
         return _MODEL_TYPE_BY_MODEL_NAME[model_spec.name]
     except KeyError as exc:
         raise ValueError(
-            "TorchAO-NPU quantization supports DeepSeek V4, V4.1 and Kimi K3 model specs, "
-            f"got {getattr(model_spec, 'name', type(model_spec).__qualname__)!r}"
+            "TorchAO-NPU quantization supports DeepSeek V4, V4.1, Kimi K3 model specs "
+            f"and the generic family (multi_head_moe/system3/sys2mot/qwen3_5), got "
+            f"{getattr(model_spec, 'name', type(model_spec).__qualname__)!r}"
         ) from exc
 
 

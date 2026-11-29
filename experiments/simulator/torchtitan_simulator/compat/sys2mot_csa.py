@@ -125,7 +125,7 @@ def _csa_indexer_backward_meta(
 
 def _csa_setup(ctx, inputs, output):
     ctx.save_for_backward(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4])
-    ctx.compression_ratio = inputs[5]
+    ctx.compression_ratio = inputs[6]
 
 
 def _csa_backward(ctx, grad_indices, grad_scores, grad_allowed, grad_candidates):

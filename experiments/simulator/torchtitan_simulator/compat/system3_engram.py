@@ -620,7 +620,7 @@ def install_system3_engram_meta_support(scope):
     return (
         "host-table lookup keeps the formal autograd boundary with visible transfers (EP=1) / "
         "balanced functional a2a (EP>1); pending sparse gradient, host clip and SparseAdam "
-        "updates record through the fused.sparse_adam_update boundary"
+        "updates record through the system3_sim.sparse_adam_update boundary"
     )
 
 
