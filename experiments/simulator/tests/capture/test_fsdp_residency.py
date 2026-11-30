@@ -103,9 +103,9 @@ def test_fsdp_group_role_matches_primitive_and_restores_after_unshard_failure(mo
 @pytest.mark.parametrize("method", ["unshard", "post_backward"])
 def test_fsdp_group_lookup_failure_preserves_observer_context(method):
     from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+    from torchtitan_simulator import meta_env
     from torchtitan_simulator.capture import fsdp_residency
     from torchtitan_simulator.compat.patches import PatchScope
-    from torchtitan_simulator import meta_env
 
     class UnavailableGroup:
         @property
@@ -127,7 +127,7 @@ def test_fsdp_group_lookup_failure_preserves_observer_context(method):
         fsdp_residency._active_fsdp_group_dimensions,
     ]
     previous = [variable.get() for variable in variables]
-    tokens = [variable.set(value) for variable, value in zip(variables, previous)]
+    tokens = [variable.set(value) for variable, value in zip(variables, previous, strict=True)]
     layer = meta_env._comm_layer
     try:
         with PatchScope() as scope:
@@ -137,6 +137,6 @@ def test_fsdp_group_lookup_failure_preserves_observer_context(method):
         assert [variable.get() for variable in variables] == previous
         assert meta_env._comm_layer == layer
     finally:
-        for variable, token in zip(variables, tokens):
+        for variable, token in zip(variables, tokens, strict=True):
             variable.reset(token)
         meta_env._comm_layer = layer

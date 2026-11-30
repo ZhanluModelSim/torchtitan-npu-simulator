@@ -6,7 +6,6 @@
 """Retain the legacy Pro 20T geometry using native config-tree construction."""
 
 import os
-
 from dataclasses import replace
 
 

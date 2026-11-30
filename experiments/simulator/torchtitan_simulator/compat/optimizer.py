@@ -5,9 +5,10 @@
 
 """Permit Meta operands while preserving native optimizer dispatch."""
 
-import torch
 from functools import wraps
 from importlib import import_module
+
+import torch
 
 
 def install_meta_optimizer(scope):

@@ -22,7 +22,6 @@ real-device calls fail explicitly (the compat install only happens inside
 Meta capture sessions).
 """
 
-from typing import Optional
 
 import torch
 
@@ -31,7 +30,7 @@ import torch
 def window_topk_attention(
     query: torch.Tensor,
     kv: torch.Tensor,
-    indices: Optional[torch.Tensor],
+    indices: torch.Tensor | None,
     valid: torch.Tensor,
     sink: torch.Tensor,
     window: int,
@@ -73,7 +72,7 @@ def _window_topk_attention_meta(query, kv, indices, valid, sink, window, output_
 def window_topk_attention_backward(
     query: torch.Tensor,
     kv: torch.Tensor,
-    indices: Optional[torch.Tensor],
+    indices: torch.Tensor | None,
     valid: torch.Tensor,
     sink: torch.Tensor,
     window: int,
@@ -86,7 +85,7 @@ def window_topk_attention_backward(
 
 @window_topk_attention_backward.register_fake
 def _window_topk_attention_backward_meta(query, kv, indices, valid, sink, window, upstream):
-    batch, length, heads, dim = query.shape
+    _batch, _length, heads, _dim = query.shape
     if upstream.shape != query.shape or upstream.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("window attention backward upstream must match the query block")
     if sink.shape != (heads,) or sink.dtype != torch.float32:
@@ -118,7 +117,6 @@ window_topk_attention.register_autograd(_wta_backward, setup_context=_wta_setup)
 
 def install_sys2mot_sparse_attention_meta_support(scope) -> dict[str, str]:
     """Route the sys2mot CSA2 sparse attention through the fused boundary."""
-    import math
 
     import torchtitan_npu.models.sys2mot.model as sys2mot_model
 

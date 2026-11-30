@@ -30,7 +30,6 @@ real-device calls fail explicitly (the compat install only happens inside
 Meta capture sessions).
 """
 
-from typing import Any
 
 import torch
 

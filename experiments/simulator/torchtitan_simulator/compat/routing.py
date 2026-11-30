@@ -111,8 +111,7 @@ def install_balanced_dispatch(scope, model, *, uniform_geometry_source: str | No
     if any(not router._debug_force_load_balance for router in routers):
         raise ValueError("Meta EP split derivation requires verified balanced routing on every router")
     _certified_balanced_proofs.clear()
-    for router in routers:
-        router.register_forward_hook(_make_round_robin_fact_hook(router))
+    handles = [router.register_forward_hook(_make_round_robin_fact_hook(router)) for router in routers]
     classes = {
         type(dispatcher)
         for module in model.modules()
@@ -128,6 +127,7 @@ def install_balanced_dispatch(scope, model, *, uniform_geometry_source: str | No
         )
     return {
         "ep_token_exchange": "functional_all_to_all_single",
+        "router_hook_handles": handles,
         "ep_token_dispatcher_classes": len(classes),
     }
 

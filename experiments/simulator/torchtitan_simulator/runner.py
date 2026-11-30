@@ -608,6 +608,12 @@ def _simulate(simulation, timings: HostTimings):
     if simulation.output_formats:
         with timings.measure("export"):
             export_result(workload, simulation)
+    # Session-scoped cleanup: drop the balanced-dispatch router hooks so they
+    # do not outlive the capture session on long-lived module objects.
+    handles = runtime.capabilities.get("router_hook_handles")
+    if handles:
+        for handle in handles:
+            handle.remove()
     return workload
 
 

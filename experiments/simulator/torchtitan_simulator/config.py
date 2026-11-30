@@ -261,7 +261,9 @@ PRESET_FACTORIES = {
     "system3_full_multimodal": "torchtitan_npu.models.system3.config_registry.system3_full_multimodal",
     "system3_preview40t_text": "torchtitan_npu.models.system3.config_registry.system3_preview40t_text",
     "system3_preview40t_multimodal": "torchtitan_npu.models.system3.config_registry.system3_preview40t_multimodal",
-    "system3_preview40t_l20_multimodal": "torchtitan_npu.models.system3.config_registry.system3_preview40t_l20_multimodal",
+    "system3_preview40t_l20_multimodal": (
+        "torchtitan_npu.models.system3.config_registry.system3_preview40t_l20_multimodal"
+    ),
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import torch
 
-type TensorBinding = int | None | tuple[TensorBinding, ...]
+type TensorBinding = int | tuple[TensorBinding, ...] | None
 
 
 @dataclass(frozen=True, slots=True)

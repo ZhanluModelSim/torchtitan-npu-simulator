@@ -7,7 +7,6 @@
 
 from collections import Counter
 
-import pytest
 from torchtitan_simulator.config import SimulationConfig
 from torchtitan_simulator.runner import simulate
 from torchtitan_simulator.validation import validate_workload
@@ -33,8 +32,8 @@ def test_qwen3_offload_disabled_leaves_no_transfer_nodes():
 
 
 def test_qwen3_activation_and_optimizer_offload_insert_transfer_nodes_and_reduce_peaks():
-    base_workload, base_annotations, base_types = _capture(activation_checkpoint_mode="full")
-    offload_workload, offload_annotations, offload_types = _capture(
+    _base_workload, base_annotations, base_types = _capture(activation_checkpoint_mode="full")
+    _offload_workload, offload_annotations, offload_types = _capture(
         activation_checkpoint_mode="full",
         memory_offload_ac_saved_tensors=True,
         memory_offload_optimizer_states=True,
@@ -67,8 +66,8 @@ def test_qwen3_activation_and_optimizer_offload_insert_transfer_nodes_and_reduce
 
 
 def test_qwen3_optimizer_offload_alone_reduces_only_optimizer_peak():
-    base_workload, base_annotations, base_types = _capture()
-    offload_workload, offload_annotations, offload_types = _capture(
+    _base_workload, base_annotations, _base_types = _capture()
+    _offload_workload, offload_annotations, offload_types = _capture(
         memory_offload_optimizer_states=True,
     )
     assert offload_types["simulator.optimizer_h2d"] == 1

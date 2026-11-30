@@ -22,7 +22,6 @@ real-device calls fail explicitly (the compat install only happens inside
 Meta capture sessions).
 """
 
-from typing import Optional
 
 import torch
 
@@ -35,7 +34,7 @@ def csa_indexer(
     index_key: torch.Tensor,
     weights: torch.Tensor,
     key_valid: torch.Tensor,
-    prev_candidates: Optional[torch.Tensor],
+    prev_candidates: torch.Tensor | None,
     index_topk: int,
     compression_ratio: int,
     generate_candidates: bool,
@@ -79,9 +78,8 @@ def _csa_indexer_meta(
     if compression_ratio <= 0 or index_topk <= 0:
         raise ValueError("csa indexer selection must request a positive top-k")
     selection = min(index_topk, keys)
-    if generate_candidates:
-        if candidate_block_size <= 0 or candidate_blocks <= 0:
-            raise ValueError("candidate generation requires positive blocks and block size")
+    if generate_candidates and (candidate_block_size <= 0 or candidate_blocks <= 0):
+        raise ValueError("candidate generation requires positive blocks and block size")
     indices = torch.empty((batch, queries, selection), dtype=torch.int64, device=query.device)
     scores = torch.empty((batch, queries, keys), dtype=torch.float32, device=query.device)
     allowed = torch.empty((batch, queries, keys), dtype=torch.bool, device=query.device)
@@ -96,7 +94,7 @@ def csa_indexer_backward(
     weights: torch.Tensor,
     key_valid: torch.Tensor,
     compression_ratio: int,
-    prev_candidates: Optional[torch.Tensor],
+    prev_candidates: torch.Tensor | None,
     upstream: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     raise RuntimeError(
@@ -110,7 +108,7 @@ def _csa_indexer_backward_meta(
 ):
     if compression_ratio <= 0:
         raise ValueError("csa indexer backward compression ratio must be positive")
-    batch, queries, heads, dim = query.shape
+    batch, queries, heads, _dim = query.shape
     keys = index_key.shape[1]
     if upstream.shape != (batch, queries, keys) or upstream.dtype != torch.float32:
         raise ValueError("csa indexer backward upstream must be the full-pool score gradient")
