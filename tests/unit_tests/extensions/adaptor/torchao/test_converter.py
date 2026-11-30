@@ -225,13 +225,27 @@ def test_recipe_converters_warn_when_sparse_attention_filter_is_unavailable(conv
 
 
 def test_model_type_rejects_unknown_model_spec_name(converter_module):
-    with pytest.raises(ValueError, match=r"supports DeepSeek V4, V4\.1 and Kimi K3 model specs"):
+    with pytest.raises(
+        ValueError,
+        match=r"supports DeepSeek V4, V4\.1, Kimi K3 model specs and the generic family",
+    ):
         converter_module._model_type_for_spec(SimpleNamespace(name="deepseek_v3", model=object()))
 
 
 def test_model_type_comes_from_model_spec_name(converter_module):
     assert converter_module._model_type_for_spec(SimpleNamespace(name="deepseek_v4", model=object())) == "v4"
     assert converter_module._model_type_for_spec(SimpleNamespace(name="deepseek_v4_1", model=object())) == "v41"
+
+
+def test_model_type_generic_family_is_declared(converter_module):
+    # The Tier-0 generic family maps the four non-fp8 model specs onto the
+    # match-all config filters so the all_mxfp8 recipe can quantize their
+    # standard Linear projections.
+    for name in ("multi_head_moe", "system3", "sys2mot", "qwen3_5"):
+        assert converter_module._model_type_for_spec(SimpleNamespace(name=name, model=object())) == "generic"
+    filters = converter_module._CONFIG_FILTERS_BY_MODEL_TYPE["generic"]
+    assert filters["dense"]("ignored", "anything.at.all") is True
+    assert filters["routed_expert"]("ignored", "moe.experts.0.w1") is True
 
 
 def test_recipe_converters_reject_unknown_model_type(converter_module):
