@@ -504,7 +504,10 @@ class AscCompressedSparseInnerAttention(AscSparseMLAMixin, CompressedSparseInner
     ) -> torch.Tensor:
         indices = topk_indices
         if indices is not None and indices.size(-1) < self.index_topk:
-            indices = torch.nn.functional.pad(indices, (0, self.index_topk - indices.size(-1)), value=-1)
+            padding = (0, self.index_topk - indices.size(-1))
+            indices = torch.nn.functional.pad(indices, padding, value=-1)
+            if topk_scores is not None:
+                topk_scores = torch.nn.functional.pad(topk_scores, padding, value=float("-inf"))
         with spmd.no_typecheck():
             if not isinstance(attention_metadata, AscV4Metadata):
                 raise TypeError("SMLA requires the AscV4Metadata its config built.")

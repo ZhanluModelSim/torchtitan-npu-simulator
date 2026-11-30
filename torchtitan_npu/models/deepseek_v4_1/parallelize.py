@@ -322,6 +322,9 @@ def apply_deepseek_v4_1_fsdp(model, *, parallelism_context, training, parallelis
         edp_mesh_dims=edp_mesh_dims if parallelism_context.ep_enabled else dp_mesh_dims,
         training=training,
     )
+    for module in model.modules():
+        if hasattr(module, "frozen_packed_parameters"):
+            ignored_params.update(module.frozen_packed_parameters())
     apply_fsdp = apply_fsdp_to_decoder
     if ignored_params:
         from torchtitan_npu.extensions.torchtitan.distributed.fsdp import (

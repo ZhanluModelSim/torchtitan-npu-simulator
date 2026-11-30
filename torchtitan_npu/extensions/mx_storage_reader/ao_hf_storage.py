@@ -40,7 +40,7 @@ from torch.distributed.checkpoint.planner import LoadPlan, LoadPlanner, ReadItem
 from torch.futures import Future
 
 from .common import get_safetensors_dtype, make_slices
-from .mx_dequant_backend import dequantize_mx_on_npu
+from .mx_dequant_backend import dequantize_mx
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -583,8 +583,9 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                     planner.commit_tensor(req, target)
 
         device_module = torch.get_device_module(device)
-        stream = device_module.Stream(device=device)
-        stream.wait_stream(device_module.current_stream(device))
+        stream = None if device.type == "cpu" else device_module.Stream(device=device)
+        if stream is not None:
+            stream.wait_stream(device_module.current_stream(device))
         inflight: deque[tuple[Any, ReadItem, torch.Tensor, tuple[torch.Tensor, ...]]] = deque()
 
         def finish_oldest() -> None:
@@ -615,11 +616,11 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                     for req in file_requests:
                         target = targets[id(req)]
                         region = self._regions[req.storage_index.fqn]
-                        with device_module.stream(stream):
+                        with device_module.stream(stream) if stream is not None else contextlib.nullcontext():
                             qdata, scale, crop_start = self._read_ao_inputs(
                                 data_file, raw_file, file_name, req, region, spill_handle
                             )
-                            resources = dequantize_mx_on_npu(
+                            resources = dequantize_mx(
                                 qdata,
                                 scale,
                                 crop_start=crop_start,
@@ -627,6 +628,9 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                                 target=target,
                             )
                             keepalive = (qdata, scale, *resources)
+                            if stream is None:
+                                planner.commit_tensor(req, target)
+                                continue
                             event = device_module.Event()
                             event.record(stream)
                         inflight.append((event, req, target, keepalive))
@@ -638,7 +642,8 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
         finally:
             spill_stack.close()
             # Keep pending host buffers alive until all submitted copies complete.
-            stream.synchronize()
+            if stream is not None:
+                stream.synchronize()
         future: Future[None] = Future()
         future.set_result(None)
         return future

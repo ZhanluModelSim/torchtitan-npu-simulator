@@ -56,22 +56,6 @@ def _inputs(ratio, cu, seed=0):
     return q, swa_k, cmp_k, torch.randn(heads)
 
 
-def _visible_local_slots(dsv4, metadata, ratio, seqlen, n_cmp):
-    """The HCA rule spelled out again: own document, whole groups, causally complete."""
-    entry = metadata[ratio]
-    # The pool grid is whichever frame addresses the keys this ratio pools: the compressed
-    # frame when the geometry has one, the row's own otherwise.
-    starts = entry.swa_k.cu_seqlens if entry.cmp_k is None else entry.cmp_k.cu_seqlens
-    row = entry.swa_k.cu_seqlens
-    documents = torch.searchsorted(row[1:], torch.arange(seqlen), right=True)
-    doc_start = starts[documents]
-    local = torch.arange(seqlen) - row[documents]
-    ends = torch.minimum(starts[documents + 1], doc_start + (local + 1) // ratio)
-    slots = torch.arange(n_cmp).unsqueeze(0)
-    visible = (slots >= doc_start.unsqueeze(1)) & (slots < ends.unsqueeze(1))
-    return torch.where(visible, slots.expand(seqlen, -1) - doc_start.unsqueeze(1), -1).unsqueeze(0)
-
-
 def test_the_core_reads_only_the_packed_offsets(dsv4):
     """No reference tier and no block mask: the common metadata is the whole input."""
     common = _metadata(dsv4, _SHORT)
@@ -100,14 +84,17 @@ def test_hca_slots_stay_inside_the_query_document(dsv4):
     The selection is built with the metadata entry (there is no selector to ask), so this
     pins the entry's field against the rule spelled out independently below.
     """
-    cu = _LONG
-    metadata = _metadata(dsv4, cu)
-    seqlen, ratio = int(cu[-1]), 128
-    n_cmp = seqlen // ratio
+    metadata = _metadata(dsv4, _LONG)
+    # Each 384-token document completes one 128-token group at a time.
+    one_document = torch.repeat_interleave(
+        torch.tensor([[-1, -1, -1], [0, -1, -1], [0, 1, -1], [0, 1, 2]], dtype=torch.int32),
+        torch.tensor([127, 128, 128, 1]),
+        dim=0,
+    )
 
-    entry = metadata[ratio]
+    entry = metadata[128]
     assert entry.slots is not None
-    assert torch.equal(entry.slots, _visible_local_slots(dsv4, metadata, ratio, seqlen, n_cmp))
+    torch.testing.assert_close(entry.slots, one_document.repeat(2, 1).unsqueeze(0), rtol=0, atol=0)
     # A geometry with a selector reads the selection from it instead.
     assert metadata[4].slots is None
 

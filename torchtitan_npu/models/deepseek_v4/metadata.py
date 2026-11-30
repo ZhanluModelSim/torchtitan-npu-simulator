@@ -113,17 +113,15 @@ def _hca_slots(cu_seq_q: torch.Tensor, cu_seq_k: torch.Tensor, ratio: int) -> to
     The reference counterpart of a selector's picks: a geometry without a selector does not
     search, it reaches its whole visible prefix, so the slots follow from the two grids and
     the ratio.
-    Numbering is document-local with ``-1`` for an unreachable slot, the coordinate system
-    ``gather_attn`` reads.
+    Each row starts at slot zero for its document and pads the suffix with ``-1``.
+    The slot width matches the longest document's pool.
     """
     seqlen = int(cu_seq_q[-1])
-    n_cmp = int(cu_seq_k[-1])
     pool_start_L1, pool_end_L1, local_L1 = document_intervals(cu_seq_q, cu_seq_k, num_tokens=seqlen)
-    ends_L1 = torch.minimum(pool_end_L1, pool_start_L1 + (local_L1 + 1) // ratio)
-    slots_1N = torch.arange(n_cmp, device=cu_seq_q.device).unsqueeze(0)
-    local_LN = slots_1N.expand(seqlen, -1) - pool_start_L1
-    visible_LN = (slots_1N >= pool_start_L1) & (slots_1N < ends_L1)
-    return torch.where(visible_LN, local_LN, -1).unsqueeze(0)
+    document_limits = torch.minimum(pool_end_L1 - pool_start_L1, (local_L1 + 1) // ratio)
+    max_document_slots = int(torch.diff(cu_seq_k).max())
+    slot_indices = torch.arange(max_document_slots, dtype=torch.int32, device=cu_seq_q.device).unsqueeze(0)
+    return torch.where(slot_indices < document_limits, slot_indices, -1).unsqueeze(0)
 
 
 def _frames_from_row(

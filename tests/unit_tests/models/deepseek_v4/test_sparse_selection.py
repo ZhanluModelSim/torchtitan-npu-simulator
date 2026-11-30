@@ -14,6 +14,7 @@ from itertools import pairwise
 
 import pytest
 import torch
+from torchtitan.models.deepseek_v4.compressor import Indexer
 
 pytestmark = pytest.mark.usefixtures("dsv4")
 
@@ -124,21 +125,22 @@ def test_lightning_indexer_returns_the_selection_and_its_scores(dsv4):
     metadata = _metadata(dsv4)
     seqlen = int(_CU[-1])
     idx_q, idx_k, idx_w = (tensor.clone().requires_grad_(True) for tensor in _inputs(seqlen))
-    module = dsv4.compressor.InnerIndexer(dsv4.compressor.InnerIndexer.Config(index_topk=2))
+    module = dsv4.compressor.InnerIndexer(dsv4.compressor.InnerIndexer.Config(index_topk=4))
 
     picks, scores = module(idx_q, idx_k, idx_w, attention_metadata=metadata)
 
     assert picks.shape == (seqlen, 2) and picks.dtype == torch.int32
     assert scores.shape == picks.shape
-    # The reference emits the selection operator's order; only the set and the ``-1``
-    # marking are part of the shared contract.
-    expected_picks = dsv4.compressor.select_compressed_slots(
+    # Keep the pinned CP1 reference's slot count and order, including its padding.
+    expected_picks, _ = Indexer.select(
         idx_q.detach(),
         idx_k.detach(),
         idx_w.detach(),
-        metadata.swa_k.cu_seqlens,
-        metadata.cmp_k.cu_seqlens,
-        2,
+        max_seqlen=_DOC,
+        ratio=_RATIO,
+        topk=4,
+        cu_seqlens=_CU,
+        return_scores=False,
     )
     assert torch.equal(picks, expected_picks)
     # The scores are the same rescore pass, on exactly the emitted slots.

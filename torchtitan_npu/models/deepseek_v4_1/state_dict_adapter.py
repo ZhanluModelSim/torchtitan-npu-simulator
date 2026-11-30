@@ -24,6 +24,7 @@ from torch.distributed.tensor import DTensor
 from torchtitan.models.deepseek_v3.state_dict_adapter import DeepSeekV3StateDictAdapter
 
 from torchtitan_npu.extensions.mx_storage_reader.engram import EngramHuggingFaceStorageReader, dequantize_engram_weight
+from torchtitan_npu.extensions.mx_storage_reader.official_hf_storage import OfficialMxHuggingFaceStorageReader
 
 from .engram.checkpoint import checkpoint_shard
 from .indexer import REUSE
@@ -154,12 +155,14 @@ class DeepSeekV41StateDictAdapter(DeepSeekPEFTAdapter, DeepSeekV3StateDictAdapte
         return result
 
     def get_hf_storage_reader(self, path: str, from_quantized: bool = False, *, thread_count: int | None = None):
-        if self._engram_tables:
+        if self._engram_tables or from_quantized:
             shapes = {
                 f"layers.{i}.engram.embed.weight": (sum(config.head_vocab_sizes), config.embedding_dim)
                 for i, config in self._engram_tables.items()
             }
-            return EngramHuggingFaceStorageReader(path, table_shapes=shapes, from_quantized=from_quantized)
+            if from_quantized:
+                return OfficialMxHuggingFaceStorageReader(path, table_shapes=shapes, thread_count=thread_count or 4)
+            return EngramHuggingFaceStorageReader(path, table_shapes=shapes, from_quantized=False)
         return super().get_hf_storage_reader(path, from_quantized, thread_count=thread_count)
 
     def to_hf(self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False) -> dict[str, Any]:

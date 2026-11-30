@@ -45,7 +45,9 @@ def readers(monkeypatch):
 
 
 @pytest.fixture
-def cpu_npu_boundary(monkeypatch):
+def cpu_npu_boundary(monkeypatch, readers):
+    # This fixture emulates the accelerator kernel on CPU-backed tensors.
+    monkeypatch.setattr(readers.ao_hf_storage, "dequantize_mx", readers.mx_dequant_backend.dequantize_mx_on_npu)
     calls = []
 
     def anti_quant(qdata, scale, *, axis, dst_type, src_type):
@@ -226,6 +228,16 @@ def test_read_metadata_presents_logical_fp32_tensors(readers, tmp_path):
         for key in state_dict_metadata
         if key.startswith("model.layers") or "_qdata" in key or key.endswith("_weight_scale")
     ]
+
+
+def test_cpu_target_reads_without_an_accelerator_stream(readers, monkeypatch, tmp_path):
+    expected = _build_ao_checkpoint(tmp_path)
+    reader = readers.ao_hf_storage.MxAOHuggingFaceStorageReader(str(tmp_path))
+    key = "layers.0.attn.wq_a.weight"
+    targets = {key: torch.empty_like(expected[key])}
+    monkeypatch.setattr(torch, "get_device_module", lambda device: SimpleNamespace())
+    dcp.load(targets, storage_reader=reader)
+    torch.testing.assert_close(targets[key], expected[key], rtol=0, atol=0)
 
 
 def test_dcp_load_dequantizes_all_tensors(readers, cpu_npu_boundary, tmp_path):

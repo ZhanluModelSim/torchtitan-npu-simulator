@@ -5,7 +5,6 @@
 
 """Upstream compressor references and the NPU selector/reference helpers."""
 
-import math
 from dataclasses import dataclass
 
 import spmd_types as spmd
@@ -77,17 +76,17 @@ def select_compressed_slots(
     inside that document -- the numbering ``gather_attn`` reads -- so nothing rebases them here.
     Every row it cannot fill comes back as ``-1``, and the packed gather only reads entries
     inside the query's own document pool, so an empty pool can never name its neighbour's row.
-    Its score is
-    ``sum_h w * relu(q . k) / sqrt(H * D)``, and the caller's weights already carry the model's
-    own scale, so multiplying them by ``sqrt(H * D)`` cancels that division exactly.  ``topk``
-    is clamped to the pool's width, as this model's selection has always been.
+    Keep the pinned TorchTitan reference's input dtype and scale so score rounding
+    and slot order match. The slot width is bounded by the longest document's pool.
     """
-    _, heads, head_dim = idx_q.shape
+    max_document_slots = int(torch.diff(cu_seqlens_k).max()) if cu_seqlens_k.numel() > 1 else 0
+    if max_document_slots == 0:
+        return idx_q.new_empty((idx_q.shape[0], 0), dtype=torch.int32)
     return lightning_indexer(
-        idx_q.float().unsqueeze(0),
-        idx_k.float().unsqueeze(0),
-        idx_w.float().unsqueeze(0) * math.sqrt(heads * head_dim),
-        min(topk, idx_k.size(0)),
+        idx_q.unsqueeze(0),
+        idx_k.unsqueeze(0),
+        idx_w.unsqueeze(0),
+        min(topk, max_document_slots),
         causal=True,
         compress_ratio=4,
         cu_seqlens=cu_seqlens.contiguous(),
@@ -112,13 +111,14 @@ def student_logits_at_picks(
     renumbered onto the row-wide entries the pooled keys are stored in; a ``-1`` slot is
     gathered harmlessly and marked ``-inf``, the value a softmax drops. The reference path
     requires ``B == 1``, so the key axis is squeezed. Returns ``[1, L, K]``, head-summed and in
-    the model's own score scale (``select_compressed_slots`` cancels the operator's internal
-    division; this pass never divides).
+    the model's own score scale for the distillation loss.
 
     This is the pass ``InnerIndexer`` returns beside the selection, and the fused
     selector's backward consumes the same quantity: at the picks, the student logits are the
     only differentiable edge of the selection.
     """
+    if topk_indices.shape[-1] == 0:
+        return (idx_q.sum(-1) * idx_w).sum(-1, keepdim=True)[:, :0] + idx_k.sum() * 0
     pool_start_T1, _, _ = document_intervals(cu_seqlens, cu_seqlens_k, num_tokens=idx_q.size(0))
     picked_TKDi = idx_k[(topk_indices + pool_start_T1).clamp_min(0)]
     scores_THK = torch.einsum("thd,tkd->thk", idx_q, picked_TKDi)

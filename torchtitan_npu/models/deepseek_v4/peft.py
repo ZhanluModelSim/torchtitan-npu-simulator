@@ -228,11 +228,14 @@ class DeepSeekV4PEFTCheckpointManager(NPUCheckpointManager):
         if self.verify_hash_manifest:
             checkpoint_extensions.verify_checkpoint_manifest(checkpoint_id)
 
+    def _hf_base_tensors(self, model_state, checkpoint_id):
+        return model_state.state_dict()
+
     def _load_hf_base(self, model_state, checkpoint_id: str, *, from_quantized: bool) -> None:
         """Load one layer at a time without restoring LoRA or reseeding EMA."""
         assert self.sd_adapter is not None, "HF loading requires a state-dict adapter"
         groups: dict[str, dict[str, Any]] = {}
-        for name, value in model_state.state_dict().items():
+        for name, value in self._hf_base_tensors(model_state, checkpoint_id).items():
             if is_lora_parameter(name):
                 continue
             parts = name.split(".", 2)

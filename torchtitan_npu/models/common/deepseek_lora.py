@@ -177,6 +177,13 @@ class DeepSeekPEFTAdapter:
             if module.startswith("mtp_layers."):
                 raise NotImplementedError("PEFT DeepSeek export does not support MTP adapter modules")
             a_key, b_key = f"{module}.lora_a.weight", f"{module}.lora_b.weight"
+            if module.endswith(".feed_forward.shared_experts.w13") and f"{module}.lora_a.0.weight" in state_dict:
+                layer = module.split(".feed_forward.", 1)[0]
+                for index, projection in enumerate(("gate_proj", "up_proj")):
+                    target = f"base_model.model.model.{layer}.mlp.shared_experts.{projection}"
+                    result[f"{target}.lora_A.weight"] = state_dict[f"{module}.lora_a.{index}.weight"].contiguous()
+                    result[f"{target}.lora_B.weight"] = state_dict[f"{module}.lora_b.{index}.weight"].contiguous()
+                continue
             if a_key not in state_dict or b_key not in state_dict:
                 raise ValueError(f"Missing standard LoRA factors for {module}")
             a, b = state_dict[a_key], state_dict[b_key]

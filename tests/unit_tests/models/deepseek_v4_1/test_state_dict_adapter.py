@@ -228,8 +228,8 @@ def test_engram_hf_shard_load_and_export(tmp_path, shards):
     torch.testing.assert_close(restored["layers.1.engram.embed.weight"], weight, rtol=0, atol=0)
 
 
-def test_engram_quantized_hf_mapping():
-    """The adapter selects the CPU reader and maps official Engram keys."""
+def test_engram_quantized_hf_mapping(tmp_path):
+    """The official reader recognizes regular MX pairs alongside the Engram tables."""
     config = build_model_config("deepseek_v4_1_debugmodel_text")
     table = config.layers[1].engram.table
     table.head_vocab_sizes = (2, 3, 5, 7, 11, 13)
@@ -245,8 +245,29 @@ def test_engram_quantized_hf_mapping():
         "layers.1.engram.wkv.scale": torch.tensor([[1.0, 2.0], [4.0, 8.0]]).to(torch.float8_e8m0fnu),
     }
     from torchtitan_npu.extensions.mx_storage_reader.engram import EngramHuggingFaceStorageReader
+    from torchtitan_npu.extensions.mx_storage_reader.official_hf_storage import OfficialMxHuggingFaceStorageReader
 
-    assert isinstance(adapter.get_hf_storage_reader("unused", from_quantized=True), EngramHuggingFaceStorageReader)
+    filename = "model.safetensors"
+    wkv = "layers.0.attn.wkv.weight"
+    tensors = (
+        weights
+        | scales
+        | {
+            wkv: torch.ones(64, 64).to(torch.float8_e4m3fn),
+            "layers.0.attn.wkv.scale": torch.tensor([[2.0, 4.0], [8.0, 16.0]]).to(torch.float8_e8m0fnu),
+        }
+    )
+    save_file(tensors, str(tmp_path / filename))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(tensors, filename)}))
+    reader = adapter.get_hf_storage_reader(str(tmp_path), from_quantized=True)
+    assert isinstance(reader, OfficialMxHuggingFaceStorageReader)
+    assert isinstance(
+        adapter.get_hf_storage_reader(str(tmp_path), from_quantized=False), EngramHuggingFaceStorageReader
+    )
+    entries = reader.read_metadata().state_dict_metadata
+    assert entries[wkv].properties.dtype == torch.float32
+    assert "layers.0.attn.wkv.scale" not in entries
+    assert "layers.1.engram.wkv.weight" in entries
     gate = torch.repeat_interleave(torch.repeat_interleave(torch.tensor([[2.0, 4.0], [8.0, 16.0]]), 32, 0), 32, 1)
     direct = adapter.from_hf(
         weights
