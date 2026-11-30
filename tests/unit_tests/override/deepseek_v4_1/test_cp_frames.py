@@ -29,7 +29,13 @@ _GEOMETRY = dict(num_heads=2, head_dim=4, index_topk=8, index_num_heads=4, index
 
 @pytest.fixture(autouse=True)
 def stub_aicpu_record_generation(monkeypatch):
-    monkeypatch.setattr(core_ascendc, "build_aicpu_metadata", lambda **kwargs: None)
+    for name in (
+        "sparse_flash_mla_metadata",
+        "sparse_flash_mla_grad_metadata",
+        "lightning_indexer_metadata",
+        "sparse_lightning_indexer_kl_loss_grad_metadata",
+    ):
+        monkeypatch.setattr(torch.ops.cann_ops_transformer, name, lambda *args, **kwargs: torch.empty(0), raising=False)
 
 
 def _masks(bounds: list[int], cp_size: int = 1, cp_rank: int = 0, ratio: int = _RATIO):

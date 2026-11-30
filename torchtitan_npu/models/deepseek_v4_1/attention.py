@@ -79,7 +79,7 @@ class CompressedSparseInnerAttention2(InnerAttention):
         aux_loss: SparseIndexerLoss.Config | None = None
 
         @property
-        def attention_metadata_key(self):
+        def attention_metadata_key(self) -> tuple[type, int, *tuple[int, ...]]:
             """This geometry's entry: the backend's class plus its compression ratio.
 
             One entry per ratio, because ``cu_seq_k`` is ratio-dependent: the builder folds the

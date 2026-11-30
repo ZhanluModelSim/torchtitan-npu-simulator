@@ -57,6 +57,8 @@ from dataclasses import dataclass
 import torch
 from torch.utils._pytree import SUPPORTED_NODES, register_dataclass
 
+from torchtitan_npu.models.common.metadata import KernelFrame
+
 __all__ = [
     "AicpuGeometry",
     "AicpuMetadata",
@@ -75,6 +77,9 @@ class AicpuGeometry:
     index_topk: int
     index_num_heads: int
     index_head_dim: int
+    use_a3_csa_reference: bool = False
+    a3_query_tile: int = 32
+    compact_a3_window: bool = False
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -101,8 +106,10 @@ class AscLightningIndexerMetadata:
 class AscSparseAttentionMetadata:
     """What the AscendC attention's two kernels are called with: forward and backward."""
 
-    fwd: torch.Tensor
-    bwd: torch.Tensor
+    fwd: torch.Tensor | None
+    bwd: torch.Tensor | None
+    window_query_rows: torch.Tensor | None = None
+    window_query: KernelFrame | None = None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)

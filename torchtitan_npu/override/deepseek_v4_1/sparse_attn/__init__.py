@@ -41,6 +41,8 @@ def asc(
     index_topk: int = 512,
     index_num_heads: int = 32,
     index_head_dim: int = 128,
+    a3_csa_reference: bool = False,
+    a3_query_tile: int = 32,
 ):
     """The AscendC attention, with the kernel geometry stated on the override.
 
@@ -48,10 +50,14 @@ def asc(
     arguments; a recipe that runs other widths states them here (``asc={"num_heads":8,"head_dim":64,
     "index_topk":32,"index_num_heads":8,"index_head_dim":32}``).  The reference config carries
     none of them: only the AscendC attention's metadata is sized by this, and its own guard
-    rejects a geometry that disagrees with the layer reading it.
+    rejects a geometry that disagrees with the layer reading it. On arch22,
+    ``a3_csa_reference=True`` selects tiled eager attention for compression ratios one and two.
+    ``a3_query_tile`` controls the number of query rows processed per tile.
     """
     from .ascendc import AscV41SparseAttention
 
+    if a3_query_tile < 1:
+        raise ValueError("a3_query_tile must be positive")
     return derive(
         cfg,
         AscV41SparseAttention.Config,
@@ -60,4 +66,6 @@ def asc(
         index_topk=index_topk,
         index_num_heads=index_num_heads,
         index_head_dim=index_head_dim,
+        a3_csa_reference=a3_csa_reference,
+        a3_query_tile=a3_query_tile,
     )

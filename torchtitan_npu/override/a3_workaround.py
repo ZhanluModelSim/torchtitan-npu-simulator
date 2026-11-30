@@ -24,6 +24,8 @@ deliberate:
 
 ``A3KeyWorkaround.build`` returns the object and the frames it belongs to."""
 
+__all__ = ["A3KeyWorkaround", "a3_key_frame", "a3_key_gather", "compact_a3_frame"]
+
 from dataclasses import dataclass
 
 import torch
@@ -31,8 +33,6 @@ from torch.utils._pytree import SUPPORTED_NODES, register_dataclass
 
 from torchtitan_npu.models.common.metadata import KernelFrame
 from torchtitan_npu.patches.torch_npu.device import is_a5
-
-__all__ = ["A3KeyWorkaround", "a3_key_frame", "a3_key_gather"]
 
 
 def a3_key_frame(
@@ -109,10 +109,10 @@ class A3KeyWorkaround:
         the object for the wrapper.  Built once per microbatch, because the walk that produces the
         indices synchronises once.
         """
-        window_frame, swa_k_gather = _frame_and_gather(swa_k)
+        window_frame, swa_k_gather = compact_a3_frame(swa_k)
         if cmp_k is None:
             return cls(swa_k_gather=swa_k_gather), window_frame, None
-        pool_frame, cmp_k_gather = _frame_and_gather(cmp_k)
+        pool_frame, cmp_k_gather = compact_a3_frame(cmp_k)
         return cls(swa_k_gather=swa_k_gather, cmp_k_gather=cmp_k_gather), window_frame, pool_frame
 
     @staticmethod
@@ -136,7 +136,7 @@ class A3KeyWorkaround:
         return keys.index_select(0, workaround.cmp_k_gather)
 
 
-def _frame_and_gather(frame: KernelFrame) -> tuple[KernelFrame, torch.Tensor | None]:
+def compact_a3_frame(frame: KernelFrame) -> tuple[KernelFrame, torch.Tensor | None]:
     """One frame, converted: the arch22 frame, plus the gather when any row has to move."""
     cu_seqlens, seqused, residual = a3_key_frame(frame.cu_seqlens, frame.seqused, frame.residual)
     gather = None

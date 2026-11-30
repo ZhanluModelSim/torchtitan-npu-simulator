@@ -89,13 +89,15 @@ class _AsyncReleaseWorker:
             for handle_id in finished:
                 self._entries.pop(handle_id, None)
 
-    def wait_for_name(self, tensor_name: str, *, release_target: str | None = None) -> None:
+    def wait_for_name(self, tensor_name: str | None, *, release_target: str | None = None) -> None:
         """Wait until retired storage owned by one tensor name is released."""
         if release_target is not None and release_target not in {"cpu", "npu"}:
             raise ValueError(f"unsupported release target {release_target!r}")
 
         def matches(entry_tensor: str, entry_target: str) -> bool:
-            return entry_tensor == tensor_name and (release_target is None or entry_target == release_target)
+            return (tensor_name is None or entry_tensor == tensor_name) and (
+                release_target is None or entry_target == release_target
+            )
 
         with self._condition:
             while any(
@@ -352,7 +354,7 @@ class SwapEngine:
             except Exception as exc:
                 if cleanup_error is None:
                     cleanup_error = exc
-        release_worker.drain_completed()
+        release_worker.wait_for_name(None)
         if cleanup_error is not None:
             raise RuntimeError("Failed to reset one or more swap handles") from cleanup_error
 
@@ -395,6 +397,38 @@ class SwapEngine:
         if tensor_name not in cls._handles:
             raise AssertionError(f"NPU release wait lacks a live swap handle for {tensor_name!r}")
         release_worker.wait_for_name(tensor_name, release_target="npu")
+
+    @classmethod
+    def remove_device_waited(cls, tensor_name: str) -> None:
+        """Retire consumed H2D handles without synchronizing the host thread."""
+        handles = cls._handles.get(tensor_name)
+        if handles is None or not all(handle.transfer == "H2D" and handle.device_waited for handle in handles):
+            raise AssertionError(f"Asynchronous removal requires WAIT_DEVICE for {tensor_name!r}")
+        release_worker = cls._release_worker
+        if release_worker is None:
+            raise RuntimeError("SwapEngine release worker is not initialized")
+        current_stream = torch_npu.npu.current_stream()
+        for handle in handles:
+            if isinstance(handle, SwapGroupHandle):
+                for tensor in handle.tensors_npu:
+                    tensor.record_stream(current_stream)
+            elif handle.tensor_npu is not None:
+                # H2D allocates on the prefetch path; protect queued consumers
+                # when checkpoint drops the Python tensor after recomputation.
+                handle.tensor_npu.record_stream(current_stream)
+        cls._handles.pop(tensor_name)
+        for handle in handles:
+            # Retain only the CPU source until H2D completes. Holding the whole
+            # handle here would keep consumed activations resident on the NPU.
+            retired = SwapHandle(
+                tensor_cpu=handle.tensor_cpu,
+                swap_event=handle.swap_event,
+                is_completed=handle.is_completed,
+                owner=handle.owner,
+                transfer="H2D",
+            )
+            handle.tensor_cpu = None
+            release_worker.enqueue(tensor_name, retired, "cpu")
 
     @classmethod
     def remove(cls, tensor_name: str) -> None:

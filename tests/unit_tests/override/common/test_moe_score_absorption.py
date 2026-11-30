@@ -693,3 +693,73 @@ def test_npu_alltoall_dispatch_pre_w2_matches_post_w2_in_float64():
         )
         assert os.path.exists(f"{result_file}.0")
         assert os.path.exists(f"{result_file}.1")
+
+
+def _check_empty_replica_backward(rank, device, dispatcher):
+    from torchtitan.models.common.moe import RoutedExperts
+
+    from torchtitan_npu.extensions.experiment.moe_offload import replica_routing
+    from torchtitan_npu.extensions.experiment.moe_offload.packed_replicas import ADAPTER_NAMES
+    from torchtitan_npu.extensions.experiment.moe_offload.replica_layout import ReplicaLayout
+
+    # Each rank sends one token to expert 0; rank 1 receives no rows but still needs its score gradient.
+    tokens = torch.full((1, 4), float(rank + 1), device=device, dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.full((1, 1), 0.5, device=device, requires_grad=True)
+    ids = torch.zeros((1, 1), dtype=torch.long, device=device)
+    counts = torch.tensor([1, 0], device=device)
+
+    def weights(owner, active):
+        assert active.tolist() == ([0] if rank == 0 else [])
+        return {ADAPTER_NAMES[0]: tokens.new_zeros(1, requires_grad=True)}
+
+    experts = SimpleNamespace(
+        token_dispatcher=dispatcher,
+        layout=ReplicaLayout([[1], [0]], 1),
+        bank=SimpleNamespace(
+            group=dispatcher.ep_mesh.get_group(), prepare=lambda owner, local: [2, 0], weights=weights
+        ),
+        min_transfer=3,
+        max_active=2,
+        w13=None,
+        w2=None,
+        activation_fn=lambda rows, offsets: rows,
+        output_postprocess=None,
+    )
+    # Identity expert math gives an independent exact gradient for both inputs.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(replica_routing, "_project", lambda rows, *args: rows)
+        output = replica_routing.replicated_class(RoutedExperts).forward(experts, tokens, scores, ids, counts)
+    output.sum().backward()
+    torch.testing.assert_close(output, tokens.detach() * 0.5)
+    torch.testing.assert_close(tokens.grad, torch.full_like(tokens, 0.5))
+    torch.testing.assert_close(scores.grad, tokens.detach().float().sum(dim=1, keepdim=True))
+
+
+def _empty_replica_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    from torch.distributed._functional_collectives import all_to_all_single_autograd
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        dispatcher_patch.apply()
+        mesh = torch.distributed.device_mesh.init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
+        set_spmd_meshes(dense_mesh=mesh, sparse_mesh=mesh, dense_sp_enabled=False)
+        dispatcher = AllToAllTokenDispatcher(
+            AllToAllTokenDispatcher.Config(num_experts=4, top_k=1, absorb_router_scores=True)
+        )
+
+        # Gloo's list all-to-all requires equal splits. Use the single-tensor collective for zero-row peers.
+        def exchange(rows, pg, receive, send):
+            return all_to_all_single_autograd(rows, receive, send, mesh.get_group())
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dispatcher, "_dispatch_token_exchange", exchange)
+            patch.setattr(dispatcher, "_combine_token_exchange", exchange)
+            _check_empty_replica_backward(rank, "cpu", dispatcher)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_empty_replica_rank_completes_score_backward(tmp_path):
+    mp.spawn(_empty_replica_worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)

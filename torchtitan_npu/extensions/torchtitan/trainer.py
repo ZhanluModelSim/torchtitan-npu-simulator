@@ -7,10 +7,11 @@
 # this import before the remaining extension dependencies.
 # ruff: noqa: I001
 import logging
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field
 
-from typing import Annotated, ClassVar, cast
+from typing import TYPE_CHECKING, Annotated, ClassVar, cast
 
 import tyro
 from torchtitan.components.optim import DistMuon
@@ -40,6 +41,10 @@ from torchtitan_npu.extensions.experiment.anticipatory_routing.config import (
 from torchtitan_npu.extensions.experiment.anticipatory_routing.schedule import AnticipatorySchedule
 
 from .tools.profiler import CANNProfiler
+
+
+if TYPE_CHECKING:
+    from torchtitan_npu.extensions.cpu_offload.activation_offload import ActivationBoundaryOffload
 
 
 logger = logging.getLogger(__name__)
@@ -87,11 +92,13 @@ class TrainingEngineEx(TrainingEngine):
 
     anticipatory_schedule: AnticipatorySchedule | None = None
     _sdc: SDC | None = None
+    activation_offload: "ActivationBoundaryOffload | None" = None
 
     def _non_pp_forward_backward_microbatch(self, **kwargs):
         if self.anticipatory_schedule is not None:
             self.anticipatory_schedule.prepare_microbatch()
-        result = super()._non_pp_forward_backward_microbatch(**kwargs)
+        with self.activation_offload.microbatch() if self.activation_offload is not None else nullcontext():
+            result = super()._non_pp_forward_backward_microbatch(**kwargs)
         if self.anticipatory_schedule is not None:
             self.anticipatory_schedule.accumulate_microbatch_loss(result)
         if self._sdc is not None:
@@ -216,6 +223,14 @@ class TrainerEx(Trainer):
         if getattr(getattr(config, "optim", None), "ema", None) is not None:
             raise NotImplementedError("NPU EMA is not supported in the eager upgrade")
         _validate_expert_replication(config)
+        self.activation_offload: ActivationBoundaryOffload | None = None
+        if getattr(config.training, "enable_activation_offload", False):
+            from torchtitan_npu.extensions.cpu_offload.activation_offload import configure_offload
+
+            policy = configure_offload(config)
+            config = copy(config)
+            config.activation_remat = policy
+            self.activation_offload = policy.manager
         quantization_config = config.extension.quantization
         if quantization_config.enable_quantized_training:
             from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
@@ -292,6 +307,7 @@ class TrainerEx(Trainer):
         else:
             self._initialize_trainer(config)
         engine = cast("TrainingEngineEx", self.engine)
+        engine.activation_offload = self.activation_offload
         engine._sdc = config.sdc.build(
             trainer_config=config,
             model_parts=self.engine.model_parts,
@@ -307,6 +323,14 @@ class TrainerEx(Trainer):
                     "offload carrier field, so no CPU-offload container can be "
                     "derived for it automatically"
                 )
+
+        if digest := getattr(config.training, "replica_placement_digest", ""):
+            from torchtitan_npu.extensions.experiment.moe_offload.replica_routing import verify_replica_placement
+
+            mesh = engine.parallelism_context.get_optional_mesh("ep")
+            if mesh is None:
+                raise ValueError("A3 replicas require an expert-parallel mesh")
+            verify_replica_placement(digest, mesh.get_group(), engine.device)
 
         self.anticipatory_schedule = AnticipatorySchedule(self) if config.anticipatory.enable else None
         engine.anticipatory_schedule = self.anticipatory_schedule
@@ -333,13 +357,17 @@ class TrainerEx(Trainer):
         return super().microbatch_generator(data_iterable)
 
     def close(self) -> None:
-        super().close()
-        # ``train.py`` calls ``trainer.close()`` on both the normal and the
-        # exception path; give optimizer containers (e.g. the CPU-offload
-        # runtime owner) a chance to release their resources there.
+        offload = getattr(self, "activation_offload", None)
         optimizers = getattr(getattr(getattr(self, "engine", None), "optim", None), "optimizers", None)
-        if optimizers is not None and hasattr(optimizers, "close"):
-            optimizers.close()
+        first_error: Exception | None = None
+        for close in (getattr(offload, "close", None), super().close, getattr(optimizers, "close", None)):
+            if close is not None:
+                try:
+                    close()
+                except Exception as exc:
+                    first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
 
 
 config_manager.register_config_converter(

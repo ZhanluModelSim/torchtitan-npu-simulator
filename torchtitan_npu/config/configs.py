@@ -186,6 +186,13 @@ class TrainingExtensionConfig:
 class TrainingConfig(_BaseTrainingConfig):
     """Training options that are specific to NPU execution."""
 
+    replica_placement_digest: str = field(default="", init=False, repr=False)
+    enable_activation_offload: bool = False
+    """Offload FullAC layer-boundary activations to host memory."""
+
+    activation_offload_min_bytes: int = 1 << 20
+    """Minimum activation size in bytes to offload."""
+
     extension: TrainingExtensionConfig = field(
         default_factory=TrainingExtensionConfig,
     )

@@ -14,7 +14,7 @@ from torchtitan_npu.models.common.metadata import KernelFrame
 from torchtitan_npu.models.deepseek_v4_1.attention import CompressedSparseInnerAttention2
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Metadata
 from torchtitan_npu.override import _IS_A5
-from torchtitan_npu.override.a3_workaround import A3KeyWorkaround
+from torchtitan_npu.override.a3_workaround import A3KeyWorkaround, compact_a3_frame
 from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import AscSparseMLAMixin
 from torchtitan_npu.override.deepseek_v4_1.lightning_indexer.ascendc import (
     build_indexer_metadata,
@@ -53,6 +53,7 @@ def kernel_options(
     swa_k: KernelFrame,
     cmp_k: KernelFrame | None,
     window_size: int,
+    compact_window: bool = False,
 ):
     """The kernel options, read off the metadata's frames.
 
@@ -72,8 +73,8 @@ def kernel_options(
         # this rank's chunk offset inside the document.  At ``cp_size = 1`` each of them equals the
         # corresponding boundary difference, so passing them is a no-op there rather than a second
         # code path.
-        seqused_q=q.seqused,
-        seqused_ori_kv=swa_k.seqused,
+        seqused_q=None if compact_window else q.seqused,
+        seqused_ori_kv=None if compact_window else swa_k.seqused,
         seqused_cmp_kv=None if cmp_k is None else cmp_k.seqused,
         # A3's kernels take the zero-filled empty group; A5 rejects a value at ratio 1.
         cmp_residual_kv=(
@@ -202,30 +203,42 @@ def build_aicpu_metadata(
     A stack that runs other kernels (the quantized attention) is another backend: it replaces this
     layer's config and builds its own entry, so nothing here has to know that it exists.
     """
-    options = kernel_options(ratio=ratio, q=q, swa_k=swa_k, cmp_k=cmp_k, window_size=geometry.window_size)
     has_cmp = cmp_k is not None
-    geometry_kwargs = dict(
-        ori_topk=0,
-        cmp_topk=geometry.index_topk if has_cmp else 0,
-        has_ori_kv=True,
-        has_cmp_kv=has_cmp,
-    )
-    sparse_attn = torch.ops.cann_ops_transformer.sparse_flash_mla_metadata(
-        geometry.num_heads,
-        1,
-        geometry.head_dim,
-        ori_topk_length=None,
-        cmp_topk_length=None,
-        **options,
-        **geometry_kwargs,
-    )
-    sparse_attn_grad = torch.ops.cann_ops_transformer.sparse_flash_mla_grad_metadata(
-        geometry.num_heads,
-        1,
-        geometry.head_dim,
-        **options,
-        **geometry_kwargs,
-    )
+    query_rows, query_frame = None, q
+    if geometry.compact_a3_window:
+        query_frame, query_rows = compact_a3_frame(q)
+    fwd = bwd = None
+    if not geometry.use_a3_csa_reference and (query_rows is None or query_rows.numel()):
+        options = kernel_options(
+            ratio=ratio,
+            q=query_frame,
+            swa_k=swa_k,
+            cmp_k=cmp_k,
+            window_size=geometry.window_size,
+            compact_window=geometry.compact_a3_window,
+        )
+        geometry_kwargs = dict(
+            ori_topk=0,
+            cmp_topk=geometry.index_topk if has_cmp else 0,
+            has_ori_kv=True,
+            has_cmp_kv=has_cmp,
+        )
+        fwd = torch.ops.cann_ops_transformer.sparse_flash_mla_metadata(
+            geometry.num_heads,
+            1,
+            geometry.head_dim,
+            ori_topk_length=None,
+            cmp_topk_length=None,
+            **options,
+            **geometry_kwargs,
+        )
+        bwd = torch.ops.cann_ops_transformer.sparse_flash_mla_grad_metadata(
+            geometry.num_heads,
+            1,
+            geometry.head_dim,
+            **options,
+            **geometry_kwargs,
+        )
     lightning_indexer = AscLightningIndexerMetadata(fwd=None, bwd=None)
     if has_cmp:
         # The selector's metadata belongs to the selector that replaces it, and rides this entry:
@@ -234,7 +247,12 @@ def build_aicpu_metadata(
         lightning_indexer = build_indexer_metadata(ratio=ratio, q=q, cmp_k=cmp_k, geometry=geometry)
     return AicpuMetadata(
         geometry=geometry,
-        sparse_attn=AscSparseAttentionMetadata(fwd=sparse_attn, bwd=sparse_attn_grad),
+        sparse_attn=AscSparseAttentionMetadata(
+            fwd=fwd,
+            bwd=bwd,
+            window_query_rows=query_rows,
+            window_query=query_frame if geometry.compact_a3_window else None,
+        ),
         lightning_indexer=lightning_indexer,
     )
 
@@ -248,10 +266,11 @@ def entry_options(metadata: AscV41Metadata, *, ratio: int, window_size: int) -> 
     """
     return kernel_options(
         ratio=ratio,
-        q=metadata.q,
+        q=metadata.aicpu_metadata.sparse_attn.window_query or metadata.q,
         swa_k=metadata.swa_k,
         cmp_k=metadata.cmp_k,
         window_size=window_size,
+        compact_window=metadata.aicpu_metadata.geometry.compact_a3_window,
     )
 
 
@@ -284,6 +303,8 @@ class AscV41SparseAttention(AscSparseMLAMixin, CompressedSparseInnerAttention2):
         index_topk: int
         index_num_heads: int
         index_head_dim: int
+        a3_csa_reference: bool = False
+        a3_query_tile: int = 32
 
         @property
         def geometry(self) -> AicpuGeometry:
@@ -295,6 +316,9 @@ class AscV41SparseAttention(AscSparseMLAMixin, CompressedSparseInnerAttention2):
                 index_topk=self.index_topk,
                 index_num_heads=self.index_num_heads,
                 index_head_dim=self.index_head_dim,
+                use_a3_csa_reference=self.a3_csa_reference and not _IS_A5 and self.compress_ratio in (1, 2),
+                compact_a3_window=self.a3_csa_reference and not _IS_A5 and self.compress_ratio == 0,
+                a3_query_tile=self.a3_query_tile,
             )
 
         @property
@@ -305,7 +329,10 @@ class AscV41SparseAttention(AscSparseMLAMixin, CompressedSparseInnerAttention2):
             geometry reads -- no stack-wide ratio table anywhere, and no entry shared by layers
             whose kernels grid different axes.
             """
-            return (type(self), self.compress_ratio)
+            key = (type(self), self.compress_ratio)
+            if self.geometry.use_a3_csa_reference or self.geometry.compact_a3_window:
+                return (*key, self.a3_query_tile)
+            return key
 
         def build_attention_metadata(
             self,
@@ -334,6 +361,13 @@ class AscV41SparseAttention(AscSparseMLAMixin, CompressedSparseInnerAttention2):
             )
             return build_fused_metadata(row, ratio=self.compress_ratio, geometry=self.geometry)
 
+    def _attention_function(self, metadata):
+        if metadata.aicpu_metadata.geometry.use_a3_csa_reference:
+            from .a3_csa import A3CompressedAttention
+
+            return A3CompressedAttention
+        return super()._attention_function(metadata)
+
     def forward(  # pyrefly: ignore [bad-override]
         self,
         q,
@@ -352,8 +386,12 @@ class AscV41SparseAttention(AscSparseMLAMixin, CompressedSparseInnerAttention2):
     ):
         if (cmp_k is None) != (topk_indices is None):
             raise ValueError("cmp_k and topk_indices must be provided together")
+        rows = attention_metadata.aicpu_metadata.sparse_attn.window_query_rows
+        if rows is not None and rows.numel() == 0:
+            zero = q.flatten()[:0].sum() + swa_k.flatten()[:0].sum() + attn_sink[:0].sum().to(q.dtype)
+            return torch.zeros_like(q) + zero
         output, _ = super().forward(
-            q,
+            q if rows is None else q.index_select(0, rows),
             swa_k,
             attn_sink,
             cmp_k=cmp_k,
@@ -365,4 +403,6 @@ class AscV41SparseAttention(AscSparseMLAMixin, CompressedSparseInnerAttention2):
             denominator=aux_loss_denominator,
             padding_mask_T=padding_mask_T,
         )
+        if rows is not None:
+            output = torch.zeros_like(q).index_copy(0, rows, output.reshape(-1, *q.shape[1:]))
         return output.reshape_as(q)

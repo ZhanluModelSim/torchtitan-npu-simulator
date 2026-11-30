@@ -359,6 +359,9 @@ class AscSparseMLAMixin:
     softmax_scale: float
     aux_loss: SparseIndexerLoss | None
 
+    def _attention_function(self, metadata) -> type[torch.autograd.Function]:
+        return _SparseMLA
+
     def forward(
         self,
         q,
@@ -388,7 +391,7 @@ class AscSparseMLAMixin:
                 swa_k = swa_k.index_select(0, workaround.swa_k_gather)
             if cmp_k is not None and workaround.cmp_k_gather is not None:
                 cmp_k = cmp_k.index_select(0, workaround.cmp_k_gather)
-        return _SparseMLA.apply(
+        return self._attention_function(attention_metadata).apply(
             q,
             swa_k.unsqueeze(1).contiguous(),
             None if cmp_k is None else cmp_k.unsqueeze(1).contiguous(),
