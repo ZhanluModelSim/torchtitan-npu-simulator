@@ -259,6 +259,14 @@ class RotaryEmbedding(Module):
     def forward(self, seq_len, device):
         if seq_len > self.max_seq_len:
             raise ValueError(f"seq_len({seq_len}) exceeds max_seq_len({self.max_seq_len})")
+        # One cos/sin table per (seq_len, device): the ISA layers call this
+        # per forward, and re-deriving arange/outer/cos/sin per call left the
+        # same eager table fragments next to the fused npu_rotary_mul apply.
+        cache = self.__dict__.setdefault("_table_cache", {})
+        key = (seq_len, str(device))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         t = torch.arange(seq_len, device=device).float()
         inv_freq = self.inv_freq.to(device)
         if seq_len > self.original_max_seq_len:
@@ -268,7 +276,9 @@ class RotaryEmbedding(Module):
         else:
             freqs = torch.outer(t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos(), emb.sin()
+        table = (emb.cos(), emb.sin())
+        cache[key] = table
+        return table
 
 
 # ============================================================================
