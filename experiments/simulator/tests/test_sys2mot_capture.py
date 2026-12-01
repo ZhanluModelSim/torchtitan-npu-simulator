@@ -173,9 +173,7 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert all(
         "tensor_semantics" not in n.attrs
         for n in nodes
-        if not str(n.annotations["raw_op_type"]).startswith(
-            ("sys2mot_sim.", "torchtitan_npu.npu_moe_")
-        )
+        if not str(n.annotations["raw_op_type"]).startswith(("sys2mot_sim.", "torchtitan_npu.npu_moe_"))
     )
 
 

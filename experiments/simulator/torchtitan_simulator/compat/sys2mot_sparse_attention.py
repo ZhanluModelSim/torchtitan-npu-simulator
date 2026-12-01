@@ -22,7 +22,6 @@ real-device calls fail explicitly (the compat install only happens inside
 Meta capture sessions).
 """
 
-
 import torch
 
 
@@ -36,9 +35,7 @@ def window_topk_attention(
     window: int,
     output_dtype: str,
 ) -> torch.Tensor:
-    raise RuntimeError(
-        "sys2mot virtual window_topk_attention is available only for Meta simulation"
-    )
+    raise RuntimeError("sys2mot virtual window_topk_attention is available only for Meta simulation")
 
 
 @window_topk_attention.register_fake
@@ -78,9 +75,7 @@ def window_topk_attention_backward(
     window: int,
     upstream: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    raise RuntimeError(
-        "sys2mot virtual window_topk_attention backward is available only for Meta simulation"
-    )
+    raise RuntimeError("sys2mot virtual window_topk_attention backward is available only for Meta simulation")
 
 
 @window_topk_attention_backward.register_fake
@@ -106,9 +101,7 @@ def _wta_setup(ctx, inputs, output):
 
 def _wta_backward(ctx, grad):
     query, kv, indices, valid, sink = ctx.saved_tensors
-    query_grad, kv_grad, sink_grad = window_topk_attention_backward(
-        query, kv, indices, valid, sink, ctx.window, grad
-    )
+    query_grad, kv_grad, sink_grad = window_topk_attention_backward(query, kv, indices, valid, sink, ctx.window, grad)
     return (query_grad, kv_grad, None, None, sink_grad, None, None)
 
 
@@ -133,9 +126,7 @@ def install_sys2mot_sparse_attention_meta_support(scope) -> dict[str, str]:
             self.rope_dim,
             theta,
         )
-        local = rotary(
-            self.kvnorm(self.kv(x))[:, :, None], positions, self.rope_dim, theta
-        )[:, :, 0]
+        local = rotary(self.kvnorm(self.kv(x))[:, :, None], positions, self.rope_dim, theta)[:, :, 0]
         aux = x.new_zeros(())
         indices = None
         if self.ratio:
@@ -177,7 +168,5 @@ def install_sys2mot_sparse_attention_meta_support(scope) -> dict[str, str]:
     scope.replace(sys2mot_model.SparseAttention, "forward", sparse_attention_forward)
     return {
         "sparse_attention_capture_boundary": "sys2mot_sim.window_topk_attention",
-        "sparse_attention_backward_capture_boundary": (
-            "sys2mot_sim.window_topk_attention_backward"
-        ),
+        "sparse_attention_backward_capture_boundary": ("sys2mot_sim.window_topk_attention_backward"),
     }

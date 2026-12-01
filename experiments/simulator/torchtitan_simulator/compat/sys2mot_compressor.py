@@ -73,9 +73,7 @@ def install_sys2mot_compressor_meta_support(scope) -> dict[str, str]:
     """Route the sys2mot compressor's gated pooling through the boundary."""
     torch.library.impl_abstract("sys2mot_sim::compress_pool")(_pool_meta)
     torch.library.impl_abstract("sys2mot_sim::compress_pool_backward")(_pool_backward_meta)
-    torch.library.register_autograd(
-        "sys2mot_sim::compress_pool", _pool_backward, setup_context=_pool_setup
-    )
+    torch.library.register_autograd("sys2mot_sim::compress_pool", _pool_backward, setup_context=_pool_setup)
     import torchtitan_npu.models.sys2mot.model as sys2mot_model
 
     def compressor_forward(self, x: torch.Tensor, valid: torch.Tensor):

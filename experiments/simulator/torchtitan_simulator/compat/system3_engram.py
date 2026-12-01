@@ -421,10 +421,7 @@ def _lookup_exchange_facts(mesh, tensor, *, tokens, top_k):
     local = mesh.get_local_rank()
     quotient, remainder = divmod(int(tokens) * int(top_k), size)
     rows = tuple(
-        tuple(
-            quotient + (1 if (rank - local + peer) % size < remainder else 0)
-            for peer in range(size)
-        )
+        tuple(quotient + (1 if (rank - local + peer) % size < remainder else 0) for peer in range(size))
         for rank in range(size)
     )
     shapes = (tuple(int(d) for d in tensor.shape),) * size
@@ -457,13 +454,9 @@ def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
     splits = [quotient + int(rank < remainder) for rank in range(ep_size)]
 
     counts = torch.zeros(ep_size, dtype=torch.int64, device=device)
-    with collective_fact_scope(
-        _lookup_exchange_facts(mesh, counts, tokens=1, top_k=ep_size)
-    ):
+    with collective_fact_scope(_lookup_exchange_facts(mesh, counts, tokens=1, top_k=ep_size)):
         all_to_all_single(counts, None, None, mesh)
-    with collective_fact_scope(
-        _lookup_exchange_facts(mesh, flat, tokens=total, top_k=1)
-    ):
+    with collective_fact_scope(_lookup_exchange_facts(mesh, flat, tokens=total, top_k=1)):
         received_ids = all_to_all_single(flat.contiguous(), splits, splits, mesh)
     rows_owner_host = torch.empty(
         (received_ids.shape[0], row_dim),
@@ -471,9 +464,7 @@ def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
         device="cpu",
     )
     rows_owner = rows_owner_host.to(device=device)
-    with collective_fact_scope(
-        _lookup_exchange_facts(mesh, rows_owner, tokens=total, top_k=1)
-    ):
+    with collective_fact_scope(_lookup_exchange_facts(mesh, rows_owner, tokens=total, top_k=1)):
         rows = all_to_all_single(rows_owner, splits, splits, mesh)
 
     # The single logical rank of a capture sends each request to its balanced
@@ -505,9 +496,7 @@ def _balanced_ep_lookup_grad_rows(ctx, grad_output: torch.Tensor):
         device=grad_output.device,
     )
     grad_unique.index_add_(0, inverse, grad_output.reshape(-1, row_dim).float())
-    with collective_fact_scope(
-        _lookup_exchange_facts(ctx.mesh, grad_unique, tokens=grad_unique.shape[0], top_k=1)
-    ):
+    with collective_fact_scope(_lookup_exchange_facts(ctx.mesh, grad_unique, tokens=grad_unique.shape[0], top_k=1)):
         received_grads = all_to_all_single(
             grad_unique.contiguous(),
             ctx.recv_splits,

@@ -77,9 +77,7 @@ def mhc_mix_backward(
     upstream_post: torch.Tensor,
     upstream_matrix: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    raise RuntimeError(
-        "sys2mot virtual mhc_mix backward is available only for Meta simulation"
-    )
+    raise RuntimeError("sys2mot virtual mhc_mix backward is available only for Meta simulation")
 
 
 @mhc_mix_backward.register_fake
@@ -109,9 +107,7 @@ def _mix_setup(ctx, inputs, output):
 
 def _mix_backward(ctx, grad_pre, grad_post, grad_matrix):
     stream, weight, base, scale = ctx.saved_tensors
-    grads = mhc_mix_backward(
-        stream, weight, base, scale, ctx.eps, ctx.sinkhorn_iters, grad_pre, grad_post, grad_matrix
-    )
+    grads = mhc_mix_backward(stream, weight, base, scale, ctx.eps, ctx.sinkhorn_iters, grad_pre, grad_post, grad_matrix)
     return (*grads, None, None)
 
 
@@ -138,9 +134,7 @@ def _mhc_collapse_meta(stream, pre):
 def mhc_collapse_backward(
     stream: torch.Tensor, pre: torch.Tensor, upstream: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    raise RuntimeError(
-        "sys2mot virtual mhc_collapse backward is available only for Meta simulation"
-    )
+    raise RuntimeError("sys2mot virtual mhc_collapse backward is available only for Meta simulation")
 
 
 @mhc_collapse_backward.register_fake
@@ -164,9 +158,7 @@ mhc_collapse.register_autograd(_collapse_backward, setup_context=_collapse_setup
 
 
 @torch.library.custom_op("sys2mot_sim::mhc_expand", mutates_args=())
-def mhc_expand(
-    stream: torch.Tensor, matrix: torch.Tensor, post: torch.Tensor, y: torch.Tensor
-) -> torch.Tensor:
+def mhc_expand(stream: torch.Tensor, matrix: torch.Tensor, post: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     raise RuntimeError("sys2mot virtual mhc_expand is available only for Meta simulation")
 
 
@@ -190,9 +182,7 @@ def mhc_expand_backward(
     y: torch.Tensor,
     upstream: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    raise RuntimeError(
-        "sys2mot virtual mhc_expand backward is available only for Meta simulation"
-    )
+    raise RuntimeError("sys2mot virtual mhc_expand backward is available only for Meta simulation")
 
 
 @mhc_expand_backward.register_fake
@@ -236,9 +226,7 @@ def install_sys2mot_mhc_meta_support(scope) -> dict[str, str]:
     def collapse_forward(h: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
         return mhc_collapse(h, pre)
 
-    def expand_forward(
-        y: torch.Tensor, h: torch.Tensor, post: torch.Tensor, matrix: torch.Tensor
-    ) -> torch.Tensor:
+    def expand_forward(y: torch.Tensor, h: torch.Tensor, post: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
         return mhc_expand(h, matrix, post, y)
 
     scope.replace(sys2mot_model.HyperMix, "forward", mix_forward)

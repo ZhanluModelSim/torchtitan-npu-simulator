@@ -30,7 +30,6 @@ real-device calls fail explicitly (the compat install only happens inside
 Meta capture sessions).
 """
 
-
 import torch
 
 _HASH_VARIANT = "sys2_horner_masked"
@@ -89,9 +88,7 @@ def _engram_lookup_meta(keys, table):
 
 
 @torch.library.custom_op("sys2mot_sim::engram_lookup_backward", mutates_args=())
-def engram_lookup_backward(
-    grad: torch.Tensor, keys: torch.Tensor, table: torch.Tensor
-) -> torch.Tensor:
+def engram_lookup_backward(grad: torch.Tensor, keys: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
     raise RuntimeError("sys2mot virtual engram_lookup backward is available only for Meta simulation")
 
 
@@ -181,9 +178,7 @@ def _gate_setup(ctx, inputs, output):
 
 def _gate_backward(ctx, grad):
     stream, table, query_weight, key_weight = ctx.saved_tensors
-    stream_grad, table_grad, query_grad, key_grad = engram_gate_backward(
-        stream, table, query_weight, key_weight, grad
-    )
+    stream_grad, table_grad, query_grad, key_grad = engram_gate_backward(stream, table, query_weight, key_weight, grad)
     return (stream_grad, table_grad, query_grad, key_grad, None, None, None)
 
 

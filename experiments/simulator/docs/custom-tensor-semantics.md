@@ -14,9 +14,7 @@
         {"index": 1, "role": "key", "axes": ("batch", "head", "kv_len", "qk_head_dim")},
         {"index": 2, "role": "value", "axes": ("batch", "head", "kv_len", "padded_value_head_dim")},
     ),
-    "outputs": (
-        {"index": 0, "role": "attention_output", "axes": ("batch", "head", "q_len", "padded_value_head_dim")},
-    ),
+    "outputs": ({"index": 0, "role": "attention_output", "axes": ("batch", "head", "q_len", "padded_value_head_dim")},),
 }
 ```
 

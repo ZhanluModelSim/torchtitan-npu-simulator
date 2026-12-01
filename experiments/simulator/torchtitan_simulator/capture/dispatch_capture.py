@@ -25,36 +25,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from torchtitan_simulator.capture.checkpoint_execution import current_execution_kind
 from torchtitan_simulator.capture.op_mapping import is_metadata_view_op, to_canonical_op_type
-
-_MIXED_PRECISION_PROJECTIONS = frozenset(
-    {
-        "aten.mm.default",
-        "aten.bmm.default",
-        "aten.matmul.default",
-        "aten.addmm.default",
-    }
-)
-
-
-def _mixed_precision_compute(raw_op_type: str, args: tuple[Any, ...]) -> str | None:
-    """Compute-precision fact for mixed-dtype projections under autocast.
-
-    The parameter view (FSDP2 ``param_dtype``) is the autocast target, so when
-    matmul operands mix master float32 activations with bf16 parameter views the
-    real kernel computes in the narrower dtype. Returns None when operands are
-    uniform (no ambiguity) or the mix is not the master-vs-view pattern.
-    """
-    tensors = [
-        arg
-        for arg in args
-        if isinstance(arg, torch.Tensor) and arg.is_floating_point() and arg.dim() >= 1
-    ]
-    if len(tensors) < 2:
-        return None
-    dtypes = {str(tensor.dtype).removeprefix("torch.") for tensor in tensors}
-    if len(dtypes) < 2 or "bfloat16" not in dtypes or "float32" not in dtypes:
-        return None
-    return "bfloat16"
 from torchtitan_simulator.capture.operator_arguments import operator_attributes
 from torchtitan_simulator.capture.tensor_semantics import attach_tensor_semantics
 from torchtitan_simulator.capture.tensor_utils import dtype_to_str, tensor_volume_bytes, to_tensor_meta
@@ -78,6 +48,32 @@ _seq_counter = itertools.count()
 _memory_event_counter = itertools.count()
 
 _host_only_work: ContextVar[bool] = ContextVar("torchtitan_simulator_host_only_work", default=False)
+
+
+_MIXED_PRECISION_PROJECTIONS = frozenset(
+    {
+        "aten.mm.default",
+        "aten.bmm.default",
+        "aten.matmul.default",
+        "aten.addmm.default",
+    }
+)
+
+
+def _mixed_precision_compute(raw_op_type: str, args: tuple[Any, ...]) -> str | None:
+    """Compute-precision fact for mixed-dtype projections under autocast.
+
+    The parameter view (FSDP2 ``param_dtype``) is the autocast target, so when
+    matmul operands mix master float32 activations with bf16 parameter views the
+    real kernel computes in the narrower dtype. Returns None when operands are
+    uniform (no ambiguity) or the mix is not the master-vs-view pattern.
+    """
+    tensors = [arg for arg in args if isinstance(arg, torch.Tensor) and arg.is_floating_point() and arg.dim() >= 1]
+    if len(tensors) < 2:
+        return None
+    dtypes = {str(tensor.dtype).removeprefix("torch.") for tensor in tensors}
+    if len(dtypes) < 2 or "bfloat16" not in dtypes or "float32" not in dtypes:
+        return None
 
 
 @contextmanager
@@ -134,6 +130,7 @@ def record_host_boundary(sources, derived: torch.Tensor) -> None:
     for source in sources:
         if source is not None:
             parents.add(capture.tensor_id(source))
+
 
 def _next_op_id() -> int:
     return next(_id_counter)

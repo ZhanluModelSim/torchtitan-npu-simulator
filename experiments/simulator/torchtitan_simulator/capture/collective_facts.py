@@ -103,9 +103,7 @@ def collective_fact_scope(facts: dict[str, Any]) -> Iterator[None]:
         _exchange_facts.reset(token)
 
 
-_pending_op_attributes: ContextVar[dict[str, Any] | None] = ContextVar(
-    "simulator_pending_op_attributes", default=None
-)
+_pending_op_attributes: ContextVar[dict[str, Any] | None] = ContextVar("simulator_pending_op_attributes", default=None)
 _OP_ATTRIBUTES_METADATA_KEY = "torchtitan_simulator.op_attributes.v1"
 
 

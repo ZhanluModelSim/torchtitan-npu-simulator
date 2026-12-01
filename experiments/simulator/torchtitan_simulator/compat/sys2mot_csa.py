@@ -22,7 +22,6 @@ real-device calls fail explicitly (the compat install only happens inside
 Meta capture sessions).
 """
 
-
 import torch
 
 _FLASH_THETA = 160000.0
@@ -97,15 +96,11 @@ def csa_indexer_backward(
     prev_candidates: torch.Tensor | None,
     upstream: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    raise RuntimeError(
-        "sys2mot virtual csa_indexer backward is available only for Meta simulation"
-    )
+    raise RuntimeError("sys2mot virtual csa_indexer backward is available only for Meta simulation")
 
 
 @csa_indexer_backward.register_fake
-def _csa_indexer_backward_meta(
-    query, index_key, weights, key_valid, compression_ratio, prev_candidates, upstream
-):
+def _csa_indexer_backward_meta(query, index_key, weights, key_valid, compression_ratio, prev_candidates, upstream):
     if compression_ratio <= 0:
         raise ValueError("csa indexer backward compression ratio must be positive")
     batch, queries, heads, _dim = query.shape
@@ -206,12 +201,10 @@ def install_sys2mot_csa_meta_support(scope) -> dict[str, str]:
         # chunk scalars; zero-pad to the chunk grid to fold identically.
         chunks = -(-length // self.query_chunk)
         pad = chunks * self.query_chunk - length
-        per_chunk = functional.pad(kl * active, (0, pad)).view(
-            batch, chunks, self.query_chunk
-        ).sum((0, 2))
-        counts = functional.pad(active, (0, pad), value=False).view(
-            batch, chunks, self.query_chunk
-        ).sum((0, 2)).clamp_min(1)
+        per_chunk = functional.pad(kl * active, (0, pad)).view(batch, chunks, self.query_chunk).sum((0, 2))
+        counts = (
+            functional.pad(active, (0, pad), value=False).view(batch, chunks, self.query_chunk).sum((0, 2)).clamp_min(1)
+        )
         return (per_chunk / counts).mean()
 
     scope.replace(sys2mot_model.Indexer, "forward", indexer_forward)

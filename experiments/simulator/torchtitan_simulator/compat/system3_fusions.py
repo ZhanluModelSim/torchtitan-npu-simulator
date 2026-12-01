@@ -281,8 +281,7 @@ isa_indexer.register_autograd(_isa_indexer_backward, setup_context=_isa_indexer_
 def _isa_attention_geometry(q, k, v, indices, bias):
     if os.environ.get("SYSTEM3_DEBUG_ISA"):
         print(
-            f"[isa] q={q.dtype}{tuple(q.shape)} k={k.dtype}{tuple(k.shape)} "
-            f"v={v.dtype} bias={bias.dtype}",
+            f"[isa] q={q.dtype}{tuple(q.shape)} k={k.dtype}{tuple(k.shape)} v={v.dtype} bias={bias.dtype}",
             file=sys.stderr,
         )
     if q.ndim != 4 or min(*q.shape) <= 0 or q.dtype not in _FLOAT_DTYPES:
@@ -708,9 +707,7 @@ _register_engram_gate_semantics()
 
 
 def _register_mhc_semantics() -> None:
-    register_tensor_semantics(
-        str(mhc_sinkhorn._opoverload), OperatorTensorSemantics((("w", _MHC_MIX),), (_MHC_MIXED,))
-    )
+    register_tensor_semantics(str(mhc_sinkhorn._opoverload), OperatorTensorSemantics((("w", _MHC_MIX),), (_MHC_MIXED,)))
     output_gradient = TensorMeaning("output_gradient", _MHC_MIX.axes, _MHC_MIX.unknown_leading_axes)
     mix_gradient = TensorMeaning("mix_matrix_gradient", _MHC_MIX.axes, _MHC_MIX.unknown_leading_axes)
     register_tensor_semantics(

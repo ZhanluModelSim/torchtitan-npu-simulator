@@ -31,12 +31,18 @@ assert workload.step_templates and workload.schedule_plan is not None
 ```python
 from torchtitan_simulator.cli import main
 
-workload = main([
-    "--config", "kimi_k3_smoketest",
-    "--training.seq-len", "16",
-    "--simulation.world-size", "4",
-    "--parallelism.expert-parallel-degree", "2",
-])
+workload = main(
+    [
+        "--config",
+        "kimi_k3_smoketest",
+        "--training.seq-len",
+        "16",
+        "--simulation.world-size",
+        "4",
+        "--parallelism.expert-parallel-degree",
+        "2",
+    ]
+)
 ```
 
 `main(argv)` 完整模式返回图，`--build-only` 返回构建报告。shell 使用 `python -m torchtitan_simulator`；当前 setuptools 的 `torchtitan-simulate` 直接绑定返回对象的 `cli.main`，可能把返回对象传给 `sys.exit` 而退出为非零，不将其作为推荐 shell 入口。该已知入口问题不影响模块入口或 Python API。

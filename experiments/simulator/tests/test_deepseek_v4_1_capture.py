@@ -97,9 +97,7 @@ def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replic
         return seen
 
     lookup_backward = {
-        n.op_id
-        for n in nodes
-        if n.annotations["raw_op_type"] == "torchtitan_npu.host_engram_lookup_backward.default"
+        n.op_id for n in nodes if n.annotations["raw_op_type"] == "torchtitan_npu.host_engram_lookup_backward.default"
     }
     assert lookup_backward
     update_nodes = [n for n in nodes if n.annotations["raw_op_type"] == sparse_update]

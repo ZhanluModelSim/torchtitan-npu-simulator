@@ -514,8 +514,10 @@ def compute_cost(
                 estimate = handler(inputs, outputs, hardware)
         except (IndexError, TypeError, ValueError):
             estimate = None
-    if estimate is None or estimate.unknown or (
-        not estimate.flops and not estimate.traffic_bytes and estimate.duration_us is None
+    if (
+        estimate is None
+        or estimate.unknown
+        or (not estimate.flops and not estimate.traffic_bytes and estimate.duration_us is None)
     ):
         raw = raw_op_type or op_type
         try:

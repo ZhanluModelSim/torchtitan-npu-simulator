@@ -116,9 +116,7 @@ def _install_swiglu(scope) -> dict[str, str]:
 def install_sys2mot_swiglu_meta_support(scope) -> dict[str, str]:
     torch.library.impl_abstract("sys2mot_sim::swiglu")(_swiglu_meta)
     torch.library.impl_abstract("sys2mot_sim::swiglu_backward")(_swiglu_backward_meta)
-    torch.library.register_autograd(
-        "sys2mot_sim::swiglu", _swiglu_backward, setup_context=_swiglu_setup
-    )
+    torch.library.register_autograd("sys2mot_sim::swiglu", _swiglu_backward, setup_context=_swiglu_setup)
     return _install_swiglu(scope)
 
 

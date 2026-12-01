@@ -119,19 +119,13 @@ def test_qwen3_5_capture_reaches_iteration_with_virtual_gdn_and_flex_boundaries(
             assert [item["index"] for item in node.attrs["tensor_semantics"][key]] == list(range(len(tensors)))
             for item in node.attrs["tensor_semantics"][key]:
                 assert len(item["axes"]) == len(tensors[item["index"]].shape)
-    gdn_forward = next(
-        n
-        for n in custom
-        if n.annotations["raw_op_type"] == "qwen3_5_sim.gated_delta_rule.default"
-    )
+    gdn_forward = next(n for n in custom if n.annotations["raw_op_type"] == "qwen3_5_sim.gated_delta_rule.default")
     roles = [item["role"] for item in gdn_forward.attrs["tensor_semantics"]["inputs"]]
     # The fixed-length path still materializes a per-document reset mask from
     # cu_seqlens; the direct-dispatch test covers the absent-reset branch.
     assert roles == ["query", "key", "value", "decay_gate", "update_gate", "state_reset_mask"]
     assert tuple(gdn_forward.inputs[5].shape) == (1, 16)
-    flex_forwards = [
-        n for n in custom if n.annotations["raw_op_type"] == "qwen3_5_sim.flex_attention.default"
-    ]
+    flex_forwards = [n for n in custom if n.annotations["raw_op_type"] == "qwen3_5_sim.flex_attention.default"]
     assert flex_forwards
     for node in flex_forwards:
         bindings = {item["role"]: item for item in node.attrs["tensor_semantics"]["inputs"]}
@@ -265,9 +259,7 @@ def test_qwen3_5_fusion_semantics_declare_roles_and_skip_absent_reset():
         "key_gradient",
         "value_gradient",
     ]
-    assert all(
-        "tensor_semantics" not in node.attrs for raw, node in nodes.items() if raw.startswith("aten.")
-    )
+    assert all("tensor_semantics" not in node.attrs for raw, node in nodes.items() if raw.startswith("aten."))
     json.dumps(gdn.attrs["tensor_semantics"], allow_nan=False)
     json.dumps(flex.attrs["tensor_semantics"], allow_nan=False)
 
@@ -352,11 +344,21 @@ def test_qwen3_5_flex_bridge_rejects_unsupported_requests_and_mask_fields():
     # score_mod programs and auxiliary-output requests are rejected explicitly
     # instead of being silently ignored (PR #19 review).
     with pytest.raises(NotImplementedError, match="score_mod"):
-        _flex_bridge(q, k, v, score_mod=object(), block_mask=None, scale=0.125,
-                      enable_gqa=True, return_aux=None, kernel_options={})
+        _flex_bridge(
+            q,
+            k,
+            v,
+            score_mod=object(),
+            block_mask=None,
+            scale=0.125,
+            enable_gqa=True,
+            return_aux=None,
+            kernel_options={},
+        )
     with pytest.raises(NotImplementedError, match="auxiliary outputs"):
-        _flex_bridge(q, k, v, score_mod=None, block_mask=None, scale=0.125,
-                     enable_gqa=True, return_aux=True, kernel_options={})
+        _flex_bridge(
+            q, k, v, score_mod=None, block_mask=None, scale=0.125, enable_gqa=True, return_aux=True, kernel_options={}
+        )
     # BlockMask tensor fields outside the declared boundary are rejected.
     from torchtitan_simulator.compat.qwen3_5 import _blockmask_payload
 
@@ -364,8 +366,17 @@ def test_qwen3_5_flex_bridge_rejects_unsupported_requests_and_mask_fields():
     with pytest.raises(NotImplementedError, match="seq_lengths"):
         _blockmask_payload(varlen_mask)
     # The supported causal payload passes through and reaches the fusion op.
-    out, aux = _flex_bridge(q, k, v, score_mod=None, block_mask=causal_mask, scale=0.125,
-                            enable_gqa=True, return_aux=None, kernel_options={})
+    out, aux = _flex_bridge(
+        q,
+        k,
+        v,
+        score_mod=None,
+        block_mask=causal_mask,
+        scale=0.125,
+        enable_gqa=True,
+        return_aux=None,
+        kernel_options={},
+    )
     assert out.shape == q.shape
     assert not aux.lse
 
@@ -415,12 +426,8 @@ def test_qwen3_5_default_overrides_reach_gdn_kernel_and_moe_dispatcher():
     # experts module, so the override contract is asserted on the derived
     # config tree rather than on built submodule types.
     model_config = prepared.trainer.model_spec.model
-    dispatcher_cfgs = [
-        layer.moe.routed_experts.token_dispatcher for layer in model_config.layers
-    ]
-    assert dispatcher_cfgs and all(
-        isinstance(cfg, AscAllToAllTokenDispatcher.Config) for cfg in dispatcher_cfgs
-    )
+    dispatcher_cfgs = [layer.moe.routed_experts.token_dispatcher for layer in model_config.layers]
+    assert dispatcher_cfgs and all(isinstance(cfg, AscAllToAllTokenDispatcher.Config) for cfg in dispatcher_cfgs)
 
 
 def test_qwen3_5_rejects_mtp_modules():

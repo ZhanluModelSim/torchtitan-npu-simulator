@@ -312,11 +312,7 @@ def install_head_parallel_facts(scope, model) -> dict[str, object]:
         retain_op_attributes,
     )
 
-    hp_modules = [
-        module
-        for module in model.modules()
-        if isinstance(module, hp.HeadParallelMultiHeadMoE)
-    ]
+    hp_modules = [module for module in model.modules() if isinstance(module, hp.HeadParallelMultiHeadMoE)]
     if not hp_modules:
         return {"head_parallel_exchanges": "not-applicable"}
     routers = [module.router for module in hp_modules]

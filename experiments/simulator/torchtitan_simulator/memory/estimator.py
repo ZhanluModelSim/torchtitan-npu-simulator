@@ -513,7 +513,7 @@ def estimate_static_memory(
         ref.storage_key.partition(":")[0] for ref in (host_optimizer_state_refs or ()) if ref.storage_key
     }
     host_state_bytes_by_key: dict[str, int] = {}
-    for ref in (host_optimizer_state_refs or ()):
+    for ref in host_optimizer_state_refs or ():
         if ref.storage_key and ref.storage_key not in host_state_bytes_by_key:
             host_state_bytes_by_key[ref.storage_key] = ref.storage_bytes or ref.num_bytes
     parameter_storage_keys = {parameter.storage_key for parameter in parameter_tensors}

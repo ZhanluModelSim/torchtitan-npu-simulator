@@ -49,17 +49,10 @@ def test_qwen3_activation_and_optimizer_offload_insert_transfer_nodes_and_reduce
     base_memory = base_annotations["memory_plan"]
     offload_memory = offload_annotations["memory_plan"]
     assert len(offload_memory.activation_buffer_lifetimes) > 0
+    assert offload_memory.steady_state_forward_peak_active_bytes < base_memory.steady_state_forward_peak_active_bytes
+    assert offload_memory.steady_state_backward_peak_active_bytes < base_memory.steady_state_backward_peak_active_bytes
     assert (
-        offload_memory.steady_state_forward_peak_active_bytes
-        < base_memory.steady_state_forward_peak_active_bytes
-    )
-    assert (
-        offload_memory.steady_state_backward_peak_active_bytes
-        < base_memory.steady_state_backward_peak_active_bytes
-    )
-    assert (
-        offload_memory.steady_state_optimizer_peak_active_bytes
-        < base_memory.steady_state_optimizer_peak_active_bytes
+        offload_memory.steady_state_optimizer_peak_active_bytes < base_memory.steady_state_optimizer_peak_active_bytes
     )
     # Raw storage facts are shared, not rewritten by the offload projection.
     assert offload_memory.raw_events is not None and base_memory.raw_events is not None
@@ -76,6 +69,5 @@ def test_qwen3_optimizer_offload_alone_reduces_only_optimizer_peak():
     base_memory = base_annotations["memory_plan"]
     offload_memory = offload_annotations["memory_plan"]
     assert (
-        offload_memory.steady_state_optimizer_peak_active_bytes
-        < base_memory.steady_state_optimizer_peak_active_bytes
+        offload_memory.steady_state_optimizer_peak_active_bytes < base_memory.steady_state_optimizer_peak_active_bytes
     )
