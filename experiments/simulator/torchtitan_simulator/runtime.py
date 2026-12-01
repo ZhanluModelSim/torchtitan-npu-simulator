@@ -74,7 +74,7 @@ class RuntimeSession:
             self.capabilities["multi_head_moe_sla2_virtual_fusions"] = (
                 "dispatcher Meta/autograd; opt-in sparse and linear SLA2 branch fusion boundaries"
             )
-        if prepared.trainer.model_spec.name == "sys2mot":
+        if prepared.trainer.model_spec.name == "sys2mot" and prepared.simulation.enable_sys2mot_fusion:
             from torchtitan_simulator.compat.sys2mot import install_sys2mot_meta_support
 
             bridges = install_sys2mot_meta_support(self.patches)

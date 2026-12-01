@@ -49,6 +49,10 @@ class SimulationConfig:
     # Opt-in virtual SLA2 branch fusions for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
     enable_sla2_fusion: bool = False
+    # Opt-in virtual fusion families for sys2mot capture (flash attention,
+    # rms_norm / rotary_mul boundaries, CSA2, engram, mHC, MoE helpers).
+    # Default off per the fusion switch policy; delivered tomls opt in.
+    enable_sys2mot_fusion: bool = False
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
@@ -66,6 +70,8 @@ class SimulationConfig:
             raise ValueError("memory_offload_optimizer_states must be boolean")
         if type(self.enable_sla2_fusion) is not bool:
             raise ValueError("enable_sla2_fusion must be boolean")
+        if type(self.enable_sys2mot_fusion) is not bool:
+            raise ValueError("enable_sys2mot_fusion must be boolean")
         preset, separator, precision = self.config.rpartition("_baseline_")
         if (
             separator

@@ -38,7 +38,7 @@ def test_sys2mot_param_formula_matches_reference_tiny_baseline():
 
 
 def test_sys2mot_capture_reaches_iteration_with_reference_operators():
-    workload = simulate(SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100))
+    workload = simulate(SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, enable_sys2mot_fusion=True))
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
@@ -179,7 +179,7 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
 
 def test_sys2mot_full_ac_recomputes_forward_math():
     workload = simulate(
-        SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, activation_checkpoint_mode="full")
+        SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, activation_checkpoint_mode="full", enable_sys2mot_fusion=True)
     )
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
@@ -202,6 +202,7 @@ def test_sys2mot_selective_ac_gmm_save_set_skips_grouped_gemm_recompute():
             seq_len=100,
             activation_checkpoint_mode="selective",
             selective_ac_save_ops=["gmm", "attention"],
+            enable_sys2mot_fusion=True,
         )
     )
     result = validate_workload(workload)
@@ -254,6 +255,7 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
             seq_len=100,
             world_size=8,
             expert_parallel_degree=4,
+            enable_sys2mot_fusion=True,
         )
     )
     result = validate_workload(workload)
@@ -404,7 +406,7 @@ def test_sys2mot_offline_teacher_inputs_registered_as_initial_memory():
 
     geometry = _Geometry()
     teacher_shapes = {(1, 100, geometry.vocab_size), (1, 100, geometry.width)}
-    workload = simulate(SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100))
+    workload = simulate(SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, enable_sys2mot_fusion=True))
     plan = workload.iteration.schedule.annotations["memory_plan"]
     teacher_refs = [r for r in plan.initial_tensors if r.shape in teacher_shapes and r.dtype == "float32"]
     assert {r.shape for r in teacher_refs} == teacher_shapes
