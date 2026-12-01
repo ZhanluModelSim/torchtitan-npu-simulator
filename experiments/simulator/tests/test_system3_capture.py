@@ -86,8 +86,8 @@ def test_system3_text_capture_reaches_iteration_with_reference_operators():
     assert counts["system3_sim.isa_indexer_grad.default"] == 4
     assert counts["system3_sim.isa_sparse_attention.default"] == 6
     assert counts["system3_sim.isa_sparse_attention_grad.default"] == 6
-    assert counts["npu.npu_rms_norm.default"] == 243
-    assert counts["npu.npu_rms_norm_backward.default"] == 243
+    assert counts["npu.npu_rms_norm.default"] == 225
+    assert counts["npu.npu_rms_norm_backward.default"] == 225
     assert counts["aten.constant_pad_nd.default"] == 0
     assert counts["aten.masked_fill_.Scalar"] == 0
     assert counts["aten.silu.default"] == 0
@@ -117,6 +117,11 @@ def test_system3_text_capture_reaches_iteration_with_reference_operators():
         "system3_sim.isa_sparse_attention.default",
         "system3_sim.isa_sparse_attention_grad.default",
         "system3_sim.sparse_adam_update.default",
+        "system3_sim.mhc_sinkhorn.default",
+        "system3_sim.mhc_sinkhorn_backward.default",
+        "system3_sim.engram_gate.default",
+        "system3_sim.engram_gate_backward.default",
+        "system3_sim.engram_hash.default",
     }
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     # Only the dense parameters carry the gradient contract; the three host
@@ -166,8 +171,8 @@ def test_system3_full_ac_recomputes_forward_math():
     assert counts["system3_sim.isa_indexer_grad.default"] == 4
     assert counts["system3_sim.isa_sparse_attention.default"] == 12
     assert counts["system3_sim.isa_sparse_attention_grad.default"] == 6
-    assert counts["npu.npu_rms_norm.default"] == 485
-    assert counts["npu.npu_rms_norm_backward.default"] == 243
+    assert counts["npu.npu_rms_norm.default"] == 449
+    assert counts["npu.npu_rms_norm_backward.default"] == 225
     assert counts["aten.topk.default"] == 36
     assert counts["aten._grouped_mm.default"] == 216
     assert counts["aten._softmax.default"] == 36

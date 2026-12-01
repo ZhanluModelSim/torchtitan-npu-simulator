@@ -161,15 +161,27 @@ def _install_sys2mot_norm_rotary(scope) -> dict[str, str]:
             return reference_rms_forward(self, x)
         return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
 
+    # RoPE tables are a pure function of the position tensor, ``dim``,
+    # ``theta`` and ``inverse``. Layers reuse one canonical positions tensor
+    # (``canonical_positions``), so memoizing by tensor identity collapses
+    # the per-layer cos/sin re-derivation into one table per shape. Entries
+    # hold their position tensor to keep ids stable.
+    _rope_tables: dict[int, tuple] = {}
+
     def rotary_forward(x, pos, dim, theta=10000.0, inverse=False):
         if x.dtype not in (torch.float32, torch.bfloat16) or dim % 2 or dim > x.size(-1):
             return reference_rotary(x, pos, dim, theta, inverse)
-        freq = theta ** (-torch.arange(0, dim, 2, device=x.device).float() / dim)
-        angles = pos.float()[..., None] * freq
-        angles = angles[None, :, None] if pos.ndim == 1 else angles[:, :, None]
-        if inverse:
-            angles = -angles
-        cosine, sine = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+        memo_key = (id(pos), dim, theta, inverse, x.dtype)
+        cached = _rope_tables.get(memo_key)
+        if cached is None:
+            freq = theta ** (-torch.arange(0, dim, 2, device=x.device).float() / dim)
+            angles = pos.float()[..., None] * freq
+            angles = angles[None, :, None] if pos.ndim == 1 else angles[:, :, None]
+            if inverse:
+                angles = -angles
+            cached = (pos, angles.cos().to(x.dtype), angles.sin().to(x.dtype))
+            _rope_tables[memo_key] = cached
+        cosine, sine = cached[1], cached[2]
         tail_input = x if dim == x.size(-1) else x[..., -dim:]
         rotated = torch_npu.npu_rotary_mul(tail_input, cosine, sine, rotary_mode="half")
         if dim == x.size(-1):

@@ -132,6 +132,28 @@ class RopeGeometry:
     max_seq_len: int = 512
 
 
+_POSITIONS_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def canonical_positions(length: int, device: torch.device, offset: int = 0) -> torch.Tensor:
+    """Return the shared ``offset + arange(length)`` position tensor.
+
+    Positions are pure constants of ``(offset, length, device)``; layers and
+    forward passes reuse one tensor instead of re-deriving the identical
+    arange per attention call. The RoPE table memo in the capture compat
+    layer keys on tensor identity, so this sharing also collapses the
+    per-layer cos/sin table re-derivation into one table per shape.
+    """
+    key = (offset, length, str(device))
+    positions = _POSITIONS_CACHE.get(key)
+    if positions is None:
+        positions = torch.arange(length, device=device)
+        if offset:
+            positions = positions + offset
+        _POSITIONS_CACHE[key] = positions
+    return positions
+
+
 def rotary(x: torch.Tensor, pos: torch.Tensor, dim: int, theta: float = 10000.0, inverse: bool = False):
     """Rotate the last dim channels; x [B,L,H,D], pos [L] or [B,L]. (reference verbatim)"""
     freq = theta ** (-torch.arange(0, dim, 2, device=x.device).float() / dim)
@@ -849,7 +871,7 @@ class Indexer(Module):
             ik = norm(key(latent))
             runtime.index_key = rotary(ik[:, :, None], kpos, self.rope_dim, 160000.0)[:, :, 0]
         iq = self.q(qr).view(b, length, self.index_heads, self.index_dim)
-        iq = rotary(iq, torch.arange(length, device=x.device), self.rope_dim, 160000.0)
+        iq = rotary(iq, canonical_positions(length, x.device), self.rope_dim, 160000.0)
         weights = self.weights(x).float() / math.sqrt(self.index_dim * self.index_heads)
         index_key = runtime.index_key
         assert index_key is not None, "index keys are owned or carried from a previous layer"
@@ -983,7 +1005,7 @@ class SparseAttention(Module):
         capture_kv: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, length = x.shape[0], x.shape[1]
-        positions = torch.arange(length, device=x.device)
+        positions = canonical_positions(length, x.device)
         theta = 160000.0 if self.ratio else 10000.0
         qr = self.qnorm(self.qa(x))
         q = rotary(self.qb(qr).view(b, length, self.heads, self.head_dim), positions, self.rope_dim, theta)
@@ -1176,7 +1198,7 @@ class ActionExpert(Module):
         b, n = x.shape[0], x.shape[1]
         shift, scale, gate, fshift, fscale, fgate = self.modulation(F.silu(cond)).chunk(6, -1)
         y = self.n1(x) * (1 + scale[:, None]) + shift[:, None]
-        pos = prefix_length + torch.arange(n, device=x.device)
+        pos = canonical_positions(n, x.device, offset=prefix_length)
         qr = self.qnorm(self.qa(y))
         q = rotary(self.qb(qr).view(b, n, self.heads, self.head_dim), pos, self.rope_dim, self.theta)
         kv = rotary(self.kvnorm(self.kv(y))[:, :, None], pos, self.rope_dim, self.theta)[:, :, 0]
