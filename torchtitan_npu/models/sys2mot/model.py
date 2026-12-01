@@ -1503,7 +1503,7 @@ class Sys2MotModel(Decoder):
         t: torch.Tensor | None = None,
         text_mask: torch.Tensor | None = None,
         view_mask: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor | None]:
         del positions, attention_masks, attention_metadata  # synthetic rows are full length
         if images is None or state is None or noisy_actions is None or t is None:
             raise ValueError("sys2mot forward requires images, state, noisy_actions and t (multimodal capture)")
