@@ -85,9 +85,7 @@ class Glm5NextStateDictAdapter(StateDictAdapter):
         for prefix, halves in gate_halves.items():
             if set(halves) != {"w1_EFD", "w3_EFD"}:
                 raise KeyError(f"Expert {prefix} is missing a gate or up half: {sorted(halves)}")
-            hf_state_dict[prefix + ".gate_up_proj"] = torch.cat(
-                (halves["w1_EFD"], halves["w3_EFD"]), dim=1
-            )
+            hf_state_dict[prefix + ".gate_up_proj"] = torch.cat((halves["w1_EFD"], halves["w3_EFD"]), dim=1)
         return hf_state_dict
 
     @staticmethod
@@ -115,9 +113,7 @@ class Glm5NextStateDictAdapter(StateDictAdapter):
                 prefix = new_key.rsplit(".gate_up_proj", 1)[0]
                 # The model registers the routed experts under the MoE
                 # wrapper FQN; only the down_proj branch remapped so far.
-                prefix = prefix.replace(
-                    ".mlp.experts", ".moe.routed_experts.inner_experts", 1
-                )
+                prefix = prefix.replace(".mlp.experts", ".moe.routed_experts.inner_experts", 1)
                 fused = value
                 intermediate = fused.shape[1] // 2
                 titan_state_dict[prefix + ".w1_EFD"] = fused[:, :intermediate, :]

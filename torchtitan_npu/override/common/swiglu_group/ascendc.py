@@ -138,8 +138,13 @@ class AscFeedForward(FeedForward):
 
 
 def _ensure_cann_ops_loaded() -> None:
-    # The simulator's fake bridge and CPU-boundary tests register
-    # torch.ops.cann_ops_nn themselves; importing the vendor module is only
-    # required on the real device path (and fails on containers without it).
-    if not hasattr(torch.ops, "cann_ops_nn"):
+    # torch.ops resolves any attribute lazily to an _OpNamespace, so a plain
+    # hasattr(torch.ops, "cann_ops_nn") is always True and cannot tell a
+    # registered namespace from an unregistered one. Probe the op itself: it
+    # resolves once the vendor module is imported (real device), once the
+    # simulator's fake bridge registers its shape-only stand-in, or once the
+    # CPU-boundary tests install their substitute namespace. Only a genuinely
+    # unregistered op needs the vendor import; on hosts without the vendor
+    # library that import is the loud, correct failure for this path.
+    if not hasattr(torch.ops.cann_ops_nn, "swiglu_group"):
         importlib.import_module("cann_ops_nn.ops")

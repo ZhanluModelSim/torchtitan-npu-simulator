@@ -16,11 +16,7 @@ def _text_model() -> Glm5NextModel:
 
 
 def _expert_entries(state_dict: dict) -> dict:
-    return {
-        key: value
-        for key, value in state_dict.items()
-        if ".moe.routed_experts.inner_experts." in key
-    }
+    return {key: value for key, value in state_dict.items() if ".moe.routed_experts.inner_experts." in key}
 
 
 def test_from_hf_maps_expert_keys_onto_the_model_registry() -> None:
@@ -59,9 +55,7 @@ def test_to_hf_fuses_gate_up_and_round_trips() -> None:
         assert torch.equal(round_tripped[key], value), key
     # The exported gate_up_proj keeps both halves: [E, 2I, H].
     layer0 = {
-        key: value
-        for key, value in hf_sd.items()
-        if key.startswith("model.language_model.layers.2.mlp.experts.")
+        key: value for key, value in hf_sd.items() if key.startswith("model.language_model.layers.2.mlp.experts.")
     }
     gate_up = layer0["model.language_model.layers.2.mlp.experts.gate_up_proj"]
     w1 = entries["layers.2.moe.routed_experts.inner_experts.w1_EFD"]

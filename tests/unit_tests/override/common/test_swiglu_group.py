@@ -104,9 +104,7 @@ def dense_grouped_experts(x_ref, scores_ref, weights, counts, limit):
         end = start + count
         rows = x_ref[start:end]
         # Separate casts accumulate gate/up input gradients in FP32, as in forward.
-        gate_up = F.linear(
-            rows.bfloat16(), torch.cat((w1[expert].bfloat16(), w3[expert].bfloat16()), dim=0)
-        )
+        gate_up = F.linear(rows.bfloat16(), torch.cat((w1[expert].bfloat16(), w3[expert].bfloat16()), dim=0))
         gate, up = gate_up.chunk(2, dim=-1)
         if limit > 0:
             gate = torch.clamp(gate, max=limit)

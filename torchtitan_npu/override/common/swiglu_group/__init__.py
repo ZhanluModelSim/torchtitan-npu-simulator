@@ -5,9 +5,8 @@
 
 """Model-independent SwigluGroup overrides (registry-facing module)."""
 
-from torchtitan.config import derive, override
 import spmd_types as spmd
-
+from torchtitan.config import derive, override
 from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import GroupedExperts
