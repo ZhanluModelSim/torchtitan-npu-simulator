@@ -92,7 +92,11 @@ def cpu_grouped_swiglu_boundary(monkeypatch, swiglu_module, cpu_swiglu_boundary)
 
 
 def dense_grouped_experts(x_ref, scores_ref, weights, counts, limit):
-    """Independent per-expert reference using dense linear operations."""
+    """Independent per-expert reference using dense linear operations.
+
+    Mirrors the production fused gate_up projection: one linear over the
+    concatenated [2I, D] weight per expert, then the per-half scalar clamps.
+    """
     w1, w2, w3 = weights
     expected_rows = []
     start = 0
@@ -100,8 +104,8 @@ def dense_grouped_experts(x_ref, scores_ref, weights, counts, limit):
         end = start + count
         rows = x_ref[start:end]
         # Separate casts accumulate gate/up input gradients in FP32, as in forward.
-        gate = F.linear(rows.bfloat16(), w1[expert].bfloat16())
-        up = F.linear(rows.bfloat16(), w3[expert].bfloat16())
+        gate_up = F.linear(rows.bfloat16(), torch.cat((w1[expert].bfloat16(), w3[expert].bfloat16()), dim=0))
+        gate, up = gate_up.chunk(2, dim=-1)
         if limit > 0:
             gate = torch.clamp(gate, max=limit)
             up = torch.clamp(up, min=-limit, max=limit)
@@ -165,7 +169,9 @@ def test_grouped_experts_output_and_gradients_match_dense(
     else:
         assert op_scores is None
     assert group_index is None
-    assert clamp_limit == (limit if limit > 0 else -1.0)
+    # Clamping lives on the aten path (production ClipByValueV2 halves); the
+    # fused op never sees a clamp limit.
+    assert clamp_limit == -1.0
 
 
 @pytest.mark.parametrize("limit", [0.0, 0.75], ids=["unclamped", "clamped"])
@@ -208,4 +214,6 @@ def test_shared_experts_output_and_gradients_match_dense(swiglu_module, cpu_swig
     assert packed.dtype == x_data.dtype
     assert op_scores is None
     assert group_index is None
-    assert clamp_limit == (limit if limit > 0 else -1.0)
+    # Clamping lives on the aten path (production ClipByValueV2 bounds); the
+    # fused op never sees a clamp limit.
+    assert clamp_limit == -1.0

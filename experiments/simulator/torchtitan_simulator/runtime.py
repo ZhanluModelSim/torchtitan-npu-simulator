@@ -80,6 +80,21 @@ class RuntimeSession:
             self.capabilities["multi_head_moe_sla2_virtual_fusions"] = (
                 "dispatcher Meta/autograd; opt-in sparse and linear SLA2 branch fusion boundaries"
             )
+        if prepared.trainer.model_spec.name == "glm5_next":
+            from torchtitan_simulator.compat.flash_attention import install_meta_flash_attention
+            from torchtitan_simulator.compat.glm5_next import (
+                install_glm5_next_input_adapter,
+                install_glm5_next_meta_support,
+            )
+            from torchtitan_simulator.compat.swiglu import install_npu_swiglu_autograd
+
+            install_glm5_next_meta_support(self.patches)
+            install_glm5_next_input_adapter(self.patches)
+            self.capabilities["glm5_next_meta_bridge"] = (
+                "meta nonzero assumption for the DSA indexer pooling; maskless text input adapter"
+            )
+            self.capabilities["glm5_next_swiglu_meta_autograd"] = install_npu_swiglu_autograd(self.patches)
+            self.capabilities["glm5_next_flash_attention_bridge"] = install_meta_flash_attention(self.patches)
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (
                 install_deepseek_v4_1_input_adapter,
@@ -102,6 +117,13 @@ class RuntimeSession:
             install_meta_norm_buffers(self.patches, owner.AscRMSNorm)
             self.capabilities["rms_norm_buffer_device"] = "meta"
             self.capabilities["rms_norm_meta_autograd"] = install_meta_norm_autograd(self.patches)
+        if any(
+            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.common.swiglu_group.")
+            for entry in imports
+        ):
+            from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
+
+            self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
         if "torchtitan_npu.override.common.token_dispatcher.asc" in imports:
             from torchtitan_simulator.compat.permute import install_meta_permute_autograd
 

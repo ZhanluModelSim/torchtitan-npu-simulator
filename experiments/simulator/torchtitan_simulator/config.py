@@ -338,7 +338,23 @@ PRESET_FACTORIES = {
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",
     "multi_head_moe_debugmodel_head_parallel": "torchtitan_simulator.presets.multi_head_moe_debugmodel_head_parallel",
+    "glm5_next_debugmodel_text": "torchtitan_simulator.presets.glm5_next_debugmodel_text",
+    "glm5_next_debugmodel_multimodal": "torchtitan_simulator.presets.glm5_next_debugmodel_multimodal",
+    "glm5_next_reduced_2l": "torchtitan_simulator.presets.glm5_next_reduced_2l",
+    "glm5_next": "torchtitan_simulator.presets.glm5_next",
+    "glm5_next_910b_test": "torchtitan_simulator.presets.glm5_next_910b_test",
 }
+
+# GLM-5.3-Flash is NoPE (no rope override) and its KDA/DSA mixers are custom
+# modules outside the upstream override surface. The common RMSNorm
+# replacement applies, the MoE rides the shared ``MoE`` wrapper so the ASC
+# token dispatcher and the ``swiglu_group`` routed-expert/shared-expert
+# swaps hit their ``*.moe.*`` FQNs.
+_GLM5_NEXT_OVERRIDES = [
+    *_COMMON_OVERRIDES,
+    "torchtitan_npu.override.common.swiglu_group.asc",
+    "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
+]
 
 
 def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
@@ -381,10 +397,11 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "qwen3_5",
         "multi_head_moe",
         "system3",
+        "glm5_next",
     }:
         raise ValueError(
             "Supported model families are deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe and system3"
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3 and glm5_next"
         )
     adaptations = []
     if simulation.model_overrides is not None:
@@ -434,6 +451,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "qwen3": _QWEN3_OVERRIDES,
                 "qwen3_5": _QWEN3_5_OVERRIDES,
                 "system3": _SYSTEM3_OVERRIDES,
+                "glm5_next": _GLM5_NEXT_OVERRIDES,
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
