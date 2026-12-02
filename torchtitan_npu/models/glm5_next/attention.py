@@ -276,7 +276,10 @@ class DSAAttention(Module):
             device=topk_indices.device,
         )
         counts.scatter_add_(-1, topk_indices.clamp(0, seq_length - 1), valid.to(torch.int32))
-        return counts.ne(0).unsqueeze(1)
+        # npu_fusion_attention treats a True atten_mask as *masked*, matching
+        # the repo's triu(diagonal=1) causal convention: the exported mask
+        # must therefore be False at the indexer-selected (visible) keys.
+        return counts.eq(0).unsqueeze(1)
 
     def _dense_attention(self, query_states, k_pass, topk_indices):
         """MindSpeed ``dsa_implementation='dense'``: materialize per-head

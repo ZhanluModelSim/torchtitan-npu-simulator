@@ -53,7 +53,10 @@ class Glm5NextStateDictAdapter(StateDictAdapter):
     @staticmethod
     def to_hf(state_dict: dict[str, Any]) -> dict[str, Any]:
         """torchtitan naming -> official MindSpeed/HF naming."""
-        hf_state_dict = {}
+        hf_state_dict: dict[str, Any] = {}
+        # w1/w3 re-fuse per expert tensor into one gate_up_proj [E, 2I, H];
+        # a same-key double write would silently drop the gate half.
+        gate_halves: dict[str, dict[str, Any]] = {}
         for key, value in state_dict.items():
             new_key = key
             if key.startswith(("tok_embeddings.", "layers.", "norm.")):
@@ -69,16 +72,22 @@ class Glm5NextStateDictAdapter(StateDictAdapter):
             elif ".moe.router." in new_key:
                 new_key = new_key.replace(".moe.router.", ".mlp.gate.", 1)
             if ".moe.routed_experts.inner_experts." in new_key:
-                # w1/w3 re-fuse into gate_up_proj [E, 2I, H]; w2 -> down_proj.
+                # w1/w3 pair up into gate_up_proj [E, 2I, H]; w2 -> down_proj.
                 new_key = new_key.replace(".moe.routed_experts.inner_experts.", ".mlp.experts.", 1)
-                if new_key.endswith(".w1_EFD"):
-                    new_key = new_key[: -len(".w1_EFD")] + ".gate_up_proj"
-                elif new_key.endswith(".w3_EFD"):
-                    new_key = new_key[: -len(".w3_EFD")] + ".gate_up_proj"
-                elif new_key.endswith(".w2_EDF"):
+                if new_key.endswith(".w1_EFD") or new_key.endswith(".w3_EFD"):
+                    halves = gate_halves.setdefault(new_key.rsplit(".", 1)[0], {})
+                    halves[new_key.rsplit(".", 1)[1]] = value
+                    continue
+                if new_key.endswith(".w2_EDF"):
                     new_key = new_key[: -len(".w2_EDF")] + ".down_proj"
             new_key = new_key.replace(".moe.shared_experts.", ".mlp.shared_experts.", 1)
             hf_state_dict[new_key] = value
+        for prefix, halves in gate_halves.items():
+            if set(halves) != {"w1_EFD", "w3_EFD"}:
+                raise KeyError(f"Expert {prefix} is missing a gate or up half: {sorted(halves)}")
+            hf_state_dict[prefix + ".gate_up_proj"] = torch.cat(
+                (halves["w1_EFD"], halves["w3_EFD"]), dim=1
+            )
         return hf_state_dict
 
     @staticmethod
@@ -104,6 +113,11 @@ class Glm5NextStateDictAdapter(StateDictAdapter):
             new_key = new_key.replace(".post_attention_layernorm.", ".ffn_norm.", 1)
             if ".mlp.experts.gate_up_proj" in new_key:
                 prefix = new_key.rsplit(".gate_up_proj", 1)[0]
+                # The model registers the routed experts under the MoE
+                # wrapper FQN; only the down_proj branch remapped so far.
+                prefix = prefix.replace(
+                    ".mlp.experts", ".moe.routed_experts.inner_experts", 1
+                )
                 fused = value
                 intermediate = fused.shape[1] // 2
                 titan_state_dict[prefix + ".w1_EFD"] = fused[:, :intermediate, :]

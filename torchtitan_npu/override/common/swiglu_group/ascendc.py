@@ -28,18 +28,6 @@ def _effective_swiglu_limit(module) -> float | None:
     return float(swiglu_limit)
 
 
-def _clamped_swiglu_bounds(module, dim: int):
-    """Production clamped-swiglu bounds: the gate half is only clamped from
-    above, the up half from both sides (MindSpeed ``_min_bound``/``_max_bound``)."""
-    limit = _effective_swiglu_limit(module)
-    if limit is None:
-        return None, None
-    half = dim // 2
-    min_bound = torch.cat((torch.full((half,), float("-inf")), torch.full((half,), -limit)))
-    max_bound = torch.full((dim,), limit)
-    return min_bound, max_bound
-
-
 def swiglu_group_activation(
     h: torch.Tensor,
     swiglu_limit: float | None = None,
@@ -128,11 +116,6 @@ class AscFeedForward(FeedForward):
     def __init__(self, config: Config):
         super().__init__(config)
         self.swiglu_limit = config.swiglu_limit
-        dim = 2 * config.w1.out_features
-        min_bound, max_bound = _clamped_swiglu_bounds(config, dim)
-        if min_bound is not None:
-            self.register_buffer("_min_bound", min_bound, persistent=False)
-            self.register_buffer("_max_bound", max_bound, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Production runs one fused gate_up projection; fold the split w1/w3
@@ -142,12 +125,21 @@ class AscFeedForward(FeedForward):
         if self.w1.bias is not None:
             bias = torch.cat((self.w1.bias, self.w3.bias), dim=0)
         gate_up = F.linear(x, weight, bias)
-        min_bound = getattr(self, "_min_bound", None)
-        if min_bound is not None:
-            gate_up = torch.clamp(gate_up, min=min_bound.to(gate_up.dtype), max=self._max_bound.to(gate_up.dtype))
-        hidden = swiglu_group_activation(gate_up)
+        gate, up = gate_up.chunk(2, dim=-1)
+        # Per-half scalar clamps match the scalar-boundary autograd contract
+        # used across the repo (tensor min/max bounds change the derivative
+        # at exact boundary values).
+        limit = _effective_swiglu_limit(self)
+        if limit is not None:
+            gate = torch.clamp(gate, max=limit)
+            up = torch.clamp(up, min=-limit, max=limit)
+        hidden = swiglu_group_activation(torch.cat((gate, up), dim=-1))
         return self.w2(hidden)
 
 
 def _ensure_cann_ops_loaded() -> None:
-    importlib.import_module("cann_ops_nn.ops")
+    # The simulator's fake bridge and CPU-boundary tests register
+    # torch.ops.cann_ops_nn themselves; importing the vendor module is only
+    # required on the real device path (and fails on containers without it).
+    if not hasattr(torch.ops, "cann_ops_nn"):
+        importlib.import_module("cann_ops_nn.ops")

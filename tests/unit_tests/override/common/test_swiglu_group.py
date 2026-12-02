@@ -92,7 +92,11 @@ def cpu_grouped_swiglu_boundary(monkeypatch, swiglu_module, cpu_swiglu_boundary)
 
 
 def dense_grouped_experts(x_ref, scores_ref, weights, counts, limit):
-    """Independent per-expert reference using dense linear operations."""
+    """Independent per-expert reference using dense linear operations.
+
+    Mirrors the production fused gate_up projection: one linear over the
+    concatenated [2I, D] weight per expert, then the per-half scalar clamps.
+    """
     w1, w2, w3 = weights
     expected_rows = []
     start = 0
@@ -100,8 +104,10 @@ def dense_grouped_experts(x_ref, scores_ref, weights, counts, limit):
         end = start + count
         rows = x_ref[start:end]
         # Separate casts accumulate gate/up input gradients in FP32, as in forward.
-        gate = F.linear(rows.bfloat16(), w1[expert].bfloat16())
-        up = F.linear(rows.bfloat16(), w3[expert].bfloat16())
+        gate_up = F.linear(
+            rows.bfloat16(), torch.cat((w1[expert].bfloat16(), w3[expert].bfloat16()), dim=0)
+        )
+        gate, up = gate_up.chunk(2, dim=-1)
         if limit > 0:
             gate = torch.clamp(gate, max=limit)
             up = torch.clamp(up, min=-limit, max=limit)
