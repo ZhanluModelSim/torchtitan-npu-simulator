@@ -48,8 +48,10 @@ def test_native_cli_exports_only_memory_and_preserves_raw_graph(exported_capture
         "steady_state_backward_active_bytes_peak",
         "steady_state_optimizer_active_bytes_peak",
         "persistent_param_bytes",
+        "persistent_param_bytes_by_layer",
         "host_param_bytes",
         "optimizer_state_bytes",
+        "optimizer_state_bytes_by_layer",
         "host_optimizer_state_bytes",
         "activation_offload_by_layer",
     }
@@ -79,6 +81,18 @@ def test_native_mem_summary_includes_optimizer_state_and_steady_phase_peaks(expo
     assert summary["optimizer_state_bytes"] == expected_state_bytes
     plan = workload.iteration.schedule.annotations["memory_plan"]
     assert summary["persistent_param_bytes"] == sum(item["storage_bytes"] for item in layouts.values())
+    from torchtitan_simulator.memory.layer_scope import parameter_layer_scope
+
+    expected_param_by_layer: Counter[str] = Counter()
+    expected_state_by_layer: Counter[str] = Counter()
+    for name, item in layouts.items():
+        layer = parameter_layer_scope(name)
+        expected_param_by_layer[layer] += item["storage_bytes"]
+        expected_state_by_layer[layer] += 2 * item["storage_bytes"] + 4
+    assert summary["persistent_param_bytes_by_layer"] == dict(expected_param_by_layer)
+    assert summary["optimizer_state_bytes_by_layer"] == dict(expected_state_by_layer)
+    assert "unattributed" not in summary["persistent_param_bytes_by_layer"]
+    assert "unattributed" not in summary["optimizer_state_bytes_by_layer"]
     assert plan.optimizer_state_storage_count == 3 * len(layouts)
     assert workload.iteration.schedule.annotations["capture"]["mode"] == "post_warmup"
     states = [item for item in plan.tensor_lifetimes if item.kind == "optimizer_state"]

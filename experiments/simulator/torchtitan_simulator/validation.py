@@ -309,6 +309,10 @@ def validate_workload(workload: WorkloadGraph) -> dict:
         ),
         "local persistent parameter byte mismatch",
     )
+    _require(
+        sum(memory.persistent_param_bytes_by_layer.values()) == memory.persistent_param_bytes,
+        "persistent parameter per-layer byte sum mismatch",
+    )
     if host_layouts:
         # Host-resident parameters (Engram CPU tables) carry their own budget;
         # they must stay out of every counted device byte total (PR #19
@@ -357,6 +361,11 @@ def validate_workload(workload: WorkloadGraph) -> dict:
         _require(
             memory.optimizer_state_bytes == sum(item.resident_num_bytes for item in states),
             "optimizer state bytes differ",
+        )
+        _require(
+            memory.optimizer_state_bytes_by_layer is not None
+            and sum(memory.optimizer_state_bytes_by_layer.values()) == memory.optimizer_state_bytes,
+            "optimizer state per-layer byte sum mismatch",
         )
         steady_deltas = Counter()
         end = max((item.death_seq for item in budget_lifetimes), default=0)
