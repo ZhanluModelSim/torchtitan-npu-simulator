@@ -214,3 +214,27 @@ def test_per_layer_static_memory_attributes_layers_and_top_level_modules():
     assert sum(plan.optimizer_state_bytes_by_layer.values()) == plan.optimizer_state_bytes
     offloaded = apply_optimizer_offload_budget(plan)
     assert offloaded.optimizer_state_bytes_by_layer == plan.optimizer_state_bytes_by_layer
+
+    # Host-offload parameter stays out of device per-layer breakdown, and
+    # parameter_storage_dtype scales param_bytes_by_layer without touching optimizer states.
+    host_param = nn.Parameter(nn.Linear(4, 4, bias=False, device="meta").weight)
+    host_param._engram_host_offload = True  # type: ignore[attr-defined]
+    model.engram_table = host_param  # type: ignore[assignment]
+    bf16_plan = estimate_static_memory(
+        events,
+        model_parts=[model],
+        initial_tensors=(state_layer0, state_emb),
+        optimizer_state_tensors=(state_layer0, state_emb),
+        optimizer_state_layers={"opt:layer0:0": "layers.0", "opt:emb:0": "tok_embeddings"},
+        counted_device_type="meta",
+        parameter_storage_dtype="bfloat16",
+    )
+    assert bf16_plan.persistent_param_bytes_by_layer == {
+        "layers.0": 16,
+        "layers.1": 24,
+        "mtp_layers.0": 8,
+        "output": 40,
+        "tok_embeddings": 32,
+    }
+    assert bf16_plan.host_param_bytes == 64
+    assert bf16_plan.optimizer_state_bytes_by_layer == plan.optimizer_state_bytes_by_layer

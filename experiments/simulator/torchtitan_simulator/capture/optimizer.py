@@ -156,16 +156,9 @@ def split_optimizer_state_residency(states: list) -> tuple[list, list]:
 
 
 def _local_parameter_tensor(value: object) -> torch.Tensor | None:
-    try:
-        from torch.distributed.tensor import DTensor
-
-        if isinstance(value, DTensor):
-            local_tensor = getattr(value, "_local_tensor", None)
-            if isinstance(local_tensor, torch.Tensor):
-                return local_tensor
-            return value.to_local()
-    except Exception:
-        pass
+    local_tensor = getattr(value, "_local_tensor", None)
+    if isinstance(local_tensor, torch.Tensor):
+        return local_tensor
     if isinstance(value, torch.Tensor):
         return value
     return None
@@ -180,8 +173,10 @@ def collect_optimizer_state_refs_and_layers(
     name_prefix: str = "optimizer_state",
 ) -> tuple[list[Any], dict[str, str]]:
     """Capture optimizer state TensorRefs while preserving each storage's owning layer."""
+    from torchtitan_simulator.capture.dispatch_capture import _flatten_tensors
     from torchtitan_simulator.compat.checkpoint import logical_named_parameters
     from torchtitan_simulator.memory.layer_scope import parameter_layer_scope
+    from torchtitan_simulator.metadata import iter_metadata_tensors
 
     by_param_id: dict[int, str] = {}
     by_local_id: dict[int, str] = {}
@@ -217,15 +212,30 @@ def collect_optimizer_state_refs_and_layers(
 
     all_refs: list[Any] = []
     storage_layers: dict[str, str] = {}
+    seen_tensor_ids: set[int] = set()
+    ref_index = 0
     for state_map in states:
         for parameter, parameter_state in state_map.items():
             fqn = resolve_fqn(parameter)
             layer = parameter_layer_scope(fqn) if fqn is not None else "unattributed"
-            refs = capture.memory_tensor_refs(parameter_state, name_prefix=name_prefix)
-            all_refs.extend(refs)
-            for ref in refs:
-                if ref.storage_key:
-                    storage_layers.setdefault(ref.storage_key, layer)
+            tensors = _flatten_tensors(list(iter_metadata_tensors(parameter_state)))
+            for tensor in tensors:
+                raw_id = id(tensor)
+                if raw_id in seen_tensor_ids:
+                    continue
+                seen_tensor_ids.add(raw_id)
+                ref = capture._memory_ref(tensor, f"{name_prefix}_{ref_index}", capture.tensor_id(tensor))
+                ref_index += 1
+                all_refs.append(ref)
+                if not ref.storage_key:
+                    continue
+                existing = storage_layers.get(ref.storage_key)
+                if existing is None or existing == "unattributed":
+                    storage_layers[ref.storage_key] = layer
+                elif layer != "unattributed" and existing != layer:
+                    raise ValueError(
+                        f"Optimizer state storage {ref.storage_key} is shared across layers {existing!r} and {layer!r}"
+                    )
     return all_refs, storage_layers
 
 

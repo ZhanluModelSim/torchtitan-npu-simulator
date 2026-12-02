@@ -293,25 +293,43 @@ def validate_workload(workload: WorkloadGraph) -> dict:
         == Counter(event.group_id for event in markers if event.action == "free"),
         "unreleased full parameters",
     )
-    device_layouts = [
-        item for item in annotations["parameter_layouts"].values() if item.get("residency", "device") == "device"
+    device_layout_items = [
+        (name, item)
+        for name, item in annotations["parameter_layouts"].items()
+        if item.get("residency", "device") == "device"
     ]
     host_layouts = [
         item for item in annotations["parameter_layouts"].values() if item.get("residency", "device") == "host"
     ]
-    _require(
-        memory.persistent_param_bytes
-        == sum(
+    from torchtitan_simulator.memory.layer_scope import parameter_layer_scope
+
+    expected_param_by_layer: Counter[str] = Counter()
+    for name, item in device_layout_items:
+        size = (
             tensor_volume_bytes(tuple(item["local_shape"]), memory.parameter_storage_dtype)
             if memory.parameter_storage_dtype
             else item["storage_bytes"]
-            for item in device_layouts
-        ),
+        )
+        expected_param_by_layer[parameter_layer_scope(name)] += size
+    _require(
+        memory.persistent_param_bytes == sum(expected_param_by_layer.values()),
         "local persistent parameter byte mismatch",
     )
     _require(
-        sum(memory.persistent_param_bytes_by_layer.values()) == memory.persistent_param_bytes,
-        "persistent parameter per-layer byte sum mismatch",
+        isinstance(memory.persistent_param_bytes_by_layer, dict)
+        and all(
+            isinstance(layer, str) and bool(layer) and type(size) is int and size >= 0
+            for layer, size in memory.persistent_param_bytes_by_layer.items()
+        ),
+        "invalid persistent parameter per-layer map",
+    )
+    _require(
+        "unattributed" not in memory.persistent_param_bytes_by_layer,
+        "unattributed persistent parameter layer",
+    )
+    _require(
+        memory.persistent_param_bytes_by_layer == dict(expected_param_by_layer),
+        "persistent parameter per-layer breakdown mismatch",
     )
     if host_layouts:
         # Host-resident parameters (Engram CPU tables) carry their own budget;
@@ -354,13 +372,31 @@ def validate_workload(workload: WorkloadGraph) -> dict:
         for key in ([item.storage_key] if item.storage_key else [key for key, _ in allocations[item.tensor_id]])
     ]
     _require(len(keys) == len(set(keys)), "duplicate peak storage")
-    if memory.optimizer_state_bytes is not None:
+    if memory.optimizer_state_bytes is None:
+        _require(
+            memory.optimizer_state_bytes_by_layer is None,
+            "optimizer state per-layer breakdown must be None when total is unavailable",
+        )
+    else:
         states = [item for item in memory.tensor_lifetimes if item.kind == "optimizer_state"]
         _require(len({item.storage_key for item in states}) == len(states), "duplicate optimizer state storage")
         _require(memory.optimizer_state_storage_count == len(states), "optimizer state count differs")
         _require(
             memory.optimizer_state_bytes == sum(item.resident_num_bytes for item in states),
             "optimizer state bytes differ",
+        )
+        _require(
+            isinstance(memory.optimizer_state_bytes_by_layer, dict)
+            and all(
+                isinstance(layer, str) and bool(layer) and type(size) is int and size >= 0
+                for layer, size in memory.optimizer_state_bytes_by_layer.items()
+            ),
+            "invalid optimizer state per-layer map",
+        )
+        _require(
+            memory.optimizer_state_bytes_by_layer is not None
+            and "unattributed" not in memory.optimizer_state_bytes_by_layer,
+            "unattributed optimizer state layer",
         )
         _require(
             memory.optimizer_state_bytes_by_layer is not None
