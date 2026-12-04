@@ -15,6 +15,7 @@ from torch.distributed.tensor import DTensor
 from torchtitan.distributed.flex_shard import BucketConfig
 
 from torchtitan_simulator.capture.optimizer import capture_parameter_update
+from torchtitan_simulator.compat.muon_exchange import install_muon_exchange_observer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -112,6 +113,7 @@ def install_meta_muon(scope, *, bucket_count: int | None = None) -> dict[str, st
     scope.replace(DistMuon, "_validate_plan_across_ranks", validate_plan)
     scope.replace(DistMuon, "_apply_update", apply_update)
     scope.replace(dist_muon, "_bind_bucket_configs", bind_bucket_configs)
+    install_muon_exchange_observer(scope)
     return {
         "muon_execution": "native DistMuon compute, redistribution, streams and events on Meta",
         "muon_peer_plan_validation": "not_performed_single_logical_rank; native local plan checks retained",

@@ -106,6 +106,21 @@ def test_dsv4_muon_captures_native_updates_communication_and_state(kwargs):
         assert counts["c10d.alltoall_base_.default"] == 0
     else:
         assert counts["c10d.alltoall_base_.default"] > 0
+        for node in nodes:
+            if node.annotations["raw_op_type"] != "c10d.alltoall_base_.default":
+                continue
+            facts = node.attrs["collective_facts"]
+            assert facts["source"] == "torchtitan_muon_packed_routes_v1"
+            assert "unresolved_fields" not in facts
+            group = facts["ordered_group"]
+            index = group.index(kwargs.get("logical_rank", 0))
+            sends, receives = facts["send_rows"], facts["recv_rows"]
+            assert len(group) == len(sends) == len(receives)
+            assert receives == [list(column) for column in zip(*sends, strict=True)]
+            assert sends[index] == list(node.attrs["input_split_sizes"])
+            assert receives[index] == list(node.attrs["output_split_sizes"])
+            assert facts["rank_input_shapes"][index] == list(node.inputs[-1].shape)
+            assert facts["rank_output_shapes"][index] == list(node.outputs[0].shape)
 
 
 def test_muon_meta_adaptation_restores_after_exception():

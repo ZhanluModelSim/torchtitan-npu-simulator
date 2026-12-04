@@ -28,8 +28,9 @@ _SUPPORTED = {
     "c10d.allreduce_.default",
     "_c10d_functional.all_to_all_single.default",
     "c10d.alltoall_.default",
+    "c10d.alltoall_base_.default",
 }
-_A2A = {"_c10d_functional.all_to_all_single.default", "c10d.alltoall_.default"}
+_A2A = {"_c10d_functional.all_to_all_single.default", "c10d.alltoall_.default", "c10d.alltoall_base_.default"}
 _PROOF_METADATA_KEY = "torchtitan_simulator.collective_facts.v1"
 _exchange_facts: ContextVar[dict[str, Any] | None] = ContextVar("simulator_collective_facts", default=None)
 
