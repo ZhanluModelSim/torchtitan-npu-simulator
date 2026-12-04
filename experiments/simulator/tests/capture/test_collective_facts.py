@@ -64,6 +64,34 @@ def test_native_ag_rs_ar_keep_actual_sparse_rank_group_and_named_reduction(spars
     assert ar.attrs["collective_facts"]["buffer_relation"] == "inplace"
 
 
+@pytest.mark.parametrize("operation", ["sum", "max", "min", "avg", "product", "band", "bor", "bxor", "unused"])
+def test_functional_allreduce_delivers_native_literal_out_of_place(sparse_group, operation):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        tensor = torch.empty(3, device="meta", dtype=torch.int32)
+        result = torch.ops._c10d_functional.all_reduce.default(tensor, operation, sparse_group.group_name)
+        torch.ops._c10d_functional.wait_tensor.default(result)
+
+    assert result.untyped_storage()._cdata != tensor.untyped_storage()._cdata
+    (node,) = _communication_nodes(capture)
+    assert node.attrs["input_tensor_bindings"] == (("input", 0),)
+    assert node.attrs["reduce_op"] == operation
+    facts = node.attrs["collective_facts"]
+    assert facts["primitive"] == "_c10d_functional.all_reduce.default"
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["capture_rank"] == 3
+    assert facts["buffer_relation"] == "distinct"
+    assert facts["tensor_contract"]["dense"] and facts["tensor_contract"]["uniform_across_ranks"]
+    assert facts["reduction"] == {
+        "operation": None if operation == "unused" else operation.upper(),
+        "pre_scale": 1.0,
+        "post_scale": 1.0,
+        "scale_implemented_by_nodes": False,
+        "source": "native_functional_reduce_op_v1",
+    }
+    assert facts.get("unresolved_fields", []) == (["reduction.operation"] if operation == "unused" else [])
+
+
 @pytest.mark.parametrize("factor", [0.25, 1.0, 0.0, -0.5])
 def test_native_rs_preserves_host_factor_and_restores_scope(sparse_group, factor):
     original = dist.reduce_scatter_single

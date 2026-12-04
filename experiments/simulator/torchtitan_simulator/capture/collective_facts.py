@@ -26,10 +26,12 @@ _SUPPORTED = {
     "c10d._allgather_base_.default",
     "c10d._reduce_scatter_base_.default",
     "c10d.allreduce_.default",
+    "_c10d_functional.all_reduce.default",
     "_c10d_functional.all_to_all_single.default",
     "c10d.alltoall_.default",
 }
 _A2A = {"_c10d_functional.all_to_all_single.default", "c10d.alltoall_.default"}
+_FUNCTIONAL_REDUCTIONS = {"sum", "avg", "product", "min", "max", "band", "bor", "bxor"}
 _PROOF_METADATA_KEY = "torchtitan_simulator.collective_facts.v1"
 _exchange_facts: ContextVar[dict[str, Any] | None] = ContextVar("simulator_collective_facts", default=None)
 
@@ -175,6 +177,8 @@ def _active_exchange_facts() -> dict[str, Any] | None:
 def _buffer_relation(primitive, inputs, outputs, group, capture_rank):
     if primitive == "c10d.allreduce_.default":
         return "inplace"
+    if primitive == "_c10d_functional.all_reduce.default":
+        return "distinct"
     # This field describes every participant. A single rank's alias observation
     # cannot prove that other ranks also placed their shard in the output.
     if group is None or len(group) != 1 or len(inputs) != 1 or len(outputs) != 1:
@@ -222,10 +226,20 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
         missing.append("capture_rank")
     if group is None:
         missing.append("ordered_group")
-    if primitive in {"c10d.allreduce_.default", "c10d._reduce_scatter_base_.default"}:
-        operation = reduction_name(_schema_argument(func, args, kwargs, "reduce_op"))
+    if primitive in {
+        "c10d.allreduce_.default",
+        "_c10d_functional.all_reduce.default",
+        "c10d._reduce_scatter_base_.default",
+    }:
+        value = _schema_argument(func, args, kwargs, "reduce_op")
+        if primitive == "_c10d_functional.all_reduce.default":
+            # This schema takes a native string literal; legacy c10d takes a TorchBind enum.
+            operation = value.upper() if value in _FUNCTIONAL_REDUCTIONS else None
+            source = "native_functional_reduce_op_v1"
+        else:
+            operation = reduction_name(value)
+            source = "installed_torch_named_reduceop_v1"
         pre_scale: float | None = 1.0
-        source = "installed_torch_named_reduceop_v1"
         if operation == "PREMUL_SUM":
             observed = _rs_pre_scale.get() if primitive == "c10d._reduce_scatter_base_.default" else None
             if observed is not None and outputs[0] is observed[0] and operands.inputs[0] is observed[1]:
