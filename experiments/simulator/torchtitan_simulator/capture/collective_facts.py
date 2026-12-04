@@ -29,8 +29,9 @@ _SUPPORTED = {
     "_c10d_functional.all_reduce.default",
     "_c10d_functional.all_to_all_single.default",
     "c10d.alltoall_.default",
+    "c10d.alltoall_base_.default",
 }
-_A2A = {"_c10d_functional.all_to_all_single.default", "c10d.alltoall_.default"}
+_A2A = {"_c10d_functional.all_to_all_single.default", "c10d.alltoall_.default", "c10d.alltoall_base_.default"}
 _FUNCTIONAL_REDUCTIONS = {"sum", "avg", "product", "min", "max", "band", "bor", "bxor"}
 _PROOF_METADATA_KEY = "torchtitan_simulator.collective_facts.v1"
 _exchange_facts: ContextVar[dict[str, Any] | None] = ContextVar("simulator_collective_facts", default=None)

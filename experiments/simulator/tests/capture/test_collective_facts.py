@@ -10,7 +10,7 @@ import weakref
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed._functional_collectives import all_to_all_single
+from torch.distributed._functional_collectives import all_reduce, all_to_all_single
 from torch.distributed.device_mesh import DeviceMesh
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan_simulator.capture.collective_facts import (
@@ -90,6 +90,19 @@ def test_functional_allreduce_delivers_native_literal_out_of_place(sparse_group,
         "source": "native_functional_reduce_op_v1",
     }
     assert facts.get("unresolved_fields", []) == (["reduction.operation"] if operation == "unused" else [])
+
+
+def test_functional_allreduce_wrapper_tag_preserves_sparse_group(sparse_group):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        result = all_reduce(torch.empty(3, device="meta"), "sum", sparse_group, tag="caller-tag")
+        torch.ops._c10d_functional.wait_tensor.default(result)
+
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["capture_rank"] == 3
+    assert "unresolved_fields" not in facts
 
 
 @pytest.mark.parametrize("factor", [0.25, 1.0, 0.0, -0.5])
@@ -191,6 +204,24 @@ def test_local_equal_a2a_splits_alone_do_not_prove_full_group(sparse_group):
     facts = node.attrs["collective_facts"]
     assert facts["tensor_contract"]["uniform_across_ranks"] is False
     assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
+
+
+def test_native_alltoall_base_without_packed_plan_keeps_local_splits_unresolved(sparse_group):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        output = torch.empty(5, device="meta")
+        source = torch.empty(3, device="meta")
+        dist.all_to_all_single(output, source, [4, 1], [2, 1], group=sparse_group)
+
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["primitive"] == "c10d.alltoall_base_.default"
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
+    assert "send_rows" not in facts
+    assert tuple(node.attrs["input_split_sizes"]) == (2, 1)
+    assert tuple(node.attrs["output_split_sizes"]) == (4, 1)
+    assert dict(node.attrs["input_tensor_bindings"]) == {"output": 0, "input": 1}
 
 
 def test_native_a2a_backward_uses_transpose_of_exact_forward_proof(sparse_group):
