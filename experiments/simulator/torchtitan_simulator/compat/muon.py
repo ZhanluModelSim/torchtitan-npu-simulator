@@ -106,7 +106,8 @@ def install_meta_muon(scope, *, bucket_count: int | None = None) -> dict[str, st
 
     @wraps(original_bind)
     def bind_bucket_configs(configs, layouts, **kwargs):
-        configs = _bucket_configs_for_count(layouts, bucket_count)
+        if layouts and all(layout.param.device.type == "meta" for layout in layouts):
+            configs = _bucket_configs_for_count(layouts, bucket_count)
         return original_bind(configs, layouts, **kwargs)
 
     scope.replace(DistMuon, "_validate_parameter_storage", validate_storage)
