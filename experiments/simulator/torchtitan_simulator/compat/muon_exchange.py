@@ -13,6 +13,8 @@ from torchtitan_simulator.capture.collective_facts import collective_fact_scope
 from torchtitan_simulator.capture.dispatch_capture import get_active_capture
 
 if TYPE_CHECKING:
+    from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import _RedistributionPlan
+
     from torchtitan_simulator.compat.patches import PatchScope
 
 
@@ -25,7 +27,9 @@ def install_muon_exchange_observer(scope: "PatchScope") -> None:
         _resolve_routes_to_transfers,
     )
 
-    active_plans = ContextVar("muon_packed_exchange_plans", default=None)
+    active_plans: ContextVar[dict[int, tuple[tuple[_RedistributionPlan, ...], _RedistributionDirection]] | None] = (
+        ContextVar("muon_packed_exchange_plans", default=None)
+    )
     original_run = runtime._BucketedRedistributionRuntime.run
     original_execute = runtime._execute_packed_all_to_all
 
