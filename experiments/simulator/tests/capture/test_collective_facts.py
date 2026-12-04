@@ -419,3 +419,44 @@ def test_balanced_routing_rejects_an_unverified_router_before_producing_proof(sp
     model.add_module("unbalanced", _RouterModel(sparse_group, balanced=False))
     with PatchScope() as scope, pytest.raises(ValueError, match="every router"):
         install_balanced_dispatch(scope, model, uniform_geometry_source="test_uniform_spmd_input_v1")
+
+
+@pytest.mark.parametrize("positions,per_owner", [(3, [2, 1]), (1, [1, 0])])
+def test_engram_lookup_return_and_gradient_keep_pairwise_splits(sparse_group, positions, per_owner):
+    from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+    from torchtitan_npu.models.system3.model import System3HostHashTable
+
+    mesh = DeviceMesh.from_group(sparse_group, "cpu", mesh=[1, 3])
+    with torch.device("meta"):
+        table = System3HostHashTable.Config(capacity=8, num_heads=1, head_dim=4).build()
+        ids = torch.empty(1, positions, 1, dtype=torch.int64)
+    table._ep_mesh = mesh
+    table._ep_size = mesh.size()
+    capture = OpDispatchCapture(record_memory=False)
+    with PatchScope() as scope:
+        install_system3_engram_meta_support(scope)
+        with capture:
+            result = table(ids)
+            result.sum().backward()
+
+    requests = [per_owner, per_owner]
+    replies = [[per_owner[0]] * 2, [per_owner[1]] * 2]
+    counts = [[1, 1], [1, 1]]
+    exchanges = _communication_nodes(capture)
+    assert len(exchanges) == 4
+    for node, (send, receive) in zip(
+        exchanges, [(counts, counts), (requests, replies), (replies, requests), (requests, replies)], strict=True
+    ):
+        facts = node.attrs["collective_facts"]
+        assert facts["source"] == "system3_engram_balanced_lookup_v1"
+        assert facts["ordered_group"] == [1, 3] and facts["capture_rank"] == 3
+        assert facts["send_rows"] == send and facts["recv_rows"] == receive
+        assert node.attrs["input_split_sizes"] == send[1] and node.attrs["output_split_sizes"] == receive[1]
+        assert "unresolved_fields" not in facts
+        tail = node.inputs[0].shape[1:]
+        assert facts["rank_input_shapes"] == [(sum(row), *tail) for row in send]
+        assert facts["rank_output_shapes"] == [(sum(row), *tail) for row in receive]
+        assert node.outputs[0].shape == (sum(receive[1]), *tail)
+    assert result.shape == (1, positions, 4)
+    assert table._pending_sparse_grad.values().shape == (2 * per_owner[1], 4)
