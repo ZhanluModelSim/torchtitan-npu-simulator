@@ -10,16 +10,18 @@ import weakref
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed._functional_collectives import all_reduce, all_to_all_single
+from torch.distributed._functional_collectives import all_gather_single_autograd, all_reduce, all_to_all_single
 from torch.distributed.device_mesh import DeviceMesh
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan_simulator.capture.collective_facts import (
     collective_fact_scope,
     install_reduce_scatter_observer,
+    native_collective_facts,
     reduction_name,
     retain_backward_facts,
 )
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
+from torchtitan_simulator.capture.native_transport import transport_operands
 from torchtitan_simulator.compat.patches import PatchScope
 from torchtitan_simulator.compat.routing import install_balanced_dispatch
 
@@ -90,6 +92,70 @@ def test_functional_allreduce_delivers_native_literal_out_of_place(sparse_group,
         "source": "native_functional_reduce_op_v1",
     }
     assert facts.get("unresolved_fields", []) == (["reduction.operation"] if operation == "unused" else [])
+
+
+def test_functional_cp_gather_and_its_backward_keep_native_geometry(sparse_group):
+    source = torch.empty(2, 3, 5, device="meta", requires_grad=True)
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        gathered = all_gather_single_autograd(source, gather_dim=1, group=sparse_group)
+        gathered.sum().backward()
+
+    assert gathered.shape == (2, 6, 5)
+    ag, rs = _communication_nodes(capture)
+    for node in (ag, rs):
+        facts = node.attrs["collective_facts"]
+        assert facts["capture_rank"] == 3 and facts["ordered_group"] == [1, 3]
+        assert facts["buffer_relation"] == "distinct"
+        assert facts["tensor_contract"]["dense"] and facts["tensor_contract"]["uniform_across_ranks"]
+        assert "unresolved_fields" not in facts
+        assert node.attrs["input_tensor_bindings"] == (("input", 0),)
+        assert node.attrs["group_size"] == 2
+    assert ag.attrs["collective_facts"]["primitive"] == "_c10d_functional.all_gather_into_tensor.default"
+    assert ag.inputs[0].shape == rs.outputs[0].shape == (2, 3, 5)
+    assert ag.outputs[0].shape == rs.inputs[0].shape == (4, 3, 5)
+    assert "reduction" not in ag.attrs["collective_facts"]
+    assert rs.attrs["collective_facts"]["primitive"] == "_c10d_functional.reduce_scatter_tensor.default"
+    assert rs.attrs["reduce_op"] == "sum"
+    assert rs.attrs["collective_facts"]["reduction"] == {
+        "operation": "SUM",
+        "pre_scale": 1.0,
+        "post_scale": 1.0,
+        "scale_implemented_by_nodes": False,
+        "source": "native_functional_reduce_op_v1",
+    }
+
+
+@pytest.mark.parametrize("operation,expected", [("max", "MAX"), ("unused", None)])
+def test_functional_scatter_records_actual_reduction(sparse_group, operation, expected):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        result = torch.ops._c10d_functional.reduce_scatter_tensor.default(
+            torch.empty(4, 3, device="meta"), operation, 2, sparse_group.group_name
+        )
+        torch.ops._c10d_functional.wait_tensor.default(result)
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["reduction"]["operation"] == expected
+    assert facts.get("unresolved_fields", []) == (["reduction.operation"] if expected is None else [])
+
+
+@pytest.mark.parametrize(
+    "group_size,shape,missing",
+    [
+        (None, (4, 3), "group_size"),
+        (True, (4, 3), "group_size"),
+        (0, (4, 3), "group_size"),
+        (3, (6, 3), "group_size"),
+        (2, (2, 6), "tensor_contract.uniform_across_ranks"),
+    ],
+)
+def test_functional_gather_cannot_certify_inconsistent_group_or_shard(sparse_group, group_size, shape, missing):
+    op = torch.ops._c10d_functional.all_gather_into_tensor.default
+    args = (torch.empty(2, 3, device="meta"), group_size, sparse_group.group_name)
+    facts = native_collective_facts(op, args, {}, transport_operands(op, args), torch.empty(shape, device="meta"))
+    assert facts["unresolved_fields"] == [missing]
+    assert facts["tensor_contract"]["uniform_across_ranks"] is False
 
 
 def test_functional_allreduce_wrapper_tag_preserves_sparse_group(sparse_group):

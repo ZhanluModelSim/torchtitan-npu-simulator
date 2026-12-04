@@ -64,9 +64,11 @@ FSDP wrapper 可能延迟安装或刷新。正式观察器在结构预热后安�
 
 ### 通信语义事实 v2
 
-`attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_reduce.default`、`_c10d_functional.all_to_all_single.default`、`c10d.alltoall_base_.default` 和 DeepSeek V4 CP 下的 `c10d.alltoall_.default`。
+`attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_reduce.default`、`_c10d_functional.all_gather_into_tensor.default`、`_c10d_functional.reduce_scatter_tensor.default`、`_c10d_functional.all_to_all_single.default`、`c10d.alltoall_base_.default` 和 DeepSeek V4 CP 下的 `c10d.alltoall_.default`。
 
-事实包含 `schema_version=2`、精确 primitive、实际 global capture rank、有序组、实际 dense／contiguous 检查、原语的跨 rank 等形保证和逻辑缓冲关系。c10d 归约从仍可解释的原生枚举或 TorchBind `op()` 读取，按安装版本的具名枚举映射到 `reduction.operation`，与通用参数绑定并存；不能从 opaque 文本或 FSDP 场景推断 SUM。多 rank 的 AG 本地 alias 不能证明全组 alias，缺全组保证时保守交付 `distinct`；只有单 rank 可凭完整本地 storage／offset 证据交付 `same_region`。c10d 原地 AR 交付 `inplace`。functional AR 返回独立张量，交付 `distinct`，从 schema 的 `reduce_op` 字符串记录原生归约（如 `sum`、`max` 对应 SUM、MAX）和单位缩放，来源为 `native_functional_reduce_op_v1`。缺少归约语义的取值标记 `reduction.operation` 未解析。
+事实包含 `schema_version=2`、精确 primitive、实际 global capture rank、有序组、实际 dense／contiguous 检查、原语的跨 rank 等形保证和逻辑缓冲关系。c10d 归约从仍可解释的原生枚举或 TorchBind `op()` 读取，按安装版本的具名枚举映射到 `reduction.operation`，与通用参数绑定并存；不能从 opaque 文本或 FSDP 场景推断 SUM。多 rank 的 AG 本地 alias 不能证明全组 alias，缺全组保证时保守交付 `distinct`；只有单 rank 可凭完整本地 storage／offset 证据交付 `same_region`。c10d 原地 AR 交付 `inplace`。functional AR、AG、RS 返回独立张量，交付 `distinct`。functional AR 与 RS 从 schema 的 `reduce_op` 字符串记录原生归约（如 `sum`、`max` 对应 SUM、MAX）和单位缩放，来源为 `native_functional_reduce_op_v1`。缺少归约语义的取值标记 `reduction.operation` 未解析。
+
+functional AG 和 RS 以原生 `input` 和返回张量描述分片与聚合缓冲区，按已解析的有序组检查 `group_size`，并核对完整张量的第 0 维等于分片第 0 维乘以组大小，其余维度一致。Kimi CP 可以在模型第 1 维聚合；wrapper 的重排在图中单独可见。组大小或原生 shape 不一致时，记录未解析字段并撤回跨 rank 等形声明。
 
 Meta 运行时在 `torch.distributed.reduce_scatter_single` 调用边界读取原生 `ReduceOp.factor`，并以输入、输出张量身份关联到对应的 RS dispatch。退出调用时清除关联。标量乘数记录为捕获 rank 的 `reduction.pre_scale`，`post_scale` 为 1，`scale_implemented_by_nodes` 为 false。原生后端负责该次乘法。TorchBind 只暴露归约身份，tensor 乘数、非有限值和绕过观察边界的调用均记录 `reduction.pre_scale` 缺失。v1 的默认值 1.0 对 PREMUL_SUM 无效。
 

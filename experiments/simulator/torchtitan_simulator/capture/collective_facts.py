@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 
     from torchtitan_simulator.compat.patches import PatchScope
 
+_FUNCTIONAL_AG = "_c10d_functional.all_gather_into_tensor.default"
+_FUNCTIONAL_RS = "_c10d_functional.reduce_scatter_tensor.default"
 _SUPPORTED = {
+    _FUNCTIONAL_AG,
+    _FUNCTIONAL_RS,
     "c10d._allgather_base_.default",
     "c10d._reduce_scatter_base_.default",
     "c10d.allreduce_.default",
@@ -178,7 +182,7 @@ def _active_exchange_facts() -> dict[str, Any] | None:
 def _buffer_relation(primitive, inputs, outputs, group, capture_rank):
     if primitive == "c10d.allreduce_.default":
         return "inplace"
-    if primitive == "_c10d_functional.all_reduce.default":
+    if primitive in {"_c10d_functional.all_reduce.default", _FUNCTIONAL_AG, _FUNCTIONAL_RS}:
         return "distinct"
     # This field describes every participant. A single rank's alias observation
     # cannot prove that other ranks also placed their shard in the output.
@@ -227,13 +231,24 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
         missing.append("capture_rank")
     if group is None:
         missing.append("ordered_group")
+    if primitive in {_FUNCTIONAL_AG, _FUNCTIONAL_RS}:
+        group_size = _schema_argument(func, args, kwargs, "group_size")
+        # The native overload packs equal shards along dimension zero. A wrapper
+        # may subsequently unpack them along a different model dimension.
+        shard, full = (operands.inputs[0], result) if primitive == _FUNCTIONAL_AG else (result, operands.inputs[0])
+        if type(group_size) is not int or group_size < 1 or (group is not None and group_size != len(group)):
+            missing.append("group_size")
+        elif shard.ndim < 1 or full.shape != (shard.shape[0] * group_size, *shard.shape[1:]):
+            missing.append("tensor_contract.uniform_across_ranks")
+        facts["tensor_contract"]["uniform_across_ranks"] = not missing
     if primitive in {
         "c10d.allreduce_.default",
         "_c10d_functional.all_reduce.default",
         "c10d._reduce_scatter_base_.default",
+        _FUNCTIONAL_RS,
     }:
         value = _schema_argument(func, args, kwargs, "reduce_op")
-        if primitive == "_c10d_functional.all_reduce.default":
+        if primitive in {"_c10d_functional.all_reduce.default", _FUNCTIONAL_RS}:
             # This schema takes a native string literal; legacy c10d takes a TorchBind enum.
             operation = value.upper() if value in _FUNCTIONAL_REDUCTIONS else None
             source = "native_functional_reduce_op_v1"
