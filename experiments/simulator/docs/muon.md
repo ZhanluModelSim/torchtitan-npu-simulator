@@ -34,6 +34,8 @@ seq_len = 128
 
 省略桶数时，模拟器使用当前布局所需的最少桶数。只有一个传输组或全部权重可就地计算时，所有 DistMuon 权重放入一个桶。存在多个独立传输组时，每组使用一个桶。Simulator CLI 对应参数为 `--optimizer.muon-bucket-count`。
 
+Meta 抓图按上述策略覆盖训练 recipe 的原生桶配置。模拟图的通信次数和运行时工作区容量随模拟桶数变化。设备训练继续按原生 recipe 规划分桶。
+
 当前支持 DSV4、TP=CP=PP=1 下的单卡、DP shard、HSDP、EP 及合法组合。小模型回归包含非零 logical rank、MTP、full AC 和激活卸载。Kimi、Muon 量化训练、HSDP replica dedup、原生 swap/virtual optimizer override 均明确拒绝。优化器状态卸载可用独立开关启用，采用下述整段聚合近似。
 
 EP=1 时，FSDP 根据 DP mesh 选择专家权重的存储布局。分片轴大小为 1 时，每个副本都持有完整的专家矩阵。对于沿单个分片轴按行存储（`Shard(1)`）的三维专家权重，DistMuon 在同一分片组内通过 All-to-All 将数据重组为按专家分配的完整矩阵（`Shard(0)`），计算后再将更新方向送回原存储分片。HSDP 的复制轴保留。DistMuon 根据实际 DTensor 布局确定能否重分片。

@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections import Counter
+from dataclasses import replace
 
 import pytest
 from torchtitan.distributed.flex_shard.dist_muon import DistMuon
@@ -121,6 +122,35 @@ def test_dsv4_muon_captures_native_updates_communication_and_state(kwargs):
             assert receives[index] == list(node.attrs["output_split_sizes"])
             assert facts["rank_input_shapes"][index] == list(node.inputs[-1].shape)
             assert facts["rank_output_shapes"][index] == list(node.outputs[0].shape)
+
+
+def test_muon_packed_capture_preserves_local_splits_when_rank_order_is_unverified(monkeypatch):
+    from torchtitan.distributed.flex_shard import _optimizer_reshard_schedule as schedules
+
+    options = SimulationConfig(optimizer_name="Muon", muon_ns_steps=2, world_size=2)
+    prepare_config(options)
+    build_schedule = schedules._build_packed_all_to_all_schedule
+
+    def reverse_schedule_order(*args, **kwargs):
+        schedule = build_schedule(*args, **kwargs)
+        return replace(schedule, participants=schedule.participants[::-1])
+
+    monkeypatch.setattr(schedules, "_build_packed_all_to_all_schedule", reverse_schedule_order)
+    workload = simulate(options)
+    packed = [
+        node
+        for node in workload.step_templates["s0_OPTIMIZER"].nodes.values()
+        if node.annotations["raw_op_type"] == "c10d.alltoall_base_.default"
+    ]
+    assert packed
+    for node in packed:
+        facts = node.attrs["collective_facts"]
+        assert facts["ordered_group"] == [0, 1]
+        assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
+        assert "send_rows" not in facts
+        assert "recv_rows" not in facts
+        assert sum(node.attrs["input_split_sizes"]) == node.inputs[-1].shape[0]
+        assert sum(node.attrs["output_split_sizes"]) == node.outputs[0].shape[0]
 
 
 def test_muon_meta_adaptation_restores_after_exception():
