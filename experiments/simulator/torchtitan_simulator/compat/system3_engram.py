@@ -28,8 +28,10 @@ is untouched.
 
 import torch
 from torch.distributed._functional_collectives import all_reduce, all_to_all_single
+from torch.distributed.device_mesh import DeviceMesh
 from torch.profiler import record_function
 
+from torchtitan_simulator.capture.collective_facts import collective_fact_scope
 from torchtitan_simulator.capture.dispatch_capture import (
     annotate_active_capture_events,
     host_only_work,
@@ -400,6 +402,26 @@ def _meta_container_clip_grad_norm(self, parameters, max_norm, **kwargs):
 # ---------------------------------------------------------------------------
 
 
+def _exchange_engram_rows(
+    tensor: torch.Tensor, mesh: DeviceMesh, sends: list[list[int]], receives: list[list[int]]
+) -> torch.Tensor:
+    """Issue the local exchange and publish the same pre-deduplication plan for every EP rank."""
+    rank = mesh.get_local_rank()
+    tail = tensor.shape[1:]
+    input_shapes = [(sum(row), *tail) for row in sends]
+    output_shapes = [(sum(row), *tail) for row in receives]
+    facts = {
+        "source": "system3_engram_balanced_lookup_v1",
+        "send_rows": sends,
+        "recv_rows": receives,
+        "rank_input_shapes": input_shapes,
+        "rank_output_shapes": output_shapes,
+        "uniform_across_ranks": len(set(input_shapes)) == len(set(output_shapes)) == 1,
+    }
+    with collective_fact_scope(facts):
+        return all_to_all_single(tensor, receives[rank], sends[rank], mesh)
+
+
 def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
     """Meta decomposition of the routed lookup with balanced split geometry.
 
@@ -417,27 +439,29 @@ def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
     total = flat.numel()
     ep_size = mesh.size()
     quotient, remainder = divmod(total, ep_size)
-    splits = [quotient + int(rank < remainder) for rank in range(ep_size)]
+    # Each synthetic SPMD source has the same number of pre-deduplication requests.
+    # Keep its existing owner allocation. Incoming rows follow the matrix columns.
+    per_owner = [quotient + int(owner < remainder) for owner in range(ep_size)]
+    requests = [per_owner] * ep_size
+    replies = [list(column) for column in zip(*requests, strict=True)]
 
     counts = torch.zeros(ep_size, dtype=torch.int64, device=device)
-    all_to_all_single(counts, None, None, mesh)
-    received_ids = all_to_all_single(flat.contiguous(), splits, splits, mesh)
+    count_rows = [[1] * ep_size] * ep_size
+    _exchange_engram_rows(counts, mesh, count_rows, count_rows)
+    received_ids = _exchange_engram_rows(flat.contiguous(), mesh, requests, replies)
     rows_owner_host = torch.empty(
         (received_ids.shape[0], row_dim),
         dtype=weight.dtype,
         device="cpu",
     )
     rows_owner = rows_owner_host.to(device=device)
-    rows = all_to_all_single(rows_owner, splits, splits, mesh)
+    rows = _exchange_engram_rows(rows_owner, mesh, replies, requests)
 
-    # The single logical rank of a capture sends each request to its balanced
-    # bucket and reads it back from the same bucket, so the inverse is the
-    # identity over the balanced layout; the accumulated ids stay global
-    # table rows (the system3 table keeps the full capacity on the meta path).
+    # Every request position has its own row in the pre-deduplication model.
     inverse = torch.arange(total, dtype=torch.int64, device=device)
     ctx.save_for_backward(inverse, received_ids)
-    ctx.send_splits = splits
-    ctx.recv_splits = splits
+    ctx.request_rows = requests
+    ctx.reply_rows = replies
     ctx.mesh = mesh
     return rows.view(*row_ids.shape, row_dim)
 
@@ -446,25 +470,20 @@ def _balanced_ep_lookup_grad_rows(ctx, grad_output: torch.Tensor):
     """Meta twin of the routed lookup backward exchange.
 
     Mirrors the production backward aggregation in fp32 (duplicate hits are
-    summed before the exchange) and reverses the balanced split geometry, so
+    summed before the exchange) and follows the original request direction, so
     the owner-local gradient rows and their ids reach the accumulator with
     the same op structure as production.
     """
     inverse, received_ids = ctx.saved_tensors
     row_dim = grad_output.shape[-1]
     grad_unique = torch.zeros(
-        sum(ctx.send_splits),
+        inverse.numel(),
         row_dim,
         dtype=torch.float32,
         device=grad_output.device,
     )
     grad_unique.index_add_(0, inverse, grad_output.reshape(-1, row_dim).float())
-    received_grads = all_to_all_single(
-        grad_unique.contiguous(),
-        ctx.recv_splits,
-        ctx.send_splits,
-        ctx.mesh,
-    )
+    received_grads = _exchange_engram_rows(grad_unique.contiguous(), ctx.mesh, ctx.request_rows, ctx.reply_rows)
     return received_grads, received_ids
 
 
