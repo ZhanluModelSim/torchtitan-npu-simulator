@@ -165,6 +165,24 @@ def test_local_equal_a2a_splits_alone_do_not_prove_full_group(sparse_group):
     assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
 
 
+def test_native_alltoall_base_without_packed_plan_keeps_local_splits_unresolved(sparse_group):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        output = torch.empty(5, device="meta")
+        source = torch.empty(3, device="meta")
+        dist.all_to_all_single(output, source, [4, 1], [2, 1], group=sparse_group)
+
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["primitive"] == "c10d.alltoall_base_.default"
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
+    assert "send_rows" not in facts
+    assert tuple(node.attrs["input_split_sizes"]) == (2, 1)
+    assert tuple(node.attrs["output_split_sizes"]) == (4, 1)
+    assert dict(node.attrs["input_tensor_bindings"]) == {"output": 0, "input": 1}
+
+
 def test_native_a2a_backward_uses_transpose_of_exact_forward_proof(sparse_group):
     facts = {
         "source": "torchtitan_balanced_ep_v1",
