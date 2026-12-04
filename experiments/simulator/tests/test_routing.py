@@ -176,14 +176,13 @@ def test_default_single_ep_capture_preserves_gradients_and_causal_dependencies(f
         assert len(forward) == (4 if family == "deepseek_v4" else 3)
         count_id, token_id = [e["op_id"] for e in forward[:2]]
         combine_id = forward[-1]["op_id"]
-        gmms = [
-            n.op_id
+        expert_ops = [
+            n
             for n in nodes.values()
-            if n.op_type == "grouped_mm"
-            and n.annotations.get("module_path", "").startswith(path + ".inner_experts")
+            if n.annotations.get("module_path", "").startswith(path + ".inner_experts")
             and n.annotations["execution_kind"] == "original_forward"
         ]
-        assert len(gmms) == 3
+        gmms = [n for n in expert_ops if n.op_type == "grouped_mm"]
         unpermutes = [
             n.op_id
             for n in nodes.values()
@@ -193,16 +192,31 @@ def test_default_single_ep_capture_preserves_gradients_and_causal_dependencies(f
             and n.annotations["raw_op_type"].endswith(".npu_moe_token_unpermute.default")
         ]
         assert len(unpermutes) == 1
-        pairs = [
-            (count_id, token_id),
-            (token_id, gmms[0]),
-            (token_id, gmms[1]),
-            (gmms[2], combine_id),
-            (combine_id, unpermutes[0]),
-        ]
+        pairs = [(count_id, token_id), (combine_id, unpermutes[0])]
+        if family == "deepseek_v4" and quantized:
+            # The MX recipe runs one double-width gate/up projection, applies
+            # routed scores in SwiGLU, then projects the hidden values with W2.
+            gate_up, down = gmms
+            (swiglu,) = [n for n in expert_ops if n.annotations["raw_op_type"] == "cann_ops_nn.swiglu_group.default"]
+            assert gate_up.annotations["raw_op_type"] == "aten._grouped_mm.default"
+            assert down.annotations["raw_op_type"] == "npu.npu_grouped_matmul.default"
+            rows, hidden = gate_up.inputs[0].shape
+            experts, intermediate, width = down.inputs[1].shape
+            assert width == hidden
+            assert gate_up.inputs[1].shape == (experts, hidden, 2 * intermediate)
+            assert gate_up.outputs[0].shape == swiglu.inputs[0].shape == (rows, 2 * intermediate)
+            assert swiglu.inputs[1].shape == (rows,)
+            assert swiglu.outputs[0].shape == down.inputs[0].shape == (rows, intermediate)
+            assert down.outputs[0].shape == (rows, hidden)
+            pairs.extend([(token_id, gate_up.op_id), (gate_up.op_id, swiglu.op_id), (swiglu.op_id, down.op_id)])
+            pairs.append((forward[2]["op_id"], swiglu.op_id))
+        else:
+            gate, up, down = gmms
+            pairs.extend([(token_id, gate.op_id), (token_id, up.op_id)])
+        pairs.append((down.op_id, combine_id))
         if family == "deepseek_v4":
             score_id = forward[2]["op_id"]
-            pairs.extend([(count_id, score_id), (score_id, gmms[2])])
+            pairs.extend([(count_id, score_id), (score_id, down.op_id)])
         for source, target in pairs:
             assert _reaches(nodes, source, target), (path, source, target)
 
