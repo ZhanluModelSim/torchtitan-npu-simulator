@@ -63,7 +63,9 @@ def test_cold_state_projection_deduplicates_storage_and_can_change_peak_phase():
         "steady_state_backward_active_bytes_peak": 200,
         "steady_state_optimizer_active_bytes_peak": 100,
         "persistent_param_bytes": 0,
+        "persistent_param_bytes_by_layer": {},
         "optimizer_state_bytes": 80,
+        "optimizer_state_bytes_by_layer": {"unattributed": 80},
         "host_param_bytes": 0,
         "host_optimizer_state_bytes": 0,
         "activation_offload_by_layer": [],
@@ -87,9 +89,12 @@ def test_unknown_owner_is_distinct_from_optimizer_with_no_state():
     unknown = estimate_static_memory(events)
     stateless = estimate_static_memory(events, optimizer_state_tensors=[])
     assert unknown.optimizer_state_bytes is None
+    assert unknown.optimizer_state_bytes_by_layer is None
     assert unknown.steady_state_peak_active_bytes is None
     assert unknown.to_summary_dict()["optimizer_state_bytes"] is None
+    assert unknown.to_summary_dict()["optimizer_state_bytes_by_layer"] is None
     assert stateless.optimizer_state_bytes == 0
+    assert stateless.optimizer_state_bytes_by_layer == {}
     assert stateless.steady_state_peak_active_bytes == stateless.peak_active_bytes == 120
 
 
@@ -161,3 +166,75 @@ def test_workspace_requires_initial_registration_and_disjoint_state_storage():
             optimizer_state_tensors=states,
             optimizer_workspace_tensors=[states[0]],
         )
+
+
+def test_per_layer_static_memory_attributes_layers_and_top_level_modules():
+    import torch.nn as nn
+    from torchtitan_simulator.memory.layer_scope import parameter_layer_scope
+
+    assert parameter_layer_scope("layers.0._checkpoint_wrapped_module.attention.wq.weight") == "layers.0"
+    assert parameter_layer_scope("mtp_layers.1.transformer_block.norm.weight") == "mtp_layers.1"
+    assert parameter_layer_scope("tok_embeddings.weight") == "tok_embeddings"
+    assert parameter_layer_scope("vision_encoder.blocks.0.attn.weight") == "vision_encoder"
+
+    class ToyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tok_embeddings = nn.Linear(4, 4, bias=False, device="meta")
+            self.layers = nn.ModuleList(
+                [nn.Linear(4, 2, bias=False, device="meta"), nn.Linear(4, 3, bias=False, device="meta")]
+            )
+            self.mtp_layers = nn.ModuleList([nn.Linear(2, 2, bias=False, device="meta")])
+            self.output = nn.Linear(4, 5, bias=False, device="meta")
+
+    model = ToyModel()
+    state_layer0 = _ref(10, 64, key="opt:layer0:0")
+    state_emb = _ref(11, 128, key="opt:emb:0")
+    events = [_event(0, "optimizer", inputs=(state_layer0, state_emb))]
+    plan = estimate_static_memory(
+        events,
+        model_parts=[model],
+        initial_tensors=(state_layer0, state_emb),
+        optimizer_state_tensors=(state_layer0, state_emb),
+        optimizer_state_layers={"opt:layer0:0": "layers.0", "opt:emb:0": "tok_embeddings"},
+        counted_device_type="meta",
+    )
+    assert plan.persistent_param_bytes_by_layer == {
+        "layers.0": 32,
+        "layers.1": 48,
+        "mtp_layers.0": 16,
+        "output": 80,
+        "tok_embeddings": 64,
+    }
+    assert sum(plan.persistent_param_bytes_by_layer.values()) == plan.persistent_param_bytes
+    assert plan.optimizer_state_bytes_by_layer == {
+        "layers.0": 64,
+        "tok_embeddings": 128,
+    }
+    assert sum(plan.optimizer_state_bytes_by_layer.values()) == plan.optimizer_state_bytes
+    offloaded = apply_optimizer_offload_budget(plan)
+    assert offloaded.optimizer_state_bytes_by_layer == plan.optimizer_state_bytes_by_layer
+
+    # Host-offload parameter stays out of device per-layer breakdown, and
+    # parameter_storage_dtype scales param_bytes_by_layer without touching optimizer states.
+    host_param = nn.Parameter(nn.Linear(4, 4, bias=False, device="meta").weight)
+    host_param._engram_host_offload = True  # type: ignore[attr-defined]
+    model.engram_table = host_param  # type: ignore[assignment]
+    bf16_plan = estimate_static_memory(
+        events,
+        model_parts=[model],
+        initial_tensors=(state_layer0, state_emb),
+        optimizer_state_tensors=(state_layer0, state_emb),
+        optimizer_state_layers={"opt:layer0:0": "layers.0", "opt:emb:0": "tok_embeddings"},
+        counted_device_type="meta",
+        parameter_storage_dtype="bfloat16",
+    )
+    assert bf16_plan.persistent_param_bytes_by_layer == {
+        "layers.0": 16,
+        "layers.1": 24,
+        "mtp_layers.0": 8,
+        "output": 40,
+        "tok_embeddings": 32,
+    }
+    assert bf16_plan.host_param_bytes == 64
+    assert bf16_plan.optimizer_state_bytes_by_layer == plan.optimizer_state_bytes_by_layer

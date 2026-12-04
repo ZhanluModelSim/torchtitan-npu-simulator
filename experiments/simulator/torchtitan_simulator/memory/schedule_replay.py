@@ -24,7 +24,7 @@ from torchtitan_simulator.memory.records import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     import torch.nn as nn
 
@@ -445,6 +445,7 @@ def estimate_schedule_memory(
     storage_lifetimes: Iterable[StorageLifetimeRecord] | None = None,
     initial_tensors: Iterable[TensorRef] | None = None,
     optimizer_state_tensors: Iterable[TensorRef] | None = None,
+    optimizer_state_layers: Mapping[str, str] | None = None,
     optimizer_workspace_tensors: Iterable[TensorRef] | None = None,
     host_optimizer_state_refs: Iterable[TensorRef] | None = None,
     counted_device_type: str = "",
@@ -465,6 +466,7 @@ def estimate_schedule_memory(
             storage_lifetimes=storage_lifetimes,
             initial_tensors=initial_tensors,
             optimizer_state_tensors=optimizer_state_tensors,
+            optimizer_state_layers=optimizer_state_layers,
             optimizer_workspace_tensors=optimizer_workspace_tensors,
             host_optimizer_state_refs=host_optimizer_state_refs,
             counted_device_type=counted_device_type,
@@ -475,6 +477,7 @@ def estimate_schedule_memory(
     autograd_saved_tensor_events = list(autograd_saved_tensor_events or [])
     if (
         optimizer_state_tensors is not None
+        or optimizer_state_layers is not None
         or optimizer_workspace_tensors is not None
         or storage_lifetimes is not None
         or initial_tensors is not None

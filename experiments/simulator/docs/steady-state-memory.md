@@ -22,7 +22,11 @@ CLI 和 `simulate()` 默认仅通过内存对象交付预算，不写文件；�
 | `steady_state_backward_active_bytes_peak` | 反向峰值，未卸载时包含优化器状态 |
 | `steady_state_optimizer_active_bytes_peak` | 优化器阶段峰值，未卸载时包含优化器状态 |
 | `persistent_param_bytes` | 单卡常驻权重 shard 的大小，不含梯度、优化器状态或激活 |
+| `persistent_param_bytes_by_layer` | 单卡常驻权重 shard 按层／顶层模块拆分字典（`dict[str, int]`），各层之和严格等于 `persistent_param_bytes` |
 | `optimizer_state_bytes` | 单卡优化器实际状态的大小，不含权重、梯度、Muon runtime 工作缓冲或临时张量 |
+| `optimizer_state_bytes_by_layer` | 单卡优化器实际状态按层／顶层模块拆分字典（`dict[str, int] \| None`），总量为 `null` 时同为 `null`，否则各层之和严格等于 `optimizer_state_bytes` |
+
+逐层静态字典的键遵循统一归类规则：剥离 AC 的 `_checkpoint_wrapped_module` 包装后，命中 `layers.<N>` / `mtp_layers.<N>` 使用对应层名，其余参数使用逻辑 FQN 顶层模块名（如 `tok_embeddings`、`lm_head`、`norm`、`hc_head`）。主机常驻参数与状态（`host_param_bytes`、`host_optimizer_state_bytes`）单独统计，不计入上述设备端逐层字典。
 
 全部数值对应所选 `simulation.logical_rank`，不是全局求和或各 rank 的最大值。权重已计入四个峰值；优化器状态仅在未卸载时计入，不能再次相加。卸载后 `optimizer_state_bytes` 仍报告真实本地状态总量，不能据此推断设备驻留。
 `memory_parameter_storage_dtype` 仅投影权重字节，不改变优化器状态的 dtype 或大小。
