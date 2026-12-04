@@ -76,6 +76,8 @@ EP 适配在所有 router 的 force-load-balance 已核验、且入口明确交�
 
 System3 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
 
+Multi-Head-MoE 头并行在 token 与头之间转置归属。dispatch 按每个 peer 的本地头数分块，combine 按每个 peer 的本地 token 数分块。固定形状的原生 A2A 在前向和对应反向均交付等分矩阵，来源为 `multi_head_moe_static_head_exchange_v1`，分块独立于 router 的 top-k。
+
 Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域路由。正式捕获按原生的源 rank 选择规则累计每个收发 rank 对的扁平元素数，核对本 rank 收发列表和实际进程组顺序，再把矩阵与各 rank 的缓冲区形状写入对应的 `c10d.alltoall_base_.default` 节点，来源为 `torchtitan_muon_packed_routes_v1`。实现见 [muon_exchange.py](../torchtitan_simulator/compat/muon_exchange.py)，训练入口回归见 [test_muon_capture.py](../tests/test_muon_capture.py)。
 
 缺实际组、归约或完整 split 通过 `unresolved_fields` 表示，下游据此保留预测缺口。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)。这些测试验证捕获契约，设备数值与通信性能需在真实硬件上独立验证。

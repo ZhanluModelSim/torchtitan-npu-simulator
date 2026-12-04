@@ -35,6 +35,42 @@ def balanced_splits(num_tokens, top_k, num_experts, ep_size, ep_rank):
     return sends, [sends[ep_rank]] * ep_size
 
 
+def observe_head_parallel_exchange(scope):
+    """Capture the static, equal-peer head transpose at the model's two native call sites."""
+    from torch.distributed.device_mesh import DeviceMesh
+
+    from torchtitan_npu.models.multi_head_moe import head_parallel
+    from torchtitan_simulator.capture.collective_facts import collective_fact_scope, retain_backward_facts
+
+    exchange = head_parallel.all_to_all_single
+
+    @wraps(exchange)
+    def observe(self, output_split_sizes, input_split_sizes, group, tag=""):
+        if self.device.type != "meta" or not isinstance(group, DeviceMesh) or group.ndim != 1 or self.ndim != 3:
+            return exchange(self, output_split_sizes, input_split_sizes, group, tag)
+        # Head dispatch splits heads; combine splits tokens. Each native input packs
+        # the group along axis 0, with equal token shards and equal heads per owner.
+        size = group.size()
+        block, remainder = divmod(self.shape[0], size)
+        splits = [block] * size
+        if remainder or input_split_sizes != splits or output_split_sizes != splits:
+            return exchange(self, output_split_sizes, input_split_sizes, group, tag)
+        matrix = [splits] * size
+        facts = {
+            "source": "multi_head_moe_static_head_exchange_v1",
+            "uniform_across_ranks": True,
+            "send_rows": matrix,
+            "recv_rows": matrix,
+        }
+        with collective_fact_scope(facts):
+            result = exchange(self, output_split_sizes, input_split_sizes, group, tag)
+        if self.requires_grad and torch.is_grad_enabled():
+            retain_backward_facts(result, facts, source=self)
+        return result
+
+    scope.replace(head_parallel, "all_to_all_single", observe)
+
+
 def install_balanced_dispatch(scope, model, *, uniform_geometry_source: str | None = None):
     routers = [module for module in model.modules() if hasattr(module, "_debug_force_load_balance")]
     if not routers:

@@ -75,6 +75,10 @@ class RuntimeSession:
             self.capabilities["qwen3_5_gdn_meta_bridge"] = (
                 "dispatcher Meta/autograd; Triton GDN fusion boundary and text input adapter"
             )
+        if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.trainer.model_spec.model.head_parallel:
+            from torchtitan_simulator.compat.routing import observe_head_parallel_exchange
+
+            observe_head_parallel_exchange(self.patches)
         if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.simulation.enable_sla2_fusion:
             from torchtitan_simulator.compat.multi_head_moe import install_multi_head_moe_meta_support
 
