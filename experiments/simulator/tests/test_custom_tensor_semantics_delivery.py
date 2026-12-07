@@ -55,9 +55,7 @@ def test_real_training_delivers_custom_semantics_with_local_shapes(config, world
     # Fixed debug presets: DSV4 has 4 experts, Kimi has 8, both sharded by EP=2.
     assert reroute.inputs[1].shape == (2, 2 if config.startswith("deepseek") else 4)
     if config.startswith("kimi"):
-        attention = next(
-            node for node in custom if node.annotations["raw_op_type"] == "virt.fusion_attention.default"
-        )
+        attention = next(node for node in custom if node.annotations["raw_op_type"] == "virt.fusion_attention.default")
         assert attention.attrs["tensor_semantics"]["inputs"][0] == {
             "index": 0,
             "role": "query",
