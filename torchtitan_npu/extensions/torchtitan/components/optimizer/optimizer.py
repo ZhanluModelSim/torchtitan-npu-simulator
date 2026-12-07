@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 import torch.distributed as dist
 from torch.profiler import record_function
-from torchtitan.components.checkpoint_utils import canonical_fqn
 from torchtitan.components.optimizer import OptimizersContainer, ParamGroupConfig
 
 from torchtitan_npu.config import OptimizerConfig
@@ -182,10 +181,6 @@ class HostSparseOptimizersContainer(OptimizersContainer):
             # selected explicitly by the recipe, not inferred from a model type.
             group.pop("fused", None)
             group.pop("foreach", None)
-            group["param_names"] = [
-                canonical_fqn(name) + getattr(param, "_engram_checkpoint_suffix", "")
-                for name, param in zip(group["param_names"], group["params"], strict=True)
-            ]
         return groups, patterns
 
     def _iter_host_tables(self) -> Iterator[Any]:
