@@ -54,7 +54,10 @@ def _gradient_manifest(model):
                     f"Host-offload table {name} produced no pending sparse gradient; the dense "
                     "gradient-contract exemption requires captured sparse work"
                 )
-            exemptions.append(name + getattr(parameter, "_engram_checkpoint_suffix", ""))
+            # Master's cross-EP-topology checkpoint scheme (!1092) keeps the
+            # optimizer on stable canonical FQNs: EP shard identity lives in
+            # CheckpointableTensor metadata, not in the parameter name.
+            exemptions.append(name)
             continue
         gradient = parameter.grad
         if gradient is None:
@@ -144,10 +147,11 @@ def _sparse_optimizer_validation(optimizers, model):
             raise RuntimeError(
                 f"Host-offload table {name} did not consume its pending sparse gradient in the optimizer step"
             )
-        # Same checkpoint-shard naming convention the SparseAdam groups use
-        # (``_engram_checkpoint_suffix``), so the evidence set reconciles
-        # against the dense gradient exemptions at EP degree > 1.
-        validation[name + getattr(parameter, "_engram_checkpoint_suffix", "")] = record
+        # Stable canonical FQN, matching the SparseAdam group naming (master's
+        # cross-EP-topology checkpoint scheme keeps shard identity in tensor
+        # metadata), so the evidence set reconciles against the dense gradient
+        # exemptions at any EP degree.
+        validation[name] = record
     return validation
 
 
