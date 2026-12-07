@@ -61,13 +61,12 @@ bash scripts/run_train.sh \
   --optimizer.muon_enable_nesterov \
   --optimizer.muon_ns_steps 10 \
   --optimizer.muon_adjust_lr_fn match_rms_adamw \
-  --debug.no-moe-force-load-balance \
   --checkpoint.no-enable \
   --override.imports \
     torchtitan_npu.override.common.rms_norm.asc \
     torchtitan_npu.override.common.rope.asc_complex \
-    torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata \
     torchtitan_npu.override.deepseek_v4.sparse_attn.asc \
+    torchtitan_npu.override.deepseek_v4.lightning_indexer.asc \
     torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post \
     torchtitan_npu.override.common.token_dispatcher.asc \
     torchtitan_npu.override.common.optimizer.swap_optimizer
