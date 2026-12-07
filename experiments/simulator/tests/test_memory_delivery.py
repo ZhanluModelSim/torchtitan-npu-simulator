@@ -134,6 +134,17 @@ def test_native_mem_summary_includes_optimizer_state_and_steady_phase_peaks(expo
         assert trace["metadata"][key] == summary[key]
 
 
+def test_validation_accepts_optimizer_bytes_with_unknown_layer(exported_capture, monkeypatch):
+    workload, _ = exported_capture
+    memory = workload.iteration.schedule.annotations["memory_plan"]
+    states = dict(memory.optimizer_state_bytes_by_layer)
+    layer = next(name for name, size in states.items() if size > 0)
+    states["unattributed"] = states.pop(layer)
+    monkeypatch.setattr(memory, "optimizer_state_bytes_by_layer", states)
+
+    assert validate_workload(workload)["graph_acyclic"]
+
+
 @pytest.mark.parametrize(
     "corruption", ["reference", "cycle", "peak", "saved_identity", "capture_rank", "steady_peak", "optimizer_state"]
 )

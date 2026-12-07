@@ -395,11 +395,6 @@ def validate_workload(workload: WorkloadGraph) -> dict:
         )
         _require(
             memory.optimizer_state_bytes_by_layer is not None
-            and "unattributed" not in memory.optimizer_state_bytes_by_layer,
-            "unattributed optimizer state layer",
-        )
-        _require(
-            memory.optimizer_state_bytes_by_layer is not None
             and sum(memory.optimizer_state_bytes_by_layer.values()) == memory.optimizer_state_bytes,
             "optimizer state per-layer byte sum mismatch",
         )

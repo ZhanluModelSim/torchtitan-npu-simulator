@@ -17,6 +17,8 @@ import torch
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
 
+    from torchtitan_simulator.memory.records import TensorRef
+
 
 @dataclass(frozen=True)
 class FusedAdamwInputs:
@@ -171,11 +173,11 @@ def collect_optimizer_state_refs_and_layers(
     model_parts: Iterable[Any],
     optimizer_step: Callable | None = None,
     name_prefix: str = "optimizer_state",
-) -> tuple[list[Any], dict[str, str]]:
-    """Capture optimizer state TensorRefs while preserving each storage's owning layer."""
+) -> tuple[list[TensorRef], dict[str, str]]:
+    """Keep one reference and one deterministic owner for each optimizer storage."""
     from torchtitan_simulator.capture.dispatch_capture import _flatten_tensors
     from torchtitan_simulator.compat.checkpoint import logical_named_parameters
-    from torchtitan_simulator.memory.layer_scope import parameter_layer_scope
+    from torchtitan_simulator.memory.layer_scope import layer_scope_sort_key, parameter_layer_scope
     from torchtitan_simulator.metadata import iter_metadata_tensors
 
     by_param_id: dict[int, str] = {}
@@ -210,32 +212,30 @@ def collect_optimizer_state_refs_and_layers(
             return fqn
         return by_storage_key.get(str(local.untyped_storage()._cdata))
 
-    all_refs: list[Any] = []
+    all_refs: list[TensorRef] = []
     storage_layers: dict[str, str] = {}
-    seen_tensor_ids: set[int] = set()
-    ref_index = 0
+    refs_by_tensor: dict[int, TensorRef] = {}
     for state_map in states:
         for parameter, parameter_state in state_map.items():
             fqn = resolve_fqn(parameter)
             layer = parameter_layer_scope(fqn) if fqn is not None else "unattributed"
             tensors = _flatten_tensors(list(iter_metadata_tensors(parameter_state)))
             for tensor in tensors:
-                raw_id = id(tensor)
-                if raw_id in seen_tensor_ids:
-                    continue
-                seen_tensor_ids.add(raw_id)
-                ref = capture._memory_ref(tensor, f"{name_prefix}_{ref_index}", capture.tensor_id(tensor))
-                ref_index += 1
-                all_refs.append(ref)
+                identity = id(tensor)
+                ref = refs_by_tensor.get(identity)
+                if ref is None:
+                    ref = capture._memory_ref(tensor, f"{name_prefix}_{len(refs_by_tensor)}", capture.tensor_id(tensor))
+                    refs_by_tensor[identity] = ref
+                    if not ref.storage_key or ref.storage_key not in storage_layers:
+                        all_refs.append(ref)
                 if not ref.storage_key:
                     continue
                 existing = storage_layers.get(ref.storage_key)
-                if existing is None or existing == "unattributed":
+                if existing is None or (
+                    layer != "unattributed"
+                    and (existing == "unattributed" or layer_scope_sort_key(layer) < layer_scope_sort_key(existing))
+                ):
                     storage_layers[ref.storage_key] = layer
-                elif layer != "unattributed" and existing != layer:
-                    raise ValueError(
-                        f"Optimizer state storage {ref.storage_key} is shared across layers {existing!r} and {layer!r}"
-                    )
     return all_refs, storage_layers
 
 

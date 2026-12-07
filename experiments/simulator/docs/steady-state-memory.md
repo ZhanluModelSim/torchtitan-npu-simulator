@@ -28,6 +28,8 @@ CLI 和 `simulate()` 默认仅通过内存对象交付预算，不写文件；�
 
 逐层静态字典的键遵循统一归类规则：剥离 AC 的 `_checkpoint_wrapped_module` 包装后，命中 `layers.<N>` / `mtp_layers.<N>` 使用对应层名，其余参数使用逻辑 FQN 顶层模块名（如 `tok_embeddings`、`lm_head`、`norm`、`hc_head`）。主机常驻参数与状态（`host_param_bytes`、`host_optimizer_state_bytes`）单独统计，不计入上述设备端逐层字典。
 
+优化器状态按本地 storage 计字节。同一 storage 关联多层时，按 decoder 层编号、MTP 层编号、其他顶层模块名称的顺序选择第一个已知归属，整块字节仅计一次。没有已知归属时，字节计入 `unattributed`，并参与优化器状态总量校验。依赖完整层归属的 PP 分配需要先补齐这些状态的归属。
+
 全部数值对应所选 `simulation.logical_rank`，不是全局求和或各 rank 的最大值。权重已计入四个峰值；优化器状态仅在未卸载时计入，不能再次相加。卸载后 `optimizer_state_bytes` 仍报告真实本地状态总量，不能据此推断设备驻留。
 `memory_parameter_storage_dtype` 仅投影权重字节，不改变优化器状态的 dtype 或大小。
 

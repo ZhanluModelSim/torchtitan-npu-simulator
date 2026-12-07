@@ -8,6 +8,9 @@
 from dataclasses import replace
 
 import pytest
+import torch
+from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
+from torchtitan_simulator.capture.optimizer import collect_optimizer_state_refs_and_layers
 from torchtitan_simulator.memory.estimator import estimate_static_memory
 from torchtitan_simulator.memory.optimizer_offload import apply_optimizer_offload_budget
 from torchtitan_simulator.memory.records import RawMemoryEvent, TensorRef
@@ -238,3 +241,31 @@ def test_per_layer_static_memory_attributes_layers_and_top_level_modules():
     }
     assert bf16_plan.host_param_bytes == 64
     assert bf16_plan.optimizer_state_bytes_by_layer == plan.optimizer_state_bytes_by_layer
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_optimizer_storage_has_one_owner_across_parameter_order(reverse):
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2, bias=False, device="meta") for _ in range(2)])
+    state = torch.empty(8, device="meta", dtype=torch.float32)
+    first, second = state.chunk(2)
+    entries = [(model.layers[0].weight, {"momentum": first}), (model.layers[1].weight, {"momentum": second})]
+    if reverse:
+        entries.reverse()
+
+    refs, layers = collect_optimizer_state_refs_and_layers(
+        [dict(entries)], capture=OpDispatchCapture(), model_parts=(model,)
+    )
+
+    (ref,) = refs
+    assert layers == {ref.storage_key: "layers.0"}
+    assert ref.storage_bytes == 32
+    plan = estimate_static_memory(
+        [],
+        initial_tensors=refs,
+        optimizer_state_tensors=refs,
+        optimizer_state_layers=layers,
+        counted_device_type="meta",
+    )
+    assert plan.optimizer_state_bytes == 32
+    assert plan.optimizer_state_bytes_by_layer == {"layers.0": 32}
