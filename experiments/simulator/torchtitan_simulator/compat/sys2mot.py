@@ -63,7 +63,7 @@ def _register_sdpa_semantics(
     )
 
 
-@torch.library.custom_op("sys2mot_sim::flash_attention", mutates_args=())
+@torch.library.custom_op("virt::vit_flash_attention", mutates_args=())
 def flash_attention(
     query_BNTH: torch.Tensor,
     key_BNTH: torch.Tensor,
@@ -80,7 +80,7 @@ def _flash_meta(query_BNTH, key_BNTH, value_BNTH, scale, enable_gqa):
     return torch.empty_like(query_BNTH)
 
 
-@torch.library.custom_op("sys2mot_sim::flash_attention_grad", mutates_args=())
+@torch.library.custom_op("virt::vit_flash_attention_grad", mutates_args=())
 def flash_attention_grad(
     query_BNTH: torch.Tensor,
     key_BNTH: torch.Tensor,

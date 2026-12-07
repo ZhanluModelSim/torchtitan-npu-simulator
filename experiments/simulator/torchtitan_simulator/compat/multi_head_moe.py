@@ -40,6 +40,7 @@ from torchtitan_simulator.capture.tensor_semantics import (
     TensorMeaning,
     register_tensor_semantics,
 )
+from torchtitan_simulator.compat.virt_swiglu import swiglu_clamp
 
 _QKV_AXES = ("batch", "head", "sequence", "head_dim")
 _MASK_AXES = ("batch", "head", "q_blocks", "kv_blocks")
@@ -94,7 +95,7 @@ def _register_fusion_semantics(
     )
 
 
-@torch.library.custom_op("multi_head_moe_sim::sla2_sparse_attention", mutates_args=())
+@torch.library.custom_op("virt::sla2_sparse_attention", mutates_args=())
 def sla2_sparse_attention(
     q_BHTD: torch.Tensor,
     k_BHTD: torch.Tensor,
@@ -116,7 +117,7 @@ def _sla2_sparse_meta(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks):
     return torch.empty_like(q_BHTD)
 
 
-@torch.library.custom_op("multi_head_moe_sim::sla2_sparse_attention_grad", mutates_args=())
+@torch.library.custom_op("virt::sla2_sparse_attention_grad", mutates_args=())
 def sla2_sparse_attention_grad(
     q_BHTD: torch.Tensor,
     k_BHTD: torch.Tensor,
@@ -160,7 +161,7 @@ def _sparse_backward(ctx, dy):
 sla2_sparse_attention.register_autograd(_sparse_backward, setup_context=_sparse_setup)
 
 
-@torch.library.custom_op("multi_head_moe_sim::sla2_linear_attention", mutates_args=())
+@torch.library.custom_op("virt::sla2_linear_attention", mutates_args=())
 def sla2_linear_attention(
     q_BHTD: torch.Tensor,
     k_BHTD: torch.Tensor,
@@ -182,7 +183,7 @@ def _sla2_linear_meta(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blo
     return torch.empty_like(q_BHTD)
 
 
-@torch.library.custom_op("multi_head_moe_sim::sla2_linear_attention_grad", mutates_args=())
+@torch.library.custom_op("virt::sla2_linear_attention_grad", mutates_args=())
 def sla2_linear_attention_grad(
     q_BHTD: torch.Tensor,
     k_BHTD: torch.Tensor,
@@ -246,56 +247,15 @@ def _linear_bridge(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blocks
     return sla2_linear_attention(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blocks)
 
 
-_SWIGLU_AXES = ("feature",)
-_SWIGLU_INPUTS = (
-    ("x", TensorMeaning("x", _SWIGLU_AXES, unknown_leading_axes=True)),
-    ("gate", TensorMeaning("gate", _SWIGLU_AXES, unknown_leading_axes=True)),
-)
-_SWIGLU_OUTPUT = TensorMeaning("activated_output", _SWIGLU_AXES, unknown_leading_axes=True)
+# The training-path activation folds into the shared clamped-SwiGLU
+# boundary (``virt.swiglu_clamp``, see ``compat/virt_swiglu.py``): the
+# shared-expert FeedForward and the routed GroupedExperts both compute the
+# silu-gated multiply between their gate and up projections and never carry
+# a clamp, so the boundary is called with ``clamp_val=None``. The
+# projections and grouped GEMMs stay native dispatch.
 
 
-@torch.library.custom_op("multi_head_moe_sim::swiglu", mutates_args=())
-def moe_sim_swiglu(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """Virtual boundary of the fused silu-gated activation kernel.
-
-    ``silu(gate) * x`` in one vector kernel: the shared-expert FeedForward and
-    the routed GroupedExperts both compute this activation between their gate
-    and up projections. The projections and grouped GEMMs stay native dispatch.
-    """
-    raise RuntimeError("multi_head_moe virtual swiglu is available only for Meta simulation")
-
-
-@moe_sim_swiglu.register_fake
-def _moe_sim_swiglu_meta(x, gate):
-    return torch.empty_like(x)
-
-
-@torch.library.custom_op("multi_head_moe_sim::swiglu_backward", mutates_args=())
-def moe_sim_swiglu_backward(x: torch.Tensor, gate: torch.Tensor, dy: torch.Tensor) -> list[torch.Tensor]:
-    """Virtual backward of the fused silu-gated activation kernel."""
-    raise RuntimeError("multi_head_moe virtual swiglu backward is available only for Meta simulation")
-
-
-@moe_sim_swiglu_backward.register_fake
-def _moe_sim_swiglu_backward_meta(x, gate, dy):
-    return [torch.empty_like(x), torch.empty_like(gate)]
-
-
-def _moe_sim_swiglu_setup(ctx, inputs, output):
-    ctx.save_for_backward(inputs[0], inputs[1])
-
-
-def _moe_sim_swiglu_backward(ctx, dy):
-    x, gate = ctx.saved_tensors
-    return (*moe_sim_swiglu_backward(x, gate, dy),)
-
-
-moe_sim_swiglu.register_autograd(_moe_sim_swiglu_backward, setup_context=_moe_sim_swiglu_setup)
-
-_register_fusion_semantics(moe_sim_swiglu, moe_sim_swiglu_backward, _SWIGLU_INPUTS, _SWIGLU_OUTPUT, "dy", ("x", "gate"))
-
-
-@torch.library.custom_op("multi_head_moe_sim::router_soft_topk", mutates_args=())
+@torch.library.custom_op("virt::router_soft_topk", mutates_args=())
 def router_soft_topk(score_BHqq: torch.Tensor, temp: float, topk_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Virtual boundary of the fused gumbel soft top-k block-mask kernel.
 
@@ -315,7 +275,7 @@ def _router_soft_topk_meta(score_BHqq, temp, topk_blocks):
     return torch.empty_like(score_BHqq), torch.empty_like(score_BHqq)
 
 
-@torch.library.custom_op("multi_head_moe_sim::router_soft_topk_backward", mutates_args=())
+@torch.library.custom_op("virt::router_soft_topk_backward", mutates_args=())
 def router_soft_topk_backward(
     mask_BHqq: torch.Tensor,
     s_BHqq: torch.Tensor,
@@ -407,7 +367,7 @@ def _soft_topk_bridge(self, score_BHqq, topk_blocks):
 
 
 def _feed_forward_bridge(self, x):
-    return self.w2(moe_sim_swiglu(self.w3(x), self.w1(x)))
+    return self.w2(swiglu_clamp(self.w3(x), self.w1(x), None))
 
 
 def _grouped_experts_bridge(self, x_RD, num_tokens_per_expert_E, *, routed_scores_R=None):
@@ -434,7 +394,7 @@ def _grouped_experts_bridge(self, x_RD, num_tokens_per_expert_E, *, routed_score
 
     gate = self._grouped_mm(A=x_RD.bfloat16(), B_t=w1.bfloat16().transpose(-2, -1), offs=offsets)
     up = self._grouped_mm(A=x_RD.bfloat16(), B_t=w3.bfloat16().transpose(-2, -1), offs=offsets)
-    hidden = moe_sim_swiglu(up, gate)
+    hidden = swiglu_clamp(up, gate, None)
     return self._grouped_mm(A=hidden, B_t=w2.bfloat16().transpose(-2, -1), offs=offsets).type_as(x_RD)
 
 
@@ -456,8 +416,6 @@ def install_multi_head_moe_meta_support(scope):
 
 __all__ = [
     "install_multi_head_moe_meta_support",
-    "moe_sim_swiglu",
-    "moe_sim_swiglu_backward",
     "router_soft_topk",
     "router_soft_topk_backward",
     "sla2_linear_attention",

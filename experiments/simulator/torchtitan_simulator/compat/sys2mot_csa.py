@@ -6,7 +6,7 @@
 
 """Meta contract for the sys2mot CSA2 retrieval boundary.
 
-``sys2mot_sim.csa_indexer`` folds the reference's per-chunk full-pool
+``virt.csa_indexer`` folds the reference's per-chunk full-pool
 retrieval — the ReLU head-pooled einsum, the chunked-causal + validity +
 candidate masking, the two-level block candidate generation on the source
 layer and the top-k selection with ``-1`` sentinels — into one boundary per
@@ -27,7 +27,7 @@ import torch
 _FLASH_THETA = 160000.0
 
 
-@torch.library.custom_op("sys2mot_sim::csa_indexer", mutates_args=())
+@torch.library.custom_op("virt::csa_indexer", mutates_args=())
 def csa_indexer(
     query: torch.Tensor,
     index_key: torch.Tensor,
@@ -86,7 +86,7 @@ def _csa_indexer_meta(
     return indices, scores, allowed, candidates
 
 
-@torch.library.custom_op("sys2mot_sim::csa_indexer_backward", mutates_args=())
+@torch.library.custom_op("virt::csa_indexer_backward", mutates_args=())
 def csa_indexer_backward(
     query: torch.Tensor,
     index_key: torch.Tensor,
@@ -209,6 +209,6 @@ def install_sys2mot_csa_meta_support(scope) -> dict[str, str]:
 
     scope.replace(sys2mot_model.Indexer, "forward", indexer_forward)
     return {
-        "csa_indexer_capture_boundary": "sys2mot_sim.csa_indexer",
-        "csa_indexer_backward_capture_boundary": "sys2mot_sim.csa_indexer_backward",
+        "csa_indexer_capture_boundary": "virt.csa_indexer",
+        "csa_indexer_backward_capture_boundary": "virt.csa_indexer_backward",
     }

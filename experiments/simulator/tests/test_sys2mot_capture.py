@@ -58,8 +58,8 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     # Student routers plus the offline-distillation teacher softmax.
     assert counts["aten._softmax.default"] == 13
     # The routers fold sqrt(softplus) into the router_score boundary.
-    assert counts["sys2mot_sim.router_score.default"] == 8
-    assert counts["sys2mot_sim.router_score_backward.default"] == 8
+    assert counts["virt.router_score.default"] == 8
+    assert counts["virt.router_score_backward.default"] == 8
     assert counts["aten.embedding.default"] == 1  # student text; the Engram
     # table gather rides the engram_lookup boundary.
     assert counts["aten.constant_pad_nd.default"] == 14  # the reference's own
@@ -90,42 +90,42 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     # The Engram memory (layers 1/3) and the CSA2 retrieval (indexers at
     # layers 1/2/4/5) ride the sys2mot_sim training boundaries with their
     # paired backwards.
-    assert counts["sys2mot_sim.ngram_hash.default"] == 2
-    assert counts["sys2mot_sim.engram_lookup.default"] == 2
-    assert counts["sys2mot_sim.engram_gate.default"] == 2
-    assert counts["sys2mot_sim.engram_lookup_backward.default"] == 2
-    assert counts["sys2mot_sim.engram_gate_backward.default"] == 2
-    assert counts["sys2mot_sim.csa_indexer.default"] == 4
-    assert counts["sys2mot_sim.csa_indexer_backward.default"] == 4
+    assert counts["virt.ngram_hash.default"] == 2
+    assert counts["virt.engram_lookup.default"] == 2
+    assert counts["virt.engram_gate.default"] == 2
+    assert counts["virt.engram_lookup_backward.default"] == 2
+    assert counts["virt.engram_gate_backward.default"] == 2
+    assert counts["virt.csa_indexer.default"] == 4
+    assert counts["virt.csa_indexer_backward.default"] == 4
     # The sparse attention (8 layers) rides the window_topk boundary with
     # its training-only backward. The mHC hyper-connections (two sublayer
     # plans per block plus the two final-norm collapses) ride the mix,
     # collapse and expand boundaries.
-    assert counts["sys2mot_sim.window_topk_attention.default"] == 8
-    assert counts["sys2mot_sim.window_topk_attention_backward.default"] == 8
-    assert counts["sys2mot_sim.mhc_mix.default"] == 16
-    assert counts["sys2mot_sim.mhc_mix_backward.default"] == 16
-    assert counts["sys2mot_sim.mhc_collapse.default"] == 18
-    assert counts["sys2mot_sim.mhc_collapse_backward.default"] == 17
-    assert counts["sys2mot_sim.mhc_expand.default"] == 16
-    assert counts["sys2mot_sim.mhc_expand_backward.default"] == 16
+    assert counts["virt.window_topk_attention.default"] == 8
+    assert counts["virt.window_topk_attention_backward.default"] == 8
+    assert counts["virt.mhc_mix.default"] == 16
+    assert counts["virt.mhc_mix_backward.default"] == 16
+    assert counts["virt.mhc_collapse.default"] == 18
+    assert counts["virt.mhc_collapse_backward.default"] == 17
+    assert counts["virt.mhc_expand.default"] == 16
+    assert counts["virt.mhc_expand_backward.default"] == 16
     # The dense MLPs and grouped experts share the clamped-SwiGLU boundary
     # (26 call sites); the eager clamp/silu/multiply chains are gone.
-    assert counts["sys2mot_sim.swiglu.default"] == 26
-    assert counts["sys2mot_sim.swiglu_backward.default"] == 26
+    assert counts["virt.swiglu_clamp.default"] == 26
+    assert counts["virt.swiglu_clamp_backward.default"] == 26
     assert counts["aten.silu.default"] == 9
     assert counts["aten.silu_backward.default"] == 9
     # Every MoE router folds sqrt(softplus) into the router_score boundary
     # (8 layers); the eager softplus/sqrt chains and the sqrt backward
     # div/mul glue are gone.
-    assert counts["sys2mot_sim.router_score.default"] == 8
-    assert counts["sys2mot_sim.router_score_backward.default"] == 8
+    assert counts["virt.router_score.default"] == 8
+    assert counts["virt.router_score_backward.default"] == 8
     assert "aten.softplus.default" not in counts
     assert "aten.sqrt.default" not in counts
     # The debug geometry's single ratio>1 compressor folds its gated window
     # pooling into the compress_pool boundary.
-    assert counts["sys2mot_sim.compress_pool.default"] == 1
-    assert counts["sys2mot_sim.compress_pool_backward.default"] == 1
+    assert counts["virt.compress_pool.default"] == 1
+    assert counts["virt.compress_pool_backward.default"] == 1
     # The retrieval's ReLU pool, chunk masking, candidate generation and
     # per-chunk topk selection no longer leak as eager operators.
     assert "aten.einsum.default" not in counts
@@ -159,21 +159,23 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     # The Engram memory (layers 1/3) rides the sys2mot_sim training
     # boundaries: rolling Horner hash with eligibility, row gather, and the
     # fp32 RMS/SSR gate, each with its training-only backward.
-    assert counts["sys2mot_sim.ngram_hash.default"] == 2
-    assert counts["sys2mot_sim.engram_lookup.default"] == 2
-    assert counts["sys2mot_sim.engram_gate.default"] == 2
-    assert counts["sys2mot_sim.engram_lookup_backward.default"] == 2
-    assert counts["sys2mot_sim.engram_gate_backward.default"] == 2
+    assert counts["virt.ngram_hash.default"] == 2
+    assert counts["virt.engram_lookup.default"] == 2
+    assert counts["virt.engram_gate.default"] == 2
+    assert counts["virt.engram_lookup_backward.default"] == 2
+    assert counts["virt.engram_gate_backward.default"] == 2
     # The gate's sign/sigmoid/norm math and the hash's integer remainder
     # chain no longer leak as eager operators.
     assert "aten.sign.default" not in counts
     assert counts["aten.remainder.Scalar"] == 11
-    # Only the FlashAttention virtual boundary and the shared MoE dispatch
-    # wrappers declare tensor roles.
+    # Only the FlashAttention virtual boundary, the shared clamped-SwiGLU
+    # boundary and the shared MoE dispatch wrappers declare tensor roles.
     assert all(
         "tensor_semantics" not in n.attrs
         for n in nodes
-        if not str(n.annotations["raw_op_type"]).startswith(("sys2mot_sim.", "torchtitan_npu.npu_moe_"))
+        if not str(n.annotations["raw_op_type"]).startswith(
+            ("virt.vit_flash_attention", "virt.swiglu_clamp", "torchtitan_npu.npu_moe_")
+        )
     )
 
 
@@ -190,7 +192,7 @@ def test_sys2mot_full_ac_recomputes_forward_math():
     # loss/optimizer signatures keep their counts.
     assert counts["aten._grouped_mm.default"] == 96
     assert counts["aten.topk.default"] == 16
-    assert counts["sys2mot_sim.router_score.default"] == 16
+    assert counts["virt.router_score.default"] == 16
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     assert len(gradients) == _PARAM_TENSORS
 

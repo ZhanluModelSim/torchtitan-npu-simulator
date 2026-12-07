@@ -19,12 +19,12 @@ def _pool_math(y: torch.Tensor, score: torch.Tensor, vm: torch.Tensor) -> torch.
     return (y.float() * prob).sum(2).to(y.dtype)
 
 
-@torch.library.custom_op("sys2mot_sim::compress_pool", mutates_args=())
+@torch.library.custom_op("virt::compress_pool", mutates_args=())
 def compress_pool(y: torch.Tensor, score: torch.Tensor, vm: torch.Tensor) -> torch.Tensor:
     return _pool_math(y, score, vm)
 
 
-@torch.library.custom_op("sys2mot_sim::compress_pool_backward", mutates_args=())
+@torch.library.custom_op("virt::compress_pool_backward", mutates_args=())
 def compress_pool_backward(
     y: torch.Tensor, score: torch.Tensor, vm: torch.Tensor, upstream: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -71,9 +71,9 @@ def _pool_backward(ctx, grad_output):
 
 def install_sys2mot_compressor_meta_support(scope) -> dict[str, str]:
     """Route the sys2mot compressor's gated pooling through the boundary."""
-    torch.library.impl_abstract("sys2mot_sim::compress_pool")(_pool_meta)
-    torch.library.impl_abstract("sys2mot_sim::compress_pool_backward")(_pool_backward_meta)
-    torch.library.register_autograd("sys2mot_sim::compress_pool", _pool_backward, setup_context=_pool_setup)
+    torch.library.impl_abstract("virt::compress_pool")(_pool_meta)
+    torch.library.impl_abstract("virt::compress_pool_backward")(_pool_backward_meta)
+    torch.library.register_autograd("virt::compress_pool", _pool_backward, setup_context=_pool_setup)
     import torchtitan_npu.models.sys2mot.model as sys2mot_model
 
     def compressor_forward(self, x: torch.Tensor, valid: torch.Tensor):
@@ -90,8 +90,8 @@ def install_sys2mot_compressor_meta_support(scope) -> dict[str, str]:
 
     scope.replace(sys2mot_model.Compressor, "forward", compressor_forward)
     return {
-        "compress_pool_capture_boundary": "sys2mot_sim.compress_pool",
-        "compress_pool_backward_capture_boundary": "sys2mot_sim.compress_pool_backward",
+        "compress_pool_capture_boundary": "virt.compress_pool",
+        "compress_pool_backward_capture_boundary": "virt.compress_pool_backward",
     }
 
 

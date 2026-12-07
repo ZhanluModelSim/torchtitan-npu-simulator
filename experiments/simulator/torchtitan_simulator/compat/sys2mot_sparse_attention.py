@@ -6,7 +6,7 @@
 
 """Meta contract for the sys2mot CSA2 sparse attention boundary.
 
-``sys2mot_sim.window_topk_attention`` folds the reference's per-chunk sparse
+``virt.window_topk_attention`` folds the reference's per-chunk sparse
 attention — the sliding-window local gather, the indexer-selected global
 gather with ``-1`` sentinels, the scaled fp32 score einsum, the exact
 masked-fill, the sink-column softmax (one extra softmax slot whose
@@ -25,7 +25,7 @@ Meta capture sessions).
 import torch
 
 
-@torch.library.custom_op("sys2mot_sim::window_topk_attention", mutates_args=())
+@torch.library.custom_op("virt::window_topk_attention", mutates_args=())
 def window_topk_attention(
     query: torch.Tensor,
     kv: torch.Tensor,
@@ -65,7 +65,7 @@ def _window_topk_attention_meta(query, kv, indices, valid, sink, window, output_
     return torch.empty(query.shape, dtype=getattr(torch, output_dtype), device=query.device)
 
 
-@torch.library.custom_op("sys2mot_sim::window_topk_attention_backward", mutates_args=())
+@torch.library.custom_op("virt::window_topk_attention_backward", mutates_args=())
 def window_topk_attention_backward(
     query: torch.Tensor,
     kv: torch.Tensor,
@@ -167,6 +167,6 @@ def install_sys2mot_sparse_attention_meta_support(scope) -> dict[str, str]:
 
     scope.replace(sys2mot_model.SparseAttention, "forward", sparse_attention_forward)
     return {
-        "sparse_attention_capture_boundary": "sys2mot_sim.window_topk_attention",
-        "sparse_attention_backward_capture_boundary": ("sys2mot_sim.window_topk_attention_backward"),
+        "sparse_attention_capture_boundary": "virt.window_topk_attention",
+        "sparse_attention_backward_capture_boundary": ("virt.window_topk_attention_backward"),
     }

@@ -5,7 +5,8 @@
 
 """Dispatcher-visible Meta contract for system3's retained fusion boundaries.
 
-The operators declare the reference ``swiglu(x, gate, clamp)`` activation, the
+The operators declare the reference ``swiglu(x, gate, clamp)`` activation
+(shared ``virt.swiglu_clamp`` boundary, see ``compat/virt_swiglu.py``), the
 GDN2 chunked delta-rule scan, and the ISA top-K indexer selection plus
 selected-key sparse attention as single capture boundaries, not executable
 NPU kernels; real-device calls fail explicitly.
@@ -23,14 +24,7 @@ from torchtitan_simulator.capture.tensor_semantics import (
     TensorMeaning,
     register_tensor_semantics,
 )
-
-# Only the final feature axis is defined at this boundary; rank does not
-# identify batch or token axes (routed experts see rank-major token rows).
-_SWIGLU_INPUTS = (
-    ("x", TensorMeaning("x", ("feature",), unknown_leading_axes=True)),
-    ("gate", TensorMeaning("gate", ("feature",), unknown_leading_axes=True)),
-)
-_SWIGLU_OUTPUT = TensorMeaning("activated_output", ("feature",), unknown_leading_axes=True)
+from torchtitan_simulator.compat.virt_swiglu import swiglu_clamp
 
 _QKV_AXES = ("batch", "sequence", "head", "key_head_dim")
 _V_AXES = ("batch", "sequence", "head", "value_head_dim")
@@ -50,41 +44,7 @@ _GDN2_MASK = ("mask", TensorMeaning("padding_mask", _MASK_AXES, optional=True))
 _GDN2_OUTPUT = TensorMeaning("attention_output", _V_AXES)
 
 
-@torch.library.custom_op("system3_sim::swiglu_clamp", mutates_args=())
-def swiglu_clamp(x: torch.Tensor, gate: torch.Tensor, clamp_val: float | None) -> torch.Tensor:
-    raise RuntimeError("system3 virtual swiglu_clamp is available only for Meta simulation")
-
-
-@swiglu_clamp.register_fake
-def _swiglu_clamp_meta(x, gate, clamp_val):
-    return torch.empty_like(x)
-
-
-@torch.library.custom_op("system3_sim::swiglu_clamp_backward", mutates_args=())
-def swiglu_clamp_backward(
-    x: torch.Tensor, gate: torch.Tensor, dy: torch.Tensor, clamp_val: float | None
-) -> list[torch.Tensor]:
-    raise RuntimeError("system3 virtual swiglu_clamp backward is available only for Meta simulation")
-
-
-@swiglu_clamp_backward.register_fake
-def _swiglu_clamp_backward_meta(x, gate, dy, clamp_val):
-    return [torch.empty_like(x), torch.empty_like(gate)]
-
-
-def _swiglu_setup(ctx, inputs, output):
-    ctx.save_for_backward(*inputs[:2])
-    ctx.clamp_val = inputs[2]
-
-
-def _swiglu_backward(ctx, dy):
-    return (*swiglu_clamp_backward(*ctx.saved_tensors, dy, ctx.clamp_val), None)
-
-
-swiglu_clamp.register_autograd(_swiglu_backward, setup_context=_swiglu_setup)
-
-
-@torch.library.custom_op("system3_sim::gdn2_chunked", mutates_args=())
+@torch.library.custom_op("virt::gdn2_chunked", mutates_args=())
 def gdn2_chunked(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -103,7 +63,7 @@ def _gdn2_chunked_meta(q, k, v, alpha, beta_erase, beta_write, da_gain, mask):
     return torch.empty_like(v)
 
 
-@torch.library.custom_op("system3_sim::gdn2_chunked_backward", mutates_args=())
+@torch.library.custom_op("virt::gdn2_chunked_backward", mutates_args=())
 def gdn2_chunked_backward(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -131,25 +91,6 @@ def _gdn2_backward(ctx, dy):
 
 
 gdn2_chunked.register_autograd(_gdn2_backward, setup_context=_gdn2_setup)
-
-
-def _register_fusion_semantics(
-    forward: torch.library.CustomOpDef,
-    backward: torch.library.CustomOpDef,
-) -> None:
-    register_tensor_semantics(str(forward._opoverload), OperatorTensorSemantics(_SWIGLU_INPUTS, (_SWIGLU_OUTPUT,)))
-    output_gradient = TensorMeaning("output_gradient", _SWIGLU_OUTPUT.axes, _SWIGLU_OUTPUT.unknown_leading_axes)
-    gradients = tuple(
-        TensorMeaning(f"{meaning.role}_gradient", meaning.axes, meaning.unknown_leading_axes)
-        for _, meaning in _SWIGLU_INPUTS
-    )
-    register_tensor_semantics(
-        str(backward._opoverload),
-        OperatorTensorSemantics((*_SWIGLU_INPUTS, ("dy", output_gradient)), gradients),
-    )
-
-
-_register_fusion_semantics(swiglu_clamp, swiglu_clamp_backward)
 
 
 def _register_gdn2_semantics() -> None:
@@ -212,7 +153,7 @@ def _isa_indexer_geometry(idx_q, idx_k_c):
     return b, s, width, idx_k_c.shape[1]
 
 
-@torch.library.custom_op("system3_sim::isa_indexer", mutates_args=())
+@torch.library.custom_op("virt::isa_indexer", mutates_args=())
 def isa_indexer(
     idx_q: torch.Tensor,
     idx_k_c: torch.Tensor,
@@ -238,7 +179,7 @@ def _isa_indexer_meta(idx_q, idx_k_c, mask, topk, compress_ratio):
     return indices, scores
 
 
-@torch.library.custom_op("system3_sim::isa_indexer_grad", mutates_args=())
+@torch.library.custom_op("virt::isa_indexer_grad", mutates_args=())
 def isa_indexer_grad(
     idx_q: torch.Tensor,
     idx_k_c: torch.Tensor,
@@ -305,7 +246,7 @@ def _isa_attention_geometry(q, k, v, indices, bias):
     return b, s, heads, width, k.shape[1]
 
 
-@torch.library.custom_op("system3_sim::isa_sparse_attention", mutates_args=())
+@torch.library.custom_op("virt::isa_sparse_attention", mutates_args=())
 def isa_sparse_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -339,7 +280,7 @@ def _isa_sparse_attention_meta(q, k, v, indices, bias, mask, scale, clamp_val, c
     return out, lse
 
 
-@torch.library.custom_op("system3_sim::isa_sparse_attention_grad", mutates_args=())
+@torch.library.custom_op("virt::isa_sparse_attention_grad", mutates_args=())
 def isa_sparse_attention_grad(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -467,7 +408,7 @@ _MHC_MIX = TensorMeaning("mix_matrix", _MHC_MIX_AXES, unknown_leading_axes=True)
 _MHC_MIXED = TensorMeaning("normalized_mix", _MHC_MIX_AXES, unknown_leading_axes=True)
 
 
-@torch.library.custom_op("system3_sim::mhc_sinkhorn", mutates_args=())
+@torch.library.custom_op("virt::mhc_sinkhorn", mutates_args=())
 def mhc_sinkhorn(w: torch.Tensor, n_iters: int, clamp_exp: float, clamp_denom: float) -> torch.Tensor:
     raise RuntimeError("system3 virtual mhc_sinkhorn is available only for Meta simulation")
 
@@ -487,7 +428,7 @@ def _mhc_sinkhorn_meta(w, n_iters, clamp_exp, clamp_denom):
     return torch.empty_like(w)
 
 
-@torch.library.custom_op("system3_sim::mhc_sinkhorn_backward", mutates_args=())
+@torch.library.custom_op("virt::mhc_sinkhorn_backward", mutates_args=())
 def mhc_sinkhorn_backward(
     w: torch.Tensor,
     dy: torch.Tensor,
@@ -529,7 +470,7 @@ def _mhc_sinkhorn_backward(ctx, dy):
 mhc_sinkhorn.register_autograd(_mhc_sinkhorn_backward, setup_context=_mhc_sinkhorn_setup)
 
 
-@torch.library.custom_op("system3_sim::engram_hash", mutates_args=())
+@torch.library.custom_op("virt::engram_hash", mutates_args=())
 def engram_hash(ids: torch.Tensor, multipliers: torch.Tensor, capacity: int, order: int) -> torch.Tensor:
     raise RuntimeError("system3 virtual engram_hash is available only for Meta simulation")
 
@@ -560,7 +501,7 @@ def _register_engram_hash_semantics() -> None:
     )
 
 
-@torch.library.custom_op("system3_sim::engram_gate", mutates_args=())
+@torch.library.custom_op("virt::engram_hash_gate", mutates_args=())
 def engram_gate(
     x: torch.Tensor,
     table: torch.Tensor,
@@ -598,7 +539,7 @@ def _engram_gate_meta(x, table, value, q_weight, k_weight, out_weight, ids, epsi
     return torch.empty(x.shape, dtype=promoted, device=x.device)
 
 
-@torch.library.custom_op("system3_sim::engram_gate_backward", mutates_args=())
+@torch.library.custom_op("virt::engram_hash_gate_backward", mutates_args=())
 def engram_gate_backward(
     x: torch.Tensor,
     table: torch.Tensor,

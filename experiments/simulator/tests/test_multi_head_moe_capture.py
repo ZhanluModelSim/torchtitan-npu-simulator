@@ -17,14 +17,14 @@ from torchtitan_simulator.validation import validate_workload
 # n_heads=4, head_dim=64, block=64, router proj 64, inter_dim=512,
 # MoE heads S=4, head hidden hs=64, Es=16, Ks=4, expert mult 2 (inter=128),
 # shared inter 128, FP32 parameters.
-_SPARSE_FWD = "multi_head_moe_sim.sla2_sparse_attention.default"
-_SPARSE_BWD = "multi_head_moe_sim.sla2_sparse_attention_grad.default"
-_LINEAR_FWD = "multi_head_moe_sim.sla2_linear_attention.default"
-_LINEAR_BWD = "multi_head_moe_sim.sla2_linear_attention_grad.default"
-_ROUTER_FWD = "multi_head_moe_sim.router_soft_topk.default"
-_ROUTER_BWD = "multi_head_moe_sim.router_soft_topk_backward.default"
-_SWIGLU_FWD = "multi_head_moe_sim.swiglu.default"
-_SWIGLU_BWD = "multi_head_moe_sim.swiglu_backward.default"
+_SPARSE_FWD = "virt.sla2_sparse_attention.default"
+_SPARSE_BWD = "virt.sla2_sparse_attention_grad.default"
+_LINEAR_FWD = "virt.sla2_linear_attention.default"
+_LINEAR_BWD = "virt.sla2_linear_attention_grad.default"
+_ROUTER_FWD = "virt.router_soft_topk.default"
+_ROUTER_BWD = "virt.router_soft_topk_backward.default"
+_SWIGLU_FWD = "virt.swiglu_clamp.default"
+_SWIGLU_BWD = "virt.swiglu_clamp_backward.default"
 
 _D, _V, _HID = 256, 102400, 512
 _H, _HD, _PROJ = 4, 64, 64
@@ -100,7 +100,7 @@ def test_multi_head_moe_capture_reaches_iteration_with_sla2_eager_operators(worl
     assert counts["aten.masked_fill.Scalar"] == 8 * recompute + 8
     assert counts["aten.view_as_complex.default"] == 16 * recompute + 16
     assert counts["aten.topk.default"] == 8 * (2 if ac == "full" else 1)
-    assert not any(raw.startswith("multi_head_moe_sim.") for raw in counts)
+    assert not any(raw.startswith(("virt.", "sys2mot_sim.", "system3_sim.", "dsv41_sim.")) for raw in counts)
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     assert len(gradients) == _TOTAL_PARAM_TENSORS
     degree = world // replicate

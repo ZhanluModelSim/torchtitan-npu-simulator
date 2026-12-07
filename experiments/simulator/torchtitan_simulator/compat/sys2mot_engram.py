@@ -10,15 +10,15 @@ The three boundaries reuse the inference-side Engram modeling verbatim
 (hashing, table lookup, RMS/SSR gating) and add the training-only gradient
 boundaries the reference trains through:
 
-- ``sys2mot_sim.ngram_hash`` reuses the ``NgramHash`` forward model with the
+- ``virt.ngram_hash`` reuses the ``NgramHash`` forward model with the
   ``sys2_horner_masked`` variant: the reference's rolling Horner hash
   (``code * 1000003 + shifted + 1) % buckets``) per (n-gram, head) with the
   eligibility mask carried alongside.  Hashing is integer math over ids, so
   no gradient boundary exists.
-- ``sys2mot_sim.engram_lookup`` reuses the ``EngramLookup`` forward model:
+- ``virt.engram_lookup`` reuses the ``EngramLookup`` forward model:
   hashed keys gather embedding rows.  Its backward scatters the gathered
   gradient back into the table rows (``index_add`` semantics).
-- ``sys2mot_sim.engram_gate`` reuses the ``EngramGate`` forward model with
+- ``virt.engram_gate`` reuses the ``EngramGate`` forward model with
   the ``rms_ssr_residual`` variant: the reference's fp32 dual-RMS normalized
   q/k-weighted dot, sigmoid(sign * sqrt(clamp)) gate over the text-valid
   span, and residual ``hf + gate * value`` expansion.  Its backward supplies
@@ -40,7 +40,7 @@ def _orders_text(orders: tuple[int, ...]) -> str:
     return ",".join(str(order) for order in orders)
 
 
-@torch.library.custom_op("sys2mot_sim::ngram_hash", mutates_args=())
+@torch.library.custom_op("virt::ngram_hash", mutates_args=())
 def ngram_hash(
     ids: torch.Tensor,
     valid: torch.Tensor,
@@ -70,7 +70,7 @@ def _ngram_hash_meta(ids, valid, hash_variant, heads, ngram_orders, output_token
     return keys, probe_valid
 
 
-@torch.library.custom_op("sys2mot_sim::engram_lookup", mutates_args=())
+@torch.library.custom_op("virt::engram_lookup", mutates_args=())
 def engram_lookup(keys: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
     raise RuntimeError("sys2mot virtual engram_lookup is available only for Meta simulation")
 
@@ -87,7 +87,7 @@ def _engram_lookup_meta(keys, table):
     return torch.empty((tokens, engram * table.shape[1]), dtype=table.dtype, device=keys.device)
 
 
-@torch.library.custom_op("sys2mot_sim::engram_lookup_backward", mutates_args=())
+@torch.library.custom_op("virt::engram_lookup_backward", mutates_args=())
 def engram_lookup_backward(grad: torch.Tensor, keys: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
     raise RuntimeError("sys2mot virtual engram_lookup backward is available only for Meta simulation")
 
@@ -114,7 +114,7 @@ def _lookup_backward(ctx, grad):
 engram_lookup.register_autograd(_lookup_backward, setup_context=_lookup_setup)
 
 
-@torch.library.custom_op("sys2mot_sim::engram_gate", mutates_args=())
+@torch.library.custom_op("virt::engram_gate", mutates_args=())
 def engram_gate(
     stream: torch.Tensor,
     table: torch.Tensor,
@@ -147,7 +147,7 @@ def _engram_gate_meta(stream, table, query_weight, key_weight, mask, gate_varian
     return torch.empty_like(stream)
 
 
-@torch.library.custom_op("sys2mot_sim::engram_gate_backward", mutates_args=())
+@torch.library.custom_op("virt::engram_gate_backward", mutates_args=())
 def engram_gate_backward(
     stream: torch.Tensor,
     table: torch.Tensor,
@@ -217,7 +217,7 @@ def install_sys2mot_engram_meta_support(scope) -> dict[str, str]:
 
     scope.replace(sys2mot_model.Engram, "forward", engram_forward)
     return {
-        "engram_hash_capture_boundary": "sys2mot_sim.ngram_hash[sys2_horner_masked]",
-        "engram_lookup_capture_boundary": "sys2mot_sim.engram_lookup",
-        "engram_gate_capture_boundary": "sys2mot_sim.engram_gate[rms_ssr_residual]",
+        "engram_hash_capture_boundary": "virt.ngram_hash[sys2_horner_masked]",
+        "engram_lookup_capture_boundary": "virt.engram_lookup",
+        "engram_gate_capture_boundary": "virt.engram_gate[rms_ssr_residual]",
     }

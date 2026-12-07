@@ -12,12 +12,12 @@ import torch
 import torch.nn.functional as F
 
 
-@torch.library.custom_op("sys2mot_sim::router_score", mutates_args=())
+@torch.library.custom_op("virt::router_score", mutates_args=())
 def router_score(score: torch.Tensor, beta: float, threshold: float) -> torch.Tensor:
     return F.softplus(score, beta, threshold).sqrt()
 
 
-@torch.library.custom_op("sys2mot_sim::router_score_backward", mutates_args=())
+@torch.library.custom_op("virt::router_score_backward", mutates_args=())
 def router_score_backward(score: torch.Tensor, beta: float, threshold: float, upstream: torch.Tensor) -> torch.Tensor:
     (d_score,) = torch.autograd.grad(
         F.softplus(score.requires_grad_(), beta, threshold).sqrt(),
@@ -60,9 +60,9 @@ def _score_backward(ctx, grad_output):
 
 def install_sys2mot_router_meta_support(scope) -> dict[str, str]:
     """Route the sys2mot router's sqrt(softplus) chain through the boundary."""
-    torch.library.impl_abstract("sys2mot_sim::router_score")(_router_score_meta)
-    torch.library.impl_abstract("sys2mot_sim::router_score_backward")(_router_score_backward_meta)
-    torch.library.register_autograd("sys2mot_sim::router_score", _score_backward, setup_context=_score_setup)
+    torch.library.impl_abstract("virt::router_score")(_router_score_meta)
+    torch.library.impl_abstract("virt::router_score_backward")(_router_score_backward_meta)
+    torch.library.register_autograd("virt::router_score", _score_backward, setup_context=_score_setup)
     import torchtitan_npu.models.sys2mot.model as sys2mot_model
 
     def router_forward(self, flat: torch.Tensor, image_mask_flat: torch.Tensor):
@@ -81,8 +81,8 @@ def install_sys2mot_router_meta_support(scope) -> dict[str, str]:
 
     scope.replace(sys2mot_model.Router, "forward", router_forward)
     return {
-        "router_score_capture_boundary": "sys2mot_sim.router_score",
-        "router_score_backward_capture_boundary": "sys2mot_sim.router_score_backward",
+        "router_score_capture_boundary": "virt.router_score",
+        "router_score_backward_capture_boundary": "virt.router_score_backward",
     }
 
 

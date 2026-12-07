@@ -96,7 +96,7 @@ def test_system3_residual_unknowns_are_control_or_view_nodes(_annotated_nodes) -
         # Declared host-side SparseAdam boundary (PR #24 review): the update
         # math is host work behind the dense gradient exemption; its cost
         # modeling belongs to the operator-performance-models package.
-        "system3_sim.sparse_adam_update.default",
+        "virt.sparse_adam_update.default",
         # Engram host-lookup rows are fp32 (production host-table semantics),
         # so the per-layer key/value projections mix fp32 activations with
         # bf16 weights; the ATen mm route rejects the mixed pairing today.
