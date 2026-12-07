@@ -8,11 +8,13 @@
 TP/CP are rejected at the config level, so every state is placed replicated
 on the TP axis and left to FSDP; with EP the routed-expert grouped weights
 take the canonical sparse-family placement (expert dim on the EP mesh).
-Child ``Linear``/``Embedding``/``Conv2d`` configs carry no default
-annotations, so this walk annotates them explicitly; modules with plain
-parameters (Router, GroupedExperts, HyperMix, SparseAttention/ActionExpert
-``oa``/``sink``, Engram gates, ViT delimiters, ActionMoT positions, RMSNorm)
-self-annotate in their ``Config.__post_init__``.
+Child ``Linear``/``Conv2d`` configs carry no default annotations, so this
+walk annotates them explicitly; modules with plain parameters (Router,
+GroupedExperts, HyperMix, SparseAttention/ActionExpert ``oa``/``sink``,
+Engram gates and tables, ViT delimiters, ActionMoT positions, RMSNorm)
+self-annotate in their ``Config.__post_init__``. The Engram tables go
+further: they are host-resident, exclude their weight from FSDP
+(``ignored_params``) and shard their rows over the EP mesh themselves.
 """
 
 from typing import TYPE_CHECKING
@@ -71,7 +73,9 @@ def set_sys2mot_sharding_config(config: "Sys2MotModel.Config", *, enable_ep: boo
                 }
             )
         if layer_cfg.engram is not None:
-            _replicate(layer_cfg.engram.table, "weight")
+            # The host table shards itself over EP and stays out of FSDP
+            # (parallelize_sys2mot ignores its weight); only the projection
+            # keeps the replicated placement.
             _replicate(layer_cfg.engram.project, "weight")
         _replicate(layer_cfg.attn_mix.fn, "weight")
         _replicate(layer_cfg.ffn_mix.fn, "weight")

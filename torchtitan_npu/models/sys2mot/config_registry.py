@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.metrics import MetricsProcessor
-from torchtitan.components.optimizer import LRSchedulersContainer, default_adamw
+from torchtitan.components.optimizer import LRSchedulersContainer, ParamGroupConfig, default_adamw
 from torchtitan.config import TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
@@ -35,6 +35,7 @@ from torchtitan.models.common.nn_modules import Conv2d
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
+from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
 from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 
 from .loss import Sys2MotJointLoss
@@ -55,12 +56,17 @@ from .model import (
     Router,
     SparseAttention,
     SwiGLU,
+    Sys2MotHostEngramTable,
     Sys2MotModel,
     VisionBlock,
 )
 from .parallelize import parallelize_sys2mot
 
 _LIN = Linear.Config
+
+
+class EngramTableParamGroupConfig(ParamGroupConfig):
+    """The recipe-owned table group, distinct from user-defined groups."""
 
 
 @dataclass(frozen=True)
@@ -449,7 +455,7 @@ def _moe_config(*, g: _Geometry) -> MoE.Config:
     )
 
 
-def _engram_config(*, g: _Geometry) -> Engram.Config:
+def _engram_config(*, layer_idx: int, g: _Geometry) -> Engram.Config:
     columns = g.engram_columns
     return Engram.Config(
         buckets=g.engram_buckets,
@@ -459,7 +465,11 @@ def _engram_config(*, g: _Geometry) -> Engram.Config:
         width=g.width,
         hc_mult=g.hc_mult,
         eps=g.eps,
-        table=Embedding.Config(num_embeddings=columns * g.engram_buckets, embedding_dim=g.engram_dim),
+        table=Sys2MotHostEngramTable.Config(
+            num_embeddings=columns * g.engram_buckets,
+            embedding_dim=g.engram_dim,
+            layer_idx=layer_idx,
+        ),
         project=_LIN(in_features=columns * g.engram_dim, out_features=(g.hc_mult + 1) * g.width, bias=False),
     )
 
@@ -484,7 +494,7 @@ def _block_config(*, layer_idx: int, g: _Geometry) -> Block.Config:
         ffn_mix=_hypermix_config(g=g),
         n1=_norm(g.width, g),
         n2=_norm(g.width, g),
-        engram=_engram_config(g=g) if layer_idx in g.engram_layers else None,
+        engram=_engram_config(layer_idx=layer_idx, g=g) if layer_idx in g.engram_layers else None,
     )
 
 
@@ -566,6 +576,30 @@ def model_registry(flavor: str) -> ModelSpec:
     )
 
 
+def _sys2mot_optimizer_config() -> HostSparseOptimizersContainer.Config:
+    """Official Engram training paradigm: SparseAdam for the host tables.
+
+    The host-resident tables are updated through owner-local sparse gradients
+    (``HostSparseOptimizersContainer`` discovers them via the
+    ``uses_host_offload`` marker); every other parameter keeps the reference
+    AdamW recipe, which also trained the tables.
+    """
+    adamw = default_adamw(lr=3e-4, weight_decay=0.01)
+    return HostSparseOptimizersContainer.Config(
+        name="AdamW",
+        param_groups=[
+            EngramTableParamGroupConfig(
+                pattern=r".*\.engram\.table\.weight$",
+                optimizer_name="SparseAdam",
+                optimizer_kwargs={"lr": 3e-4, "betas": (0.9, 0.95), "eps": 1e-8, "weight_decay": 0.01},
+            ),
+            *adamw.param_groups,
+        ],
+        implementation=adamw.implementation,
+        optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
+    )
+
+
 def _sys2mot_trainer_config(flavor: str, *, num_mtp_layers: int = 0, seq_len: int = 100) -> Trainer.Config:
     if num_mtp_layers:
         raise ValueError("sys2mot has no MTP modules; num_mtp_layers must be 0")
@@ -592,8 +626,11 @@ def _sys2mot_trainer_config(flavor: str, *, num_mtp_layers: int = 0, seq_len: in
         loss=loss,
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-        # Reference joint training: AdamW(lr=3e-4, weight_decay=0.01).
-        optimizer=default_adamw(lr=3e-4, weight_decay=0.01),
+        # Reference joint training: AdamW(lr=3e-4, weight_decay=0.01). The
+        # host Engram tables train through owner-local sparse gradients with
+        # SparseAdam (official Engram paradigm); they keep the reference
+        # recipe, which trained the tables as ordinary parameters.
+        optimizer=_sys2mot_optimizer_config(),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,

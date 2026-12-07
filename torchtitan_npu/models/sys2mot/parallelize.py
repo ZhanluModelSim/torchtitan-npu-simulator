@@ -9,7 +9,8 @@ DP/FSDP follows the shared decoder recipe: native AC policy first, then
 ``apply_fsdp_to_decoder``. Every backbone block carries ``moe_enabled`` with a
 ``moe.routed_experts.inner_experts`` grouped-GEMM child, so the shared helper's
 MoE branch applies; the vision encoder and the action stream ride the root
-FSDP unit.
+FSDP unit. The host-resident Engram tables shard their rows over the EP mesh
+themselves and are excluded from FSDP via ``ignored_params``.
 
 TP and CP fail fast (config level and here): the CSA2 head axis, the grouped
 output low-rank factors and the mHC branch mixing would need sharded layouts,
@@ -19,6 +20,7 @@ the routed experts ride the expert-parallel FSDP mesh (efsdp) and the token
 dispatcher runs the all-to-all exchange (local fallback at EP=1).
 """
 
+import torch
 from torchtitan.config import (
     TORCH_DTYPE_MAP,
     CompileConfig,
@@ -28,9 +30,32 @@ from torchtitan.config import (
 from torchtitan.distributed import ParallelDims
 from torchtitan.distributed.activation_checkpoint import ActivationCheckpointingConfig
 from torchtitan.distributed.compile import apply_compile
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
 from torchtitan.distributed.full_dtensor import resolve_fsdp_mesh, resolve_sparse_fsdp_mesh
 from torchtitan.models.common.decoder import Decoder
+
+from torchtitan_npu.extensions.torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+
+
+def _shard_sys2mot_engram_tables(
+    model,
+    *,
+    edp_mesh,
+    edp_mesh_dims,
+) -> set[torch.nn.Parameter]:
+    """Exclude CPU hash tables from FSDP and wire their sparse-grad replicas.
+
+    A table FSDP does not manage still has replicas along the sparse
+    data-parallel axes, and their owner-local sparse gradients have to be
+    summed before the optimizer step.
+    """
+    ignored_params: set[torch.nn.Parameter] = set()
+    for module in model.modules():
+        if getattr(module, "uses_host_offload", False):
+            ignored_params.add(module.weight)
+            wire_replicas = getattr(module, "wire_sparse_grad_replicas", None)
+            if wire_replicas is not None:
+                wire_replicas(edp_mesh=edp_mesh, edp_mesh_dims=edp_mesh_dims)
+    return ignored_params
 
 
 def parallelize_sys2mot(
@@ -85,9 +110,18 @@ def parallelize_sys2mot(
             edp_mesh_names = ["dp_replicate", "efsdp"] if parallel_dims.dp_replicate_enabled else ["efsdp"]
             edp_mesh = parallel_dims.get_optional_mesh(edp_mesh_names)
 
+    # Host tables are unmanaged everywhere (EP degree included): each one
+    # shards itself over EP at EP>1 and reduces its sparse gradient across
+    # the data-parallel replicas of its shard.
+    ignored_params = _shard_sys2mot_engram_tables(
+        model,
+        edp_mesh=edp_mesh if parallel_dims.ep_enabled else dp_mesh,
+        edp_mesh_dims=edp_mesh_dims if parallel_dims.ep_enabled else dp_mesh_dims,
+    )
     apply_fsdp_to_decoder(
         model,
         dp_mesh,
+        ignored_params=ignored_params,
         param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
         pp_enabled=parallel_dims.pp_enabled,

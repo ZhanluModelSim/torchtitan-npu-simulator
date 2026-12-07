@@ -57,6 +57,16 @@ the eager path; all documented per the fidelity rules):
   length = ``training.seq_len``) and derives the flow-matching timestep batch
   from a fixed arithmetic recipe shared with the loss (the reference seeds
   torch RNG; capture is structure-only and Meta has no generator).
+- Engram table storage/retrieval: the reference gathers rows from a dense
+  device-table ``nn.Embedding``; the port follows the official Engram training
+  paradigm (owner-approved deviation, same ruling as the system3 port, engram
+  paper L236/L296): the table is host-resident, shards its rows over the EP
+  mesh, routes deduplicated row requests through the production DeepSeek-V4.1
+  all-to-all exchange (``torchtitan_npu.models.deepseek_v4_1.engram.lookup``)
+  and trains through owner-local sparse gradients fed to SparseAdam — dense
+  table gradients are never materialized. The multihash hash math, the
+  column-selection lookup math and the masking are reference verbatim; only
+  the storage/retrieval execution layer changes.
 - Loss wiring: the reference trains with
   ``flow + 0.5*KD + 0.1*hidden + 0.1*CE + 0.01*indexer``. The KD/hidden terms
   need a frozen teacher forward, which the single-model capture stack does not
@@ -76,9 +86,11 @@ R routed rows, E experts, K experts per token, F expert intermediate width.
 
 import math
 from dataclasses import dataclass
+from typing import cast
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.distributed.tensor import DTensor
@@ -109,6 +121,7 @@ __all__ = [
     "Router",
     "SparseAttention",
     "SwiGLU",
+    "Sys2MotHostEngramTable",
     "Sys2MotModel",
     "VisionBlock",
     "synthetic_action_batch",
@@ -571,8 +584,412 @@ class MoE(Module):
 
 
 # ============================================================================
-# Engram multihash n-gram memory (reference verbatim)
+# Engram multihash n-gram memory (reference math verbatim, host-table execution)
 # ============================================================================
+
+
+class _Sys2MotHostLookup(torch.autograd.Function):
+    """Eager lookup for the host engram table with owner-local sparse gradients.
+
+    EP=1 gathers rows from the local CPU table; EP>1 routes deduplicated row
+    requests to their EP owners through the production all-to-all exchange
+    (``torchtitan_npu.models.deepseek_v4_1.engram.lookup``) and reverses it in
+    backward. Either way the backward accumulates only the owner-local rows
+    into the table's pending sparse gradient; the dense table gradient is
+    never materialized. The lookup itself is the reference's flat row-id
+    gather (the per-column offsets are folded into the ids upstream).
+    """
+
+    @staticmethod
+    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
+        if table._ep_size > 1:
+            rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh.get_group())
+            ctx.distributed = True
+        else:
+            local_ids = flat_ids.reshape(-1).to(device=weight.device, copy=True)
+            rows = weight.index_select(0, local_ids).to(device=flat_ids.device)
+            rows = rows.view(*flat_ids.shape, weight.shape[1])
+            ctx.save_for_backward(flat_ids)
+            ctx.distributed = False
+        ctx.table = table
+        ctx.lookup_grad_rows = lookup_grad_rows
+        return rows
+
+    @staticmethod
+    def backward(ctx, grad_rows):  # pyrefly: ignore [bad-override]
+        table = ctx.table
+        if ctx.distributed:
+            grad_local_rows, local_ids = ctx.lookup_grad_rows(ctx, grad_rows)
+        else:
+            (flat_ids,) = ctx.saved_tensors
+            local_ids = flat_ids.reshape(-1).to(device=table.weight.device, dtype=torch.int64, copy=True)
+            grad_local_rows = grad_rows.reshape(-1, grad_rows.shape[-1])
+        table.accumulate_sparse_gradient(local_ids, grad_local_rows)
+        return None, None, None, None, None
+
+
+class Sys2MotHostEngramTable(Embedding):
+    """Official-paradigm execution of the reference Engram table.
+
+    DeepSeek's public Engram deployment stores the n-gram tables host-side,
+    shards the rows over the EP mesh, routes lookups through an all-to-all
+    exchange, and trains the tables with owner-local sparse gradients fed to
+    SparseAdam; dense table gradients are never materialized. This subclass
+    keeps the reference ``nn.Embedding`` row-id gather math verbatim (the
+    flat ``columns * buckets`` row space) and swaps only the storage/lookup/
+    training execution, following the production DeepSeek-V4.1
+    ``HostEngramTable`` recipe (owner-approved deviation from the reference's
+    dense device table).
+
+    The weight is CPU-resident in real builds; the meta capture build keeps
+    it on the ambient meta device (the host-offload flag carries the
+    residency fact, ``_apply`` keeps real builds off device transforms), FSDP
+    excludes it via ``ignored_params`` (the table shards itself over EP
+    instead) and the sparse-gradient lifecycle follows the shared
+    ``uses_host_offload`` protocol that the HostSparse optimizer container
+    and the gradient clipper drive. Meta capture replaces ``_lookup_rows``
+    with a shape-visible decomposition (see
+    ``torchtitan_simulator.compat.sys2mot_engram``).
+    """
+
+    uses_host_offload = True
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Embedding.Config):
+        layer_idx: int = 0
+        pin_memory: bool = False
+
+        def __post_init__(self) -> None:
+            # The table self-manages its EP shard (weight excluded from FSDP);
+            # the replicated placement only documents the TP axis, which the
+            # config rejects anyway.
+            if self.sharding_config is None:
+                self.sharding_config = _replicated_sharding("weight")
+
+    def __init__(self, config: Config):
+        self.layer_idx = config.layer_idx
+        self.pin_memory = config.pin_memory
+        self._table_mesh = None
+        self._ep_mesh = None
+        self._ep_rank = 0
+        self._ep_size = 1
+        self._pending_sparse_grad: torch.Tensor | None = None
+        self._replica_group = None
+        self._replica_size = 1
+        super().__init__(config)
+        # The reference allocates on the ambient default device. Real builds
+        # keep the table on CPU (production Engram residency); the meta
+        # capture build follows the ambient meta device so the estimator's
+        # counted-device snapshot sees the weight and reports its host
+        # budget through the ``_engram_host_offload`` flag (the
+        # DeepSeek-V4.1 table follows the same recipe).
+        ambient = torch.get_default_device()
+        host_device = ambient if ambient.type == "meta" else torch.device("cpu")
+        weight = self._parameters.pop("weight")
+        assert isinstance(weight, torch.nn.Parameter)
+        weight = nn.Parameter(
+            torch.empty(
+                weight.shape,
+                dtype=weight.dtype,
+                device=host_device,
+                pin_memory=self.pin_memory if host_device.type == "cpu" else False,
+            ),
+            requires_grad=weight.requires_grad,
+        )
+        self.register_parameter("weight", weight)
+        self._mark_host_weight()
+
+    @property
+    def layer_id(self) -> int:
+        # The production host-sparse clip wrapper sorts tables by ``layer_id``
+        # (DeepSeek-V4.1 convention); the Engram layer index is the identity.
+        return self.layer_idx
+
+    def _mark_host_weight(self) -> None:
+        # Optimizer construction follows parallelize/to_empty, so preserve the
+        # Host marker and checkpoint shard suffix on replacement parameters.
+        self.weight._engram_host_offload = True  # type: ignore[attr-defined]
+        self.weight._engram_checkpoint_suffix = self._checkpoint_suffix()  # type: ignore[attr-defined]
+
+    def _checkpoint_suffix(self) -> str:
+        if self._ep_size <= 1:
+            return ""
+        return f".ep_shard_{self._ep_rank:05d}_of_{self._ep_size:05d}"
+
+    def _apply(self, fn, recurse=True):
+        """Apply device transforms to metadata while keeping weight on CPU."""
+        weight = self._parameters.pop("weight")
+        assert isinstance(weight, torch.nn.Parameter)
+        try:
+            result = super()._apply(fn, recurse=recurse)
+        finally:
+            # The table weight was created outside this transform's scope;
+            # real builds must keep it CPU-resident, so re-register the
+            # original parameter untouched. (Meta capture builds never route
+            # through ``_apply``: the weight is born on the ambient meta
+            # device in ``__init__``.)
+            self.register_parameter("weight", weight)
+            self._mark_host_weight()
+        return result
+
+    def _init_self_parameters(self) -> None:
+        if self.weight.device.type not in {"cpu", "meta"}:
+            raise RuntimeError(f"Host-offload Engram weight must initialize on CPU or meta, got {self.weight.device}.")
+        # Rank-dependent streams avoid repeating the same local shard on
+        # every EP owner; mirrors the production HostEngramTable seeding.
+        shard_rank = self._table_mesh.get_local_rank() if self._table_mesh is not None else self._ep_rank
+        seed = (torch.initial_seed() + 1000003 * self.layer_idx + 9176 * shard_rank) % (2**63 - 1)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            self.reset_parameters()
+
+    # -- lookup ----------------------------------------------------------
+
+    @property
+    def lookup_mesh(self):
+        return self._ep_mesh
+
+    def _lookup_rows(self, flat_ids: torch.Tensor) -> torch.Tensor:
+        """Official host lookup: local at EP=1, all-to-all routed at EP>1."""
+        from torchtitan_npu.models.deepseek_v4_1.engram.lookup import _lookup_grad_rows, _lookup_rows
+
+        return _Sys2MotHostLookup.apply(self.weight, flat_ids, self, _lookup_rows, _lookup_grad_rows)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        """Host-table row gather (the reference ``nn.Embedding`` contract)."""
+        return self._lookup_rows(input)
+
+    # -- EP sharding -------------------------------------------------------
+
+    def parallelize(self, parallel_dims) -> None:
+        ep_mesh = parallel_dims.get_optional_mesh("ep")
+        ep_size = ep_mesh.size() if ep_mesh is not None else 1
+        self._ep_mesh = ep_mesh
+        self._table_mesh = None
+        if ep_size <= 1:
+            self._ep_rank = 0
+            self._ep_size = 1
+            return
+        rows = self.weight.shape[0]
+        if rows % ep_size != 0:
+            raise ValueError(f"Engram table has {rows} physical rows, not divisible by its EP degree {ep_size}.")
+        # Keep weight out of generic SpmdLayout distribution; the table
+        # shards its rows itself over the EP mesh.
+        global_weight = self._parameters.pop("weight")
+        assert isinstance(global_weight, torch.nn.Parameter)
+        try:
+            super().parallelize(parallel_dims)
+        finally:
+            local_rows = global_weight.shape[0] // ep_size
+            local_weight = nn.Parameter(
+                torch.empty(
+                    local_rows,
+                    global_weight.shape[1],
+                    dtype=global_weight.dtype,
+                    device=global_weight.device,
+                ),
+                requires_grad=global_weight.requires_grad,
+            )
+            self.register_parameter("weight", local_weight)
+
+        self._ep_rank = ep_mesh.get_local_rank() if ep_mesh is not None else 0
+        self._ep_size = ep_size
+        self._mark_host_weight()
+
+    def wire_sparse_grad_replicas(self, *, edp_mesh, edp_mesh_dims=None) -> None:
+        """Record the ranks that hold a copy of this EP shard.
+
+        FSDP would reduce the replicas of the parameters it manages; this
+        table is deliberately unmanaged, so it sums its owner-local sparse
+        gradients itself along the sparse data-parallel axes. The EP axis
+        holds disjoint row ranges and is excluded from the reduction.
+        """
+        self._replica_group = None
+        self._replica_size = 1
+        if edp_mesh is None:
+            return
+        if edp_mesh_dims is not None:
+            replica_axes = (edp_mesh_dims.replicate, edp_mesh_dims.shard)
+            # Dense FSDP may fold (dp_shard, cp) into a tuple of shard axes.
+            axes = tuple(name for axis in replica_axes if axis for name in ((axis,) if isinstance(axis, str) else axis))
+            if not axes:
+                return
+            replica_mesh = edp_mesh[axes]
+        else:
+            replica_mesh = edp_mesh
+        if replica_mesh.size() <= 1:
+            return
+        # Replica groups for different EP shards are disjoint. Only members
+        # participate in creating their group; no private mesh flattening API.
+        self._replica_group = cast(
+            "dist.ProcessGroup",
+            (
+                replica_mesh.get_group()
+                if replica_mesh.ndim == 1
+                else dist.new_group(ranks=replica_mesh.mesh.flatten().tolist(), use_local_synchronization=True)
+            ),
+        )
+        self._replica_size = replica_mesh.size()
+
+    @torch.no_grad()
+    def reduce_sparse_gradient_across_replicas(self) -> None:
+        """Sum this step's sparse gradient over the replicas of this shard.
+
+        Called from the gradient clipper, which TorchTitan runs unconditionally
+        before every optimizer step, so the norm is taken on the reduced
+        gradient. Each rank pads its owner-local rows to the group maximum,
+        all-gathers them, and coalesces: every replica ends up with the same
+        summed gradient, which keeps their weights and SparseAdam state in step
+        without ever materializing a dense shard gradient.
+        """
+        group = self._replica_group
+        if group is None:
+            return
+
+        device = self.weight.device
+        pending = self._pending_sparse_grad
+        if pending is None:
+            local_ids = torch.empty(0, dtype=torch.int64)
+            local_values = torch.empty(0, self.embedding_dim, dtype=torch.float32)
+        else:
+            local_ids = pending.indices()[0]
+            local_values = pending.values()
+
+        # Row counts differ per replica, so the gather has to be padded to the
+        # largest one; collecting the counts first also says where to cut.
+        counts = torch.zeros(self._replica_size, dtype=torch.int64, device=device)
+        counts[dist.get_rank(group)] = local_ids.numel()
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=group)
+        max_rows = int(counts.max())
+        if max_rows == 0:
+            return
+
+        padded_ids = torch.zeros(max_rows, dtype=torch.int64, device=device)
+        padded_ids[: local_ids.numel()] = local_ids.to(device=device)
+        padded_values = torch.zeros(max_rows, self.embedding_dim, dtype=torch.float32, device=device)
+        padded_values[: local_values.shape[0]] = local_values.to(device=device)
+
+        gathered_ids = [torch.empty_like(padded_ids) for _ in range(self._replica_size)]
+        gathered_values = [torch.empty_like(padded_values) for _ in range(self._replica_size)]
+        dist.all_gather(gathered_ids, padded_ids, group=group)
+        dist.all_gather(gathered_values, padded_values, group=group)
+
+        ids_parts = []
+        values_parts = []
+        for replica in range(self._replica_size):
+            rows = int(counts[replica])
+            if rows:
+                ids_parts.append(gathered_ids[replica][:rows].to(device="cpu", copy=True))
+                values_parts.append(gathered_values[replica][:rows].to(device="cpu", copy=True))
+
+        self._pending_sparse_grad = torch.sparse_coo_tensor(
+            torch.cat(ids_parts).unsqueeze(0),
+            torch.cat(values_parts),
+            size=self.weight.shape,
+            dtype=torch.float32,
+            device="cpu",
+            check_invariants=False,
+        ).coalesce()
+
+    # -- checkpoint shards --------------------------------------------------
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        suffix = self._checkpoint_suffix()
+        if suffix:
+            destination[prefix + "weight" + suffix] = destination.pop(prefix + "weight")
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        suffix = self._checkpoint_suffix()
+        shard_key = prefix + "weight" + suffix
+        weight_key = prefix + "weight"
+        if suffix and shard_key in state_dict:
+            state_dict[weight_key] = state_dict.pop(shard_key)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    # -- sparse-gradient lifecycle -------------------------------------------
+
+    def accumulate_sparse_gradient(
+        self,
+        local_row_ids: torch.Tensor,
+        grad_rows: torch.Tensor,
+    ) -> None:
+        """Accumulate one microbatch's owner-local rows in FP32 on CPU."""
+        local_row_ids = local_row_ids.reshape(-1)
+        grad_rows = grad_rows.reshape(local_row_ids.numel(), self.embedding_dim)
+        ids = local_row_ids.to(device="cpu", dtype=torch.int64)
+        values = grad_rows.to(device="cpu", dtype=torch.float32)
+        if ids.numel():
+            min_id = int(ids.min())
+            max_id = int(ids.max())
+            if min_id < 0 or max_id >= self.weight.shape[0]:
+                raise IndexError(
+                    "Engram lookup returned local row outside "
+                    f"[0, {self.weight.shape[0]}): got range [{min_id}, {max_id}] "
+                    f"across {ids.numel()} sparse entries."
+                )
+        sparse_grad = torch.sparse_coo_tensor(
+            ids.unsqueeze(0),
+            values,
+            size=self.weight.shape,
+            dtype=torch.float32,
+            device="cpu",
+            check_invariants=False,
+        ).coalesce()
+        if self._pending_sparse_grad is None:
+            self._pending_sparse_grad = sparse_grad
+        else:
+            self._pending_sparse_grad = (self._pending_sparse_grad + sparse_grad).coalesce()
+
+    def pending_sparse_grad(self) -> torch.Tensor | None:
+        """The accumulated CPU sparse gradient, before it reaches SparseAdam."""
+        return self._pending_sparse_grad
+
+    def scale_pending_sparse_grad(self, scale: float) -> None:
+        """Apply the global gradient-clipping coefficient to the sparse gradient."""
+        if self._pending_sparse_grad is None:
+            return
+        self._pending_sparse_grad = torch.sparse_coo_tensor(
+            self._pending_sparse_grad.indices(),
+            self._pending_sparse_grad.values() * scale,
+            self._pending_sparse_grad.shape,
+        ).coalesce()
+
+    def prepare_sparse_optimizer_step(self) -> None:
+        if self._pending_sparse_grad is None:
+            self.weight.grad = None
+            return
+        self.weight.grad = self._pending_sparse_grad.to(dtype=self.weight.dtype)
+
+    def clear_sparse_gradient(self) -> None:
+        self._pending_sparse_grad = None
+        self.weight.grad = None
+
+    def mark_sparse_step_complete(self) -> None:
+        self._pending_sparse_grad = None
+
+    def refresh_lookup_storage(self, row_ids: torch.Tensor) -> None:
+        """Refresh derived lookup rows after an optimizer update, if any.
+
+        FP32 lookup uses the master weight directly and needs no refresh.
+        """
 
 
 class Engram(Module):
@@ -580,6 +997,9 @@ class Engram(Module):
 
     The released tokenizer's compressed-ID map is deliberately not assumed.
     These deterministic hashes define a student memory requiring distillation.
+    The table is the host-offload ``Sys2MotHostEngramTable`` (owner-approved
+    storage/retrieval deviation; the hash math and the column-selection
+    gather below are reference verbatim).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -591,7 +1011,7 @@ class Engram(Module):
         width: int
         hc_mult: int
         eps: float
-        table: Embedding.Config
+        table: Sys2MotHostEngramTable.Config
         project: Linear.Config
 
         @property
