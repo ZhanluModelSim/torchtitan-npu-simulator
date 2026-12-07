@@ -267,8 +267,9 @@ def test_system3_ep2_dispatches_all_to_all_and_reaches_iteration():
     # table holds pending evidence and executes its SparseAdam update.
     assert counts["virt.sparse_adam_update.default"] == 3
     evidence = workload.iteration.schedule.annotations["sparse_optimizer_validation"]
-    # Evidence keys follow the SparseAdam group naming (checkpoint shard
-    # suffix at EP degree > 1), so they reconcile against the declared
+    # Evidence keys follow the SparseAdam group naming (stable canonical FQNs;
+    # master's cross-EP-topology checkpoint scheme keeps shard identity in
+    # tensor metadata, not the name), so they reconcile against the declared
     # sparse parameters, not the logical layout names.
     sparse_groups = [
         group
