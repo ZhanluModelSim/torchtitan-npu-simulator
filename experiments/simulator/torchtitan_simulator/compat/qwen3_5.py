@@ -128,7 +128,7 @@ def _register_fusion_semantics(
     )
 
 
-@torch.library.custom_op("qwen3_5_sim::gated_delta_rule", mutates_args=())
+@torch.library.custom_op("virt::gated_delta_rule", mutates_args=())
 def gated_delta_rule(
     xq_BLNK: torch.Tensor,
     xk_BLNK: torch.Tensor,
@@ -138,7 +138,7 @@ def gated_delta_rule(
     reset: torch.Tensor | None,
 ) -> torch.Tensor:
     """Virtual boundary of the Triton-Ascend chunked GatedDeltaRule kernel."""
-    raise RuntimeError("Qwen3.5 virtual GDN is available only for Meta simulation")
+    raise RuntimeError("the virtual GDN boundary is available only for Meta simulation")
 
 
 @gated_delta_rule.register_fake
@@ -146,7 +146,7 @@ def _gdn_meta(xq_BLNK, xk_BLNK, xv_BLNV, g_BLN, beta_BLN, reset):
     return torch.empty_like(xv_BLNV)
 
 
-@torch.library.custom_op("qwen3_5_sim::gated_delta_rule_grad", mutates_args=())
+@torch.library.custom_op("virt::gated_delta_rule_grad", mutates_args=())
 def gated_delta_rule_grad(
     xq_BLNK: torch.Tensor,
     xk_BLNK: torch.Tensor,
@@ -157,7 +157,7 @@ def gated_delta_rule_grad(
     dy_BLNV: torch.Tensor,
 ) -> list[torch.Tensor]:
     """Virtual backward of the Triton-Ascend chunked GatedDeltaRule kernel."""
-    raise RuntimeError("Qwen3.5 virtual GDN backward is available only for Meta simulation")
+    raise RuntimeError("the virtual GDN backward boundary is available only for Meta simulation")
 
 
 @gated_delta_rule_grad.register_fake
@@ -180,7 +180,7 @@ def _gdn_backward(ctx, dy):
 gated_delta_rule.register_autograd(_gdn_backward, setup_context=_gdn_setup)
 
 
-@torch.library.custom_op("qwen3_5_sim::flex_attention", mutates_args=())
+@torch.library.custom_op("virt::flex_attention", mutates_args=())
 def flex_attention(
     q_BNLH: torch.Tensor,
     k_BNLH: torch.Tensor,
@@ -202,7 +202,7 @@ def flex_attention(
     BlockMask payload (block counts and indices, full-block documentary counts
     included) are recorded; kernel options do not change the operator stream.
     """
-    raise RuntimeError("Qwen3.5 virtual flex attention is available only for Meta simulation")
+    raise RuntimeError("the virtual flex attention boundary is available only for Meta simulation")
 
 
 @flex_attention.register_fake
@@ -224,7 +224,7 @@ def _flex_meta(
     return torch.empty_like(q_BNLH)
 
 
-@torch.library.custom_op("qwen3_5_sim::flex_attention_grad", mutates_args=())
+@torch.library.custom_op("virt::flex_attention_grad", mutates_args=())
 def flex_attention_grad(
     q_BNLH: torch.Tensor,
     k_BNLH: torch.Tensor,
@@ -242,7 +242,7 @@ def flex_attention_grad(
     dy_BNLH: torch.Tensor,
 ) -> list[torch.Tensor]:
     """Virtual backward of one compiled FlexAttention computation."""
-    raise RuntimeError("Qwen3.5 virtual flex attention backward is available only for Meta simulation")
+    raise RuntimeError("the virtual flex attention backward boundary is available only for Meta simulation")
 
 
 @flex_attention_grad.register_fake

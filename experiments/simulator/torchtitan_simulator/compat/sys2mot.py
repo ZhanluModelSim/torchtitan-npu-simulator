@@ -12,7 +12,7 @@ operator (``RegisterNPU.cpp``) which dispatches the fused
 boundary per attention call.  Meta has only the composite math kernel, which
 decomposes into bmm/softmax and hides the fusion.  This module mirrors the
 production fusion as a virtual custom op with a fake Meta kernel and an
-explicit backward op, following the ``qwen3_5_sim`` flex-attention pattern.
+explicit backward op, following the ``virt.flex_attention`` pattern.
 The bridge is installed only for simulator capture sessions; real-device
 training never sees it.
 
