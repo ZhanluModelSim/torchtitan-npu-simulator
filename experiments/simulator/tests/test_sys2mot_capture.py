@@ -355,11 +355,11 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
     memory = workload.iteration.schedule.annotations["memory_plan"]
     assert memory.host_param_bytes == 2 * 381 * 8 * 4
     assert memory.host_optimizer_state_bytes == 2 * 381 * 8 * 8
-    # The sparse updates execute under the EP-shard checkpoint naming.
+    # The sparse updates validate under the stable canonical FQN (master's
+    # scheme: the EP shard identity rides CheckpointableTensor metadata, not
+    # the parameter name).
     evidence = workload.iteration.schedule.annotations["sparse_optimizer_validation"]
-    assert set(evidence) == {
-        f"{name}.weight.ep_shard_00000_of_00002" for name in ("layers.1.engram.table", "layers.3.engram.table")
-    }
+    assert set(evidence) == {f"{name}.weight" for name in ("layers.1.engram.table", "layers.3.engram.table")}
     assert all({"exp_avg", "exp_avg_sq"} <= set(record["state_keys"]) for record in evidence.values())
     assert all(record["pending_consumed"] for record in evidence.values())
 
