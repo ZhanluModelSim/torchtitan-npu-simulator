@@ -21,8 +21,17 @@ from torchtitan_simulator.validation import validate_workload
 # layers 1/4, indexers at 1/2/4/5), sqrt(softplus) routed MoE (4 experts
 # top-2 + shared), mHC Sinkhorn hyper-connections (n=4, 20 iterations),
 # Engram on layers 1/3, and the layer-paired action experts.
+# Engram runs the official host-table paradigm: the two tables (6 columns x
+# 127 buckets x 8 dim each) are host-resident (device "meta" with the host
+# residency flag in the capture build, excluded from the device persistent
+# bytes and the dense gradient contract), each forward gathers rows on the
+# host and moves them over as visible transfers, EP>1 routes the lookups
+# through the production all-to-all exchange, and the tables train through
+# owner-local sparse gradients fed to SparseAdam.
 _PARAMS = 699_968
-_PARAM_TENSORS = 372
+_ENGRAM_TABLE_PARAMS = 2 * 6 * 127 * 8
+_DENSE_PARAMS = _PARAMS - _ENGRAM_TABLE_PARAMS
+_DENSE_PARAM_TENSORS = 370
 # The routed experts stack per-expert nn.Linear weights into (E, F, D)/(E, D, F)
 # grouped tensors: 3 tensors per layer instead of 3 x 4 experts, saving
 # 8 layers x 9 tensors without changing any numel.
@@ -31,14 +40,28 @@ _REFERENCE_PARAM_TENSORS = 444
 
 def test_sys2mot_param_formula_matches_reference_tiny_baseline():
     assert _PARAMS == 699_968
-    # The grouped-GEMM deviation reduces only the tensor count.
-    assert _REFERENCE_PARAM_TENSORS - _PARAM_TENSORS == 8 * 9
+    # The grouped-GEMM deviation reduces only the tensor count; the two host
+    # tables leave the dense gradient contract, matching the system3 recipe.
+    assert _REFERENCE_PARAM_TENSORS - _DENSE_PARAM_TENSORS - 2 == 8 * 9
     # The reference tiny groups (sum = 699,968).
     assert _PARAMS == 62_592 + 65_536 + 43_936 + 125_920 + 401_984
+    assert _DENSE_PARAMS == _PARAMS - _ENGRAM_TABLE_PARAMS
+
+
+def _table_host_transfers(nodes):
+    """The visible rows H2D transfers of the host engram tables."""
+    return [
+        n
+        for n in nodes
+        if n.annotations["raw_op_type"] == "aten._to_copy.default"
+        and "engram.table" in n.annotations.get("module_path", "")
+    ]
 
 
 def test_sys2mot_capture_reaches_iteration_with_reference_operators():
-    workload = simulate(SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, enable_sys2mot_fusion=True))
+    workload = simulate(
+        SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, enable_sys2mot_fusion=True)
+    )
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
@@ -61,7 +84,8 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert counts["virt.router_score.default"] == 8
     assert counts["virt.router_score_backward.default"] == 8
     assert counts["aten.embedding.default"] == 1  # student text; the Engram
-    # table gather rides the engram_lookup boundary.
+    # table gather rides the host table's formal lookup boundary (host gather
+    # plus the visible rows H2D transfer below).
     assert counts["aten.constant_pad_nd.default"] == 14  # the reference's own
     # remaining pads, plus the eight per-indexer KL chunk-fold pads (the 36
     # n-gram shift pads are inside ngram_hash and the retrieval masks are
@@ -89,18 +113,19 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert counts["aten._softmax.default"] == 13
     # The Engram memory (layers 1/3) and the CSA2 retrieval (indexers at
     # layers 1/2/4/5) ride the sys2mot_sim training boundaries with their
-    # paired backwards.
+    # paired backwards. The Engram row gather between hash and gate is the
+    # host table's formal lookup instead of a fused boundary: one host-scratch
+    # empty plus the visible rows H2D transfer per execution (the gather
+    # itself is host work), and no virt.engram_lookup boundary remains.
     assert counts["virt.ngram_hash.default"] == 2
-    assert counts["virt.engram_lookup.default"] == 2
     assert counts["virt.engram_gate.default"] == 2
-    assert counts["virt.engram_lookup_backward.default"] == 2
     assert counts["virt.engram_gate_backward.default"] == 2
     assert counts["virt.csa_indexer.default"] == 4
     assert counts["virt.csa_indexer_backward.default"] == 4
-    # The sparse attention (8 layers) rides the window_topk boundary with
-    # its training-only backward. The mHC hyper-connections (two sublayer
-    # plans per block plus the two final-norm collapses) ride the mix,
-    # collapse and expand boundaries.
+    assert counts["aten.empty.memory_format"] == 2
+    assert len(_table_host_transfers(nodes)) == 2
+    assert "virt.engram_lookup.default" not in counts
+    assert "virt.engram_lookup_backward.default" not in counts
     assert counts["virt.window_topk_attention.default"] == 8
     assert counts["virt.window_topk_attention_backward.default"] == 8
     assert counts["virt.mhc_mix.default"] == 16
@@ -117,11 +142,12 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert counts["aten.silu_backward.default"] == 9
     # Every MoE router folds sqrt(softplus) into the router_score boundary
     # (8 layers); the eager softplus/sqrt chains and the sqrt backward
-    # div/mul glue are gone.
+    # div/mul glue are gone. The one remaining eager sqrt is the host-sparse
+    # clip's combined dense+sparse norm (shared meta twin, system3 recipe).
     assert counts["virt.router_score.default"] == 8
     assert counts["virt.router_score_backward.default"] == 8
     assert "aten.softplus.default" not in counts
-    assert "aten.sqrt.default" not in counts
+    assert counts["aten.sqrt.default"] == 1
     # The debug geometry's single ratio>1 compressor folds its gated window
     # pooling into the compress_pool boundary.
     assert counts["virt.compress_pool.default"] == 1
@@ -142,13 +168,40 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert "aten.bincount.default" not in counts
     assert not any(raw.startswith("aten.nonzero") for raw in counts)
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
-    assert len(gradients) == _PARAM_TENSORS
+    # Only the dense parameters carry the gradient contract; the two host
+    # tables reach SparseAdam through their pending sparse gradients.
+    assert len(gradients) == _DENSE_PARAM_TENSORS
+    assert not any("engram.table" in name for name in gradients)
     memory = workload.iteration.schedule.annotations["memory_plan"]
     # Reference ``train_dummy`` dtype: fp32 parameters, fp32 AdamW moments
     # and one fp32 step scalar per participating parameter. Student-only:
-    # no teacher parameters, no teacher activations.
-    assert memory.persistent_param_bytes == _PARAMS * 4
-    assert memory.optimizer_state_bytes == _PARAMS * 8 + _PARAM_TENSORS * 4
+    # no teacher parameters, no teacher activations. The CPU tables report
+    # their own host budget and stay out of every device byte total.
+    assert memory.persistent_param_bytes == _DENSE_PARAMS * 4
+    assert memory.optimizer_state_bytes == _DENSE_PARAMS * 8 + _DENSE_PARAM_TENSORS * 4
+    assert memory.host_param_bytes == _ENGRAM_TABLE_PARAMS * 4
+    assert memory.host_optimizer_state_bytes == _ENGRAM_TABLE_PARAMS * 8
+    # The host tables stay out of FSDP and out of the device residency.
+    layouts = workload.iteration.schedule.annotations["parameter_layouts"]
+    table_layouts = {name: item for name, item in layouts.items() if "engram.table" in name}
+    assert len(table_layouts) == 2
+    assert all(item["device"] == "meta" for item in table_layouts.values())
+    assert all(item["residency"] == "host" for item in table_layouts.values())
+    assert all(tuple(item["local_shape"]) == (762, 8) for item in table_layouts.values())
+    # The sparse update actually executes: one declared SparseAdam update per
+    # table, with captured state materialization and pending-gradient
+    # consumption behind the dense gradient exemption.
+    assert counts["virt.sparse_adam_update.default"] == 2
+    evidence = workload.iteration.schedule.annotations["sparse_optimizer_validation"]
+    sparse_groups = [
+        group
+        for group in workload.iteration.schedule.annotations["optimizer_parameter_groups"]
+        if group["algorithm"] == "SparseAdam"
+    ]
+    assert len(sparse_groups) == 1
+    assert set(evidence) == set(sparse_groups[0]["parameter_names"])
+    assert all({"exp_avg", "exp_avg_sq"} <= set(record["state_keys"]) for record in evidence.values())
+    assert all(record["pending_consumed"] for record in evidence.values())
     # Capture-session vendor fused boundaries for RMSNorm and rotary-apply
     # (deliberately coarser than the unfused production trace), with the
     # Meta autograd bridges recording the paired backward operators.
@@ -156,32 +209,35 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert counts["npu.npu_rms_norm_backward.default"] == 75
     assert counts["npu.npu_rotary_mul.default"] == 64
     assert counts["npu.npu_rotary_mul_backward.default"] == 64
-    # The Engram memory (layers 1/3) rides the sys2mot_sim training
-    # boundaries: rolling Horner hash with eligibility, row gather, and the
-    # fp32 RMS/SSR gate, each with its training-only backward.
-    assert counts["virt.ngram_hash.default"] == 2
-    assert counts["virt.engram_lookup.default"] == 2
-    assert counts["virt.engram_gate.default"] == 2
-    assert counts["virt.engram_lookup_backward.default"] == 2
-    assert counts["virt.engram_gate_backward.default"] == 2
     # The gate's sign/sigmoid/norm math and the hash's integer remainder
     # chain no longer leak as eager operators.
     assert "aten.sign.default" not in counts
     assert counts["aten.remainder.Scalar"] == 11
     # Only the FlashAttention virtual boundary, the shared clamped-SwiGLU
-    # boundary and the shared MoE dispatch wrappers declare tensor roles.
+    # boundary, the shared MoE dispatch wrappers and the declared sparse
+    # update boundary declare tensor roles.
     assert all(
         "tensor_semantics" not in n.attrs
         for n in nodes
         if not str(n.annotations["raw_op_type"]).startswith(
-            ("virt.vit_flash_attention", "virt.swiglu_clamp", "torchtitan_npu.npu_moe_")
+            (
+                "virt.vit_flash_attention",
+                "virt.swiglu_clamp",
+                "virt.sparse_adam_update",
+                "torchtitan_npu.npu_moe_",
+            )
         )
     )
 
 
 def test_sys2mot_full_ac_recomputes_forward_math():
     workload = simulate(
-        SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, activation_checkpoint_mode="full", enable_sys2mot_fusion=True)
+        SimulationConfig(
+            config="sys2mot_debugmodel_multimodal",
+            seq_len=100,
+            activation_checkpoint_mode="full",
+            enable_sys2mot_fusion=True,
+        )
     )
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
@@ -194,7 +250,7 @@ def test_sys2mot_full_ac_recomputes_forward_math():
     assert counts["aten.topk.default"] == 16
     assert counts["virt.router_score.default"] == 16
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
-    assert len(gradients) == _PARAM_TENSORS
+    assert len(gradients) == _DENSE_PARAM_TENSORS
 
 
 def test_sys2mot_selective_ac_gmm_save_set_skips_grouped_gemm_recompute():
@@ -216,7 +272,7 @@ def test_sys2mot_selective_ac_gmm_save_set_skips_grouped_gemm_recompute():
     assert counts["aten._grouped_mm.default"] == 72
     assert counts["aten.topk.default"] == 16
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
-    assert len(gradients) == _PARAM_TENSORS
+    assert len(gradients) == _DENSE_PARAM_TENSORS
 
 
 def test_sys2mot_rejects_tensor_parallel_at_config_level():
@@ -249,14 +305,16 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
     # exchanges tokens (local fallback at EP=1 keeps the base capture
     # byte-identical), and the FSDP all-gather/reduce-scatter chain stays.
     # Student-only capture: the offline-distillation form keeps the teacher
-    # out of the training step (see sys2mot-distill-sharded for the archived
-    # in-loop sharded teacher contract: a2a 64, gmm 96, ag 54, rs 20).
+    # out of the training step. EP=2 (not 4): the debug tiny Engram table is
+    # columns x buckets = 6 x 127 = 762 rows (= 2 x 3 x 127), and the host
+    # table rejects an EP degree that does not shard its rows contiguously
+    # (same contract as the DeepSeek-V4.1/System3 tables).
     workload = simulate(
         SimulationConfig(
             config="sys2mot_debugmodel_multimodal",
             seq_len=100,
             world_size=8,
-            expert_parallel_degree=4,
+            expert_parallel_degree=2,
             enable_sys2mot_fusion=True,
         )
     )
@@ -265,11 +323,45 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
     # 8 MoE layers, each with the balanced count exchange plus the
-    # dispatch/combine pair.
-    assert counts["_c10d_functional.all_to_all_single.default"] == 40
+    # dispatch/combine pair (40), plus the two host Engram tables' routed
+    # lookups joining the exchange: 3 forward exchanges (counts, ids, rows)
+    # and 1 owner-local backward row exchange per table execution.
+    assert counts["_c10d_functional.all_to_all_single.default"] == 48
+    engram_a2a = [
+        n
+        for n in nodes
+        if n.annotations["raw_op_type"] == "_c10d_functional.all_to_all_single.default"
+        and "engram.table" in n.annotations.get("module_path", "")
+    ]
+    assert len(engram_a2a) == 8
+    # The host-sparse clip reduces the row squares over the EP ownership
+    # group once (the dense norm needs no collective at this geometry).
+    assert counts["_c10d_functional.all_reduce.default"] == 1
     assert counts["aten._grouped_mm.default"] == 72
     assert counts["c10d._allgather_base_.default"] == 37
     assert counts["c10d._reduce_scatter_base_.default"] == 20
+    # The host tables stay out of FSDP and out of the dense gradient
+    # contract: they shard their rows over EP themselves (762/2 = 381 local
+    # rows per owner) and train through the owner-local sparse gradients.
+    gradients = workload.iteration.schedule.annotations["gradient_validation"]
+    assert len(gradients) == _DENSE_PARAM_TENSORS
+    assert not any("engram.table" in name for name in gradients)
+    layouts = workload.iteration.schedule.annotations["parameter_layouts"]
+    table_layouts = {name: item for name, item in layouts.items() if "engram.table" in name}
+    assert len(table_layouts) == 2
+    assert all(item["device"] == "meta" for item in table_layouts.values())
+    assert all(item["residency"] == "host" for item in table_layouts.values())
+    assert all(tuple(item["local_shape"]) == (381, 8) for item in table_layouts.values())
+    memory = workload.iteration.schedule.annotations["memory_plan"]
+    assert memory.host_param_bytes == 2 * 381 * 8 * 4
+    assert memory.host_optimizer_state_bytes == 2 * 381 * 8 * 8
+    # The sparse updates execute under the EP-shard checkpoint naming.
+    evidence = workload.iteration.schedule.annotations["sparse_optimizer_validation"]
+    assert set(evidence) == {
+        f"{name}.weight.ep_shard_00000_of_00002" for name in ("layers.1.engram.table", "layers.3.engram.table")
+    }
+    assert all({"exp_avg", "exp_avg_sq"} <= set(record["state_keys"]) for record in evidence.values())
+    assert all(record["pending_consumed"] for record in evidence.values())
 
 
 def test_sys2mot_preset_rejects_mtp_modules():
@@ -408,7 +500,9 @@ def test_sys2mot_offline_teacher_inputs_registered_as_initial_memory():
 
     geometry = _Geometry()
     teacher_shapes = {(1, 100, geometry.vocab_size), (1, 100, geometry.width)}
-    workload = simulate(SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, enable_sys2mot_fusion=True))
+    workload = simulate(
+        SimulationConfig(config="sys2mot_debugmodel_multimodal", seq_len=100, enable_sys2mot_fusion=True)
+    )
     plan = workload.iteration.schedule.annotations["memory_plan"]
     teacher_refs = [r for r in plan.initial_tensors if r.shape in teacher_shapes and r.dtype == "float32"]
     assert {r.shape for r in teacher_refs} == teacher_shapes
