@@ -74,6 +74,13 @@ class RuntimeSession:
             self.capabilities["multi_head_moe_sla2_virtual_fusions"] = (
                 "dispatcher Meta/autograd; opt-in sparse and linear SLA2 branch fusion boundaries"
             )
+        if prepared.trainer.model_spec.name == "sys2mot":
+            # The host Engram table's capture faces are the family's storage
+            # semantics, not a fusion knob: they install with or without the
+            # fused boundaries.
+            from torchtitan_simulator.compat.sys2mot_engram import install_sys2mot_host_engram_meta_support
+
+            self.capabilities["sys2mot_engram_host_table"] = install_sys2mot_host_engram_meta_support(self.patches)
         if prepared.trainer.model_spec.name == "sys2mot" and prepared.simulation.enable_sys2mot_fusion:
             from torchtitan_simulator.compat.sys2mot import install_sys2mot_meta_support
 

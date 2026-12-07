@@ -349,6 +349,54 @@ def _meta_container_clip_grad_norm(self, parameters, max_norm, **kwargs):
 # ---------------------------------------------------------------------------
 
 
+def _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
+    """Meta body shared by the system3/sys2mot host lookup faces.
+
+    The table weight keeps its CPU residency marker through the meta build
+    (host-offload is a memory fact), so the capture face is keyed on the
+    lookup request, which is always a meta tensor in capture.
+    """
+    if table._ep_size > 1:
+        rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh)
+        ctx.distributed = True
+    else:
+        # Official local path: host gather, then one rows H2D transfer.
+        # The ids D2H (a few hundred bytes) cannot be materialized from meta
+        # and is too small to model; the captured graph keeps the dominant
+        # rows transfer visible with its real byte count.
+        head_dim = weight.shape[1]
+        rows_host = torch.empty((flat_ids.numel(), head_dim), dtype=weight.dtype, device="cpu")
+        rows = rows_host.to(device=flat_ids.device).view(*flat_ids.shape, head_dim)
+        ctx.save_for_backward(flat_ids)
+        ctx.distributed = False
+    ctx.table = table
+    ctx.lookup_grad_rows = lookup_grad_rows
+    return rows
+
+
+def _meta_host_lookup_backward(ctx, grad_rows):
+    """Meta face of the formal lookup backward (shared system3/sys2mot).
+
+    Production moves the row ids to the CPU table before accumulating; meta
+    has no data to move and the host residency marker keeps the weight on
+    CPU, so the capture face keeps the ids on the capture device and lets
+    the accumulator's meta twin build the FP32 sparse structure. The
+    distributed branch delegates to the saved callable, which is the
+    production exchange off-capture and the balanced twin in capture.
+    """
+    table = ctx.table
+    if ctx.distributed:
+        grad_local_rows, local_ids = ctx.lookup_grad_rows(ctx, grad_rows)
+    else:
+        (flat_ids,) = ctx.saved_tensors
+        local_ids = flat_ids.reshape(-1)
+        if flat_ids.device.type != "meta":
+            local_ids = local_ids.to(device=table.weight.device, dtype=torch.int64, copy=True)
+        grad_local_rows = grad_rows.reshape(-1, grad_rows.shape[-1])
+    table.accumulate_sparse_gradient(local_ids, grad_local_rows)
+    return None, None, None, None, None
+
+
 def _lookup_exchange_facts(mesh, tensor, *, tokens, top_k):
     """Producer-proven geometry for the Engram lookup exchanges.
 
@@ -477,53 +525,15 @@ def install_system3_engram_meta_support(scope):
         )
 
     def _meta_lookup_forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
-        # The table weight keeps its CPU residency marker through the meta
-        # build (host-offload is a memory fact), so the capture face is keyed
-        # on the lookup request, which is always a meta tensor in capture.
         if flat_ids.device.type != "meta":
             return original_lookup_forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows)
-        if table._ep_size > 1:
-            rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh)
-            ctx.distributed = True
-        else:
-            # Official local path: host gather, then one rows H2D transfer.
-            # The ids D2H (b*s*nh int64, a few hundred bytes) cannot be
-            # materialized from meta and is too small to model; the captured
-            # graph keeps the dominant rows transfer visible with its real
-            # byte count.
-            head_dim = weight.shape[1]
-            rows_host = torch.empty((flat_ids.numel(), head_dim), dtype=weight.dtype, device="cpu")
-            rows = rows_host.to(device=flat_ids.device).view(*flat_ids.shape, head_dim)
-            ctx.save_for_backward(flat_ids)
-            ctx.distributed = False
-        ctx.table = table
-        ctx.lookup_grad_rows = lookup_grad_rows
-        return rows
+        return _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows)
 
-    original_lookup_backward = _System3HostLookup.backward
-
-    def _meta_lookup_backward(ctx, grad_rows):
-        """Meta face of the formal lookup backward.
-
-        Production moves the row ids to the CPU table before accumulating;
-        meta has no data to move and the host residency marker keeps the
-        weight on CPU, so the capture face keeps the ids on the capture
-        device and lets the accumulator's meta twin build the FP32 sparse
-        structure. The distributed branch delegates to the saved callable,
-        which is the production exchange off-capture and the balanced twin
-        in capture.
-        """
-        table = ctx.table
-        if ctx.distributed:
-            grad_local_rows, local_ids = ctx.lookup_grad_rows(ctx, grad_rows)
-        else:
-            (flat_ids,) = ctx.saved_tensors
-            local_ids = flat_ids.reshape(-1)
-            if flat_ids.device.type != "meta":
-                local_ids = local_ids.to(device=table.weight.device, dtype=torch.int64, copy=True)
-            grad_local_rows = grad_rows.reshape(-1, grad_rows.shape[-1])
-        table.accumulate_sparse_gradient(local_ids, grad_local_rows)
-        return None, None, None, None, None
+    # The shared meta twin is the exact former body of this install's local
+    # backward face; the distributed branch delegates to the saved callable,
+    # which is the production exchange off-capture and the balanced twin in
+    # capture.
+    _meta_lookup_backward = _meta_host_lookup_backward
 
     scope.replace(System3HostHashTable, "_lookup_rows", _meta_lookup_rows)
     scope.replace(_System3HostLookup, "forward", _meta_lookup_forward)
