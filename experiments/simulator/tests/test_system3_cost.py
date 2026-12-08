@@ -97,12 +97,6 @@ def test_system3_residual_unknowns_are_control_or_view_nodes(_annotated_nodes) -
         # math is host work behind the dense gradient exemption; its cost
         # modeling belongs to the operator-performance-models package.
         "virt.sparse_adam_update.default",
-        # Engram host-lookup rows are fp32 (production host-table semantics),
-        # so the per-layer key/value projections mix fp32 activations with
-        # bf16 weights; the ATen mm route rejects the mixed pairing today.
-        # Follow-up: teach the operator-performance-models matmul route the
-        # fp32 x bf16 pairing (compute at the f32 precision).
-        "aten.mm.default",
     }
 
 
