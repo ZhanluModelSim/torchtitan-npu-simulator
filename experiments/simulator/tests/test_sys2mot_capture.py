@@ -305,10 +305,10 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
     # exchanges tokens (local fallback at EP=1 keeps the base capture
     # byte-identical), and the FSDP all-gather/reduce-scatter chain stays.
     # Student-only capture: the offline-distillation form keeps the teacher
-    # out of the training step. EP=2 (not 4): the debug tiny Engram table is
-    # columns x buckets = 6 x 127 = 762 rows (= 2 x 3 x 127), and the host
-    # table rejects an EP degree that does not shard its rows contiguously
-    # (same contract as the DeepSeek-V4.1/System3 tables).
+    # out of the training step. EP=2 keeps the debug tiny Engram table
+    # (columns x buckets = 6 x 127 = 762 rows) evenly sharded; non-divisible
+    # degrees pad trailing rows instead of rejecting (padding-policy test
+    # below).
     workload = simulate(
         SimulationConfig(
             config="sys2mot_debugmodel_multimodal",
@@ -362,6 +362,45 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
     assert set(evidence) == {f"{name}.weight" for name in ("layers.1.engram.table", "layers.3.engram.table")}
     assert all({"exp_avg", "exp_avg_sq"} <= set(record["state_keys"]) for record in evidence.values())
     assert all(record["pending_consumed"] for record in evidence.values())
+
+
+def test_sys2mot_engram_table_pads_rows_for_non_divisible_ep():
+    # Owner-approved padding policy (2026-12-08): physical rows need not
+    # divide the EP mesh — trailing pad rows live only on the last shards
+    # and stay unreachable (lookup ids are bounded by the logical row
+    # space, owner-local sparse gradients never touch them). 762 rows at
+    # EP=4 was rejected before the policy; it now runs with the same a2a
+    # contract and ceil-divided local shards (ceil(762/4) = 191).
+    workload = simulate(
+        SimulationConfig(
+            config="sys2mot_debugmodel_multimodal",
+            seq_len=100,
+            world_size=8,
+            expert_parallel_degree=4,
+            enable_sys2mot_fusion=True,
+        )
+    )
+    result = validate_workload(workload)
+    assert result["graph_acyclic"] and result["peak_storage_unique"]
+    nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
+    counts = Counter(n.annotations["raw_op_type"] for n in nodes)
+    assert counts["_c10d_functional.all_to_all_single.default"] == 48
+    engram_a2a = [
+        n
+        for n in nodes
+        if n.annotations["raw_op_type"] == "_c10d_functional.all_to_all_single.default"
+        and "engram.table" in n.annotations.get("module_path", "")
+    ]
+    assert len(engram_a2a) == 8
+    layouts = workload.iteration.schedule.annotations["parameter_layouts"]
+    table_layouts = {name: item for name, item in layouts.items() if "engram.table" in name}
+    assert len(table_layouts) == 2
+    assert all(tuple(item["local_shape"]) == (191, 8) for item in table_layouts.values())
+    memory = workload.iteration.schedule.annotations["memory_plan"]
+    assert memory.host_param_bytes == 2 * 191 * 8 * 4
+    assert memory.host_optimizer_state_bytes == 2 * 191 * 8 * 8
+    evidence = workload.iteration.schedule.annotations["sparse_optimizer_validation"]
+    assert set(evidence) == {f"{name}.weight" for name in ("layers.1.engram.table", "layers.3.engram.table")}
 
 
 def test_sys2mot_preset_rejects_mtp_modules():

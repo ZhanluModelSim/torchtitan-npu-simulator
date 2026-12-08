@@ -124,11 +124,13 @@ class HostEngramTable(EngramTable):
             self._efsdp_size = efsdp_mesh.size() if efsdp_mesh is not None else 1
             if self._efsdp_size > 1:
                 self._table_mesh = _joint_table_mesh(parallel_dims)
+        # Physical rows need not divide the shard mesh (owner-approved
+        # padding policy, 2026-12-08): trailing pad rows exist only on the
+        # last shards and stay unreachable — lookup ids are bounded by the
+        # logical row space (``num_embeddings``) and owner-local sparse
+        # gradients never touch them. The checkpoint view keeps logical row
+        # semantics via ``logical_rows``.
         shard_size = ep_size * self._efsdp_size
-        if self.num_embeddings % shard_size != 0:
-            raise ValueError(
-                f"Engram table has {self.num_embeddings} physical rows, not divisible by its shard degree {shard_size}."
-            )
 
         # Keep weight out of generic SpmdLayout distribution. Hash metadata is
         # still parallelized by the inherited sharding config.
@@ -137,7 +139,7 @@ class HostEngramTable(EngramTable):
         try:
             super().parallelize(parallel_dims)
         finally:
-            local_rows = self.num_embeddings // shard_size
+            local_rows = -(-self.num_embeddings // shard_size)
             local_weight = torch.nn.Parameter(
                 torch.empty(
                     local_rows,

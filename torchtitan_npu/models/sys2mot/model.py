@@ -770,9 +770,11 @@ class Sys2MotHostEngramTable(Embedding):
             self._ep_rank = 0
             self._ep_size = 1
             return
-        rows = self.weight.shape[0]
-        if rows % ep_size != 0:
-            raise ValueError(f"Engram table has {rows} physical rows, not divisible by its EP degree {ep_size}.")
+        # Physical rows need not divide the EP mesh (owner-approved padding
+        # policy, 2026-12-08): trailing pad rows exist only on the last
+        # shards and stay unreachable — lookup ids are bounded by the
+        # logical row space and owner-local sparse gradients never touch
+        # them.
         # Keep weight out of generic SpmdLayout distribution; the table
         # shards its rows itself over the EP mesh.
         global_weight = self._parameters.pop("weight")
@@ -780,7 +782,7 @@ class Sys2MotHostEngramTable(Embedding):
         try:
             super().parallelize(parallel_dims)
         finally:
-            local_rows = global_weight.shape[0] // ep_size
+            local_rows = -(-global_weight.shape[0] // ep_size)
             local_weight = nn.Parameter(
                 torch.empty(
                     local_rows,
