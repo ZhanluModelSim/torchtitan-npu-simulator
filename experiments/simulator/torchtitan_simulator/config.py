@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 PRECISION_CHOICES = {
     "training_dtype": ("float32", "bfloat16"),
     "mixed_precision_param": ("float32", "bfloat16"),
-    "mixed_precision_reduce": ("float32",),
+    "mixed_precision_reduce": ("bfloat16", "float32"),
 }
 ACTIVATION_CHECKPOINT_MODES = ("none", "full", "selective")
 TARGET_NPU_DEVICE_TYPES = ("non_a5", "a5")
@@ -44,7 +44,7 @@ class SimulationConfig:
     seq_len: int = 128
     training_dtype: str | None = None
     mixed_precision_param: str | None = None
-    mixed_precision_reduce: str | None = None
+    mixed_precision_reduce: str | None = "bfloat16"
     optimizer_name: Literal["AdamW", "Muon"] | None = None
     muon_ns_steps: int | None = None
     num_mtp_modules: int = 0
