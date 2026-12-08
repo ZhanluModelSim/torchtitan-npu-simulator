@@ -168,6 +168,7 @@ def test_kimi_normal_fsdp_precision_reaches_kda_and_fp32_gradient_reduction(para
             world_size=4,
             data_parallel_replicate_degree=2,
             mixed_precision_param=param_dtype,
+            mixed_precision_reduce="float32",
         )
     )
     annotations = workload.iteration.schedule.annotations
