@@ -282,6 +282,91 @@ def test_system3_ep2_dispatches_all_to_all_and_reaches_iteration():
     assert all(record["pending_consumed"] for record in evidence.values())
 
 
+def _torch_numel(shape):
+    result = 1
+    for dim in shape:
+        result *= dim
+    return result
+
+
+def test_system3_replicated_small_params_all_reduce_instead_of_padded_shards():
+    """Replicate+AR placement for the dim-0 padding bloat (owner-approved set).
+
+    Dim-0 FSDP pads every parameter with ``dim0 % fsdp_world != 0`` in every
+    all-gather/reduce-scatter of its unit; at the production geometry
+    (preview40t_l20, dp_shard 1024) the padding audit flags 183 parameters
+    worth 59.45 GB/step, dominated by the multimodal ``pos_embed`` tables
+    (1024x padded: 25.8/19.3/12.9 GB/step), ``modality_type_embedding``
+    (204.8x) and the GDN2 ``da_proj`` (5.33x per layer). They ride a
+    replicated FSDP unit (``shard_mesh_size=1``) instead: stored whole with no
+    all-gather, gradients summed by one all-reduce over the DP mesh. The
+    ratio-1.33 encoder weights (replicate all-reduce exactly equals the
+    padded all-gather+reduce-scatter), the sub-2 MiB/step padding tail
+    (``da_norm``, ``mix_weights``, the encoder norms and stems) and the
+    unpadded router stay dim-0 sharded.
+    """
+    workload = simulate(
+        SimulationConfig(
+            config="system3_debugmodel_multimodal",
+            seq_len=16,
+            world_size=8,
+            expert_parallel_degree=2,
+        )
+    )
+    nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
+    counts = Counter(n.annotations["raw_op_type"] for n in nodes)
+    # The dense all-gather/reduce-scatter chain keeps its unit counts (the
+    # replicated units dispatch no all-gather), and the EP exchanges and the
+    # host-sparse clip all-reduce are untouched.
+    assert counts["c10d._allgather_base_.default"] == 89
+    assert counts["c10d._reduce_scatter_base_.default"] == 25
+    assert counts["_c10d_functional.all_to_all_single.default"] == 114
+    assert counts["_c10d_functional.all_reduce.default"] == 1
+
+    # One gradient all-reduce per FSDP unit carrying replicated params:
+    # 9 GDN2 blocks (da_proj) + the root (the three pos_embed tables and the
+    # modality type embedding), each over the whole DP mesh.
+    events = workload.iteration.schedule.annotations["communication_events"]
+    replicate_ars = [
+        event
+        for event in events
+        if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]
+    ]
+    assert counts["c10d.allreduce_.default"] == 10
+    assert len(replicate_ars) == 10
+    for event in replicate_ars:
+        assert event["comm_dim"] == event["group_name"] == "dp_replicate"
+        assert event["comm_ranks"] == [list(range(8))]
+
+    # The replicated parameters store the full fp32 parameter (no dim-0
+    # sharding, no padding) with a Replicate placement.
+    layouts = workload.iteration.schedule.annotations["parameter_layouts"]
+    for name, original_shape in (
+        ("modality_encoder.image_encoder.pos_embed", (1, 64, 64)),
+        ("modality_encoder.audio_encoder.pos_embed", (1, 64, 48)),
+        ("modality_encoder.haptic_encoder.pos_embed", (1, 64, 48)),
+        ("modality_encoder.modality_type_embedding.weight", (5, 128)),
+        ("layers.1.attention.da_proj.weight", (12, 128)),
+    ):
+        layout = layouts[name]
+        assert layout["original_shape"] == original_shape
+        assert layout["local_shape"] == original_shape
+        assert layout["placements"] == "(Replicate(),)"
+        assert layout["storage_bytes"] == _torch_numel(original_shape) * 4
+    # The excluded parameters keep their dim-0 shards (no padding-free ride).
+    for name, expected_local0 in (
+        ("layers.1.attention.da_norm.weight", 2),
+        ("layers.0.moe.router.router_weight", 16),
+        ("layers.0.hc_pre_attn.mix_weights", 1),
+    ):
+        layout = layouts[name]
+        assert layout["placements"] == "(Shard(dim=0),)"
+        assert layout["local_shape"][0] == expected_local0
+    # The replicated parameters still register dense gradients.
+    gradients = workload.iteration.schedule.annotations["gradient_validation"]
+    assert len(gradients) == _MM_DENSE_TENSORS
+
+
 def test_system3_rejects_tensor_parallel_at_config_level():
     with pytest.raises(NotImplementedError, match="tensor parallelism"):
         simulate(

@@ -403,6 +403,89 @@ def test_sys2mot_engram_table_pads_rows_for_non_divisible_ep():
     assert set(evidence) == {f"{name}.weight" for name in ("layers.1.engram.table", "layers.3.engram.table")}
 
 
+
+def _torch_numel(shape):
+    result = 1
+    for dim in shape:
+        result *= dim
+    return result
+
+
+def test_sys2mot_replicated_small_params_all_reduce_instead_of_padded_shards():
+    """Replicate+AR placement for the dim-0 padding bloat (owner-approved set).
+
+    Dim-0 FSDP pads every parameter with ``dim0 % fsdp_world != 0`` in every
+    all-gather/reduce-scatter of its unit; the grouped output low-rank factors
+    (``attention.oa``), the indexer score weights, the Engram gate weights and
+    the action stream's ``oa``/``position`` dominate that padding. They ride a
+    replicated FSDP unit (``shard_mesh_size=1``) instead: stored whole with no
+    all-gather, gradients summed by one all-reduce over the DP mesh. The
+    HyperMix ``fn`` weights, the MoE router, ``action.out`` and the sinks stay
+    dim-0 sharded (their replicate trade is not favorable or the padding is
+    below the 2 MiB/step threshold).
+    """
+    workload = simulate(
+        SimulationConfig(
+            config="sys2mot_debugmodel_multimodal",
+            seq_len=100,
+            world_size=8,
+            expert_parallel_degree=2,
+            enable_sys2mot_fusion=True,
+        )
+    )
+    nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
+    counts = Counter(n.annotations["raw_op_type"] for n in nodes)
+    # The dense all-gather/reduce-scatter chain keeps its unit count (the
+    # replicated units dispatch no all-gather), and the host-sparse clip
+    # all-reduce is untouched.
+    assert counts["c10d._allgather_base_.default"] == 37
+    assert counts["c10d._reduce_scatter_base_.default"] == 20
+    assert counts["_c10d_functional.all_reduce.default"] == 1
+
+    # One gradient all-reduce per FSDP unit carrying replicated params:
+    # 8 blocks (oa + indexer + Engram gate weights) + the root (action
+    # oa/position), each over the whole DP mesh.
+    events = workload.iteration.schedule.annotations["communication_events"]
+    replicate_ars = [
+        event
+        for event in events
+        if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]
+    ]
+    assert counts["c10d.allreduce_.default"] == 9
+    assert len(replicate_ars) == 9
+    for event in replicate_ars:
+        assert event["comm_dim"] == event["group_name"] == "dp_replicate"
+        assert event["comm_ranks"] == [list(range(8))]
+
+    # The replicated parameters store the full fp32 parameter (no dim-0
+    # sharding, no padding) with a Replicate placement.
+    layouts = workload.iteration.schedule.annotations["parameter_layouts"]
+    for name, original_shape in (
+        ("layers.0.attention.oa", (2, 16, 32)),
+        ("layers.1.attention.indexer.weights.weight", (2, 64)),
+        ("layers.1.engram.q_weight", (4, 64)),
+        ("layers.1.engram.k_weight", (4, 64)),
+        ("action.blocks.0.oa", (2, 8, 32)),
+        ("action.position", (1, 50, 32)),
+    ):
+        layout = layouts[name]
+        assert layout["original_shape"] == original_shape
+        assert layout["local_shape"] == original_shape
+        assert layout["placements"] == "(Replicate(),)"
+        assert layout["storage_bytes"] == _torch_numel(original_shape) * 4
+    # The excluded parameters keep their dim-0 shards (no padding-free ride).
+    for name, expected_local0 in (
+        ("layers.0.moe.router.weight", 1),
+        ("layers.0.attn_mix.fn.weight", 3),
+        ("action.out.weight", 4),
+    ):
+        layout = layouts[name]
+        assert layout["placements"] == "(Shard(dim=0),)"
+        assert layout["local_shape"][0] == expected_local0
+    # The replicated parameters still register dense gradients.
+    gradients = workload.iteration.schedule.annotations["gradient_validation"]
+    assert len(gradients) == _DENSE_PARAM_TENSORS
+
 def test_sys2mot_preset_rejects_mtp_modules():
     from torchtitan_npu.models.sys2mot.config_registry import sys2mot_debugmodel_multimodal
 

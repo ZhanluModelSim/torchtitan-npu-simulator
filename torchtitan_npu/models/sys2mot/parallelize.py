@@ -10,7 +10,11 @@ DP/FSDP follows the shared decoder recipe: native AC policy first, then
 ``moe.routed_experts.inner_experts`` grouped-GEMM child, so the shared helper's
 MoE branch applies; the vision encoder and the action stream ride the root
 FSDP unit. The host-resident Engram tables shard their rows over the EP mesh
-themselves and are excluded from FSDP via ``ignored_params``.
+themselves and are excluded from FSDP via ``ignored_params``. The small dim-0
+parameters that dim-0 sharding would pad (grouped output low-rank factors,
+indexer score weights, Engram gate weights, action ``oa``/``position``) ride a
+replicated FSDP unit and all-reduce their gradients instead (see
+``_sys2mot_replicated_params``).
 
 TP and CP fail fast (config level and here): the CSA2 head axis, the grouped
 output low-rank factors and the mHC branch mixing would need sharded layouts,
@@ -56,6 +60,48 @@ def _shard_sys2mot_engram_tables(
             if wire_replicas is not None:
                 wire_replicas(edp_mesh=edp_mesh, edp_mesh_dims=edp_mesh_dims)
     return ignored_params
+
+
+def _sys2mot_replicated_params(model, *, fsdp_world: int) -> set[torch.nn.Parameter]:
+    """Owner-approved dim-0 parameters that ride a replicated FSDP unit.
+
+    Dim-0 FSDP sharding pads every parameter with ``dim0 % fsdp_world != 0``
+    up to the next multiple of ``fsdp_world`` in every all-gather and
+    reduce-scatter of its FSDP unit. The grouped output low-rank factors
+    (``attention.oa`` [o_groups, o_rank, group_dim] -> 16x padding at the
+    production world 128), the indexer score weights, the Engram gate weights
+    and the action stream's ``oa``/``position`` dominate that padding (see the
+    D2 communication-view findings); they move to a replicated FSDP placement
+    instead: stored whole (no padding, no all-gather) and all-reduced over the
+    DP mesh in backward.
+
+    Excluded on purpose: the HyperMix ``fn`` mixing weights (their
+    communication-to-memory ratio under replicate is roughly 1:1 — a layout
+    change, not a placement change, is the real fix), the MoE router (padding
+    ratio 1.14x makes the all-reduce more expensive than the padded
+    all-gather/reduce-scatter), and parameters below the 2 MiB/step padding
+    threshold (``action.out``, the sinks, the base/scale factors).
+
+    No-op at ``fsdp_world == 1``: a single-rank world neither pads nor
+    all-gathers, so the plain FSDP path stays byte-identical there.
+    """
+    if fsdp_world <= 1:
+        return set()
+    replicated: set[torch.nn.Parameter] = set()
+    for block in model.layers.values():
+        attention = block.attention
+        replicated.add(attention.oa)
+        if attention.indexer is not None:
+            replicated.add(attention.indexer.weights.weight)
+        engram = getattr(block, "engram", None)
+        if engram is not None:
+            replicated.add(engram.q_weight)
+            replicated.add(engram.k_weight)
+    action = model.action
+    for block in action.blocks:
+        replicated.add(block.oa)
+    replicated.add(action.position)
+    return replicated
 
 
 def parallelize_sys2mot(
@@ -118,10 +164,15 @@ def parallelize_sys2mot(
         edp_mesh=edp_mesh if parallel_dims.ep_enabled else dp_mesh,
         edp_mesh_dims=edp_mesh_dims if parallel_dims.ep_enabled else dp_mesh_dims,
     )
+    # Replicate+all-reduce rides both the plain FSDP2 path and the spmd_types
+    # DTensor path (the replicated unit takes the routed-expert spec path
+    # there); only the full-dtensor backend has no sys2mot support at all.
+    replicated_params = _sys2mot_replicated_params(model, fsdp_world=parallel_dims.dp_shard * parallel_dims.cp)
     apply_fsdp_to_decoder(
         model,
         dp_mesh,
         ignored_params=ignored_params,
+        replicated_params=replicated_params,
         param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
         pp_enabled=parallel_dims.pp_enabled,
