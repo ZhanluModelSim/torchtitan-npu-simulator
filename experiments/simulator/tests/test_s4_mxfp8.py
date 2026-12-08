@@ -87,7 +87,9 @@ def test_native_mx_saved_operands_match_the_forward_and_manual_byte_oracle(primi
     assert b.grad is not None and b.grad.shape == b.shape and b.grad.dtype == b.dtype
 
 
-def test_meta_swiglu_bridge_preserves_actual_saved_operands_and_restores_binding():
+@pytest.mark.parametrize("swiglu_limit", [None, 10.0], ids=["unclamped", "clamped"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
+def test_meta_swiglu_bridge_preserves_actual_saved_operands_and_restores_binding(swiglu_limit, weighted):
     from torchtitan_simulator.compat.patches import PatchScope
     from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
@@ -95,19 +97,20 @@ def test_meta_swiglu_bridge_preserves_actual_saved_operands_and_restores_binding
 
     original = ascendc.swiglu_group_activation
     x = torch.empty(2, 64, device="meta", requires_grad=True)
-    scores = torch.empty(2, dtype=torch.float32, device="meta", requires_grad=True)
+    scores = torch.empty(2, dtype=torch.float32, device="meta", requires_grad=True) if weighted else None
     capture = OpDispatchCapture(record_memory=True)
-    capture.record_initial_memory_tensors((x, scores))
-    scores_key = capture.initial_memory_tensors()[1].storage_key
+    capture.record_initial_memory_tensors((x, scores) if scores is not None else (x,))
+    scores_key = capture.initial_memory_tensors()[1].storage_key if scores is not None else None
     with PatchScope() as scope:
         assert install_meta_swiglu_autograd(scope) in {"native", "bridge_vendor_gradient_arity"}
         with capture, AutogradSavedTensorCapture():
-            ascendc.swiglu_group_activation(x, 10.0, routed_scores=scores).sum().backward()
+            ascendc.swiglu_group_activation(x, swiglu_limit, routed_scores=scores).sum().backward()
     slots = capture.autograd_saved_tensor_events()
     assert any(slot.tensor_id == capture.tensor_id(x) for slot in slots)
-    assert any(slot.storage_key == scores_key for slot in slots)
     assert x.grad is not None and x.grad.shape == x.shape
-    assert scores.grad is not None and scores.grad.shape == scores.shape
+    if scores is not None:
+        assert any(slot.storage_key == scores_key for slot in slots)
+        assert scores.grad is not None and scores.grad.shape == scores.shape
     assert any(event.raw_op_type == "cann_ops_nn.swiglu_group_backward.default" for event in capture.memory_events())
     assert ascendc.swiglu_group_activation is original
 
