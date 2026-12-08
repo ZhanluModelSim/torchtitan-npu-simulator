@@ -27,7 +27,7 @@ instead of a dense table gradient. Its capture support has two halves:
   exempts.
 - ``install_sys2mot_engram_meta_support`` (fusion opt-in): the model math
   boundaries. ``virt.ngram_hash`` reuses the ``NgramHash`` forward model
-  with the ``sys2_horner_masked`` variant: the reference's rolling Horner
+  with the ``horner_masked`` variant: the reference's rolling Horner
   hash (``code * 1000003 + shifted + 1) % buckets``) per (n-gram, head) with
   the eligibility mask carried alongside. Hashing is integer math over ids,
   so no gradient boundary exists. ``virt.engram_gate`` reuses the
@@ -58,9 +58,6 @@ from torchtitan_simulator.compat.system3_engram import (
     _meta_reduce_sparse_gradient_across_replicas,
     _meta_scale_pending_sparse_grad,
 )
-
-_HASH_VARIANT = "sys2_horner_masked"
-_GATE_VARIANT = "rms_ssr_residual"
 
 
 def _orders_text(orders: tuple[int, ...]) -> str:
@@ -250,7 +247,7 @@ def install_sys2mot_engram_meta_support(scope) -> dict[str, str]:
         keys, probe_valid = ngram_hash(
             ids,
             text_valid,
-            "sys2_horner_masked",
+            "horner_masked",
             self.heads,
             _orders_text(orders),
             batch * seq,
@@ -272,7 +269,7 @@ def install_sys2mot_engram_meta_support(scope) -> dict[str, str]:
 
     scope.replace(sys2mot_model.Engram, "forward", engram_forward)
     return {
-        "engram_hash_capture_boundary": "virt.ngram_hash[sys2_horner_masked]",
+        "engram_hash_capture_boundary": "virt.ngram_hash[horner_masked]",
         "engram_lookup_capture_boundary": "host table formal _Sys2MotHostLookup boundary (visible transfers/a2a)",
         "engram_gate_capture_boundary": "virt.engram_gate[rms_ssr_residual]",
     }
