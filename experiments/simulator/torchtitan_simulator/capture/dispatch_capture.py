@@ -74,6 +74,7 @@ def _mixed_precision_compute(raw_op_type: str, args: tuple[Any, ...]) -> str | N
     dtypes = {str(tensor.dtype).removeprefix("torch.") for tensor in tensors}
     if len(dtypes) < 2 or "bfloat16" not in dtypes or "float32" not in dtypes:
         return None
+    return "bfloat16"
 
 
 @contextmanager

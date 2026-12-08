@@ -640,3 +640,40 @@ def test_gdn2_delta_rule_scan_handles_independent_key_value_state_widths(d_k, d_
     da = torch.sigmoid(gdn2.da_norm(gdn2.da_proj(h)).view(b, s, gdn2.H, gdn2.d_a).mean(dim=-1))
     out = gdn2._delta_rule_scan(q, k, v, alpha, beta[:, :, 0], beta[:, :, 1], da, None)
     assert out.shape == (b, s, gdn2.H, d_v)
+
+
+def test_mixed_precision_mm_nodes_carry_compute_precision_fact():
+    # PR #33 review: the lint-only import move (a7734892) dropped the
+    # helper's final ``return "bfloat16"``, so the fact silently vanished
+    # from every mixed projection and the cost model was left guessing.
+    # Assert the helper directly and the attr on the captured engram kv
+    # projections (fp32 host rows x bf16 parameter views).
+    import torch
+
+    from torchtitan_simulator.capture.dispatch_capture import (
+        _MIXED_PRECISION_PROJECTIONS,
+        _mixed_precision_compute,
+    )
+
+    f32 = torch.zeros(4, 8)
+    bf16 = torch.zeros(8, 2, dtype=torch.bfloat16)
+    assert _mixed_precision_compute("aten.mm.default", (f32, bf16)) == "bfloat16"
+    assert _mixed_precision_compute("aten.mm.default", (bf16, f32)) == "bfloat16"
+    assert _mixed_precision_compute("aten.mm.default", (bf16, bf16)) is None
+    assert _mixed_precision_compute("aten.mm.default", (f32, f32)) is None
+    assert _mixed_precision_compute("aten.mm.default", (f32, torch.zeros(8, 2, dtype=torch.float64))) is None
+
+    workload = simulate(SimulationConfig(config="system3_debugmodel_text", seq_len=16))
+    nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
+    mixed = [
+        n
+        for n in nodes
+        if n.annotations["raw_op_type"] in _MIXED_PRECISION_PROJECTIONS and n.attrs.get("compute_precision")
+    ]
+    assert all(n.attrs["compute_precision"] == "bfloat16" for n in mixed)
+    assert {"engram.key_proj", "engram.value_proj"} <= {
+        ".".join(n.annotations["module_path"].split(".")[-2:]) for n in mixed
+    }
+    # 12 engram layers x (key, value) kv projections — the only mixed pair at
+    # this geometry.
+    assert len(mixed) == 24
