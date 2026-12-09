@@ -157,7 +157,9 @@ def describe_geometry(trainer, *, num_mtp_modules: int) -> _Geometry:
         norm_eps=attention.norm_eps,
         index_n_heads=indexer.num_index_heads,
         index_head_dim=indexer.index_head_dim,
-        index_topk=compressed.compressed_sparse_attention.inner_attention.index_topk,
+        # Upstream nests the inner attention under compressed_sparse_attention;
+        # the pinned model layout keeps it directly on the attention config.
+        index_topk=getattr(compressed, "compressed_sparse_attention", compressed).inner_attention.index_topk,
         moe_inter_dim=inter_dim,
         num_experts=moe.num_experts,
         num_shared_experts=0 if moe.shared_experts is None else moe.shared_experts.w1.out_features // inter_dim,

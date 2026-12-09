@@ -670,6 +670,7 @@ def _make_v4_config(
         hc_mult=hc_mult,
         compress_ratios=compress_ratios,
         n_layers=n_layers,
+        window_size=window_size,
         hc_head=HcHead.Config(
             hc_mult=hc_mult,
             dim=dim,

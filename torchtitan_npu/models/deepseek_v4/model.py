@@ -72,6 +72,10 @@ class DeepSeekV4Model(DeepSeekV4MTPDecoder):
         vocab_size: int
         compress_ratios: tuple[int, ...]
         n_layers: int
+        # Model-level DSA window mirror: the native geometry probes read it off
+        # the config (upstream consolidates it here); derived from the layer
+        # attention configs during update_from_config when unset.
+        window_size: int | None = None
 
         def update_from_config(self, *, config, **kwargs):
             if hasattr(config, "training"):
@@ -80,6 +84,12 @@ class DeepSeekV4Model(DeepSeekV4MTPDecoder):
                     setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
 
             DeepSeekV4MTPDecoder.Config.update_from_config(self, config=config, **kwargs)
+            if self.window_size is None:
+                for layer in [*self.layers, *getattr(self, "mtp_layers", ())]:
+                    window = getattr(layer.attention, "window_size", None)
+                    if window is not None:
+                        self.window_size = window
+                        break
             parallelism = config.parallelism
 
             tp = parallelism.tensor_parallel_degree
