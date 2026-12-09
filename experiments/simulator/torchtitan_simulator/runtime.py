@@ -101,6 +101,20 @@ class RuntimeSession:
             )
             self.capabilities["glm5_next_swiglu_meta_autograd"] = install_npu_swiglu_autograd(self.patches)
             self.capabilities["glm5_next_flash_attention_bridge"] = install_meta_flash_attention(self.patches)
+        if prepared.trainer.model_spec.name == "motvla":
+            from torchtitan_simulator.compat.motvla import install_motvla_meta_routing
+
+            cfg = prepared.trainer.model_spec.model
+            image_tokens = cfg.views * cfg.geometry.image_tokens
+            install_motvla_meta_routing(
+                self.patches,
+                image_tokens=image_tokens,
+                prefix_tokens=image_tokens + prepared.simulation.seq_len,
+            )
+            self.capabilities["motvla_routing"] = (
+                "fixed-shape nonzero and bincount; balanced expert counts, all image tokens valid, "
+                "seven text pads, no expert fusion"
+            )
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (
                 install_deepseek_v4_1_input_adapter,

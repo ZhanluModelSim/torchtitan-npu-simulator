@@ -224,9 +224,11 @@ def _simulate(simulation, timings: HostTimings):
                     uniform_geometry_source="simulator_uniform_synthetic_spmd_v1",
                 )
             )
-            loss_fn = config.loss.build(compile_config=config.compile)
-            loss_fn.set_lm_head(model.lm_head)
-            model._skip_lm_head = True
+            prepare_model_inputs = getattr(model, "prepare_simulation_inputs", None)
+            if prepare_model_inputs is None:
+                loss_fn = config.loss.build(compile_config=config.compile)
+                loss_fn.set_lm_head(model.lm_head)
+                model._skip_lm_head = True
             from torchtitan_npu.extensions.torchtitan.distributed.flex_shard.planning import collect_planning_timings
 
             with collect_planning_timings() as planning_timings:
@@ -251,33 +253,36 @@ def _simulate(simulation, timings: HostTimings):
             source = torch.arange(batch_size * (seq_len + 1)).reshape(batch_size, seq_len + 1)
             source %= config.model_spec.model.vocab_size
             tokens, labels = source[:, :-1].contiguous(), source[:, 1:].contiguous()
-            valid_tokens = int((labels != -100).sum().item())
-            positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
-            cp_mesh = dims.get_optional_mesh("cp")
-            host_splits = []
-            if cp_mesh is not None:
-                from torch.distributed.device_mesh import DeviceMesh
+            if prepare_model_inputs is not None:
+                inputs, labels, valid_tokens = prepare_model_inputs(tokens, labels)
+            else:
+                valid_tokens = int((labels != -100).sum().item())
+                positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
+                cp_mesh = dims.get_optional_mesh("cp")
+                host_splits = []
+                if cp_mesh is not None:
+                    from torch.distributed.device_mesh import DeviceMesh
 
-                if config.model_spec.name == "deepseek_v4":
-                    from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
+                    if config.model_spec.name == "deepseek_v4":
+                        from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
 
-                    host_splits = observe_deepseek_v4_cp_exchange(runtime.patches)
+                        host_splits = observe_deepseek_v4_cp_exchange(runtime.patches)
 
-                # Plan construction is pure host math. Retain the same group,
-                # coordinates and native CP planner while keeping its scalar
-                # geometry readable before transferring metadata to Meta.
-                cp_mesh = DeviceMesh.from_group(
-                    cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                    # Plan construction is pure host math. Retain the same group,
+                    # coordinates and native CP planner while keeping its scalar
+                    # geometry readable before transferring metadata to Meta.
+                    cp_mesh = DeviceMesh.from_group(
+                        cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                    )
+                tokens, labels, kwargs = model.build_attention_masks(
+                    tokens,
+                    labels,
+                    {"positions": positions},
+                    cp_mesh=cp_mesh,
+                    load_balancer_type=config.parallelism.context_parallel_load_balancer,
                 )
-            tokens, labels, kwargs = model.build_attention_masks(
-                tokens,
-                labels,
-                {"positions": positions},
-                cp_mesh=cp_mesh,
-                load_balancer_type=config.parallelism.context_parallel_load_balancer,
-            )
-            inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs, host_splits=host_splits)}
-            labels = labels.to("meta")
+                inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs, host_splits=host_splits)}
+                labels = labels.to("meta")
             gradient_manifest = {}
             dense_gradient_exemptions = set()
             from torchtitan.distributed.utils import clip_grad_norm_, get_spmd_context
@@ -290,7 +295,12 @@ def _simulate(simulation, timings: HostTimings):
                 with train_context():
                     with timings.measure(f"{execution}.forward"), compute_block("F"):
                         predictions = model(**input_dict)
-                        loss, _ = loss_fn(predictions, labels, global_valid_tokens, positions=input_dict["positions"])
+                        if prepare_model_inputs is None:
+                            loss, _ = loss_fn(
+                                predictions, labels, global_valid_tokens, positions=input_dict["positions"]
+                            )
+                        else:
+                            loss = predictions
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
                 manifest, exemptions = _gradient_manifest(model)
@@ -451,10 +461,16 @@ def _simulate(simulation, timings: HostTimings):
             annotations["dense_gradient_exemptions"] = sorted(dense_gradient_exemptions)
             annotations["runtime_capabilities"] = dict(runtime.capabilities)
             annotations["simulation_assumptions"] = prepared.adaptations
-            annotations["input_source"] = "synthetic single-document positions and valid next-token labels"
+            annotations["input_source"] = (
+                "synthetic single-document positions and valid next-token labels"
+                if prepare_model_inputs is None
+                else model.simulation_input_description()
+            )
             annotations["loss_execution"] = (
                 "F owns native model/loss forward including interleaved chunked-head backward; "
                 "B owns decoder backward. Per-op phase and execution_kind retain actual autograd execution."
+                if prepare_model_inputs is None
+                else "F owns model forward and its native composite loss; B owns the corresponding backward."
             )
     from torchtitan_simulator.validation import validate_workload
 

@@ -319,6 +319,9 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
 
 
 PRESET_FACTORIES = {
+    "motvla_tiny": "torchtitan_npu.models.motvla.training.motvla_tiny",
+    "motvla_student30b": "torchtitan_npu.models.motvla.training.motvla_student30b",
+    "motvla_student300b": "torchtitan_npu.models.motvla.training.motvla_student300b",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
     "kimi_k3_full": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_full",
     "kimi_k3_16layer_reduced": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_16layer_reduced",
@@ -401,10 +404,11 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "multi_head_moe",
         "system3",
         "glm5_next",
+        "motvla",
     }:
         raise ValueError(
             "Supported model families are deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3 and glm5_next"
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3, glm5_next and motvla"
         )
     adaptations = []
     if simulation.model_overrides is not None:
@@ -455,11 +459,14 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "qwen3_5": _QWEN3_5_OVERRIDES,
                 "system3": _SYSTEM3_OVERRIDES,
                 "glm5_next": _GLM5_NEXT_OVERRIDES,
+                "motvla": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
         else simulation.override_imports
     )
+    if trainer.model_spec.name == "motvla" and (simulation.enable_quantized_training or trainer.override.imports):
+        raise ValueError("MotVLA capture does not support quantization or operator overrides")
     model.update_from_config(config=trainer)
     _prepare_optimizer(simulation, trainer, materialize=False)
     quantization = None
