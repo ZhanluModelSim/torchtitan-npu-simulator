@@ -31,6 +31,21 @@ class RuntimeSession:
         from torchtitan_simulator.compat.target import install_target_selection
 
         self.capabilities.update(install_target_selection(self.patches, prepared.simulation.target_npu_device_type))
+        if (
+            prepared.trainer.model_spec.name == "block_diffusion"
+            and prepared.simulation.activation_checkpoint_mode == "selective"
+        ):
+            from torch.utils import checkpoint
+
+            # Nested router FSDP may emit different record scopes on replay.
+            # Keep the profiler calls, but exclude their handles from the SAC cache.
+            profiler_ops = {
+                torch.ops.profiler._record_function_enter_new.default,
+                torch.ops.profiler._record_function_exit._RecordFunction,
+            }
+            self.patches.replace(
+                checkpoint, "SAC_IGNORED_OPS", checkpoint.SAC_IGNORED_OPS | profiler_ops
+            )
         if any(group.optimizer_name == "DistMuon" for group in prepared.trainer.optimizer.param_groups):
             from torchtitan_simulator.compat.muon import install_meta_muon
 
