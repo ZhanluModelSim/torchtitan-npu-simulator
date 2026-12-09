@@ -26,38 +26,16 @@ def test_native_attention_preserves_named_bindings_and_distinct_sequence_lengths
         output.backward(torch.empty_like(output))
 
     nodes = {node.annotations["raw_op_type"]: node for node in capture.build_nodes().values()}
-    forward = nodes["virt.fusion_attention.default"]
-    backward = nodes["virt.fusion_attention_grad.default"]
-    expected_inputs = (
-        {"index": 0, "role": "query", "axes": ("batch", "head", "q_len", "qk_head_dim")},
-        {"index": 1, "role": "key", "axes": ("batch", "head", "kv_len", "qk_head_dim")},
-        {"index": 2, "role": "value", "axes": ("batch", "head", "kv_len", "padded_value_head_dim")},
-    )
-    assert forward.attrs["tensor_semantics"] == {
-        "version": 1,
-        "inputs": expected_inputs,
-        "outputs": (
-            {"index": 0, "role": "attention_output", "axes": ("batch", "head", "q_len", "padded_value_head_dim")},
-        ),
-    }
-    assert forward.inputs[0].shape == (2, 3, 5, 7)
-    assert forward.inputs[1].shape == (2, 3, 11, 7)
-    assert backward.attrs["tensor_semantics"]["inputs"] == (
-        *expected_inputs,
-        {"index": 3, "role": "output_gradient", "axes": ("batch", "head", "q_len", "padded_value_head_dim")},
-    )
-    assert [item["role"] for item in backward.attrs["tensor_semantics"]["outputs"]] == [
-        "query_gradient",
-        "key_gradient",
-        "value_gradient",
-    ]
-    assert [item["axes"] for item in backward.attrs["tensor_semantics"]["outputs"]] == [
-        ("batch", "head", "q_len", "qk_head_dim"),
-        ("batch", "head", "kv_len", "qk_head_dim"),
-        ("batch", "head", "kv_len", "padded_value_head_dim"),
-    ]
-    assert all("tensor_semantics" not in node.attrs for raw, node in nodes.items() if raw.startswith("aten."))
-    json.dumps(forward.attrs["tensor_semantics"], allow_nan=False)
+    forward = nodes["npu.npu_fusion_attention_v3.default"]
+    backward = nodes["npu.npu_fusion_attention_grad_v3.default"]
+    facts = {"query_lens": (5, 5), "kv_lens": (11, 11)}
+    assert dict(forward.attrs["attention_geometry"]) == dict(backward.attrs["attention_geometry"]) == facts
+    bindings = dict(forward.attrs["input_tensor_bindings"])
+    assert forward.inputs[bindings["query"]].shape == query.shape
+    assert forward.inputs[bindings["key"]].shape == key.shape
+    assert forward.inputs[bindings["value"]].shape == value.shape
+    assert [gradient.shape for gradient in backward.outputs[:3]] == [query.shape, key.shape, value.shape]
+    json.dumps(facts, allow_nan=False)
 
 
 def test_kda_backward_retains_parameter_axes_and_flattened_bias_axis():

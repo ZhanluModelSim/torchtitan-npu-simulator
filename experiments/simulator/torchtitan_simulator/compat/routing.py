@@ -385,7 +385,7 @@ def install_head_parallel_facts(scope, model) -> dict[str, object]:
         ep = ep_mesh.size()
         rows = [[head_local] * ep for _ in range(ep)]
         facts = {
-            "source": "head_parallel_uniform_exchange_v1",
+            "source": "multi_head_moe_static_head_exchange_v1",
             "uniform_across_ranks": True,
             "send_rows": rows,
             "recv_rows": rows,
@@ -407,7 +407,7 @@ def install_head_parallel_facts(scope, model) -> dict[str, object]:
         ep = ep_mesh.size()
         rows = [[t_local] * ep for _ in range(ep)]
         facts = {
-            "source": "head_parallel_uniform_exchange_v1",
+            "source": "multi_head_moe_static_head_exchange_v1",
             "uniform_across_ranks": True,
             "send_rows": rows,
             "recv_rows": rows,
