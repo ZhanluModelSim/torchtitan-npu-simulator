@@ -91,9 +91,79 @@ def test_base_bfloat16_fails_with_native_fsdp_reason_before_capture():
         main(["--training.dtype", "bfloat16"])
 
 
+@pytest.mark.parametrize("reduce_dtype", ["bfloat16", "float32"])
+def test_native_precision_reduce_cli_reaches_fsdp_reduce_scatter(reduce_dtype, tmp_path):
+    arguments = [
+        "--simulation.world-size",
+        "4",
+        "--parallelism.data-parallel-replicate-degree",
+        "2",
+        "--activation-checkpoint.mode",
+        "full",
+        "--training.dtype",
+        "float32",
+        "--training.mixed-precision-param",
+        "bfloat16",
+        "--training.mixed-precision-reduce",
+        reduce_dtype,
+        "--simulation.output-dir",
+        str(tmp_path / "result"),
+    ]
+    workload = main(arguments)
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["precision_configuration"] == {
+        "dtype": "float32",
+        "mixed_precision_param": "bfloat16",
+        "mixed_precision_reduce": reduce_dtype,
+    }
+    assert {item["dtype"] for item in annotations["gradient_validation"].values()} == {"torch.float32"}
+    events = annotations["memory_plan"].raw_events
+    reductions = [event for event in events if "reduce_scatter" in event.raw_op_type]
+    assert reductions
+    assert {ref.dtype for event in reductions for ref in event.inputs} == {reduce_dtype}
+
+
+def test_default_mixed_precision_reduce_is_bfloat16():
+    from torchtitan_simulator.config import PRESET_FACTORIES
+
+    for preset in PRESET_FACTORIES:
+        prepared = prepare_config(SimulationConfig(config=preset))
+        assert prepared.trainer.training.mixed_precision_reduce == "bfloat16"
+
+
+def test_cli_default_mixed_precision_reduce_is_bfloat16(tmp_path):
+    workload = main(
+        [
+            "--simulation.world-size",
+            "4",
+            "--parallelism.data-parallel-replicate-degree",
+            "2",
+            "--activation-checkpoint.mode",
+            "full",
+            "--training.dtype",
+            "float32",
+            "--training.mixed-precision-param",
+            "bfloat16",
+            "--simulation.output-dir",
+            str(tmp_path / "result"),
+        ]
+    )
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["precision_configuration"] == {
+        "dtype": "float32",
+        "mixed_precision_param": "bfloat16",
+        "mixed_precision_reduce": "bfloat16",
+    }
+    assert {item["dtype"] for item in annotations["gradient_validation"].values()} == {"torch.float32"}
+    events = annotations["memory_plan"].raw_events
+    reductions = [event for event in events if "reduce_scatter" in event.raw_op_type]
+    assert reductions
+    assert {ref.dtype for event in reductions for ref in event.inputs} == {"bfloat16"}
+
+
 @pytest.mark.parametrize(
     "values",
-    [dict(training_dtype="float16"), dict(mixed_precision_param="16"), dict(mixed_precision_reduce="bfloat16")],
+    [dict(training_dtype="float16"), dict(mixed_precision_param="16"), dict(mixed_precision_reduce="float16")],
 )
 def test_precision_values_outside_native_contract_are_rejected(values):
     with pytest.raises(ValueError, match="must be one of"):

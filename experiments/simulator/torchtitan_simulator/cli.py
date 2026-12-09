@@ -25,12 +25,12 @@ def main(argv=None):
     parser.add_argument(
         "--simulation.target-npu-device-type", dest="target_npu_device_type", choices=["non_a5", "a5"], default="non_a5"
     )
-    for option, destination, choices in (
-        ("dtype", "training_dtype", ["float32", "bfloat16"]),
-        ("mixed-precision-param", "mixed_precision_param", ["float32", "bfloat16"]),
-        ("mixed-precision-reduce", "mixed_precision_reduce", ["float32"]),
+    for option, destination, choices, default in (
+        ("dtype", "training_dtype", ["float32", "bfloat16"], None),
+        ("mixed-precision-param", "mixed_precision_param", ["float32", "bfloat16"], None),
+        ("mixed-precision-reduce", "mixed_precision_reduce", ["bfloat16", "float32"], "bfloat16"),
     ):
-        parser.add_argument(f"--training.{option}", dest=destination, choices=choices)
+        parser.add_argument(f"--training.{option}", dest=destination, choices=choices, default=default)
     parser.add_argument("--training.seq-len", dest="seq_len", type=int, default=128)
     parser.add_argument("--training.num-mtp-modules", dest="num_mtp_modules", type=int, default=0)
     parser.add_argument("--training.local-batch-size", dest="local_batch_size", type=int)

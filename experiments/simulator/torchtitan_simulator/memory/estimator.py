@@ -29,6 +29,7 @@ from torchtitan_simulator.memory.activation_checkpoint import ActivationCheckpoi
 from torchtitan_simulator.memory.activation_offload import ActivationOffloadPlugin
 from torchtitan_simulator.memory.alias_rules import is_alias_event, is_mutation_event
 from torchtitan_simulator.memory.fsdp_residency import FSDPFullParamResidencyPlugin
+from torchtitan_simulator.memory.layer_scope import layer_scope_sort_key, parameter_layer_scope
 from torchtitan_simulator.memory.plugins import (
     MemoryModelContext,
     MissingParameterGradient,
@@ -47,7 +48,7 @@ from torchtitan_simulator.memory.records import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
 
 def _to_local_tensor(value: object) -> torch.Tensor | None:
@@ -490,6 +491,7 @@ def estimate_static_memory(
     storage_lifetimes: Iterable[StorageLifetimeRecord] | None = None,
     initial_tensors: Iterable[TensorRef] | None = None,
     optimizer_state_tensors: Iterable[TensorRef] | None = None,
+    optimizer_state_layers: Mapping[str, str] | None = None,
     optimizer_workspace_tensors: Iterable[TensorRef] | None = None,
     host_optimizer_state_refs: Iterable[TensorRef] | None = None,
     counted_device_type: str = "",
@@ -759,11 +761,21 @@ def estimate_static_memory(
     timeline = _build_timeline(lifetimes, phase_by_seq)
     peak_event = max(timeline, key=lambda item: item.active_bytes_after, default=None)
     phase_peaks = _phase_peak_active_bytes(timeline, events)
+    layer_param_totals: dict[str, int] = defaultdict(int)
+    for item in param_lifetimes:
+        # tensor_id format is "param:{part_idx}:{name}"
+        _, _, remainder = item.tensor_id.partition(":")
+        _, _, param_name = remainder.partition(":")
+        layer_param_totals[parameter_layer_scope(param_name)] += item.resident_num_bytes
+    persistent_param_bytes_by_layer = {
+        layer: layer_param_totals[layer] for layer in sorted(layer_param_totals, key=layer_scope_sort_key)
+    }
     plan = MemoryPlan(
         counted_device_type=counted_device_type,
         parameter_storage_dtype=parameter_storage_dtype or "",
         offload_ac_saved_tensors=offload_ac_saved_tensors,
         persistent_param_bytes=sum(item.resident_num_bytes for item in param_lifetimes),
+        persistent_param_bytes_by_layer=persistent_param_bytes_by_layer,
         persistent_buffer_bytes=sum(item.resident_num_bytes for item in buffer_lifetimes),
         # Host-resident weights keep their original precision bytes: the
         # storage-dtype projection estimates device residency only, while
@@ -797,6 +809,14 @@ def estimate_static_memory(
         steady_timeline = _build_timeline(steady_lifetimes, phase_by_seq)
         steady_peaks = _phase_peak_active_bytes(steady_timeline, events)
         plan.optimizer_state_bytes = sum(lifetime.resident_num_bytes for lifetime in states)
+        layer_state_totals: dict[str, int] = defaultdict(int)
+        state_layer_map = optimizer_state_layers or {}
+        for lifetime in states:
+            layer = state_layer_map.get(lifetime.storage_key, "unattributed")
+            layer_state_totals[layer] += lifetime.resident_num_bytes
+        plan.optimizer_state_bytes_by_layer = {
+            layer: layer_state_totals[layer] for layer in sorted(layer_state_totals, key=layer_scope_sort_key)
+        }
         plan.optimizer_state_storage_count = len(states)
         plan.host_optimizer_state_bytes = sum(host_state_bytes_by_key.values())
         plan.steady_state_peak_active_bytes = max((event.active_bytes_after for event in steady_timeline), default=0)

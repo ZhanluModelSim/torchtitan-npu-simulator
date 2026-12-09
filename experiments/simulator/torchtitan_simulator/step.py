@@ -210,6 +210,7 @@ def run_simulation_step(
         default_collective_context,
     )
     from torchtitan_simulator.capture.optimizer import (
+        collect_optimizer_state_refs_and_layers,
         optimizer_state_values,
         optimizer_workspace_values,
         split_optimizer_state_residency,
@@ -219,6 +220,7 @@ def run_simulation_step(
     )
 
     optimizer_state_tensors = None
+    optimizer_state_layers = None
     optimizer_host_state_tensors = None
     optimizer_workspace_tensors = None
     get_optional_mesh = getattr(parallel_dims, "get_optional_mesh", None)
@@ -286,7 +288,13 @@ def run_simulation_step(
         states = optimizer_state_values(optimizer_step)
         if enable_memory_tracking and states is not None:
             device_states, host_states = split_optimizer_state_residency(states)
-            optimizer_state_tensors = capture.memory_tensor_refs(device_states, name_prefix="optimizer_state")
+            optimizer_state_tensors, optimizer_state_layers = collect_optimizer_state_refs_and_layers(
+                device_states,
+                capture=capture,
+                model_parts=model_parts,
+                optimizer_step=optimizer_step,
+                name_prefix="optimizer_state",
+            )
             if any(host_states):
                 optimizer_host_state_tensors = capture.memory_tensor_refs(
                     host_states, name_prefix="optimizer_host_state"
@@ -386,6 +394,7 @@ def run_simulation_step(
             storage_lifetimes=capture.storage_lifetime_events(),
             initial_tensors=capture.initial_memory_tensors(),
             optimizer_state_tensors=optimizer_state_tensors,
+            optimizer_state_layers=optimizer_state_layers,
             optimizer_workspace_tensors=optimizer_workspace_tensors,
             host_optimizer_state_refs=optimizer_host_state_tensors,
             counted_device_type=memory_device_type,

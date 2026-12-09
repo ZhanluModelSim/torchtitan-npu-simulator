@@ -28,6 +28,8 @@ def test_configuration_metadata_keeps_runtime_outside_model_reset():
         assert not any(field["path"][0] == "model_overrides" for field in models[name]["fields"])
     common = {tuple(field["path"]): field for field in catalog["fields"]}
     assert common[("seq_len",)]["default"] == 128
+    assert common[("mixed_precision_reduce",)]["default"] == "bfloat16"
+    assert [c["value"] for c in common[("mixed_precision_reduce",)]["choices"]] == ["bfloat16", "float32"]
     assert common[("memory_offload_optimizer_states",)]["default"] is False
     assert common[("world_size",)]["group"] == "parallel"
 
