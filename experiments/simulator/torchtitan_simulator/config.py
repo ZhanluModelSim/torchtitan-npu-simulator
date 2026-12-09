@@ -319,6 +319,8 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
 
 
 PRESET_FACTORIES = {
+    "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
+    "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
     "kimi_k3_full": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_full",
     "kimi_k3_16layer_reduced": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_16layer_reduced",
@@ -400,12 +402,15 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "qwen3_5",
         "multi_head_moe",
         "system3",
+        "block_diffusion",
         "glm5_next",
     }:
         raise ValueError(
             "Supported model families are deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3 and glm5_next"
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3 and glm5_next"
         )
+    if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
+        raise ValueError("Block Diffusion capture currently supports unquantized training only")
     adaptations = []
     if simulation.model_overrides is not None:
         adaptations.append("typed geometry overrides rebuilt the complete native model configuration tree")
@@ -455,6 +460,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "qwen3_5": _QWEN3_5_OVERRIDES,
                 "system3": _SYSTEM3_OVERRIDES,
                 "glm5_next": _GLM5_NEXT_OVERRIDES,
+                "block_diffusion": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None

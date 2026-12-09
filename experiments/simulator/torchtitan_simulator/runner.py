@@ -27,7 +27,7 @@ from torchtitan_simulator.step import run_simulation_step
 from torchtitan_simulator.warmup import warmup_training_iteration
 
 
-def _gradient_manifest(model):
+def _gradient_manifest(model, *, allowed_missing=frozenset()):
     manifest = {}
     exemptions = []
     missing = []
@@ -57,7 +57,8 @@ def _gradient_manifest(model):
             continue
         gradient = parameter.grad
         if gradient is None:
-            missing.append(name)
+            if name not in allowed_missing:
+                missing.append(name)
             continue
         if gradient.shape != parameter.shape or gradient.dtype != parameter.dtype:
             raise RuntimeError(f"Gradient metadata differs from parameter {name}")
@@ -279,6 +280,8 @@ def _simulate(simulation, timings: HostTimings):
             inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs, host_splits=host_splits)}
             labels = labels.to("meta")
             gradient_manifest = {}
+            optional_gradients = getattr(model, "conditionally_unused_gradient_parameters", None)
+            expected_inactive = optional_gradients(seq_len) if optional_gradients is not None else frozenset()
             dense_gradient_exemptions = set()
             from torchtitan.distributed.utils import clip_grad_norm_, get_spmd_context
 
@@ -293,7 +296,7 @@ def _simulate(simulation, timings: HostTimings):
                         loss, _ = loss_fn(predictions, labels, global_valid_tokens, positions=input_dict["positions"])
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
-                manifest, exemptions = _gradient_manifest(model)
+                manifest, exemptions = _gradient_manifest(model, allowed_missing=expected_inactive)
                 gradient_manifest.update(manifest)
                 dense_gradient_exemptions.update(exemptions)
                 return loss
@@ -449,6 +452,10 @@ def _simulate(simulation, timings: HostTimings):
             }
             annotations["gradient_validation"] = gradient_manifest
             annotations["dense_gradient_exemptions"] = sorted(dense_gradient_exemptions)
+            if expected_inactive:
+                annotations["conditionally_unused_gradient_parameters"] = sorted(
+                    expected_inactive - gradient_manifest.keys()
+                )
             annotations["runtime_capabilities"] = dict(runtime.capabilities)
             annotations["simulation_assumptions"] = prepared.adaptations
             annotations["input_source"] = "synthetic single-document positions and valid next-token labels"
