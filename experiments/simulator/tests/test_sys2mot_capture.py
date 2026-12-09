@@ -403,7 +403,6 @@ def test_sys2mot_engram_table_pads_rows_for_non_divisible_ep():
     assert set(evidence) == {f"{name}.weight" for name in ("layers.1.engram.table", "layers.3.engram.table")}
 
 
-
 def _torch_numel(shape):
     result = 1
     for dim in shape:
@@ -447,9 +446,7 @@ def test_sys2mot_replicated_small_params_all_reduce_instead_of_padded_shards():
     # oa/position), each over the whole DP mesh.
     events = workload.iteration.schedule.annotations["communication_events"]
     replicate_ars = [
-        event
-        for event in events
-        if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]
+        event for event in events if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]
     ]
     assert counts["c10d.allreduce_.default"] == 9
     assert len(replicate_ars) == 9
@@ -485,6 +482,7 @@ def test_sys2mot_replicated_small_params_all_reduce_instead_of_padded_shards():
     # The replicated parameters still register dense gradients.
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     assert len(gradients) == _DENSE_PARAM_TENSORS
+
 
 def test_sys2mot_preset_rejects_mtp_modules():
     from torchtitan_npu.models.sys2mot.config_registry import sys2mot_debugmodel_multimodal

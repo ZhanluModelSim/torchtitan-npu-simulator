@@ -328,9 +328,7 @@ def test_system3_replicated_small_params_all_reduce_instead_of_padded_shards():
     # modality type embedding), each over the whole DP mesh.
     events = workload.iteration.schedule.annotations["communication_events"]
     replicate_ars = [
-        event
-        for event in events
-        if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]
+        event for event in events if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]
     ]
     assert counts["c10d.allreduce_.default"] == 10
     assert len(replicate_ars) == 10
@@ -649,7 +647,6 @@ def test_mixed_precision_mm_nodes_carry_compute_precision_fact():
     # Assert the helper directly and the attr on the captured engram kv
     # projections (fp32 host rows x bf16 parameter views).
     import torch
-
     from torchtitan_simulator.capture.dispatch_capture import (
         _MIXED_PRECISION_PROJECTIONS,
         _mixed_precision_compute,
