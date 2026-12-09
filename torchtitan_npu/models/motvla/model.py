@@ -232,6 +232,16 @@ class MoE(nn.Module):
         self.register_buffer("bias_image", torch.zeros(c.experts))
         self.experts = nn.ModuleList([SwiGLU(c.width, c.expert_dim, c.swiglu_limit) for _ in range(c.experts)])
         self.shared = SwiGLU(c.width, c.expert_dim, c.swiglu_limit)
+        self.grouped = None
+
+    def enable_grouped(self):
+        from .experts import GroupedRouting
+
+        self.grouped = GroupedRouting(self.experts, self.c.experts, self.c.topk)
+        del self.experts
+
+    def _valid_rows(self, valid):
+        return valid.flatten().nonzero().flatten()
 
     def _select_expert(self, ids, valid, expert):
         return torch.where((ids == expert) & valid.flatten()[:, None])
@@ -249,11 +259,14 @@ class MoE(nn.Module):
         weights = raw.gather(1, ids)
         weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-20) * self.c.route_scale
         y = self.shared(flat)
-        for i, expert in enumerate(self.experts):
-            rows, ranks = self._select_expert(ids, valid, i)
-            if rows.numel():
-                contribution = expert(flat[rows]) * weights[rows, ranks, None].to(flat.dtype)
-                y = y.index_add(0, rows, contribution)
+        if self.grouped is None:
+            for i, expert in enumerate(self.experts):
+                rows, ranks = self._select_expert(ids, valid, i)
+                if rows.numel():
+                    contribution = expert(flat[rows]) * weights[rows, ranks, None].to(flat.dtype)
+                    y = y.index_add(0, rows, contribution)
+        else:
+            y = self.grouped(flat, y, self._valid_rows(valid), weights, ids)
         if self.training:
             # Auxiliary-loss-free load balancing: update only selection bias.
             with torch.no_grad():

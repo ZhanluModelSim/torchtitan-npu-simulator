@@ -113,7 +113,7 @@ class RuntimeSession:
             )
             self.capabilities["motvla_routing"] = (
                 "fixed-shape nonzero and bincount; balanced expert counts, all image tokens valid, "
-                "seven text pads, no expert fusion"
+                "seven text pads; " + ("grouped expert GEMMs" if cfg.grouped_experts else "eager experts")
             )
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (

@@ -22,6 +22,12 @@ def install_motvla_meta_routing(scope, *, image_tokens, prefix_tokens):
 
     native_select = MoE._select_expert
     native_count = MoE._count_selected
+    native_valid_rows = MoE._valid_rows
+
+    def valid_rows(module, valid):
+        if valid.device.type != "meta":
+            return native_valid_rows(module, valid)
+        return torch.nonzero_static(valid.flatten(), size=valid.numel() - 7).flatten()
 
     def select(module, ids, valid, expert):
         if ids.device.type != "meta":
@@ -40,5 +46,6 @@ def install_motvla_meta_routing(scope, *, image_tokens, prefix_tokens):
         selected_rows = torch.nonzero_static(take, size=num_tokens).flatten()
         return _bincount_with_size(ids[selected_rows].flatten(), module.c.experts).float()
 
+    scope.replace(MoE, "_valid_rows", valid_rows)
     scope.replace(MoE, "_select_expert", select)
     scope.replace(MoE, "_count_selected", count)

@@ -14,7 +14,7 @@ from torchtitan.protocols.model import BaseModel
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
-from torchtitan_npu.models.motvla.model import VLA, Backbone, Config, Distiller, get_config
+from torchtitan_npu.models.motvla.model import VLA, Backbone, Config, Distiller, MoE, get_config
 
 
 class MotVLATraining(BaseModel):
@@ -23,6 +23,7 @@ class MotVLATraining(BaseModel):
         geometry: Config = field(default_factory=lambda: get_config("tiny"))
         views: int = 3
         distillation: bool = True
+        grouped_experts: bool = False
 
         @property
         def dim(self):
@@ -41,8 +42,15 @@ class MotVLATraining(BaseModel):
 
         def update_from_config(self, *, config, **kwargs):
             p = config.parallelism
-            if (p.tensor_parallel_degree, p.context_parallel_degree, p.expert_parallel_degree) != (1, 1, 1):
-                raise ValueError("MotVLA supports data parallelism only")
+            if (p.tensor_parallel_degree, p.context_parallel_degree) != (1, 1):
+                raise ValueError("MotVLA does not support TP or CP")
+            if p.expert_parallel_degree > 1:
+                if not self.grouped_experts:
+                    raise ValueError("MotVLA EP requires a grouped-experts preset")
+                if self.geometry.experts % p.expert_parallel_degree:
+                    raise ValueError("MotVLA expert count must be divisible by EP")
+                if p.spmd_backend != "partial_dtensor":
+                    raise ValueError("MotVLA EP requires the partial_dtensor backend")
             if p.data_parallel_replicate_degree > 1 and p.data_parallel_shard_degree == 1:
                 raise ValueError("MotVLA supports replication only alongside FSDP sharding")
             if config.activation_checkpoint is not None:
@@ -55,11 +63,17 @@ class MotVLATraining(BaseModel):
                 raise ValueError("Full MotVLA distillation requires a compatible teacher checkpoint and geometry")
             if config.training.dtype != "float32":
                 raise ValueError("MotVLA requires FP32 original parameters")
+            if self.grouped_experts and config.training.mixed_precision_param != "bfloat16":
+                raise ValueError("MotVLA grouped experts require BF16 compute weights")
 
     def __init__(self, config: Config):
         super().__init__()
         self.config = config
         self.student = VLA(config.geometry)
+        if config.grouped_experts:
+            for block in self.student.backbone.layers:
+                assert isinstance(block.ffn, MoE)
+                block.ffn.enable_grouped()
         if config.distillation:
             teacher_cfg = get_config("tiny_teacher")
             self.teacher = Backbone(teacher_cfg).eval().requires_grad_(False)
@@ -158,15 +172,24 @@ def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_c
     """Shard independently invoked Transformer blocks, then their owning training module."""
     if not parallel_dims.dp_enabled:
         return model
-    if parallel_dims.dp_replicate_enabled and parallel_dims.dp_shard_enabled:
-        dp_mesh = parallel_dims.get_mesh(["dp_replicate", "dp_shard"])
-    else:
-        dp_mesh = parallel_dims.get_mesh("dp_shard")
+    ep_mesh = parallel_dims.get_optional_mesh("ep")
+    dp_axis = "fsdp" if parallelism.spmd_backend == "partial_dtensor" else "dp_shard"
+    dp_mesh = parallel_dims.get_mesh(["dp_replicate", dp_axis] if parallel_dims.dp_replicate_enabled else dp_axis)
     policy = MixedPrecisionPolicy(
         param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
         cast_forward_inputs=False,
     )
+    if ep_mesh is not None:
+        edp_mesh = parallel_dims.get_mesh(["dp_replicate", "efsdp"] if parallel_dims.dp_replicate_enabled else "efsdp")
+        for block in model.student.backbone.layers:
+            assert isinstance(block.ffn, MoE)
+            routing = block.ffn.grouped
+            assert routing is not None
+            routing.apply_expert_parallel(ep_mesh)
+            sharded = fully_shard(routing.experts, mesh=edp_mesh, mp_policy=policy)
+            sharded.set_force_sum_reduction_for_comms(True)
+            sharded.set_gradient_divide_factor(dp_mesh.size())
     for block in (*model.student.backbone.layers, *model.student.action.blocks, *model.student.backbone.vision.blocks):
         fully_shard(block, mesh=dp_mesh, mp_policy=policy).set_force_sum_reduction_for_comms(True)
     ignored_params = set(model.teacher.parameters()) if model.teacher is not None else None
@@ -176,10 +199,12 @@ def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_c
     return model
 
 
-def _trainer(geometry, *, distillation, views, num_mtp_layers):
+def _trainer(geometry, *, distillation, views, num_mtp_layers, grouped_experts=False):
     if num_mtp_layers:
         raise ValueError("MotVLA has no MTP modules")
-    model = MotVLATraining.Config(geometry=get_config(geometry), distillation=distillation, views=views)
+    model = MotVLATraining.Config(
+        geometry=get_config(geometry), distillation=distillation, views=views, grouped_experts=grouped_experts
+    )
     optimizer = default_adamw(lr=3e-4, betas=(0.9, 0.999), weight_decay=0.01)
     if not distillation:
         # Bound DTensor metadata propagation per native fused AdamW call.
@@ -192,6 +217,9 @@ def _trainer(geometry, *, distillation, views, num_mtp_layers):
             ),
             default_group,
         ]
+    parallelism = ParallelismConfig(context_parallel_load_balancer=None)
+    if grouped_experts:
+        parallelism.spmd_backend = "partial_dtensor"
     return Trainer.Config(
         model_spec=ModelSpec(
             name="motvla",
@@ -205,7 +233,7 @@ def _trainer(geometry, *, distillation, views, num_mtp_layers):
         optimizer=optimizer,
         lr_scheduler=LRSchedulersContainer.Config(warmup_steps=0, decay_ratio=0.0),
         training=TrainingConfig(dtype="float32", seq_len=100, steps=5, local_batch_size=1, max_norm=1.0),
-        parallelism=ParallelismConfig(context_parallel_load_balancer=None),
+        parallelism=parallelism,
     )
 
 
@@ -219,3 +247,11 @@ def motvla_student30b(*, num_mtp_layers=0):
 
 def motvla_student300b(*, num_mtp_layers=0):
     return _trainer("student300b", distillation=False, views=3, num_mtp_layers=num_mtp_layers)
+
+
+def motvla_tiny_grouped(*, num_mtp_layers=0):
+    return _trainer("tiny", distillation=True, views=3, num_mtp_layers=num_mtp_layers, grouped_experts=True)
+
+
+def motvla_student300b_grouped(*, num_mtp_layers=0):
+    return _trainer("student300b", distillation=False, views=3, num_mtp_layers=num_mtp_layers, grouped_experts=True)

@@ -8,6 +8,8 @@ python -m torchtitan_simulator --config motvla_tiny --training.seq-len 100 --tra
 
 `seq_len` 是文本 token 数，范围为 100–200。preset 使用三个视角。每个 full 546×546 图含 1521 个 patch、39 个换行 token 和两个边界 token。每层 VLM 对完整前缀做全局因果 GQA。动作流的 51 个 Query 使用同层 VLM 的全部 K/V 和动作流自己的 K/V。
 
-模型保持原生算子边界。Meta 路由以均匀分配确定各专家索引的长度，仍捕获布尔选择、索引、权重和 routed/shared 专家运算。路由校正分别统计视觉和文本选中次数。真实设备执行从张量值决定专家路由，Meta 形状不会替代真实执行。
+基础 preset 使用源码的逐专家算子边界。Meta 路由以均匀分配确定各专家索引的长度，仍捕获布尔选择、索引、权重和 routed/shared 专家运算。路由校正分别统计视觉和文本选中次数。真实设备执行从张量值决定专家路由，Meta 形状不会替代真实执行。
 
-当前接通单 rank 和 FSDP。未启用 AC、EP、TP、CP、量化或完整设备训练。FSDP 使用原生 SUM 通信及显式缩放。大配置的 AdamW 更新按骨干层分组，每组超参数相同，缩小 DTensor 列表传播的单次规模。平台可通过 `examples/training/motvla_tiny.toml` 或 `motvla_student300b.toml` 导出 A5 950DT 仿真结果。
+可选 preset `motvla_tiny_grouped` 和 `motvla_student300b_grouped` 使用 expert-major 权重及 gate、up、down 三次 BF16 GroupedMatmul。EP 大于 1 时复用 TorchTitan 的计数交换、dispatch 和反向 combine。专家路径排除 padding，保持源模型的 SwiGLU clamp、路由权重乘法及图像和文本 bias 的本 rank 更新。Meta 输入固定为全视角有效和首个样本七个文本 padding，通信量基于均衡路由，不能代表实际 token 倾斜。GroupedMatmul 的专家权重按专家堆叠，参数名和优化器状态布局与 eager preset 不同，需要单独转换 checkpoint。
+
+基础 preset 支持单 rank、FSDP 和 HSDP。grouped preset 要求 EP 整除专家数。FSDP 使用原生 SUM 通信及显式梯度缩放。大配置的 AdamW 更新按骨干层分组，每组超参数相同，缩小 DTensor 列表传播的单次规模。当前未支持 AC、TP、CP、量化或完整设备训练。平台可通过 `examples/training/motvla_tiny.toml` 或 `motvla_student300b.toml` 导出 950DT 仿真结果，并用 `--set` 覆盖 `training.config` 选择 grouped preset。

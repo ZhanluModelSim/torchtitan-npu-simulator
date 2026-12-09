@@ -61,4 +61,4 @@
 
 ## MotVLA v4
 
-[MotVLA 训练捕获](motvla-integration.md)支持完整 patch、多模态联合训练的 tiny 配置，以及原生 30B／300B 学生几何。tiny 证据覆盖单 rank 与 FSDP 两个 rank。完整蒸馏依赖额外 teacher checkpoint。
+[MotVLA 训练捕获](motvla-integration.md)支持完整 patch、多模态联合训练的 tiny 配置，以及原生 30B／300B 学生几何。基础 preset 覆盖单 rank 和 FSDP。可选 grouped preset 复用 GroupedMatmul 和 TorchTitan EP，tiny 已验证 FSDP 4 rank、EP 2 的 Meta 全流程。完整蒸馏依赖额外 teacher checkpoint，真实 NPU 执行仍待验证。

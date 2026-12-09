@@ -320,8 +320,10 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
 
 PRESET_FACTORIES = {
     "motvla_tiny": "torchtitan_npu.models.motvla.training.motvla_tiny",
+    "motvla_tiny_grouped": "torchtitan_npu.models.motvla.training.motvla_tiny_grouped",
     "motvla_student30b": "torchtitan_npu.models.motvla.training.motvla_student30b",
     "motvla_student300b": "torchtitan_npu.models.motvla.training.motvla_student300b",
+    "motvla_student300b_grouped": "torchtitan_npu.models.motvla.training.motvla_student300b_grouped",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
     "kimi_k3_full": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_full",
     "kimi_k3_16layer_reduced": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_16layer_reduced",

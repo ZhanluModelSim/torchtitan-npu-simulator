@@ -63,7 +63,7 @@ def test_motvla_captures_reference_objective_and_gradients(world, rank):
     [
         ({"seq_len": 99}, "text length"),
         ({"activation_checkpoint_mode": "full"}, "activation checkpointing"),
-        ({"world_size": 2, "expert_parallel_degree": 2}, "data parallelism only"),
+        ({"world_size": 2, "expert_parallel_degree": 2}, "requires a grouped-experts preset"),
         ({"enable_quantized_training": True}, "quantization"),
         ({"num_mtp_modules": 1}, "no MTP"),
     ],
@@ -72,3 +72,78 @@ def test_unsupported_motvla_config_is_rejected(kwargs: dict[str, Any], message: 
     options: dict[str, Any] = {"config": "motvla_tiny", "seq_len": 100, **kwargs}
     with pytest.raises(ValueError, match=message):
         prepare_config(SimulationConfig(**options))
+
+
+def test_grouped_motvla_experts_match_native_routing_gradients_and_biases():
+    from copy import deepcopy
+
+    import torch
+
+    from torchtitan_npu.models.motvla.model import MoE, get_config
+
+    torch.manual_seed(2026)
+    reference = MoE(get_config("tiny"))
+    grouped = deepcopy(reference)
+    grouped.enable_grouped()
+    x = torch.randn(2, 17, reference.c.width, requires_grad=True)
+    grouped_x = x.detach().clone().requires_grad_()
+    image = torch.arange(17).expand(2, -1) < 9
+    valid = torch.arange(17).expand(2, -1) < 14
+    expected = reference(x, image, valid)
+    actual = grouped(grouped_x, image, valid)
+    torch.testing.assert_close(actual, expected)
+    expected.square().sum().backward()
+    actual.square().sum().backward()
+    torch.testing.assert_close(grouped_x.grad, x.grad)
+    for name in ("bias_image", "bias_text"):
+        torch.testing.assert_close(getattr(grouped, name), getattr(reference, name), rtol=0, atol=0)
+    for name in ("gate", "up", "down"):
+        stacked_grad = getattr(grouped.grouped.experts, name).grad
+        for expert_idx, expert in enumerate(reference.experts):
+            param = getattr(expert, name).weight
+            expected_grad = param.grad if param.grad is not None else torch.zeros_like(param)
+            torch.testing.assert_close(stacked_grad[expert_idx], expected_grad)
+    for name, param in reference.named_parameters():
+        if not name.startswith("experts."):
+            torch.testing.assert_close(grouped.get_parameter(name).grad, param.grad)
+
+
+def test_motvla_ep_captures_grouped_gemms_and_excludes_padding_from_expert_exchange():
+    workload = simulate(
+        SimulationConfig(
+            config="motvla_tiny_grouped",
+            seq_len=100,
+            local_batch_size=1,
+            world_size=4,
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    counts = Counter(node.annotations["raw_op_type"] for node in nodes)
+    assert counts["aten._grouped_mm.default"] == 8 * (3 + 6)
+    assert counts["_c10d_functional.all_to_all_single.default"] == 8 * (3 + 2)
+    proofs = [facts["a2a_proof"] for node in nodes if "a2a_proof" in (facts := node.attrs.get("collective_facts", {}))]
+    assert len(proofs) == 8 * (2 + 2)
+    assert all(proof["ordered_group"] == [0, 1] for proof in proofs)
+    assert all(proof["num_tokens_per_rank"] == [225, 225] for proof in proofs)
+    annotations = workload.iteration.schedule.annotations
+    assert "student.backbone.layers.0.ffn.grouped.experts.gate" in annotations["gradient_validation"]
+
+
+def test_motvla_grouped_meta_casts_fp32_master_weights_for_native_gemm():
+    import torch
+
+    from torchtitan_npu.models.motvla.model import MoE, get_config
+
+    config = get_config("tiny")
+    with torch.device("meta"):
+        module = MoE(config)
+        module.enable_grouped()
+        experts = module.grouped.experts
+        tokens = torch.empty(8, config.width, requires_grad=True)
+        counts = torch.empty(config.experts, dtype=torch.int64)
+        output = experts(tokens, counts)
+        output.sum().backward()
+    assert output.shape == tokens.shape and output.dtype == torch.float32
+    assert experts.gate.grad.shape == experts.gate.shape
