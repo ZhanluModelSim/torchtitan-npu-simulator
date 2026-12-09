@@ -34,21 +34,31 @@ class RuntimeSession:
         if any(group.optimizer_name == "DistMuon" for group in prepared.trainer.optimizer.param_groups):
             from torchtitan_simulator.compat.muon import install_meta_muon
 
-            self.capabilities.update(install_meta_muon(self.patches))
+            self.capabilities.update(
+                install_meta_muon(self.patches, bucket_count=prepared.simulation.muon_bucket_count)
+            )
         if prepared.simulation.enable_quantized_training:
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
+        if prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"} or (
+            "torchtitan_npu.override.common.varlen_attention.asc" in prepared.trainer.override.imports
+        ):
+            import spmd_types
+
+            from torchtitan_simulator.compat.attention import _FusionAttentionV3MetaAutograd
+
+            spmd_types.register_local_autograd_function(_FusionAttentionV3MetaAutograd)
         if prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1"}:
             from torchtitan_simulator.compat.kimi import install_kimi_virtual_fusions
 
             install_kimi_virtual_fusions(self.patches)
             self.capabilities["kimi_virtual_fusions"] = "dispatcher Meta/autograd; legacy fusion boundaries"
         if prepared.trainer.model_spec.name == "kimi_k3_1":
-            from torchtitan_simulator.compat.kimi_dsa import install_kimi_dsa_virtual_fusions
+            from torchtitan_simulator.compat.kimi_dsa import install_kimi_dsa_native_capture
 
-            install_kimi_dsa_virtual_fusions(self.patches)
-            self.capabilities["kimi_dsa_virtual_fusions"] = "selected-key Meta/autograd; explicit saved output/LSE"
+            install_kimi_dsa_native_capture(self.patches, short_sparse=prepared.simulation.kimi_k31_short_sparse)
+            self.capabilities["kimi_dsa_native_capture"] = "absorbed SFA with shared latent KV and native gradients"
         if prepared.trainer.model_spec.name == "system3":
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
             from torchtitan_simulator.compat.system3_fusions import install_system3_virtual_fusions
@@ -67,6 +77,10 @@ class RuntimeSession:
             self.capabilities["qwen3_5_gdn_meta_bridge"] = (
                 "dispatcher Meta/autograd; Triton GDN fusion boundary and text input adapter"
             )
+        if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.trainer.model_spec.model.head_parallel:
+            from torchtitan_simulator.compat.routing import observe_head_parallel_exchange
+
+            observe_head_parallel_exchange(self.patches)
         if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.simulation.enable_sla2_fusion:
             from torchtitan_simulator.compat.multi_head_moe import install_multi_head_moe_meta_support
 
@@ -91,6 +105,21 @@ class RuntimeSession:
             self.capabilities["sys2mot_norm_rotary_capture_boundaries"] = (
                 f"vendor fused npu.npu_rms_norm / npu.npu_rotary_mul[half] with Meta autograd bridges ({bridges})"
             )
+        if prepared.trainer.model_spec.name == "glm5_next":
+            from torchtitan_simulator.compat.flash_attention import install_meta_flash_attention
+            from torchtitan_simulator.compat.glm5_next import (
+                install_glm5_next_input_adapter,
+                install_glm5_next_meta_support,
+            )
+            from torchtitan_simulator.compat.swiglu import install_npu_swiglu_autograd
+
+            install_glm5_next_meta_support(self.patches)
+            install_glm5_next_input_adapter(self.patches)
+            self.capabilities["glm5_next_meta_bridge"] = (
+                "meta nonzero assumption for the DSA indexer pooling; maskless text input adapter"
+            )
+            self.capabilities["glm5_next_swiglu_meta_autograd"] = install_npu_swiglu_autograd(self.patches)
+            self.capabilities["glm5_next_flash_attention_bridge"] = install_meta_flash_attention(self.patches)
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (
                 install_deepseek_v4_1_input_adapter,
@@ -113,6 +142,13 @@ class RuntimeSession:
             install_meta_norm_buffers(self.patches, owner.AscRMSNorm)
             self.capabilities["rms_norm_buffer_device"] = "meta"
             self.capabilities["rms_norm_meta_autograd"] = install_meta_norm_autograd(self.patches)
+        if any(
+            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.common.swiglu_group.")
+            for entry in imports
+        ):
+            from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
+
+            self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
         if "torchtitan_npu.override.common.token_dispatcher.asc" in imports:
             from torchtitan_simulator.compat.permute import install_meta_permute_autograd
 
@@ -140,8 +176,11 @@ class RuntimeSession:
             isinstance(entry, str) and entry.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc")
             for entry in imports
         ):
+            from torchtitan_simulator.compat.smla import install_deepseek_v4_smla_geometry
+
             owner = import_module("torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc")
             self.capabilities["cann_metadata"] = install_metadata_dispatch(self.patches, owner)
+            install_deepseek_v4_smla_geometry(self.patches, owner)
 
 
 @contextmanager

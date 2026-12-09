@@ -65,7 +65,7 @@ def test_qwen3_5_param_formula_matches_native_geometry():
     ],
     ids=["single", "fsdp-first", "fsdp-last", "hsdp", "full-ac", "selective-ac"],
 )
-def test_qwen3_5_capture_reaches_iteration_with_virtual_gdn_and_flex_boundaries(world, replicate, rank, ac):
+def test_qwen3_5_capture_reaches_iteration_with_gdn_and_native_causal_attention(world, replicate, rank, ac):
     workload = simulate(
         SimulationConfig(
             config="qwen3_5_debugmodel",
@@ -83,8 +83,8 @@ def test_qwen3_5_capture_reaches_iteration_with_virtual_gdn_and_flex_boundaries(
     for op in (
         "virt.gated_delta_rule.default",
         "virt.gated_delta_rule_grad.default",
-        "virt.flex_attention.default",
-        "virt.flex_attention_grad.default",
+        "npu.npu_fusion_attention_v3.default",
+        "npu.npu_fusion_attention_grad_v3.default",
     ):
         assert counts[op] > 0, op
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
@@ -100,8 +100,6 @@ def test_qwen3_5_capture_reaches_iteration_with_virtual_gdn_and_flex_boundaries(
     assert {n.annotations["raw_op_type"] for n in custom} == {
         "virt.gated_delta_rule.default",
         "virt.gated_delta_rule_grad.default",
-        "virt.flex_attention.default",
-        "virt.flex_attention_grad.default",
     }
     assert all(
         "tensor_semantics" not in n.attrs
@@ -125,31 +123,14 @@ def test_qwen3_5_capture_reaches_iteration_with_virtual_gdn_and_flex_boundaries(
     # cu_seqlens; the direct-dispatch test covers the absent-reset branch.
     assert roles == ["query", "key", "value", "decay_gate", "update_gate", "state_reset_mask"]
     assert tuple(gdn_forward.inputs[5].shape) == (1, 16)
-    flex_forwards = [n for n in custom if n.annotations["raw_op_type"] == "virt.flex_attention.default"]
-    assert flex_forwards
-    for node in flex_forwards:
-        bindings = {item["role"]: item for item in node.attrs["tensor_semantics"]["inputs"]}
-        # The causal BlockMask payload stays connected to every flex fusion
-        # node as dependency inputs with declared mask semantics (PR #19
-        # review): the block counts and indices per query block, full-block
-        # documentary counts included, survive into the captured node facts
-        # instead of being dropped at the boundary.
-        expected_flex_roles = {
-            "key_block_count_mask",
-            "key_block_index_mask",
-            "query_block_count_mask",
-            "query_block_index_mask",
-            "full_key_block_count_mask",
-            "full_key_block_index_mask",
-            "full_query_block_count_mask",
-            "full_query_block_index_mask",
-        }
-        assert expected_flex_roles <= set(bindings)
-        counts_tensor = node.inputs[bindings["key_block_count_mask"]["index"]]
-        indices_tensor = node.inputs[bindings["key_block_index_mask"]["index"]]
-        assert len(counts_tensor.shape) == 3 and len(indices_tensor.shape) == 4
-        assert counts_tensor.dtype == "int32" and indices_tensor.dtype == "int32"
-        assert counts_tensor.shape[:3] == indices_tensor.shape[:3]
+    native = [n for n in nodes if n.annotations["raw_op_type"] == "npu.npu_fusion_attention_v3.default"]
+    assert native
+    for node in native:
+        bindings = dict(node.attrs["input_tensor_bindings"])
+        assert bindings["atten_mask"] is not None
+        assert node.attrs["sparse_mode"] == 3
+        assert node.inputs[bindings["atten_mask"]].dtype == "bool"
+        assert dict(node.attrs["attention_geometry"])["query_lens"] == (16,)
 
 
 @pytest.mark.parametrize(

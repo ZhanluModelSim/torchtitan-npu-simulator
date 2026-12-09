@@ -21,7 +21,7 @@
 | 训练精度 | 当前完整 DSV4/Kimi/Qwen3.5 捕获要求原始参数 FP32；计算参数 BF16/FP32，梯度归约 FP32；build-only 接受不等于完整捕获可用 | [test_precision.py](../tests/test_precision.py)、[test_kimi_capture.py](../tests/test_kimi_capture.py) |
 | MXFP8 | 显式 `enable_quantized_training` 和原生 `all_mxfp8` recipe；需要配套 TorchAO-NPU，不能从 preset 名称推断；保留实际 code/scale 与原生参数选择 | [test_s4_mxfp8.py](../tests/test_s4_mxfp8.py)、[test_kimi_quantization.py](../tests/test_kimi_quantization.py) |
 | AC 与 selective save-set | none/full/selective；选择项以 `selective_ac.py` 为准；未命中实际 comm cache 时 warning，不伪造命中 | [test_s3_native_lifetimes.py](../tests/test_s3_native_lifetimes.py)、[test_s4_mxfp8.py](../tests/test_s4_mxfp8.py) |
-| GBS／GA 与稳态捕获 | 默认先按 GA 预热一轮，再捕获单 microbatch F/B 与一次 O；scheduler 不参与预热；GA 时间展开由下游处理 | [test_warmup.py](../tests/test_warmup.py)、[结构预热](steady-state-capture.md) |
+| GBS／GA 与稳态捕获 | 原生配置准备按有效 DP 和本地微批校验 GBS、推导 GA。预热复用该 GA，再捕获单 microbatch F/B 与一次 O；scheduler 不参与预热；GA 时间展开由下游处理 | [批次与草稿预检](upstream-integration.md#按草稿查询一个字段)、[结构预热](steady-state-capture.md) |
 | Muon 混合优化器 | DSV4，TP=CP=PP=1；原生 DistMuon＋AdamW、DP/HSDP/EP、矩阵计算和双向 all-to-all；EP=1 支持三维专家权重在单个分片轴上的 Shard(1)→Shard(0) 转换；不执行真实 peer 计划哈希比较；拒绝量化、replica dedup、native swap/virtual；支持整段聚合状态卸载 | [Muon 捕获](muon.md)、[捕获测试](../tests/test_muon_capture.py)、[预取依赖测试](../tests/test_muon_dependencies.py) |
 
 ## 并行、捕获与交付
@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | DP/FSDP/HSDP、EP、TP/SP、CP | 按原生 parallelize 与合法 mesh 执行；单进程捕获一个 logical rank；各模型组合以对应测试为准，不代表全部并行度笛卡尔积 | `compat/distributed.py`；[test_dsv4_capture.py](../tests/test_dsv4_capture.py)、[test_kimi_parallel.py](../tests/test_kimi_parallel.py) |
 | 原生通信与 autograd | functional/c10d/DTensor transport、实际 group/ranks、归约到 clip/update 的依赖；fake process group 不证明真实 HCCL 性能 | [test_native_collectives.py](../tests/capture/test_native_collectives.py)、[test_fsdp_group_capture.py](../tests/test_fsdp_group_capture.py) |
-| 通信语义事实 v2 | 四个精确 AG／RS／AR／A2A 原语的组、归约和缓冲事实。记录 RS 原生标量乘数以及已证明的 EP 全组分流与反向转置，缺字段时标记 unresolved | [通信事实契约](capture-runtime.md#通信语义事实-v2)、[test_collective_facts.py](../tests/capture/test_collective_facts.py) |
+| 通信语义事实 v2 | 记录 AG／RS／AR／A2A 的原生组、归约与缓冲关系，覆盖原地 AR 和 functional AR／AG／RS；保留 RS 的原生标量乘数。A2A 全组事实包括 EP 分流、System3 Engram 的去重前均衡请求矩阵与回包转置、Multi-Head-MoE 头并行的固定分块和对应反向交换。缺字段时标记 unresolved | [通信事实契约](capture-runtime.md#通信语义事实-v2)、[test_collective_facts.py](../tests/capture/test_collective_facts.py) |
 | EP single exchange | DSV4/Kimi 共用原生 functional single 适配；count/data/score 顺序和异常恢复；均衡路由是声明假设 | [EP 交换说明](ep-single-transport.md)、[test_routing.py](../tests/test_routing.py) |
 | 流与事件等待 | 同流前沿、event record 快照、wait_event/wait_stream、零耗时控制节点；无等待的流保持独立 | [流控制依赖](stream-control-dependencies.md)、[test_fsdp_stream_capture.py](../tests/test_fsdp_stream_capture.py) |
 | FSDP 通信视图 | 默认隐藏 FSDP scope 非通信准备工作，保留通信/模型计算/控制依赖；源图保留作审计，内存不跟随过滤 | [捕获契约](capture-runtime.md#fsdp-通信视图)、[test_fsdp_communication_view.py](../tests/capture/test_fsdp_communication_view.py) |

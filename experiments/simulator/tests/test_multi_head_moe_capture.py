@@ -157,6 +157,21 @@ def test_multi_head_moe_head_parallel_dispatches_static_all_to_all():
     # backward: static shapes, so no token-count exchange precedes the data
     # all-to-alls (EP mode pays one extra count exchange per direction).
     assert counts["_c10d_functional.all_to_all_single.default"] == 16
+    for phase in ("F", "B"):
+        exchanges = [
+            node
+            for node in workload.step_templates[f"s0_{phase}"].nodes.values()
+            if node.annotations.get("raw_op_type") == "_c10d_functional.all_to_all_single.default"
+        ]
+        expected_blocks = {(4, 16, 64): 2, (32, 2, 64): 16}
+        assert Counter(node.inputs[0].shape for node in exchanges) == dict.fromkeys(expected_blocks, 4)
+        for node in exchanges:
+            facts = node.attrs["collective_facts"]
+            block = expected_blocks[node.inputs[0].shape]
+            assert facts["source"] == "multi_head_moe_static_head_exchange_v1"
+            assert facts["send_rows"] == facts["recv_rows"] == [[block, block], [block, block]]
+            assert facts["ordered_group"] == [0, 1] and facts["tensor_contract"]["uniform_across_ranks"]
+            assert "unresolved_fields" not in facts
     comm = [n for n in nodes if n.op_type in ("all_to_all", "reduce_scatter")]
     assert len(comm) == 16 + 11
     gradients = workload.iteration.schedule.annotations["gradient_validation"]

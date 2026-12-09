@@ -10,16 +10,18 @@ import weakref
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed._functional_collectives import all_to_all_single
+from torch.distributed._functional_collectives import all_gather_single_autograd, all_reduce, all_to_all_single
 from torch.distributed.device_mesh import DeviceMesh
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan_simulator.capture.collective_facts import (
     collective_fact_scope,
     install_reduce_scatter_observer,
+    native_collective_facts,
     reduction_name,
     retain_backward_facts,
 )
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
+from torchtitan_simulator.capture.native_transport import transport_operands
 from torchtitan_simulator.compat.patches import PatchScope
 from torchtitan_simulator.compat.routing import install_balanced_dispatch
 
@@ -62,6 +64,111 @@ def test_native_ag_rs_ar_keep_actual_sparse_rank_group_and_named_reduction(spars
     assert ar.attrs["collective_facts"]["reduction"]["operation"] == "MAX"
     assert ar.attrs["reduce_op"] == "max"
     assert ar.attrs["collective_facts"]["buffer_relation"] == "inplace"
+
+
+@pytest.mark.parametrize("operation", ["sum", "max", "min", "avg", "product", "band", "bor", "bxor", "unused"])
+def test_functional_allreduce_delivers_native_literal_out_of_place(sparse_group, operation):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        tensor = torch.empty(3, device="meta", dtype=torch.int32)
+        result = torch.ops._c10d_functional.all_reduce.default(tensor, operation, sparse_group.group_name)
+        torch.ops._c10d_functional.wait_tensor.default(result)
+
+    assert result.untyped_storage()._cdata != tensor.untyped_storage()._cdata
+    (node,) = _communication_nodes(capture)
+    assert node.attrs["input_tensor_bindings"] == (("input", 0),)
+    assert node.attrs["reduce_op"] == operation
+    facts = node.attrs["collective_facts"]
+    assert facts["primitive"] == "_c10d_functional.all_reduce.default"
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["capture_rank"] == 3
+    assert facts["buffer_relation"] == "distinct"
+    assert facts["tensor_contract"]["dense"] and facts["tensor_contract"]["uniform_across_ranks"]
+    assert facts["reduction"] == {
+        "operation": None if operation == "unused" else operation.upper(),
+        "pre_scale": 1.0,
+        "post_scale": 1.0,
+        "scale_implemented_by_nodes": False,
+        "source": "native_functional_reduce_op_v1",
+    }
+    assert facts.get("unresolved_fields", []) == (["reduction.operation"] if operation == "unused" else [])
+
+
+def test_functional_cp_gather_and_its_backward_keep_native_geometry(sparse_group):
+    source = torch.empty(2, 3, 5, device="meta", requires_grad=True)
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        gathered = all_gather_single_autograd(source, gather_dim=1, group=sparse_group)
+        gathered.sum().backward()
+
+    assert gathered.shape == (2, 6, 5)
+    ag, rs = _communication_nodes(capture)
+    for node in (ag, rs):
+        facts = node.attrs["collective_facts"]
+        assert facts["capture_rank"] == 3 and facts["ordered_group"] == [1, 3]
+        assert facts["buffer_relation"] == "distinct"
+        assert facts["tensor_contract"]["dense"] and facts["tensor_contract"]["uniform_across_ranks"]
+        assert "unresolved_fields" not in facts
+        assert node.attrs["input_tensor_bindings"] == (("input", 0),)
+        assert node.attrs["group_size"] == 2
+    assert ag.attrs["collective_facts"]["primitive"] == "_c10d_functional.all_gather_into_tensor.default"
+    assert ag.inputs[0].shape == rs.outputs[0].shape == (2, 3, 5)
+    assert ag.outputs[0].shape == rs.inputs[0].shape == (4, 3, 5)
+    assert "reduction" not in ag.attrs["collective_facts"]
+    assert rs.attrs["collective_facts"]["primitive"] == "_c10d_functional.reduce_scatter_tensor.default"
+    assert rs.attrs["reduce_op"] == "sum"
+    assert rs.attrs["collective_facts"]["reduction"] == {
+        "operation": "SUM",
+        "pre_scale": 1.0,
+        "post_scale": 1.0,
+        "scale_implemented_by_nodes": False,
+        "source": "native_functional_reduce_op_v1",
+    }
+
+
+@pytest.mark.parametrize("operation,expected", [("max", "MAX"), ("unused", None)])
+def test_functional_scatter_records_actual_reduction(sparse_group, operation, expected):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        result = torch.ops._c10d_functional.reduce_scatter_tensor.default(
+            torch.empty(4, 3, device="meta"), operation, 2, sparse_group.group_name
+        )
+        torch.ops._c10d_functional.wait_tensor.default(result)
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["reduction"]["operation"] == expected
+    assert facts.get("unresolved_fields", []) == (["reduction.operation"] if expected is None else [])
+
+
+@pytest.mark.parametrize(
+    "group_size,shape,missing",
+    [
+        (None, (4, 3), "group_size"),
+        (True, (4, 3), "group_size"),
+        (0, (4, 3), "group_size"),
+        (3, (6, 3), "group_size"),
+        (2, (2, 6), "tensor_contract.uniform_across_ranks"),
+    ],
+)
+def test_functional_gather_cannot_certify_inconsistent_group_or_shard(sparse_group, group_size, shape, missing):
+    op = torch.ops._c10d_functional.all_gather_into_tensor.default
+    args = (torch.empty(2, 3, device="meta"), group_size, sparse_group.group_name)
+    facts = native_collective_facts(op, args, {}, transport_operands(op, args), torch.empty(shape, device="meta"))
+    assert facts["unresolved_fields"] == [missing]
+    assert facts["tensor_contract"]["uniform_across_ranks"] is False
+
+
+def test_functional_allreduce_wrapper_tag_preserves_sparse_group(sparse_group):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        result = all_reduce(torch.empty(3, device="meta"), "sum", sparse_group, tag="caller-tag")
+        torch.ops._c10d_functional.wait_tensor.default(result)
+
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["capture_rank"] == 3
+    assert "unresolved_fields" not in facts
 
 
 @pytest.mark.parametrize("factor", [0.25, 1.0, 0.0, -0.5])
@@ -163,6 +270,24 @@ def test_local_equal_a2a_splits_alone_do_not_prove_full_group(sparse_group):
     facts = node.attrs["collective_facts"]
     assert facts["tensor_contract"]["uniform_across_ranks"] is False
     assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
+
+
+def test_native_alltoall_base_without_packed_plan_keeps_local_splits_unresolved(sparse_group):
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        output = torch.empty(5, device="meta")
+        source = torch.empty(3, device="meta")
+        dist.all_to_all_single(output, source, [4, 1], [2, 1], group=sparse_group)
+
+    (node,) = _communication_nodes(capture)
+    facts = node.attrs["collective_facts"]
+    assert facts["primitive"] == "c10d.alltoall_base_.default"
+    assert facts["ordered_group"] == [1, 3]
+    assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
+    assert "send_rows" not in facts
+    assert tuple(node.attrs["input_split_sizes"]) == (2, 1)
+    assert tuple(node.attrs["output_split_sizes"]) == (4, 1)
+    assert dict(node.attrs["input_tensor_bindings"]) == {"output": 0, "input": 1}
 
 
 def test_native_a2a_backward_uses_transpose_of_exact_forward_proof(sparse_group):
@@ -294,3 +419,44 @@ def test_balanced_routing_rejects_an_unverified_router_before_producing_proof(sp
     model.add_module("unbalanced", _RouterModel(sparse_group, balanced=False))
     with PatchScope() as scope, pytest.raises(ValueError, match="every router"):
         install_balanced_dispatch(scope, model, uniform_geometry_source="test_uniform_spmd_input_v1")
+
+
+@pytest.mark.parametrize("positions,per_owner", [(3, [2, 1]), (1, [1, 0])])
+def test_engram_lookup_return_and_gradient_keep_pairwise_splits(sparse_group, positions, per_owner):
+    from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+    from torchtitan_npu.models.system3.model import System3HostHashTable
+
+    mesh = DeviceMesh.from_group(sparse_group, "cpu", mesh=[1, 3])
+    with torch.device("meta"):
+        table = System3HostHashTable.Config(capacity=8, num_heads=1, head_dim=4).build()
+        ids = torch.empty(1, positions, 1, dtype=torch.int64)
+    table._ep_mesh = mesh
+    table._ep_size = mesh.size()
+    capture = OpDispatchCapture(record_memory=False)
+    with PatchScope() as scope:
+        install_system3_engram_meta_support(scope)
+        with capture:
+            result = table(ids)
+            result.sum().backward()
+
+    requests = [per_owner, per_owner]
+    replies = [[per_owner[0]] * 2, [per_owner[1]] * 2]
+    counts = [[1, 1], [1, 1]]
+    exchanges = _communication_nodes(capture)
+    assert len(exchanges) == 4
+    for node, (send, receive) in zip(
+        exchanges, [(counts, counts), (requests, replies), (replies, requests), (requests, replies)], strict=True
+    ):
+        facts = node.attrs["collective_facts"]
+        assert facts["source"] == "system3_engram_balanced_lookup_v1"
+        assert facts["ordered_group"] == [1, 3] and facts["capture_rank"] == 3
+        assert facts["send_rows"] == send and facts["recv_rows"] == receive
+        assert node.attrs["input_split_sizes"] == send[1] and node.attrs["output_split_sizes"] == receive[1]
+        assert "unresolved_fields" not in facts
+        tail = node.inputs[0].shape[1:]
+        assert facts["rank_input_shapes"] == [(sum(row), *tail) for row in send]
+        assert facts["rank_output_shapes"] == [(sum(row), *tail) for row in receive]
+        assert node.outputs[0].shape == (sum(receive[1]), *tail)
+    assert result.shape == (1, positions, 4)
+    assert table._pending_sparse_grad.values().shape == (2 * per_owner[1], 4)

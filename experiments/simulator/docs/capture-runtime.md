@@ -64,15 +64,23 @@ FSDP wrapper 可能延迟安装或刷新。正式观察器在结构预热后安�
 
 ### 通信语义事实 v2
 
-`attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_to_all_single.default` 和 DeepSeek V4 CP 下的 `c10d.alltoall_.default`。
+`attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_reduce.default`、`_c10d_functional.all_gather_into_tensor.default`、`_c10d_functional.reduce_scatter_tensor.default`、`_c10d_functional.all_to_all_single.default`、`c10d.alltoall_base_.default` 和 DeepSeek V4 CP 下的 `c10d.alltoall_.default`。
 
-事实包含 `schema_version=2`、精确 primitive、实际 global capture rank、有序组、实际 dense／contiguous 检查、原语的跨 rank 等形保证和逻辑缓冲关系。归约从仍可解释的原生枚举或 TorchBind `op()` 读取，按安装版本的具名枚举映射到 `reduction.operation`，与通用参数绑定并存；不能从 opaque 文本或 FSDP 场景推断 SUM。多 rank 的 AG 本地 alias 不能证明全组 alias，缺全组保证时保守交付 `distinct`；只有单 rank 可凭完整本地 storage／offset 证据交付 `same_region`。原地 AR 由原语契约确定。
+事实包含 `schema_version=2`、精确 primitive、实际 global capture rank、有序组、实际 dense／contiguous 检查、原语的跨 rank 等形保证和逻辑缓冲关系。c10d 归约从仍可解释的原生枚举或 TorchBind `op()` 读取，按安装版本的具名枚举映射到 `reduction.operation`，与通用参数绑定并存；不能从 opaque 文本或 FSDP 场景推断 SUM。多 rank 的 AG 本地 alias 不能证明全组 alias，缺全组保证时保守交付 `distinct`；只有单 rank 可凭完整本地 storage／offset 证据交付 `same_region`。c10d 原地 AR 交付 `inplace`。functional AR、AG、RS 返回独立张量，交付 `distinct`。functional AR 与 RS 从 schema 的 `reduce_op` 字符串记录原生归约（如 `sum`、`max` 对应 SUM、MAX）和单位缩放，来源为 `native_functional_reduce_op_v1`。缺少归约语义的取值标记 `reduction.operation` 未解析。
+
+functional AG 和 RS 以原生 `input` 和返回张量描述分片与聚合缓冲区，按已解析的有序组检查 `group_size`，并核对完整张量的第 0 维等于分片第 0 维乘以组大小，其余维度一致。Kimi CP 可以在模型第 1 维聚合；wrapper 的重排在图中单独可见。组大小或原生 shape 不一致时，记录未解析字段并撤回跨 rank 等形声明。
 
 Meta 运行时在 `torch.distributed.reduce_scatter_single` 调用边界读取原生 `ReduceOp.factor`，并以输入、输出张量身份关联到对应的 RS dispatch。退出调用时清除关联。标量乘数记录为捕获 rank 的 `reduction.pre_scale`，`post_scale` 为 1，`scale_implemented_by_nodes` 为 false。原生后端负责该次乘法。TorchBind 只暴露归约身份，tensor 乘数、非有限值和绕过观察边界的调用均记录 `reduction.pre_scale` 缺失。v1 的默认值 1.0 对 PREMUL_SUM 无效。
 
 EP 适配在所有 router 的 force-load-balance 已核验、且入口明确交付同 geometry 的 synthetic SPMD 来源时，生成版本化 `torchtitan_balanced_ep_v1` 证明，区分 dispatch／combine；count exchange 交付完整 equal 行矩阵。不从本 rank 的一行 split 或均匀 shape 推断全组矩阵。原生 A2A autograd 节点 metadata 保存对应证明，反向捕获读取实际节点，转置矩阵并交换全组 input／output shape，不替换原生求梯度函数。
 
-缺实际组、归约或完整 split 通过 `unresolved_fields` 明示；Muon 等其他 A2A 来源未交付全组矩阵或证明时同样保留缺失，下游必须拒绝完整通信预测。结构预热、FSDP 通信视图、卸载计划与静态显存口径不因新增事实改变。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归入口见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)；这些测试不证明设备数值或通信性能。
+System3 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
+
+Multi-Head-MoE 头并行在 token 与头之间转置归属。dispatch 按每个 peer 的本地头数分块，combine 按每个 peer 的本地 token 数分块。固定形状的原生 A2A 在前向和对应反向均交付等分矩阵，来源为 `multi_head_moe_static_head_exchange_v1`，分块独立于 router 的 top-k。
+
+Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域路由。正式捕获按原生的源 rank 选择规则累计每个收发 rank 对的扁平元素数，核对本 rank 收发列表和实际进程组顺序，再把矩阵与各 rank 的缓冲区形状写入对应的 `c10d.alltoall_base_.default` 节点，来源为 `torchtitan_muon_packed_routes_v1`。实现见 [muon_exchange.py](../torchtitan_simulator/compat/muon_exchange.py)，训练入口回归见 [test_muon_capture.py](../tests/test_muon_capture.py)。
+
+缺实际组、归约或完整 split 通过 `unresolved_fields` 表示，下游据此保留预测缺口。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)。这些测试验证捕获契约，设备数值与通信性能需在真实硬件上独立验证。
 
 DeepSeek V4 的 CP 窗口和压缩块交换从模型的全局路由计划保留每个参与者的发送、接收行数，来源标识为 `deepseek_v4_cp_routing_geometry_v1`。Meta 转换保留路由计划生成的收发列表及其别名。捕获把这些列表与实际进程组绑定，保留按 peer 排列的每个输入和输出缓冲区，包括零行分块。仅有本 rank 张量列表的其他调用保留原始张量和组，省略全组事实。
 

@@ -10,17 +10,19 @@ import json
 import pytest
 import torch
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
-from torchtitan_simulator.compat.kimi import chunk_kda, fusion_attention, situ_glu
+from torchtitan_simulator.compat.kimi import chunk_kda, situ_glu
 
 
-def test_attention_forward_backward_expose_roles_and_distinct_sequence_axes():
-    query = torch.empty(2, 3, 5, 7, device="meta", requires_grad=True)
-    key = torch.empty(2, 3, 11, 7, device="meta", requires_grad=True)
+def test_native_attention_preserves_named_bindings_and_distinct_sequence_lengths():
+    pytest.importorskip("torch_npu")
+    from torchtitan_simulator.compat.attention import causal_fusion_attention_v3
+
+    query = torch.empty(2, 4, 5, 64, device="meta", dtype=torch.bfloat16, requires_grad=True)
+    key = torch.empty(2, 2, 11, 64, device="meta", dtype=torch.bfloat16, requires_grad=True)
     value = torch.empty_like(key, requires_grad=True)
     capture = OpDispatchCapture(record_memory=False)
-
     with capture:
-        output = fusion_attention(query, key, value, 0.5)
+        output = causal_fusion_attention_v3(query, key, value)
         output.backward(torch.empty_like(output))
 
     nodes = {node.annotations["raw_op_type"]: node for node in capture.build_nodes().values()}
@@ -122,22 +124,22 @@ def test_roles_follow_keyword_occurrences_even_when_the_same_tensor_is_reused():
     capture = OpDispatchCapture(record_memory=False)
 
     capture.__torch_dispatch__(
-        torch.ops.virt.fusion_attention.default, (), (), {"v": tensor, "q": tensor, "k": tensor, "scale": 0.5}
+        torch.ops.virt.situ_glu.default, (), (), {"up": tensor, "gate": tensor, "beta": 4.0, "linear_beta": None}
     )
 
     (node,) = capture.build_nodes().values()
     assert [(item["index"], item["role"]) for item in node.attrs["tensor_semantics"]["inputs"]] == [
-        (0, "value"),
-        (1, "query"),
-        (2, "key"),
+        (0, "up"),
+        (1, "gate"),
     ]
-    assert len(node.inputs) == 3
+    assert len(node.inputs) == 2
 
 
-def test_declared_attention_rank_mismatch_is_not_silently_labelled():
-    tensor = torch.empty(2, 3, 7, device="meta")
+def test_declared_kda_rank_mismatch_is_not_silently_labelled():
+    shapes = [(2, 3, 7)] + [(2, 5, 3, 7)] * 3 + [(2, 5, 3), (3,), (21,)]
+    inputs = [torch.empty(shape, device="meta") for shape in shapes]
     with OpDispatchCapture(record_memory=False), pytest.raises(ValueError, match=r"Tensor role 'query'.*got shape"):
-        fusion_attention(tensor, tensor, tensor, 0.5)
+        chunk_kda(*inputs, -5.0)
 
 
 @pytest.mark.parametrize("with_scales", [False, True], ids=["unweighted", "weighted"])
