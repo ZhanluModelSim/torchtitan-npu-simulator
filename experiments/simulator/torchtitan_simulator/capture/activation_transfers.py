@@ -153,6 +153,10 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     hidden = raw.keys() - visible.keys()
     before = _frontiers(raw, hidden)
     after = _frontiers(raw, hidden, reverse=True)
+    # Frontier maps are filled in dependency order. Reuse those orders across
+    # layers instead of constructing a set-valued contraction per boundary.
+    orders = {True: tuple(before), False: tuple(after)}
+    positions = {entry: {key: i for i, key in enumerate(order)} for entry, order in orders.items()}
     nodes = {
         key: replace(
             node,
@@ -176,10 +180,19 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         if cache_key not in boundaries:
             selected = set(block.node_ids)
             links = "predecessors" if entry else "successors"
-            # A -> collective/wait -> B still makes A an ancestor of B.
-            # Contract all nonselected nodes before identifying block frontiers.
-            contracted = _frontiers(raw, raw.keys() - selected, reverse=not entry)
-            frontier = {key for key in selected if not any(contracted[parent] for parent in getattr(raw[key], links))}
+            # Only reachability matters here: a path through a collective or
+            # wait still disqualifies a selected node from the frontier.
+            order = orders[entry]
+            indices = [positions[entry][key] for key in selected]
+            reachable: set[int] = set()
+            frontier = set()
+            for index in range(min(indices), max(indices) + 1):
+                key = order[index]
+                linked = any(parent in reachable for parent in getattr(raw[key], links))
+                if key in selected and not linked:
+                    frontier.add(key)
+                if linked or key in selected:
+                    reachable.add(key)
             mapping = after if entry else before
             boundaries[cache_key] = set().union(*(mapping[key] for key in frontier))
         return boundaries[cache_key]
