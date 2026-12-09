@@ -68,3 +68,10 @@ def block_diffusion_debugmodel(*, num_mtp_layers=0):
 
 def block_diffusion_hybrid_10t(*, num_mtp_layers=0):
     return _config(hybrid_10t(), "hybrid-10t", num_mtp_layers)
+
+
+def block_diffusion_hybrid_10t_batched(*, num_mtp_layers=0):
+    """Explicit experimental workload with source-equivalent tiled retrieval."""
+    from dataclasses import replace
+
+    return _config(replace(hybrid_10t(), batch_training_retrieval=True), "hybrid-10t-batched", num_mtp_layers)

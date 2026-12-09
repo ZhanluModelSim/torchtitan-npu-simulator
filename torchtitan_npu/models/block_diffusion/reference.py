@@ -92,6 +92,7 @@ class ModelArgs:
     retrieval_index_dim: int = 64
     sliding_window: int = 4096
     diffusion_steps: int = 4
+    batch_training_retrieval: bool = False
 
     def __post_init__(self):
         if self.layer_types is not None:

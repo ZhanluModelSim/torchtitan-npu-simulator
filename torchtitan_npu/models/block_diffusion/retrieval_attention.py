@@ -39,6 +39,7 @@ class RetrievalAttention(nn.Module):
         self.block_size = args.block_size
         self.window = args.sliding_window
         self.topk = args.retrieval_top_k
+        self.batch_training_retrieval = args.batch_training_retrieval
         self.index_q = nn.Linear(args.hidden_size, args.retrieval_index_dim, bias=False, dtype=dtype)
         self.index_k = nn.Linear(args.hidden_size, args.retrieval_index_dim, bias=False, dtype=dtype)
         self.q_feature = self._feature_projection(args, dtype)
@@ -125,6 +126,65 @@ class RetrievalAttention(nn.Module):
         weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
         return torch.einsum("bhgl,bhld->bhgd", weights, v).reshape(b, -1).to(q.dtype)
 
+    def _training_tiles(self, q, k, v, iq, clean, offset):
+        """Batch native eager operations for no-pruning training geometry.
+
+        At this geometry every eligible remote block is in top-k, so only its
+        score gate matters, not its order. Fallback to the source loop when
+        any query would actually discard remote blocks.
+        """
+        b, hq, _, _ = q.shape
+        hkv = k.shape[1]
+        qf = (F.elu(self.q_feature(q).float()) + 1).reshape(b, hkv, hq // hkv, 2 * offset, -1)
+        clean_kf = F.elu(self.k_feature(clean.key.to(q.dtype)).float()) + 1
+        clean_v = clean.value.float()
+        noisy_kf = F.elu(self.k_feature(k[:, :, :offset]).float()) + 1
+        noisy_v = v[:, :, :offset].float()
+        block = self.block_size
+        # Align batch boundaries with diffusion blocks, including nonstandard sizes.
+        tile = max(1, 256 // block) * block
+        out = []
+        for noisy in (True, False):
+            base = 0 if noisy else offset
+            for lo in range(0, offset, tile):
+                hi = min(lo + tile, offset)
+                query_pos = torch.arange(lo, hi, device=q.device)
+                limits = query_pos // block * block if noisy else query_pos + 1
+                end = (hi - 1) // block * block if noisy else hi
+                remote = max(0, end - self.window) // block
+                key_pos = torch.arange(end, device=q.device)
+                mask = key_pos[None, :] < limits[:, None]
+                qrows = qf[:, :, :, base + lo : base + hi]
+                weights = torch.einsum("bhgqf,bhkf->bhgqk", qrows, clean_kf[:, :, :end])
+                if remote:
+                    summary = clean.block_index[:, :remote].to(iq.dtype).float()
+                    scores = torch.einsum("bqi,bri->bqr", iq[:, base + lo : base + hi].float(), summary)
+                    scores = (scores / math.sqrt(iq.shape[-1])).sigmoid()
+                    remote_rows = remote * block
+                    remote_limit = (limits - self.window).clamp_min(0) // block
+                    older = torch.arange(remote, device=q.device)[None, :] < remote_limit[:, None]
+                    gates = torch.where(older[None], scores, 1).repeat_interleave(block, dim=-1)
+                    weights = torch.cat(
+                        (weights[..., :remote_rows] * gates[:, None, None], weights[..., remote_rows:]), dim=-1
+                    )
+                weights = weights.masked_fill(~mask[None, None, None], 0)
+                den = weights.sum(dim=-1, keepdim=True)
+                if noisy:
+                    ks = noisy_kf[:, :, lo:hi]
+                    vs = noisy_v[:, :, lo:hi]
+                    w = torch.einsum("bhgqf,bhkf->bhgqk", qrows, ks)
+                    same_block = query_pos[:, None] // block == query_pos[None, :] // block
+                    w = w.masked_fill(~same_block[None, None, None], 0)
+                    den = den + w.sum(dim=-1, keepdim=True)
+                den = den.clamp_min(1e-12)
+                y = torch.einsum("bhgqk,bhkd->bhgqd", weights / den, clean_v[:, :, :end])
+                if noisy:
+                    y = y + torch.einsum("bhgqk,bhkd->bhgqd", w / den, vs)
+                out.append(y)
+        return (
+            torch.cat(out, dim=3).reshape(b, hq, 2 * offset, -1).transpose(1, 2).reshape(b, 2 * offset, -1).to(q.dtype)
+        )
+
     def forward(self, x, rope, cache, phase):
         a = self.attn
         b, length, _ = x.shape
@@ -156,6 +216,12 @@ class RetrievalAttention(nn.Module):
             offset = length // 2 if phase == "training" else 0
             prefix = cache.length if cache is not None else 0
             clean = self._append(k[:, :, offset:], v[:, :, offset:], self.index_k(x[:, offset:]), cache)
+            if (
+                phase == "training"
+                and self.batch_training_retrieval
+                and max(0, offset - self.window) // self.block_size <= self.topk
+            ):
+                return a.o_proj(self._training_tiles(q, k, v, iq, clean, offset)), None
             if phase == "training":
                 for i in range(offset):
                     start = (i // self.block_size) * self.block_size
