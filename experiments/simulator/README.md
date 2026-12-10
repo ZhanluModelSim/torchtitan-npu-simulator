@@ -36,6 +36,8 @@ python -m torchtitan_simulator --config kimi_k3_smoketest \
   --simulation.output-dir ./kimi-memory
 ```
 
+DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
+
 推荐 shell 入口为 `python -m torchtitan_simulator`。`--build-only` 仅构建模型，不能替代 F/B/O、梯度、通信或内存验收。Python 调用示例见[同进程接入](docs/upstream-integration.md)。
 
 运行时会在安装临时 patch 前检查所用 FSDP 私有调用边界；独立诊断及软件栈记录方法见[开发导航](docs/developer-guide.md#先核对环境)。该检查不替代真实负载捕获验证。

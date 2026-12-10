@@ -5,8 +5,10 @@
 
 import copy
 import dataclasses
+import json
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import cast
 
 import torch.nn as nn
@@ -699,36 +701,26 @@ def _make_v4_config(
     )
 
 
+def _preset_geometry(name: str, num_experts: int | None = None) -> dict:
+    """Shared with the graph-free training analysis in the simulator distribution."""
+    data = json.loads(Path(__file__).with_name("geometry.json").read_text())[name]
+    data["compress_ratios"] = tuple(data["compress_ratios"])
+    if num_experts is not None:
+        data["num_experts"] = num_experts
+    return data
+
+
 def _debugmodel(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV4Model.Config:
     return _make_v4_config(
-        dim=256,
-        n_layers=4,
-        vocab_size=129280,
-        n_heads=16,
-        head_dim=512,
-        rope_head_dim=64,
-        q_lora_rank=128,
-        o_lora_rank=128,
-        n_groups=2,
-        compress_ratios=(1, 1, 4, 128),
-        window_size=128,
+        **_preset_geometry("deepseek_v4_smoketest"),
         norm_eps=1e-6,
-        index_n_heads=8,
-        index_head_dim=128,
-        index_topk=512,
-        moe_inter_dim=256,
-        num_experts=4,
-        num_shared_experts=1,
-        top_k=3,
-        n_hash_layers=2,
         route_norm=False,
         route_scale=1.5,
         load_balance_coeff=1e-3,
-        hc_mult=4,
         sinkhorn_iters=20,
         hc_eps=1e-6,
         max_seq_len=4096 * 4,
@@ -746,34 +738,15 @@ def _deepseek_v4_flash(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     *,
-    num_experts: int = 256,
+    num_experts: int | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV4Model.Config:
     return _make_v4_config(
-        dim=4096,
-        n_layers=43,
-        vocab_size=129280,
-        n_heads=64,
-        head_dim=512,
-        rope_head_dim=64,
-        q_lora_rank=1024,
-        o_lora_rank=1024,
-        n_groups=8,
-        compress_ratios=(1, 1) + (4, 128) * 20 + (4,),
-        window_size=128,
+        **_preset_geometry("deepseek_v4_flash", num_experts),
         norm_eps=1e-6,
-        index_n_heads=64,
-        index_head_dim=128,
-        index_topk=512,
-        moe_inter_dim=2048,
-        num_experts=num_experts,
-        num_shared_experts=1,
-        top_k=6,
-        n_hash_layers=3,
         route_norm=True,
         route_scale=1.5,
         load_balance_coeff=1e-3,
-        hc_mult=4,
         sinkhorn_iters=20,
         hc_eps=1e-6,
         max_seq_len=4096,
@@ -791,34 +764,15 @@ def _deepseek_v4_pro(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     *,
-    num_experts: int = 384,
+    num_experts: int | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV4Model.Config:
     return _make_v4_config(
-        dim=7168,
-        n_layers=61,
-        vocab_size=129280,
-        n_heads=128,
-        head_dim=512,
-        rope_head_dim=64,
-        q_lora_rank=1536,
-        o_lora_rank=1024,
-        n_groups=16,
-        compress_ratios=(128,) + (128, 4) * 30,
-        window_size=128,
+        **_preset_geometry("deepseek_v4_pro", num_experts),
         norm_eps=1e-6,
-        index_n_heads=64,
-        index_head_dim=128,
-        index_topk=1024,
-        moe_inter_dim=3072,
-        num_experts=num_experts,
-        num_shared_experts=1,
-        top_k=6,
-        n_hash_layers=3,
         route_norm=True,
         route_scale=1.5,
         load_balance_coeff=1e-3,
-        hc_mult=4,
         sinkhorn_iters=20,
         hc_eps=1e-6,
         max_seq_len=4096,
