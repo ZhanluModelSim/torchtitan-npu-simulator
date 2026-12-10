@@ -43,7 +43,12 @@ class AscV41HcPost(HcPost):
         # silently, but the kernel requires the explicit ``[B, T, D]`` form.
         if y_BLD.ndim == 2:
             y_BLD = y_BLD.unsqueeze(0)
-        return torch.ops.cann_ops_transformer.mhc_post(residual_BLHcD, comb_BLHcHc, y_BLD, post_BLHc)
+        # The AscendC plugin exists only on NPU hosts; capture containers fall
+        # back to the reference eager math (identical semantics, unfused).
+        op = getattr(torch.ops.cann_ops_transformer, "mhc_post", None)
+        if op is None:
+            return super().forward(y_BLD, residual_BLHcD, post_BLHc, comb_BLHcHc)
+        return op(residual_BLHcD, comb_BLHcHc, y_BLD, post_BLHc)
 
 
 @override(target=HcPre.Config, exact=True, description="V4.1 single-pass mHC with native Sinkhorn")

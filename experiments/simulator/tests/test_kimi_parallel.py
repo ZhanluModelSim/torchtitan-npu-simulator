@@ -132,7 +132,7 @@ def test_kimi_parallel_capture_matches_independent_shards_and_reduces_before_lat
     )
     assert len(annotations["gradient_validation"]) == 110
     events = memory.raw_events
-    kda = next(event for event in events if event.raw_op_type == "kimi_sim.chunk_kda.default")
+    kda = next(event for event in events if event.raw_op_type == "virt.chunk_kda.default")
     mla = next(event for event in events if event.raw_op_type == "npu.npu_fusion_attention_v3.default")
     assert kda.inputs[0].shape == (1, 16, 8 // tp, 32)
     compute_dtype = annotations["precision_configuration"]["mixed_precision_param"]

@@ -52,6 +52,7 @@ python -m tests.integration_tests.run_tests \
 * **`deepseek_v4_1_golden`**：DeepSeek-V4.1 golden 用例，30 步参考 Loss 逐值比对；同时纳入默认 `models` suite；
 * **`deepseek_v4_1_fused`**：DeepSeek-V4.1 多模态打包/融合与 Muon 冒烟，需 vision fixture，单独运行；
 * **`deepseek_v4_1_engram_hf`**：DeepSeek-V4.1 Engram MXFP8 专项校验与 DCP/HF 权重回环测试。
+* **`qwen3_5_quantized`**：Qwen3.5 dense `W4A8_MXFP`/`W8A8_MXFP8` 量化训练冒烟，需支持的 A5 设备、运行时和 TorchAO-NPU。
 
 #### 核心用例清单矩阵
 
@@ -69,7 +70,7 @@ python -m tests.integration_tests.run_tests \
 | **`dsv4_smla_1rank_aot_eager`** | DeepSeek-V4 | 1 Rank，`aot_eager` 编译 | 1 | 否 | SMLA 算子图在单卡下的编译构图与前反向冒烟 |
 | **`dsv4_smla_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2，`aot_eager` | 2 | 否 | SMLA 算子在 EP+FSDP 分布式环境下的执行与 MoE Dispatcher 验证 |
 | **`dsv4_smla_cp2_ep2_fsdp2`** | DeepSeek-V4 | CP2 + EP2 + FSDP2 | 4 | 否 | 混合并行（Context Parallel + Expert Parallel）算子冒烟 |
-| **`dsv4_mtp_smla_cp2_headtail`** | DeepSeek-V4 MTP | CP2 + headtail | 2 | 否 | 覆盖 MTP forward、chunked loss 及 backward 算子路径 |
+| **`dsv4_mtp_smla_cp2`** | DeepSeek-V4 MTP | CP2（连续切片） | 2 | 否 | 覆盖 MTP forward、chunked loss 及 backward 算子路径 |
 | **`dsv3_2_dsa_1rank`** | DeepSeek-V3.2 | 1 Rank，DSA 算子 | 1 | **是** | 校验 DSA attention override 并在 1-rank 下做数值 Loss 比对 |
 | **`dsv3_2_dsa_ep2_fsdp2`** | DeepSeek-V3.2 | DSA + EP2/FSDP2 | 2 | **是** | 校验分布式 DSA 算子 30-step 精度对齐 |
 | **`dsv3_2_dsa_cp2`** | DeepSeek-V3.2 | DSA + CP2 | 2 | 否 | 校验 DSA 在 CP2 模式下的训练触发与通信 |
@@ -81,7 +82,7 @@ python -m tests.integration_tests.run_tests \
 
 #### 1. 精度对齐判定原则：`use_golden` 与 `check_loss`
 集成测试严格区分**算子实现选择**与**数值精确对齐**两个独立维度：
-* **`use_golden`**：决定模型使用 Golden 参考标准实现，还是使用 SMLA / NPU 专用算子优化 override；
+* **`use_golden`**：决定模型使用参考实现（DeepSeek-V4 为模型默认内核，即 attn-gym `gather_attn`；V4.1 为同一入口的 reference override 组合），还是使用 SMLA / NPU 专用算子优化 override；
 * **`check_loss`**：决定是否启用确定性计算（`--debug.deterministic`）、固定随机种子，并严格读取参考基准 Loss 执行逐值比对。
 
 **判定规则**：
@@ -118,6 +119,21 @@ python -m tests.integration_tests.run_tests \
     --test_suite deepseek_v4_quantized \
     --test_name dsv4_lora_block_fp8_ep2_fsdp2 \
     --ngpu 2
+  ```
+
+* **Qwen3.5 `W4A8_MXFP`/`W8A8_MXFP8` 量化场景 (`qwen3_5_quantized`)**：
+  ```bash
+  pip install ./experiments/torchao-npu
+
+  python -m tests.integration_tests.run_tests ./test_reports/qwen35-w4a8-mxfp \
+    --test_suite qwen3_5_quantized \
+    --test_name qwen3_5_w4a8_mxfp_1rank \
+    --ngpu 1
+
+  python -m tests.integration_tests.run_tests ./test_reports/qwen35-w8a8-mxfp8 \
+    --test_suite qwen3_5_quantized \
+    --test_name qwen3_5_w8a8_mxfp8_1rank \
+    --ngpu 1
   ```
 
 * **Engram HF 专项验证（超节点）**：

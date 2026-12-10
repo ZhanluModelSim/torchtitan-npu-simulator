@@ -17,8 +17,9 @@ from tests.unit_tests.models.mtp_test_utils import (
     VOCAB_SIZE,
     assert_packed_mtp_training,
     build_cpu_model,
+    preprocess,
 )
-from torchtitan_npu.models.common.linear import SharedLinear
+from torchtitan_npu.models.deepseek_v4.linear import SharedLinear
 from torchtitan_npu.models.deepseek_v4 import _make_v4_config
 from torchtitan_npu.models.deepseek_v4.config_registry import deepseek_v4_debugmodel
 from torchtitan_npu.models.deepseek_v4.mtp import MTPChunkedLossWrapper
@@ -84,13 +85,13 @@ def test_deepseek_v4_mtp_metadata_includes_uncompressed_plan():
     labels = (tokens + 1) % VOCAB_SIZE
     positions = torch.arange(SEQ_LEN).view(BATCH_SIZE, -1)
 
-    _, _, extra_kwargs = model.build_attention_masks(
-        tokens,
-        labels,
-        {"positions": positions},
-    )
+    _, _, extra_kwargs = preprocess(model, tokens, labels, positions)
 
-    assert set(extra_kwargs["attention_masks"].plans) == {1, 4, 128}
+    # One entry per geometry: the stack's ratios -- the MTP depths' uncompressed one included --
+    # are one map key each, and each entry carries only its own ratio's plan.
+    entries = extra_kwargs["attention_metadata"]
+    assert {ratio for _, ratio in entries} == {1, 4, 128}
+    assert all(entry.ratio == ratio for (_, ratio), entry in entries.items())
     output = model(tokens, **extra_kwargs)
     assert isinstance(output, list) and len(output) == 2
 
@@ -100,11 +101,7 @@ def test_deepseek_v4_mtp_model_supports_chunked_loss():
     tokens = (torch.arange(SEQ_LEN) % VOCAB_SIZE).view(BATCH_SIZE, -1)
     positions = PACKED_POSITIONS.clone()
     labels = (tokens + 1) % VOCAB_SIZE
-    tokens, labels, extra_kwargs = model.build_attention_masks(
-        tokens,
-        labels,
-        {"positions": positions},
-    )
+    tokens, labels, extra_kwargs = preprocess(model, tokens, labels, positions)
     assert "mtp_batch" not in extra_kwargs
     object.__setattr__(model, "_skip_lm_head", True)
     output = model(tokens, **extra_kwargs)
@@ -128,9 +125,7 @@ def test_deepseek_v4_mtp_model_supports_chunked_loss():
     assert torch.isfinite(loss).item()
 
     loss.backward()
-    assert any(
-        parameter.grad is not None for parameter in model.mtp_layers.parameters()
-    )
+    assert any(parameter.grad is not None for parameter in model.mtp_layers.parameters())
 
 
 @pytest.fixture
@@ -187,9 +182,7 @@ def test_deepseek_v4_mtp_isolation_rejects_replaced_model_head():
         model = build_cpu_model(config)
         model.lm_head = torch.nn.Linear(32, VOCAB_SIZE, bias=False)
         tokens = (torch.arange(SEQ_LEN) % VOCAB_SIZE).view(BATCH_SIZE, -1)
-        tokens, _, extra_kwargs = model.build_attention_masks(
-            tokens, (tokens + 1) % VOCAB_SIZE, {"positions": PACKED_POSITIONS.clone()}
-        )
+        tokens, _, extra_kwargs = preprocess(model, tokens, (tokens + 1) % VOCAB_SIZE, PACKED_POSITIONS.clone())
 
         with pytest.raises(ValueError, match="mtp_isolate_gradients requires a SharedLinear LM head"):
             model(tokens, **extra_kwargs)
@@ -203,7 +196,7 @@ def test_deepseek_v4_mtp_detaches_all_shared_parameters(num_mtp_layers):
         model = build_cpu_model(config)
         tokens = (torch.arange(SEQ_LEN) % VOCAB_SIZE).view(BATCH_SIZE, -1)
         labels = (tokens + 1) % VOCAB_SIZE
-        tokens, _, extra_kwargs = model.build_attention_masks(tokens, labels, {"positions": PACKED_POSITIONS.clone()})
+        tokens, _, extra_kwargs = preprocess(model, tokens, labels, PACKED_POSITIONS.clone())
 
         output = model(tokens, **extra_kwargs)
         sum(item.square().sum() for item in output[1:]).backward()
@@ -229,7 +222,7 @@ def test_deepseek_v4_mtp_isolation_preserves_main_gradients(chunked, single_thre
         tokens = (torch.arange(SEQ_LEN) % VOCAB_SIZE).view(BATCH_SIZE, -1)
         labels = (tokens + 1) % VOCAB_SIZE
         positions = PACKED_POSITIONS.clone()
-        tokens, labels, extra_kwargs = model.build_attention_masks(tokens, labels, {"positions": positions})
+        tokens, labels, extra_kwargs = preprocess(model, tokens, labels, positions)
         if chunked:
             object.__setattr__(model, "_skip_lm_head", True)
             object.__setattr__(reference, "_skip_lm_head", True)
@@ -270,9 +263,7 @@ def test_deepseek_v4_mtp_state_dict_round_trip():
     model_config = _build_model_config()
     model = build_cpu_model(model_config)
     local_state_dict = {
-        key: value.detach().clone()
-        for key, value in model.state_dict().items()
-        if key.startswith("mtp_layers.0.")
+        key: value.detach().clone() for key, value in model.state_dict().items() if key.startswith("mtp_layers.0.")
     }
     required_local_prefixes = (
         "mtp_layers.0.attention.",
@@ -283,10 +274,7 @@ def test_deepseek_v4_mtp_state_dict_round_trip():
         "mtp_layers.0.moe.shared_experts.",
         "mtp_layers.0.moe.routed_experts.inner_experts.",
     )
-    assert all(
-        any(key.startswith(prefix) for key in local_state_dict)
-        for prefix in required_local_prefixes
-    )
+    assert all(any(key.startswith(prefix) for key in local_state_dict) for prefix in required_local_prefixes)
 
     adapter = DeepSeekV4StateDictAdapter(model_config, hf_assets_path=None)
     hf_state_dict = adapter.to_hf(local_state_dict)
@@ -329,3 +317,113 @@ def test_deepseek_v4_mtp_state_dict_rejects_invalid_depth(method_name, key):
 
     with pytest.raises(ValueError, match="not present"):
         getattr(adapter, method_name)({key: torch.ones(1)})
+
+
+def test_preprocess_inputs_builds_the_mtp_batch_on_the_global_row(monkeypatch):
+    """The MTP depths' rolled tokens are built before the CP shard, then cut with it.
+
+    A shift across a shard boundary is not a shift, so the batch must be built
+    from the whole row and the same ``cp_shard`` cut applied afterwards.  The
+    shard here really slices rank 1's half of a two-rank run, so the test pins
+    the alignment, not only the call order.
+    """
+    from types import SimpleNamespace
+
+    from torchtitan_npu.models.deepseek_v4 import model as model_mod
+
+    model = build_cpu_model(_build_model_config())
+    tokens = (torch.arange(SEQ_LEN) % VOCAB_SIZE).view(BATCH_SIZE, -1)
+    labels = (tokens + 1) % VOCAB_SIZE
+    positions = PACKED_POSITIONS.clone()
+
+    real_prepare = model_mod.prepare_mtp_batch
+    built = []
+
+    def record_prepare(inputs, prepared_labels, prepared_positions, num_layers):
+        batch = real_prepare(inputs, prepared_labels, prepared_positions, num_layers)
+        built.append((inputs, prepared_labels, prepared_positions, batch))
+        return batch
+
+    shard_calls = []
+    rank, cp_size = 1, 2
+    shard_len = SEQ_LEN // cp_size
+
+    def fake_cp_shard(mesh, tensors, masks=None, load_balancer_type=None, input_seq_dim=1, *, positions=None):
+        shard_calls.append((tuple(tensors), positions, load_balancer_type))
+        cut = tuple(tensor.narrow(input_seq_dim, rank * shard_len, shard_len) for tensor in tensors)
+        return cut, masks
+
+    monkeypatch.setattr(model_mod, "prepare_mtp_batch", record_prepare)
+    monkeypatch.setattr(model_mod, "cp_shard", fake_cp_shard)
+
+    # The base seam is exercised in its own tests; here the model's own
+    # responsibility is the MTP batch: built on the global row, then cut by the
+    # same shard, handed the same row so the balancer derives the same layout.
+    from torchtitan.models.common.decoder import Decoder
+
+    from torchtitan_npu.models.deepseek_v4.metadata import build_v4_metadata, doc_chunk_entry
+
+    base_calls = []
+    row_entry = build_v4_metadata(positions, 1)
+    local_entry = doc_chunk_entry(row_entry, cp_size=cp_size, cp_rank=rank, slab_len=shard_len)
+
+    def fake_base(self, input_dict, labels, **kwargs):
+        base_calls.append((input_dict["input"].shape, labels.shape))
+        cut, _ = model_mod.cp_shard(
+            mesh,
+            (input_dict["input"], labels, input_dict["positions"]),
+            None,
+            None,
+            1,
+            positions=input_dict["positions"],
+        )
+        return cut[0], cut[1], {"positions": cut[2], "attention_metadata": {("debug", 1): local_entry}}
+
+    monkeypatch.setattr(Decoder, "preprocess_inputs", fake_base)
+    mesh = SimpleNamespace(size=lambda *_: cp_size, get_local_rank=lambda: rank, device_type="cpu")
+    parallel_dims = SimpleNamespace(cp_enabled=True, get_mesh=lambda name: mesh)
+    parallelism = SimpleNamespace(
+        spmd_backend="partial_dtensor",
+        context_parallel_load_balancer=None,
+        context_parallel_ptrr_mask_key=None,
+    )
+    inputs, out_labels, extra_kwargs = model.preprocess_inputs(
+        {"input": tokens, "positions": positions},
+        labels,
+        parallel_dims=parallel_dims,
+        device=tokens.device,
+        parallelism=parallelism,
+    )
+
+    # The batch was built from the global row, once.
+    assert len(built) == 1
+    global_inputs, global_labels, global_positions, batch = built[0]
+    assert global_inputs.shape == tokens.shape
+    assert torch.equal(global_labels, labels)
+    assert torch.equal(global_positions, positions)
+
+    # Two cuts, both fed the full row: the base inputs, then the MTP batch.
+    assert base_calls == [(tokens.shape, labels.shape)]
+    assert len(shard_calls) == 2
+    for got, expected in zip(shard_calls[0][0], (tokens, labels, positions), strict=True):
+        assert torch.equal(got, expected)
+    for got, expected in zip(shard_calls[1][0], batch, strict=True):
+        assert torch.equal(got, expected)
+    # The row reaches both calls, so the layout cannot be derived from anything else.
+    for _, handed_positions, _ in shard_calls:
+        assert torch.equal(handed_positions, positions)
+    # Both cuts are handed the run's configured layout, unchanged: the model does not resolve a
+    # default (the V4 registry names ``doc_chunk`` when the CLI leaves the flag alone), so the two
+    # calls cannot disagree about the order they cut.
+    assert shard_calls[0][2] == shard_calls[1][2] == parallelism.context_parallel_load_balancer
+
+    # What the forward reads is the shard's answer, not the global row.
+    slab = slice(rank * shard_len, (rank + 1) * shard_len)
+    assert torch.equal(inputs, tokens[:, slab]) and torch.equal(out_labels, labels[:, slab])
+    assert torch.equal(extra_kwargs["positions"], positions[:, slab])
+    # The mask is the global row's own (a shift across a shard boundary is not a shift): the
+    # local copy is exactly its slab, so the row's last token still has no successor.
+    local_batch = extra_kwargs["mtp_batch"]
+    assert torch.equal(local_batch.input_valid_mask, batch.input_valid_mask[:, slab])
+    assert not bool(local_batch.input_valid_mask[:, -1].all())
+    assert extra_kwargs["attention_metadata"][("debug", 1)] is local_entry
