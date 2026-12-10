@@ -61,18 +61,22 @@ def install_meta_fsdp(scope):
     scope.replace(FSDPParamGroup, "_validate_cpu_offload_params", validate_cpu_offload)
     # CPUOffloadPolicy captures parameter streaming only: the gradient D2H leg
     # (and its optimizer-blocking event) is suppressed during post-backward so
-    # optimizer-state semantics match non-offloaded captures.
+    # optimizer-state semantics match non-offloaded captures. The true policy
+    # state is marked per parameter so the transfer observer can still record
+    # which groups would stream gradients.
     original_post_backward = FSDPParamGroup.post_backward
 
     def post_backward_without_grad_offload(group, *args):
         offloaded = [fsdp_param for fsdp_param in group.fsdp_params if getattr(fsdp_param, "offload_to_cpu", False)]
         for fsdp_param in offloaded:
+            fsdp_param._simulator_policy_offload = True
             fsdp_param.offload_to_cpu = False
         try:
             return original_post_backward(group, *args)
         finally:
             for fsdp_param in offloaded:
                 fsdp_param.offload_to_cpu = True
+                del fsdp_param._simulator_policy_offload
 
     scope.replace(FSDPParamGroup, "post_backward", post_backward_without_grad_offload)
     init = import_module("torch.distributed.fsdp._fully_shard._fsdp_init")

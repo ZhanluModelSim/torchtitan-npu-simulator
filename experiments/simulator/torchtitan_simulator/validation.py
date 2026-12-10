@@ -39,7 +39,7 @@ def validate_workload(workload: WorkloadGraph) -> dict:
         }
         plans = {
             family: workload.iteration.schedule.annotations.get(f"{family}_transfer_plan", {})
-            for family in ("activation", "optimizer", "param")
+            for family in ("activation", "optimizer", "param", "grad")
         }
         modeled = [key for plan in plans.values() for key in plan.get("modeled_op_ids", [])]
         _require(
@@ -55,6 +55,7 @@ def validate_workload(workload: WorkloadGraph) -> dict:
                     "activation": "activation_offload_neighbor_v1",
                     "optimizer": "optimizer_offload_full_duplex_v1",
                     "param": "param_offload_cpu_policy_v1",
+                    "grad": "grad_offload_cpu_policy_v1",
                 }
                 _require(
                     node.annotations.get("modeling_source") == expected_sources[family],
@@ -85,6 +86,17 @@ def validate_workload(workload: WorkloadGraph) -> dict:
                             expected_comp in phase_by_comp
                             and node.annotations.get("phase") == phase_by_comp[expected_comp],
                             "param transfer belongs to the wrong phase",
+                        )
+                    elif family == "grad":
+                        # The D2H follows the group's reduce-scatter, which the
+                        # capture can place in the forward template when that
+                        # group's backward interleaves (head/loss in F); the
+                        # semantic phase stays backward, the comp type follows
+                        # the anchoring template.
+                        expected_comp = node.annotations.get("comp_type")
+                        _require(
+                            expected_comp in {"F", "B"} and node.annotations.get("phase") == "backward",
+                            "grad transfer belongs to the wrong phase",
                         )
                     else:
                         expected_comp = "F" if direction == "d2h" else "B"
