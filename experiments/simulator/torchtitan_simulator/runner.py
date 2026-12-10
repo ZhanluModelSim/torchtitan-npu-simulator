@@ -603,6 +603,7 @@ def _simulate(simulation, timings: HostTimings):
     workload.iteration.schedule.annotations["memory_configuration"] = {
         "offload_activations": memory.offload_ac_saved_tensors,
         "offload_optimizer_states": memory.offload_optimizer_states,
+        "offload_params": simulation.memory_offload_params,
     }
     with timings.measure("workload_validation"):
         workload.iteration.schedule.annotations["capture_validation"] = validate_workload(workload)
