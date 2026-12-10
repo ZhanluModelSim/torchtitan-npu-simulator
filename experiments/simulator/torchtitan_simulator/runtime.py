@@ -111,6 +111,10 @@ class RuntimeSession:
                 image_tokens=image_tokens,
                 prefix_tokens=image_tokens + prepared.simulation.seq_len,
             )
+            if cfg.grouped_experts:
+                from torchtitan_simulator.compat.motvla import install_motvla_grouped_offsets
+
+                install_motvla_grouped_offsets(self.patches)
             self.capabilities["motvla_routing"] = (
                 "fixed-shape nonzero and bincount; balanced expert counts, all image tokens valid, "
                 "seven text pads; " + ("grouped expert GEMMs" if cfg.grouped_experts else "eager experts")

@@ -25,6 +25,9 @@ class GroupedExperts(nn.Module):
             weights = torch.stack([getattr(expert, name).weight for expert in experts])
             self.register_parameter(name, nn.Parameter(weights))
 
+    def group_offsets(self, counts):
+        return counts.cumsum(0, dtype=torch.int32)
+
     def forward(self, routed, counts):
         gate, up, down = (p.to_local() if isinstance(p, DTensor) else p for p in (self.gate, self.up, self.down))
         if routed.device.type == "cpu":
@@ -35,7 +38,7 @@ class GroupedExperts(nn.Module):
                 parts = (F.linear(piece, weight) for piece, weight in zip(x.split(lengths), weights, strict=True))
                 return torch.cat(tuple(parts))
         else:
-            offsets = counts.cumsum(0, dtype=torch.int32)
+            offsets = self.group_offsets(counts)
 
             def matmul(x, weights):
                 return torch._grouped_mm(x.bfloat16(), weights.bfloat16().transpose(-2, -1), offs=offsets)

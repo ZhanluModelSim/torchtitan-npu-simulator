@@ -22,6 +22,24 @@ class _SavedTensorHandle:
     requires_grad: bool
 
 
+_SIMULATOR_ATTRIBUTE_PREFIX = "_torchtitan_simulator_"
+
+
+def _copy_simulator_attributes(source: torch.Tensor, packed: torch.Tensor) -> None:
+    """Carry simulator capture facts across the detach introduced by packing.
+
+    ``detach`` returns a new Python tensor object, so simulator-side grouping
+    facts recorded as Python attributes (for example retained grouped-matmul
+    sizes) would otherwise be invisible when autograd unpacks the handle.
+    """
+    attributes = getattr(source, "__dict__", None)
+    if not attributes:
+        return
+    for name, value in list(attributes.items()):
+        if name.startswith(_SIMULATOR_ATTRIBUTE_PREFIX):
+            setattr(packed, name, value)
+
+
 def _release_saved_slot(capture_ref, slot_id):
     capture = capture_ref()
     if capture is not None and get_active_capture() is capture:
@@ -57,6 +75,7 @@ class AutogradSavedTensorCapture:
         else:
             with capture.suspend_recording():
                 packed = tensor.detach()
+        _copy_simulator_attributes(tensor, packed)
         handle = _SavedTensorHandle(packed, slot_id, tensor.requires_grad)
         if capture is not None and slot_id is not None:
             weakref.finalize(handle, _release_saved_slot, weakref.ref(capture), slot_id)

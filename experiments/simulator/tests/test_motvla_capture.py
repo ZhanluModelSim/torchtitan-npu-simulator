@@ -131,6 +131,35 @@ def test_motvla_ep_captures_grouped_gemms_and_excludes_padding_from_expert_excha
     assert "student.backbone.layers.0.ffn.grouped.experts.gate" in annotations["gradient_validation"]
 
 
+def test_motvla_grouped_backward_offsets_retain_balanced_sizes():
+    """Backward grouped GEMMs keep the retained group sizes through saved-tensor packing.
+
+    The tiny EP1 geometry splits 450 selections over 4 experts into an uneven
+    (113, 113, 112, 112) split, so prediction cannot assume a balanced split
+    and must observe the retained sizes on every forward and backward node.
+    """
+    workload = simulate(
+        SimulationConfig(
+            config="motvla_tiny_grouped",
+            seq_len=100,
+            local_batch_size=1,
+            world_size=4,
+            data_parallel_shard_degree=4,
+        )
+    )
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    grouped = [node for node in nodes if node.annotations["raw_op_type"] == "aten._grouped_mm.default"]
+    assert len(grouped) == 8 * (3 + 6)
+    sizes_seen = []
+    for node in grouped:
+        sizes = node.attrs.get("group_sizes")
+        assert sizes is not None, f"grouped GEMM {node.op_id} lost the retained group sizes"
+        sizes_seen.append(tuple(sizes))
+    selections = 2 * (3 * 44 + (100 - 7))
+    experts = 4
+    assert set(sizes_seen) == {tuple(selections // experts + int(idx < selections % experts) for idx in range(experts))}
+
+
 def test_motvla_grouped_meta_casts_fp32_master_weights_for_native_gemm():
     import torch
 

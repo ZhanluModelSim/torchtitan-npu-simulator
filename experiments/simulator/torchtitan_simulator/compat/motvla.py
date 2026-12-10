@@ -3,6 +3,8 @@
 # LICENSE file in the root directory of this source tree.
 """Give data-dependent MotVLA selection operators a shape on Meta."""
 
+from contextvars import ContextVar
+
 import torch
 from torch import Tensor
 
@@ -49,3 +51,42 @@ def install_motvla_meta_routing(scope, *, image_tokens, prefix_tokens):
     scope.replace(MoE, "_valid_rows", valid_rows)
     scope.replace(MoE, "_select_expert", select)
     scope.replace(MoE, "_count_selected", count)
+
+
+def install_motvla_grouped_offsets(scope):
+    """Retain the per-expert counts proved by the simulator's balanced routes."""
+    from torchtitan_npu.models.motvla.experts import GroupedExperts, GroupedRouting
+    from torchtitan_simulator.capture.grouped_matmul import retain_group_sizes
+
+    group_sizes: ContextVar[tuple[int, ...] | None] = ContextVar("motvla_group_sizes", default=None)
+    native_route = GroupedRouting.forward
+    native_offsets = GroupedExperts.group_offsets
+
+    def route(module, flat, shared, valid_rows, weights, ids):
+        if not flat.is_meta:
+            return native_route(module, flat, shared, valid_rows, weights, ids)
+        dispatcher = module.token_dispatcher
+        mesh = getattr(dispatcher, "ep_mesh", None)
+        ep_size, ep_rank = (mesh.size(), mesh.get_local_rank()) if mesh is not None else (1, 0)
+        experts = dispatcher.num_experts
+        if experts % ep_size:
+            raise ValueError("MotVLA grouped offsets require complete expert partitions")
+        quotient, remainder = divmod(valid_rows.shape[0] * dispatcher.top_k, experts)
+        local_experts = experts // ep_size
+        start = ep_rank * local_experts
+        sizes = tuple(ep_size * (quotient + int(idx < remainder)) for idx in range(start, start + local_experts))
+        token = group_sizes.set(sizes)
+        try:
+            return native_route(module, flat, shared, valid_rows, weights, ids)
+        finally:
+            group_sizes.reset(token)
+
+    def offsets(module, counts):
+        result = native_offsets(module, counts)
+        sizes = group_sizes.get()
+        if sizes is not None:
+            retain_group_sizes(result, sizes)
+        return result
+
+    scope.replace(GroupedRouting, "forward", route)
+    scope.replace(GroupedExperts, "group_offsets", offsets)

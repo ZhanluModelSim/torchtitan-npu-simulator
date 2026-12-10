@@ -452,6 +452,10 @@ class OpDispatchCapture(TorchDispatchMode):
                 argument.name: kwargs[argument.name] for argument in func._schema.arguments if argument.name in kwargs
             }
         attrs = operator_attributes(func, args, attribute_kwargs)
+        if str(func) == "aten._grouped_mm.default":
+            from torchtitan_simulator.capture.grouped_matmul import grouped_matmul_attributes
+
+            attrs.update(grouped_matmul_attributes(args, kwargs))
         geometry = _attention_geometry.get()
         if geometry is not None and str(func) == geometry[0]:
             attrs["attention_geometry"] = tuple(sorted(geometry[1].items()))
