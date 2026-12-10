@@ -6,6 +6,7 @@
 """Fake collectives and native mesh construction for a logical Meta world."""
 
 import inspect
+import math
 from contextlib import contextmanager
 from datetime import timedelta
 from importlib import import_module
@@ -159,3 +160,77 @@ def logical_world(prepared, runtime, *, rank=0):
         if previous_mesh_context is not None:
             vars(mesh_tls).clear()
             vars(mesh_tls).update(previous_mesh_context)
+
+
+_PARAM_OFFLOAD_GROUPS: list = []
+
+
+def install_param_offload_registry(scope) -> dict[str, Any]:
+    """Record FSDPParamGroup creation through the native init seam.
+
+    Selective AC wrapping hides FSDP modules from ``Module.modules()``, so the
+    scope cannot enumerate groups by walking the model; instead every
+    ``_init_param_group`` call registers the groups it appends.
+    """
+    from torch.distributed.fsdp._fully_shard import _fsdp_init, _fully_shard
+
+    original = _fsdp_init._init_param_group
+
+    def record(state, *args, **kwargs):
+        before = list(state._fsdp_param_groups)
+        result = original(state, *args, **kwargs)
+        for group in state._fsdp_param_groups:
+            if id(group) not in {id(item) for item in before}:
+                _PARAM_OFFLOAD_GROUPS.append(group)
+        return result
+
+    # fully_shard binds the helper by value, so the caller namespace is
+    # patched alongside the implementation module.
+    replaced = []
+    for owner in (_fsdp_init, _fully_shard):
+        if getattr(owner, "_init_param_group", None) is original:
+            replaced.append(owner)
+    if not replaced:
+        raise RuntimeError("_init_param_group seam not found; review the native FSDP adapter")
+    for owner in replaced:
+        scope.replace(owner, "_init_param_group", record)
+    return {"param_offload_registry": "fsdp_init_param_group_v1"}
+
+
+def reset_param_offload_registry() -> None:
+    _PARAM_OFFLOAD_GROUPS.clear()
+
+
+def apply_param_offload_scope(scope: str | float) -> dict[str, Any]:
+    """Deselect CPUOffloadPolicy streaming for groups outside the requested scope.
+
+    Groups arrive through the ``_init_param_group`` registry (selective AC
+    wrapping hides them from ``Module.modules()``) and are ordered by their
+    first parameter's fqn; a float scope keeps the earliest
+    ``ceil(ratio * groups)`` and flips the rest back to device residency (the
+    same behavioral flip the capture-time suppression uses, so Meta captures
+    stay valid).
+    """
+    if scope == "all":
+        return {"param_offload_scope": "all"}
+    ratio = float(scope)
+    groups = list(_PARAM_OFFLOAD_GROUPS)
+    _PARAM_OFFLOAD_GROUPS.clear()
+    if not groups:
+        raise RuntimeError("No FSDP groups registered for the parameter offload scope")
+    # Registry order is fully_shard call order (per-layer wrapping order), the
+    # stable layer ordering the fraction selects from; parameter fqns are not
+    # assigned until later init stages.
+    keep = math.ceil(ratio * len(groups))
+    deselected = 0
+    for group in groups[keep:]:
+        for fsdp_param in group.fsdp_params:
+            if getattr(fsdp_param, "offload_to_cpu", False):
+                fsdp_param.offload_to_cpu = False
+                fsdp_param.pin_memory = False
+                deselected += 1
+    return {
+        "param_offload_scope": ratio,
+        "param_offload_groups": len(groups),
+        "param_offload_deselected_params": deselected,
+    }

@@ -53,6 +53,12 @@ def main(argv=None):
     )
     parser.add_argument("--simulation.memory-offload-params", dest="memory_offload_params", action="store_true")
     parser.add_argument(
+        "--simulation.memory-offload-params-scope",
+        dest="memory_offload_params_scope",
+        default="all",
+        help="FSDP group fraction that streams parameters/gradients: 'all' or a float in (0, 1]",
+    )
+    parser.add_argument(
         "--simulation.enable-sla2-fusion",
         dest="enable_sla2_fusion",
         action="store_true",

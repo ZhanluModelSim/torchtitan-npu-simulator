@@ -237,6 +237,15 @@ def _simulate(simulation, timings: HostTimings):
                 # vision conv weight a DTensor inside aten.convolution.
                 teacher.forward = teacher.backbone_forward
 
+            if simulation.memory_offload_params:
+                from torchtitan_simulator.compat.distributed import (
+                    apply_param_offload_scope,
+                    install_param_offload_registry,
+                    reset_param_offload_registry,
+                )
+
+                runtime.capabilities.update(install_param_offload_registry(runtime.patches))
+                reset_param_offload_registry()
             with timings.measure("parallelize"), meta_initialization():
                 model = config.model_spec.parallelize_fn(
                     model,
@@ -247,6 +256,10 @@ def _simulate(simulation, timings: HostTimings):
                     ac_config=config.activation_checkpoint,
                     dump_folder=config.dump_folder,
                 )
+            if simulation.memory_offload_params and simulation.memory_offload_params_scope != "all":
+                from torchtitan_simulator.compat.distributed import apply_param_offload_scope
+
+                runtime.capabilities.update(apply_param_offload_scope(simulation.memory_offload_params_scope))
             parameter_layouts = {}
             for name, parameter in logical_named_parameters(model):
                 local = getattr(parameter, "_local_tensor", parameter)

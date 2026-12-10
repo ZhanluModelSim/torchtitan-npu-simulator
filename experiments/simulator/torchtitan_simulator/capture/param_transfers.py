@@ -26,7 +26,6 @@ the async overlap semantics of ``non_blocking`` copies.
 from __future__ import annotations
 
 import logging
-from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -78,22 +77,22 @@ def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
     @wraps(original)
     def observe(fsdp_params, group, async_op, all_gather_copy_in_stream, all_gather_stream, device, all_gather_comm):
         offloaded = _policy_offloaded(fsdp_params)
-        if offloaded:
-            events.append(
-                {
-                    "kind": "param_ag",
-                    "phase": phase_provider(),
-                    "async_op": bool(async_op),
-                    "params": [
-                        {
-                            "fqn": fsdp_param._param_fqn,
-                            "bytes": fsdp_param._sharded_param_data.numel()
-                            * fsdp_param._sharded_param_data.element_size(),
-                        }
-                        for fsdp_param in offloaded
-                    ],
-                }
-            )
+        events.append(
+            {
+                "kind": "param_ag",
+                "phase": phase_provider(),
+                "async_op": bool(async_op),
+                "offloaded": bool(offloaded),
+                "params": [
+                    {
+                        "fqn": fsdp_param._param_fqn,
+                        "bytes": fsdp_param._sharded_param_data.numel()
+                        * fsdp_param._sharded_param_data.element_size(),
+                    }
+                    for fsdp_param in offloaded
+                ],
+            }
+        )
         return original(
             fsdp_params, group, async_op, all_gather_copy_in_stream, all_gather_stream, device, all_gather_comm
         )
@@ -168,8 +167,11 @@ def _common_module_path(fqns: list[str]) -> str:
 
 
 def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
-    """Place one modeled ``param_h2d`` before each captured all-gather at its real issue position.
+    """Place modeled ``param_h2d`` ops at their real all-gather issue positions.
 
+    Every captured all-gather is matched to its recorded call; only groups
+    whose CPUOffloadPolicy actually streams (``offloaded`` flag, false for
+    scope-deselected groups) receive one modeled op before the all-gather.
     The all-gather op's recorded sequence position already reflects the native
     machinery's issue timing (inline unshard or early prefetch issue), so no
     additional prefetch modeling is synthesized here. The static memory plan is
@@ -186,31 +188,41 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         raise ValueError("Param offload capture recorded no all-gather facts; CPUOffloadPolicy was not active")
     ag_facts = [fact for fact in facts if fact.get("kind") == "param_ag"]
     grad_facts = [fact for fact in facts if fact.get("kind") == "grad_rs"]
-    events_by_phase: dict[str, deque[dict]] = {}
-    for fact in ag_facts:
-        phase = fact["phase"]
-        if phase in {"forward", "backward"}:
-            events_by_phase.setdefault(phase, deque()).append(fact)
     source = {key: node for step in workload.step_templates.values() for key, node in step.nodes.items()}
     owner = {key: step_id for step_id, step in workload.step_templates.items() for key in step.nodes}
-    bindings: list[tuple[str, int, dict]] = []
-    for step_id, step in workload.step_templates.items():
-        ags = sorted(
-            (node for node in step.nodes.values() if node.op_type == "allgather"), key=lambda node: node.seq_idx
+    # Every captured all-gather corresponds to one recorded foreach_all_gather
+    # call in the same temporal order (the capture records ops as they
+    # dispatch), so the two sequences zip one-to-one globally; phase
+    # agreement is validated per pair.
+    all_gathers = sorted(
+        (
+            node
+            for step in workload.step_templates.values()
+            for node in step.nodes.values()
+            if node.op_type == "allgather"
+        ),
+        key=lambda node: node.seq_idx,
+    )
+    if len(all_gathers) != len(ag_facts):
+        raise ValueError(
+            f"All-gather count {len(all_gathers)} disagrees with recorded "
+            f"foreach_all_gather facts {len(ag_facts)}; capture facts and collectives are misaligned"
         )
-        for ag in ags:
-            phase = ag.annotations.get("phase", "")
-            queue = events_by_phase.get(phase)
-            if not queue:
-                raise ValueError(
-                    f"All-gather {ag.op_id} in {step_id} has no matching parameter offload fact "
-                    f"(phase={phase!r}); capture facts and collectives are misaligned"
-                )
-            bindings.append((step_id, ag.op_id, queue.popleft()))
-    unmatched = {phase: len(queue) for phase, queue in events_by_phase.items() if queue}
-    if unmatched:
-        raise ValueError(f"Parameter offload facts without matching all-gather ops: {unmatched}")
-
+    phase_by_comp = {"F": "forward", "B": "backward"}
+    bindings = []
+    for ag, fact in zip(all_gathers, ag_facts, strict=True):
+        phase = ag.annotations.get("phase", "")
+        if fact["phase"] != phase:
+            raise ValueError(
+                f"All-gather {ag.op_id} phase {phase!r} disagrees with the recorded "
+                f"fact phase {fact['phase']!r}; capture facts and collectives are misaligned"
+            )
+        if phase not in {"forward", "backward"}:
+            raise ValueError(f"All-gather {ag.op_id} carries unrecognized phase {phase!r}")
+        expected_phase = phase_by_comp.get(ag.annotations.get("comp_type", ""))
+        if expected_phase is not None and expected_phase != phase:
+            raise ValueError(f"All-gather {ag.op_id} comp_type contradicts its phase")
+        bindings.append((owner[ag.op_id], ag.op_id, fact))
     # Gradient D2H: every captured reduce-scatter corresponds to one recorded
     # foreach_reduce call in the same temporal order (the capture records ops
     # as they dispatch), so the two sequences zip one-to-one globally.
@@ -249,6 +261,8 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     for step_id, ag_key, fact in bindings:
         ag = nodes[ag_key]
         params = fact["params"]
+        if not fact["offloaded"]:
+            continue
         bytes_total = sum(param["bytes"] for param in params)
         total_bytes += bytes_total
         key = first_id + len(modeled_ids)
@@ -325,14 +339,14 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         )
         for key, step in workload.step_templates.items()
     }
-    step_modes = sorted({owner[ag_key] for _, ag_key, _ in bindings})
+    step_modes = sorted(modeled_ids_by_step)
     grad_modes = sorted(grad_ids_by_step)
     updated = {
         **annotations,
         "param_transfer_plan": {
             "policy": "cpu_policy_anchored_v1",
             "modeled_op_ids": modeled_ids,
-            "all_gather_op_ids": sorted(ag_key for _, ag_key, _ in bindings),
+            "all_gather_op_ids": sorted(ag_key for _, ag_key, fact in bindings if fact["offloaded"]),
             "templates": step_modes,
             "approximation": "one modeled H2D per captured all-gather at the native issue position; "
             "per-parameter shard bytes recorded from the live CPUOffloadPolicy machinery",
@@ -343,7 +357,7 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         "grad_transfer_plan": {
             "policy": "cpu_policy_anchored_v1",
             "modeled_op_ids": grad_ids,
-            "reduce_scatter_op_ids": [rs.op_id for rs, _ in grad_bindings],
+            "reduce_scatter_op_ids": [rs.op_id for rs, fact in grad_bindings if fact["offloaded"]],
             "templates": grad_modes,
             "approximation": "one modeled D2H per offloaded group's captured reduce-scatter on the "
             "post-reduce stream with no downstream edges (async non_blocking copy semantics); "

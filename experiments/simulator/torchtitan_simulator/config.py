@@ -69,6 +69,10 @@ class SimulationConfig:
     # structure). Gradient D2H and optimizer-state capture semantics stay
     # unchanged; the static memory plan is not modified by this flag.
     memory_offload_params: bool = False
+    # Fraction of FSDP groups that stream parameters/gradients under
+    # CPUOffloadPolicy: "all" or a float in (0, 1]. Groups are ordered by
+    # their first parameter's fqn, so a fraction selects the earliest layers.
+    memory_offload_params_scope: str | float = "all"
     # Opt-in virtual SLA2 branch fusions for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
     enable_sla2_fusion: bool = False
@@ -101,6 +105,13 @@ class SimulationConfig:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.memory_offload_params) is not bool:
             raise ValueError("memory_offload_params must be boolean")
+        scope = self.memory_offload_params_scope
+        if scope == "all":
+            pass
+        elif isinstance(scope, (int, float)) and not isinstance(scope, bool) and 0 < float(scope) <= 1:
+            self.memory_offload_params_scope = float(scope)
+        else:
+            raise ValueError("memory_offload_params_scope must be 'all' or a float in (0, 1]")
         if type(self.enable_sla2_fusion) is not bool:
             raise ValueError("enable_sla2_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
