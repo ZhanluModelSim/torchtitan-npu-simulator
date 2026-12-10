@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Parameter H2D facts and modeled transfers for native CPUOffloadPolicy captures.
+"""Parameter and gradient host-streaming facts for native CPUOffloadPolicy captures.
 
 Meta capture cannot record same-device copies (``Tensor.to`` short-circuits on
 identical devices), so the sharded-parameter H2D that native CPUOffloadPolicy
@@ -12,6 +12,15 @@ observer records the real machinery's per-all-gather facts (which parameters,
 shard bytes, phase) at the ``foreach_all_gather`` seam — one call equals one
 captured all-gather — and the insertion places one modeled ``param_h2d`` op
 immediately before each all-gather at the recorded issue position.
+
+The gradient D2H leg of the same policy streams each group's sharded
+gradient to pinned host memory inside ``foreach_reduce`` (one call equals one
+captured reduce-scatter; the copy rides the post-reduce stream right behind
+the collective). The observer records per-call facts with an offloaded flag —
+every group produces one reduce-scatter, but only offloaded groups stream —
+and the insertion places one modeled ``grad_d2h`` op immediately after the
+matching reduce-scatter on the same stream, with no downstream edges to keep
+the async overlap semantics of ``non_blocking`` copies.
 """
 
 from __future__ import annotations
@@ -35,6 +44,22 @@ if TYPE_CHECKING:
 _PARAM_OFFLOAD_EVENTS: ContextVar[list[dict] | None] = ContextVar("simulator_param_offload_events", default=None)
 
 
+def _policy_offloaded(fsdp_params) -> list:
+    """Parameters whose CPUOffloadPolicy would stream, regardless of suppression.
+
+    The capture-time post-backward patch flips ``offload_to_cpu`` off inside
+    its window to suppress the real gradient D2H; it marks the true policy
+    state on ``_simulator_policy_offload`` so observers stay accurate.
+    """
+
+    return [
+        fsdp_param
+        for fsdp_param in fsdp_params
+        if getattr(fsdp_param, "_simulator_policy_offload", False)
+        or getattr(fsdp_param, "offload_to_cpu", False)
+    ]
+
+
 @contextmanager
 def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
     """Record per-all-gather parameter H2D facts while native CPUOffloadPolicy runs.
@@ -52,10 +77,11 @@ def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
 
     @wraps(original)
     def observe(fsdp_params, group, async_op, all_gather_copy_in_stream, all_gather_stream, device, all_gather_comm):
-        offloaded = [fsdp_param for fsdp_param in fsdp_params if getattr(fsdp_param, "offload_to_cpu", False)]
+        offloaded = _policy_offloaded(fsdp_params)
         if offloaded:
             events.append(
                 {
+                    "kind": "param_ag",
                     "phase": phase_provider(),
                     "async_op": bool(async_op),
                     "params": [
@@ -72,6 +98,30 @@ def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
             fsdp_params, group, async_op, all_gather_copy_in_stream, all_gather_stream, device, all_gather_comm
         )
 
+    # The gradient D2H rides the post-reduce stream inside foreach_reduce: one
+    # call equals one captured reduce-scatter, and only offloaded groups issue
+    # the copy (every group still reduces, hence the offloaded flag).
+    original_reduce = _fsdp_collectives.foreach_reduce
+
+    @wraps(original_reduce)
+    def observe_reduce(fsdp_params, *args):
+        offloaded = _policy_offloaded(fsdp_params)
+        events.append(
+            {
+                "kind": "grad_rs",
+                "phase": phase_provider(),
+                "offloaded": bool(offloaded),
+                "params": [
+                    {
+                        "fqn": fsdp_param._param_fqn,
+                        "bytes": fsdp_param.sharded_size.numel() * fsdp_param.sharded_param.element_size(),
+                    }
+                    for fsdp_param in offloaded
+                ],
+            }
+        )
+        return original_reduce(fsdp_params, *args)
+
     # unshard binds the helper by value, so the consumer namespace is patched
     # alongside the implementation module (see _get_device_from_mesh precedent).
     replaced: list[tuple[object, str]] = []
@@ -84,14 +134,24 @@ def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
             replaced.append((owner, owner_name))
     if not replaced:
         raise RuntimeError("foreach_all_gather seam not found; review the native FSDP adapter")
+    reduce_replaced: list[object] = []
+    for owner, _ in replaced:
+        if getattr(owner, "foreach_reduce", None) is original_reduce:
+            reduce_replaced.append(owner)
+    if not reduce_replaced:
+        raise RuntimeError("foreach_reduce seam not found; review the native FSDP adapter")
     token = _PARAM_OFFLOAD_EVENTS.set(events)
     try:
         for owner, _ in replaced:
             owner.foreach_all_gather = observe
+        for owner in reduce_replaced:
+            owner.foreach_reduce = observe_reduce
         yield events
     finally:
         for owner, _ in replaced:
             owner.foreach_all_gather = original
+        for owner in reduce_replaced:
+            owner.foreach_reduce = original_reduce
         _PARAM_OFFLOAD_EVENTS.reset(token)
 
 
@@ -119,11 +179,15 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     annotations = workload.iteration.schedule.annotations
     if "param_transfer_plan" in annotations:
         raise ValueError("Param transfers have already been inserted")
+    if "grad_transfer_plan" in annotations:
+        raise ValueError("Grad transfers have already been inserted")
     facts = annotations.get("param_offload_facts") or []
     if not facts:
         raise ValueError("Param offload capture recorded no all-gather facts; CPUOffloadPolicy was not active")
+    ag_facts = [fact for fact in facts if fact.get("kind") == "param_ag"]
+    grad_facts = [fact for fact in facts if fact.get("kind") == "grad_rs"]
     events_by_phase: dict[str, deque[dict]] = {}
-    for fact in facts:
+    for fact in ag_facts:
         phase = fact["phase"]
         if phase in {"forward", "backward"}:
             events_by_phase.setdefault(phase, deque()).append(fact)
@@ -147,6 +211,25 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     if unmatched:
         raise ValueError(f"Parameter offload facts without matching all-gather ops: {unmatched}")
 
+    # Gradient D2H: every captured reduce-scatter corresponds to one recorded
+    # foreach_reduce call in the same temporal order (the capture records ops
+    # as they dispatch), so the two sequences zip one-to-one globally.
+    reduce_scatters = sorted(
+        (
+            node
+            for step in workload.step_templates.values()
+            for node in step.nodes.values()
+            if node.op_type == "reduce_scatter"
+        ),
+        key=lambda node: node.seq_idx,
+    )
+    if len(reduce_scatters) != len(grad_facts):
+        raise ValueError(
+            f"Reduce-scatter count {len(reduce_scatters)} disagrees with recorded "
+            f"foreach_reduce facts {len(grad_facts)}; capture facts and collectives are misaligned"
+        )
+    grad_bindings = [(rs, fact) for rs, fact in zip(reduce_scatters, grad_facts, strict=True)]
+
     nodes = {
         key: replace(
             node,
@@ -161,6 +244,7 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     raw_ids = [key for step in captured.step_templates.values() for key in step.nodes]
     first_id = max([*raw_ids, *nodes]) + 1
     modeled_ids: list[int] = []
+    modeled_ids_by_step: dict[int, list[int]] = {}
     total_bytes = 0
     for step_id, ag_key, fact in bindings:
         ag = nodes[ag_key]
@@ -188,14 +272,53 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             },
         )
         modeled_ids.append(key)
+        modeled_ids_by_step.setdefault(step_id, []).append(key)
         ag.predecessors = sorted({*ag.predecessors, key})
+    grad_ids: list[int] = []
+    grad_ids_by_step: dict[int, list[int]] = {}
+    grad_bytes_total = 0
+    for rs, fact in grad_bindings:
+        params = fact["params"]
+        if not fact["offloaded"]:
+            continue
+        bytes_total = sum(param["bytes"] for param in params)
+        grad_bytes_total += bytes_total
+        key = first_id + len(modeled_ids) + len(grad_ids)
+        nodes[key] = OpNode(
+            key,
+            "grad_d2h",
+            [],
+            [],
+            {"grad_transfer": {"direction": "d2h", "bytes": bytes_total, "params": params}},
+            [rs.op_id],
+            [],
+            seq_idx=rs.seq_idx,
+            annotations={
+                "raw_op_type": "simulator.grad_d2h",
+                "module_path": _common_module_path([param["fqn"] for param in params]),
+                "phase": "backward",
+                "execution_kind": rs.annotations.get("execution_kind", ""),
+                "comp_type": rs.annotations.get("comp_type", ""),
+                "stream_id": rs.annotations.get("stream_id", 0),
+                "modeling_source": "grad_offload_cpu_policy_v1",
+            },
+        )
+        grad_ids.append(key)
+        grad_ids_by_step.setdefault(owner[rs.op_id], []).append(key)
     for node in nodes.values():
         for parent in node.predecessors:
             nodes[parent].successors.append(node.op_id)
     steps = {
         key: replace(
             step,
-            nodes={node_id: nodes[node_id] for node_id in (*step.nodes, *(modeled_ids if key == step_id else []))},
+            nodes={
+                node_id: nodes[node_id]
+                for node_id in (
+                    *step.nodes,
+                    *modeled_ids_by_step.get(key, []),
+                    *grad_ids_by_step.get(key, []),
+                )
+            },
             entry_nodes=[],
             exit_nodes=[],
             annotations=dict(step.annotations),
@@ -203,6 +326,7 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         for key, step in workload.step_templates.items()
     }
     step_modes = sorted({owner[ag_key] for _, ag_key, _ in bindings})
+    grad_modes = sorted(grad_ids_by_step)
     updated = {
         **annotations,
         "param_transfer_plan": {
@@ -216,14 +340,29 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             "residency decision and pricing are platform-side",
             "transfer_bytes": total_bytes,
         },
+        "grad_transfer_plan": {
+            "policy": "cpu_policy_anchored_v1",
+            "modeled_op_ids": grad_ids,
+            "reduce_scatter_op_ids": [rs.op_id for rs, _ in grad_bindings],
+            "templates": grad_modes,
+            "approximation": "one modeled D2H per offloaded group's captured reduce-scatter on the "
+            "post-reduce stream with no downstream edges (async non_blocking copy semantics); "
+            "per-parameter shard bytes recorded from the live CPUOffloadPolicy machinery",
+            "memory_policy": "gradients stay device-counted in the static plan; "
+            "residency decision and pricing are platform-side",
+            "transfer_bytes": grad_bytes_total,
+        },
     }
     if workload.schedule_plan is None:
         raise ValueError("Param transfers require a SchedulePlan")
     logging.getLogger(__name__).info(
-        "Param offload: %d modeled H2D ops, %d bytes per iteration across templates %s",
+        "Param offload: %d modeled H2D ops (%d bytes) and %d modeled grad D2H ops (%d bytes) "
+        "per iteration across templates %s",
         len(modeled_ids),
         total_bytes,
-        step_modes,
+        len(grad_ids),
+        grad_bytes_total,
+        sorted({*step_modes, *grad_modes}),
     )
     return replace(
         workload,
