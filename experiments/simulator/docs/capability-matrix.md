@@ -47,6 +47,7 @@
 | 稳态状态预算 | 实际本地 optimizer state 去重；四个峰值、权重与状态独立大小；预热后初始状态与 Muon runtime 常驻工作缓冲均计入 | [稳态内存](steady-state-memory.md)、[test_optimizer_state.py](../tests/memory/test_optimizer_state.py) |
 | 激活卸载 | 独立开关；逐层 payload、H2D/D2H/等待和派生静态驻留；head/层外值保留，晚 producer 保守处理；不执行真实 copy | [激活卸载](activation-offload-design.md)、[test_activation_transfers.py](../tests/capture/test_activation_transfers.py) |
 | 优化器卸载 | AdamW 保留更新窗口；DSV4 Muon 覆盖整个混合 optimizer step，H2D/D2H 与原生 DAG 并行；按本卡真实状态量传输，忽略状态 staging buffer；Muon 常驻工作缓冲保留 | [优化器卸载](optimizer-offload.md)、[test_optimizer_transfers.py](../tests/capture/test_optimizer_transfers.py)、[Muon 卸载测试](../tests/test_muon_offload.py) |
+| 参数/梯度卸载事实 | `memory_offload_params` 开启时捕获 CPUOffloadPolicy 的逐参数 H2D（F/B）与逐参数梯度 D2H（post-reduce 流），插入 modeled 传输并记录逐参数字节清单；`memory_offload_params_scope` 支持 `all` 或 `(0,1]` 比例（其余参数组保持驻留）；meta 同设备拷贝不派发，算子为合成插入 | [test_param_transfers.py](../tests/capture/test_param_transfers.py) |
 | shard dtype 投影 | `memory_parameter_storage_dtype` 只改常驻权重字节投影，不修改计算、梯度、状态和通信 dtype | [test_memory_delivery.py](../tests/test_memory_delivery.py)、[test_precision.py](../tests/test_precision.py) |
 
 ## 未支持或不由本仓证明的范围

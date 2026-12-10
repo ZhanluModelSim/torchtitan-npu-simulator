@@ -212,6 +212,7 @@ def apply_param_offload_scope(scope: str | float) -> dict[str, Any]:
     stay valid).
     """
     if scope == "all":
+        _PARAM_OFFLOAD_GROUPS.clear()
         return {"param_offload_scope": "all"}
     ratio = float(scope)
     groups = list(_PARAM_OFFLOAD_GROUPS)
