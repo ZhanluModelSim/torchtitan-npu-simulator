@@ -180,13 +180,10 @@ def describe_geometry(trainer, *, num_mtp_modules: int) -> _Geometry:
     )
 
 
-def apply_model_overrides(trainer, overrides: ModelOverrides, *, num_mtp_modules: int):
-    from torchtitan_npu.models.deepseek_v4 import _make_v4_config
-    from torchtitan_npu.models.deepseek_v4.config_registry import _dsv4_muon_profile
-
+def resolve_geometry_overrides(base: dict, overrides: ModelOverrides) -> dict:
+    """Apply the same geometry and layer-schedule rules for both native and static consumers."""
+    values = base.copy()
     overrides.validate()
-    geometry = describe_geometry(trainer, num_mtp_modules=num_mtp_modules)
-    values = asdict(geometry)
     changes = asdict(overrides)
     moe_changes = changes.pop("moe_args")
     aliases = {"o_groups": "n_groups", "hc_sinkhorn_iters": "sinkhorn_iters"}
@@ -206,6 +203,15 @@ def apply_model_overrides(trainer, overrides: ModelOverrides, *, num_mtp_modules
         raise ValueError("model_overrides.index_head_dim must be a power of two")
     if values["top_k"] > values["num_experts"]:
         raise ValueError("model_overrides.moe_args.top_k exceeds num_experts")
+    return values
+
+
+def apply_model_overrides(trainer, overrides: ModelOverrides, *, num_mtp_modules: int):
+    from torchtitan_npu.models.deepseek_v4 import _make_v4_config
+    from torchtitan_npu.models.deepseek_v4.config_registry import _dsv4_muon_profile
+
+    geometry = describe_geometry(trainer, num_mtp_modules=num_mtp_modules)
+    values = resolve_geometry_overrides(asdict(geometry), overrides)
     rebuilt = _make_v4_config(**values)
     trainer.model_spec = replace(trainer.model_spec, model=rebuilt)
     trainer.optimizer._muon_profile = _dsv4_muon_profile(trainer.model_spec)
