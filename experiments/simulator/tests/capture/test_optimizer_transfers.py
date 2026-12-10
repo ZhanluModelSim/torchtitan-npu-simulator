@@ -123,17 +123,30 @@ def test_optimizer_budget_preserves_inventory_activation_buffers_and_raw_lifetim
     assert state.num_bytes == 10 and state.resident_num_bytes == 0
 
 
-def test_interleaved_preparation_rejected_instead_of_building_a_cycle():
+def test_interleaved_preparation_stays_native_without_gating_cycles():
     workload = _workload()
     nodes = _nodes(workload)
-    # The old post node becomes preparation between the two updates.
+    # The old post node becomes preparation between the two updates: grouped
+    # optimizers chain updates through same-stream step counters on one stream.
     nodes[5].successors = [7]
     nodes[7].predecessors = [5]
     nodes[7].successors = [6]
     nodes[6].predecessors = [7]
     nodes[6].successors = []
-    with pytest.raises(ValueError, match="interleaved"):
-        insert_optimizer_transfers(workload)
+    result = insert_optimizer_transfers(workload)
+    transferred = _nodes(result)
+    assert all(step.is_acyclic for step in result.step_templates.values())
+    copies = [node for node in transferred.values() if "optimizer_transfer" in node.attrs]
+    entry = transferred[copies[0].predecessors[0]]
+    exit_node = next(node for node in transferred.values() if {copy.op_id for copy in copies} <= set(node.predecessors))
+    # The aggregate load gate ignores the interleaved preparation: it already
+    # depends on the first update, and gating it would close a silent cycle.
+    assert entry.predecessors == [4]
+    assert transferred[7].predecessors == [5]
+    assert transferred[6].predecessors == [7, entry.op_id]
+    # The writeback gate likewise skips preparation feeding later updates.
+    assert exit_node.op_id not in transferred[7].predecessors
+    assert exit_node.predecessors == [5, 6, *(copy.op_id for copy in copies)]
 
 
 def test_missing_state_inventory_cannot_be_treated_as_zero():
