@@ -212,6 +212,7 @@ def run_simulation_step(
         optimizer_workspace_values,
         split_optimizer_state_residency,
     )
+    from torchtitan_simulator.capture.param_transfers import observe_param_offload
     from torchtitan_simulator.capture.saved_tensors import (
         AutogradSavedTensorCapture,
     )
@@ -230,6 +231,7 @@ def run_simulation_step(
         module_path_tracker,
         capture,
         saved_tensor_context,
+        observe_param_offload(phase_provider=_phase_provider) as param_offload_events,
     ):
         workspace = optimizer_workspace_values(optimizer_step) if enable_memory_tracking else []
         initial_states = optimizer_state_values(optimizer_step)
@@ -383,6 +385,8 @@ def run_simulation_step(
         events.append(record)
     wg.iteration.schedule.annotations["communication_events"] = events
     wg.iteration.schedule.annotations["native_dispatch_op_ids"] = native_dispatch_ids
+    if param_offload_events:
+        wg.iteration.schedule.annotations["param_offload_facts"] = param_offload_events
     wg.iteration.schedule.annotations["capture_artifacts"] = {
         "saved_tensor_unpack_detach_count": capture.saved_tensor_unpack_detach_count,
     }

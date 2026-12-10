@@ -65,6 +65,11 @@ class SimulationConfig:
     memory_parameter_storage_dtype: str = ""
     memory_offload_ac_saved_tensors: bool = False
     memory_offload_optimizer_states: bool = False
+    # Capture native FSDP2 CPUOffloadPolicy parameter streaming (sharded
+    # parameters host-resident with H2D before all-gather, native prefetch
+    # structure). Gradient D2H and optimizer-state capture semantics stay
+    # unchanged. The static memory plan is not modified by this flag.
+    memory_offload_params: bool = False
     # Opt-in virtual BSA attention fusion for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
     enable_bsa_fusion: bool = False
@@ -100,6 +105,8 @@ class SimulationConfig:
         # the final optimizer selection (optimizer_name or a native Muon recipe).
         if type(self.memory_offload_optimizer_states) is not bool:
             raise ValueError("memory_offload_optimizer_states must be boolean")
+        if type(self.memory_offload_params) is not bool:
+            raise ValueError("memory_offload_params must be boolean")
         if type(self.kimi_k31_short_sparse) is not bool:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.enable_bsa_fusion) is not bool:
@@ -455,6 +462,7 @@ PRESET_FACTORIES = {
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
+    "qwen3_5_397b_a17b": "torchtitan_simulator.presets.qwen3_5_397b_a17b",
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "deepseek_v4_1_flash_text": "torchtitan_simulator.presets.deepseek_v4_1_flash_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",
@@ -574,6 +582,14 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if not hasattr(trainer.training, "disable_cuda_graphs"):
         raise RuntimeError("Training configuration has no explicit CUDA graph control; capability review required")
     trainer.training.disable_cuda_graphs = True
+    if simulation.memory_offload_params and not hasattr(trainer.training, "enable_cpu_offload"):
+        raise RuntimeError("Training configuration has no cpu_offload field; capability review required")
+    trainer.training.enable_cpu_offload = simulation.memory_offload_params
+    if simulation.memory_offload_params:
+        adaptations.append(
+            "native FSDP2 CPUOffloadPolicy parameter streaming captured on Meta; "
+            "gradient D2H and optimizer-state capture semantics stay unchanged"
+        )
     trainer.training.seq_len = simulation.seq_len
     if simulation.local_batch_size is not None:
         trainer.training.local_batch_size = simulation.local_batch_size
