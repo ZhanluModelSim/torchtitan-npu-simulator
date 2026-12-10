@@ -51,6 +51,7 @@ def main(argv=None):
     parser.add_argument(
         "--simulation.memory-offload-optimizer-states", dest="memory_offload_optimizer_states", action="store_true"
     )
+    parser.add_argument("--simulation.memory-offload-params", dest="memory_offload_params", action="store_true")
     parser.add_argument(
         "--simulation.enable-sla2-fusion",
         dest="enable_sla2_fusion",

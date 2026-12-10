@@ -59,6 +59,7 @@ def validate_fsdp_capture() -> dict[str, object]:
         ("_fsdp_param_group", "FSDPParamGroup", "post_backward", 1),
         ("_fsdp_param_group", "FSDPParamGroup", "_prefetch_unshard", 2),
         ("_fsdp_param_group", "FSDPParamGroup", "_validate_no_meta_params", 1),
+        ("_fsdp_param_group", "FSDPParamGroup", "_validate_cpu_offload_params", 1),
         ("_fsdp_state", "FSDPState", "_pre_forward", 4),
         ("_fsdp_state", "FSDPState", "_pre_backward", 2),
         ("_fsdp_state", "FSDPState", "_post_forward", 4),

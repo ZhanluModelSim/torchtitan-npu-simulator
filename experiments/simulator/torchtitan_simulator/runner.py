@@ -573,6 +573,11 @@ def _simulate(simulation, timings: HostTimings):
 
         with timings.measure("optimizer_transfers"):
             workload = insert_optimizer_transfers(workload)
+    if simulation.memory_offload_params:
+        from torchtitan_simulator.capture.param_transfers import insert_param_transfers
+
+        with timings.measure("param_transfers"):
+            workload = insert_param_transfers(workload)
     memory = workload.iteration.schedule.annotations["memory_plan"]
     workload.iteration.schedule.annotations["memory_configuration"] = {
         "offload_activations": memory.offload_ac_saved_tensors,

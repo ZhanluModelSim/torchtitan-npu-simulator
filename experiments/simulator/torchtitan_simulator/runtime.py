@@ -31,6 +31,11 @@ class RuntimeSession:
         from torchtitan_simulator.compat.target import install_target_selection
 
         self.capabilities.update(install_target_selection(self.patches, prepared.simulation.target_npu_device_type))
+        if prepared.simulation.memory_offload_params:
+            self.capabilities["param_offload_capture"] = (
+                "native FSDP2 CPUOffloadPolicy on Meta: sharded-parameter H2D before all-gather captured with "
+                "native prefetch structure; gradient D2H and CPU-offload validation stay suppressed"
+            )
         if any(group.optimizer_name == "DistMuon" for group in prepared.trainer.optimizer.param_groups):
             from torchtitan_simulator.compat.muon import install_meta_muon
 

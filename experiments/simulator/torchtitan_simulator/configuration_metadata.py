@@ -46,6 +46,7 @@ _GROUPS = {
         "memory_parameter_storage_dtype",
         "memory_offload_ac_saved_tensors",
         "memory_offload_optimizer_states",
+        "memory_offload_params",
     ),
     "execution": (
         "optimizer_name",

@@ -51,6 +51,30 @@ def install_meta_fsdp(scope):
         return original_validate(group)
 
     scope.replace(FSDPParamGroup, "_validate_no_meta_params", validate)
+    original_validate_cpu_offload = FSDPParamGroup._validate_cpu_offload_params
+
+    def validate_cpu_offload(group):
+        if group.device.type == "meta":
+            return
+        return original_validate_cpu_offload(group)
+
+    scope.replace(FSDPParamGroup, "_validate_cpu_offload_params", validate_cpu_offload)
+    # CPUOffloadPolicy captures parameter streaming only: the gradient D2H leg
+    # (and its optimizer-blocking event) is suppressed during post-backward so
+    # optimizer-state semantics match non-offloaded captures.
+    original_post_backward = FSDPParamGroup.post_backward
+
+    def post_backward_without_grad_offload(group, *args):
+        offloaded = [fsdp_param for fsdp_param in group.fsdp_params if getattr(fsdp_param, "offload_to_cpu", False)]
+        for fsdp_param in offloaded:
+            fsdp_param.offload_to_cpu = False
+        try:
+            return original_post_backward(group, *args)
+        finally:
+            for fsdp_param in offloaded:
+                fsdp_param.offload_to_cpu = True
+
+    scope.replace(FSDPParamGroup, "post_backward", post_backward_without_grad_offload)
     init = import_module("torch.distributed.fsdp._fully_shard._fsdp_init")
     original_device = init._get_device_from_mesh
 

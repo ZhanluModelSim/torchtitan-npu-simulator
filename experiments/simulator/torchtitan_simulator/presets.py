@@ -51,6 +51,10 @@ def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
     return _qwen3_5_trainer_config("qwen35_debugmodel_moe", num_mtp_layers=num_mtp_layers)
 
 
+def qwen3_5_397b_a17b(*, num_mtp_layers: int = 0):
+    return _qwen3_5_trainer_config("qwen35_397b_a17b", num_mtp_layers=num_mtp_layers)
+
+
 def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
     """Build the SLA2 + Multi-Head-MoE debug trainer through the main package.
 
