@@ -82,14 +82,27 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     start_seq = min(source[key].seq_idx for key in window)
     end_seq = max(source[key].seq_idx for key in window)
 
-    def add_node(name: str, parents: set[int], *, direction: str | None = None, exit_node: bool = False) -> int:
+    def add_node(
+        name: str,
+        parents: set[int],
+        *,
+        direction: str | None = None,
+        exit_node: bool = False,
+        bytes_override: int | None = None,
+        group: int | None = None,
+    ) -> int:
         key = first_id + len(modeled_ids)
+        transfer = None
+        if direction:
+            transfer = {"direction": direction, "bytes": state_bytes if bytes_override is None else bytes_override}
+            if group is not None:
+                transfer["group"] = group
         nodes[key] = OpNode(
             key,
             name,
             [],
             [],
-            {"optimizer_transfer": {"direction": direction, "bytes": state_bytes}} if direction else {},
+            {"optimizer_transfer": transfer} if transfer else {},
             sorted(parents),
             [],
             seq_idx=end_seq if exit_node else start_seq,
@@ -106,7 +119,37 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         modeled_ids.append(key)
         return key
 
-    if state_bytes:
+    group_inventory = [
+        group
+        for group in annotations.get("optimizer_parameter_groups", ())
+        if group.get("state_bytes") is not None
+    ]
+    per_group = bool(group_inventory) and all(
+        group.get("state_bytes") is not None
+        for group in annotations.get("optimizer_parameter_groups", ())
+    )
+    if state_bytes and per_group and any(group["state_bytes"] > 0 for group in group_inventory):
+        entry = add_node("stream_wait", external_parents)
+        for key in window:
+            nodes[key].predecessors = sorted(set(nodes[key].predecessors) | {entry})
+        group_loads: list[int] = []
+        group_stores: list[int] = []
+        for index, group in enumerate(group_inventory):
+            group_bytes = group["state_bytes"]
+            if group_bytes <= 0:
+                continue
+            group_loads.append(
+                add_node("optimizer_h2d", {entry}, direction="h2d", bytes_override=group_bytes, group=index)
+            )
+            group_stores.append(
+                add_node("optimizer_d2h", {entry}, direction="d2h", bytes_override=group_bytes, group=index)
+            )
+        exit_id = add_node("stream_wait", window | set(group_loads) | set(group_stores), exit_node=True)
+        for key in window:
+            for successor in source[key].successors:
+                if successor not in window:
+                    nodes[successor].predecessors = sorted(set(nodes[successor].predecessors) | {exit_id})
+    elif state_bytes:
         entry = add_node("stream_wait", external_parents)
         for key in window:
             nodes[key].predecessors = sorted(set(nodes[key].predecessors) | {entry})
@@ -136,11 +179,12 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         "memory_plan": memory,
         "memory_summary": summary,
         "optimizer_transfer_plan": {
-            "policy": "full_duplex_aggregate_v1",
+            "policy": "full_duplex_group_v1" if per_group else "full_duplex_aggregate_v1",
             "modeled_op_ids": modeled_ids,
             "update_op_ids": sorted(updates),
             "window_op_ids": sorted(window),
             "window_scope": "native_optimizer_step" if has_muon else "actual_updated_parameters",
+            "group_count": len(group_inventory) if per_group else None,
             "approximation": "ideal full-duplex state pipeline; no per-bucket load-before-read dependencies",
             "memory_policy": "host-resident state; staging omitted; native workspace and temporaries retained",
             "transfer_bytes_per_direction": state_bytes,

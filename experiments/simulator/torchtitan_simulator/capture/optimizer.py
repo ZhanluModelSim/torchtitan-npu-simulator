@@ -269,6 +269,40 @@ def optimizer_parameter_manifest(optimizer_step: Callable) -> list[dict]:
     ]
 
 
+def optimizer_group_state_bytes(optimizer_step: Callable) -> list[int | None]:
+    """Per parameter-group observed state payload in the same manifest order.
+
+    Bytes come from the live state mapping (parameter object identity), so
+    state dtype and moment count stay the observed truth. A group without
+    materialized state reports None; the transfer insertion falls back to the
+    aggregate payload when any group is unmeasured.
+    """
+    from collections.abc import Mapping
+
+    owners = _optimizer_owners(optimizer_step)
+    if not owners or any(not isinstance(getattr(owner, "state", None), Mapping) for owner in owners):
+        return [None] * sum(len(getattr(owner, "param_groups", ())) for owner in owners)
+    result: list[int | None] = []
+    for owner in owners:
+        state = owner.state
+        for group in owner.param_groups:
+            total = 0
+            measured = False
+            for param in group.get("params", ()):
+                if not isinstance(param, torch.Tensor):
+                    continue
+                parameter_state = state.get(param)
+                if not parameter_state:
+                    continue
+                measured = True
+                for tensor in parameter_state.values():
+                    if isinstance(tensor, torch.Tensor):
+                        local = getattr(tensor, "_local_tensor", tensor)
+                        total += local.numel() * local.element_size()
+            result.append(total if measured else None)
+    return result
+
+
 def _optimizer_param_groups(optimizer_step: Callable) -> tuple[tuple[torch.Tensor, ...], ...]:
     """Read optimizer-owned trainable parameters through public attributes."""
     optimizers = _optimizer_owners(optimizer_step)

@@ -84,13 +84,30 @@ def test_muon_aggregate_offload_retains_workspace_and_native_dependencies(monkey
     assert plan["transfer_bytes_per_direction"] == expected_state_bytes
     assert set(plan["update_op_ids"]) < window
     copies = [node for node in nodes.values() if "optimizer_transfer" in node.attrs]
-    assert len(copies) == 2
+    # Per-group full-duplex pairs: one h2d and one d2h per parameter group,
+    # each carrying that group's observed state payload.
+    grouped = [group for group in groups if group.get("state_bytes") is not None]
+    expected_group_bytes = {
+        index: sum(
+            layouts[name]["storage_bytes"] * (1 if group["algorithm"] == "DistMuon" else 2)
+            + (0 if group["algorithm"] == "DistMuon" else 4)
+            for name in group["parameter_names"]
+        )
+        for index, group in enumerate(grouped)
+    }
+    assert {group["state_bytes"] for group in grouped} and all(
+        group["state_bytes"] == expected_group_bytes[index] for index, group in enumerate(grouped)
+    )
+    assert len(copies) == 2 * len(grouped)
     entry = nodes[copies[0].predecessors[0]]
     join = next(node for node in nodes.values() if {copy.op_id for copy in copies} <= set(node.predecessors))
     assert {node.attrs["optimizer_transfer"]["direction"] for node in copies} == {"h2d", "d2h"}
-    assert all(node.attrs["optimizer_transfer"]["bytes"] == expected_state_bytes for node in copies)
+    assert {node.attrs["optimizer_transfer"]["group"] for node in copies} == set(range(len(grouped)))
+    for node in copies:
+        transfer = node.attrs["optimizer_transfer"]
+        assert transfer["bytes"] == expected_group_bytes[transfer["group"]]
     assert all(node.predecessors == [entry.op_id] for node in copies)
-    assert len({node.annotations["stream_id"] for node in copies}) == 2
+    assert len({node.annotations["stream_id"] for node in copies}) == 2 * len(grouped)
     assert not {node.annotations["stream_id"] for node in copies} & {
         source[key].annotations.get("stream_id", 0) for key in window
     }

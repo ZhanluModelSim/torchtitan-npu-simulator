@@ -530,9 +530,17 @@ def _simulate(simulation, timings: HostTimings):
                 "metadata_planning_device": "cpu",
             }
             annotations["parameter_layouts"] = parameter_layouts
-            from torchtitan_simulator.capture.optimizer import optimizer_parameter_manifest
+            from torchtitan_simulator.capture.optimizer import (
+                optimizer_group_state_bytes,
+                optimizer_parameter_manifest,
+            )
 
-            annotations["optimizer_parameter_groups"] = optimizer_parameter_manifest(optimizers.step)
+            manifest = optimizer_parameter_manifest(optimizers.step)
+            for group, state_bytes in zip(
+                manifest, optimizer_group_state_bytes(optimizers.step), strict=True
+            ):
+                group["state_bytes"] = state_bytes
+            annotations["optimizer_parameter_groups"] = manifest
             from dataclasses import asdict
 
             annotations["model_configuration"] = {
