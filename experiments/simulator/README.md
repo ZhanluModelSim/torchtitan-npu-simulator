@@ -52,6 +52,15 @@ python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 8 \
   --simulation.output-dir ./omni20t-tiny-fsdp
 ```
 
+2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。当前接入 FP32 单 rank 文本训练，不包含动态深度、多模态、投机解码或 FP8 内核。
+
+```bash
+# Tiny 捕获，序列长度超过 Tiny 的 DSA top-k 阈值
+python -m torchtitan_simulator --config omni100t_dsa_tiny --training.seq-len 8
+# 仅构建 192 层参考几何，不执行前反向或优化器
+python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 8 --build-only
+```
+
 DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
 
 推荐 shell 入口为 `python -m torchtitan_simulator`。`--build-only` 仅构建模型，不能替代 F/B/O、梯度、通信或内存验收。Python 调用示例见[同进程接入](docs/upstream-integration.md)。

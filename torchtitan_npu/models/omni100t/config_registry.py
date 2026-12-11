@@ -11,17 +11,18 @@ import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.nn import functional as F
-from torchtitan.components.loss import BaseLoss
+from torchtitan.components.loss import IGNORE_INDEX, BaseLoss
 from torchtitan.components.optimizer import default_adamw
 from torchtitan.config import TORCH_DTYPE_MAP, ParallelismConfig, TrainingConfig
 from torchtitan.distributed.fsdp import (
     disable_fsdp_gradient_division,
     get_fsdp_reshard_after_forward_policy,
 )
+from torchtitan.distributed.utils import dist_sum_tensor
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
-from .layers import Omni20TTinyGeometry, TinyGeometry
+from .layers import Omni20TTinyGeometry, Omni100TDsaGeometry, TinyGeometry
 from .model import Omni100TTrainingModel
 
 
@@ -37,20 +38,32 @@ class Omni100TLoss(BaseLoss):
         self,
         pred: tuple[torch.Tensor, ...],
         labels: torch.Tensor,
-        global_valid_tokens=None,
+        global_valid_tokens: torch.Tensor | float | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         main, *auxiliary = pred
-        loss = F.cross_entropy(main.flatten(0, 1).float(), labels.flatten())
-        # TorchTitan supplies next-token labels. An MTP head at depth k
-        # predicts k positions further ahead, without crossing the sequence end.
-        for offset, logits in enumerate(auxiliary, start=1):
-            target = labels[:, offset : offset + logits.shape[1]]
-            loss = loss + self.mtp_weight * F.cross_entropy(logits.flatten(0, 1).float(), target.flatten())
-        # Each rank sees the same number of valid targets per head in the
-        # unpacked Tiny workload. Trainer sums these local contributions.
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            loss = loss / dist.get_world_size()
+        # TorchTitan supplies next-token labels. Each MTP head predicts
+        # further ahead and therefore has its own number of valid targets.
+        targets = [labels[:, offset : offset + logits.shape[1]] for offset, logits in enumerate(auxiliary, start=1)]
+        reduction = "mean" if global_valid_tokens is None else "sum"
+        loss = F.cross_entropy(main.flatten(0, 1).float(), labels.flatten(), reduction=reduction)
+        if global_valid_tokens is not None:
+            loss = loss / global_valid_tokens
+
+        if not auxiliary:
+            return loss, {}
+        if global_valid_tokens is None:
+            counts = (1,) * len(auxiliary)
+        else:
+            counts_tensor = torch.stack([(target != IGNORE_INDEX).sum() for target in targets])
+            # The only supported distributed layout is pure FSDP, so WORLD
+            # is the data-parallel group. Combine all MTP counts in one sum.
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                counts_tensor = dist_sum_tensor(counts_tensor, extra_pg=dist.group.WORLD)
+            counts = counts_tensor.clamp_min(1).unbind()
+        for logits, target, count in zip(auxiliary, targets, counts, strict=True):
+            head_loss = F.cross_entropy(logits.flatten(0, 1).float(), target.flatten(), reduction=reduction)
+            loss = loss + self.mtp_weight * (head_loss / count)
         return loss, {}
 
 
@@ -104,6 +117,14 @@ def omni100t_v3_tiny(*, num_mtp_layers: int = 0) -> Trainer.Config:
 
 def omni20t_tiny(*, num_mtp_layers: int = 0) -> Trainer.Config:
     return _tiny_trainer(Omni20TTinyGeometry(), flavor="20t_tiny", num_mtp_layers=num_mtp_layers)
+
+
+def omni100t_dsa_tiny(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    return _tiny_trainer(Omni100TDsaGeometry(), flavor="dsa_tiny", num_mtp_layers=num_mtp_layers)
+
+
+def omni100t_dsa(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    return _tiny_trainer(Omni100TDsaGeometry.reference(), flavor="dsa", num_mtp_layers=num_mtp_layers)
 
 
 def _tiny_trainer(geometry: TinyGeometry, *, flavor: str, num_mtp_layers: int) -> Trainer.Config:

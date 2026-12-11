@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Omni100T v3 text training, with the Tiny geometry and a two-pass loop budget."""
+"""Omni text training for the legacy looped and 2030 static DSA references."""
 
 from dataclasses import dataclass, field
 
@@ -19,6 +19,7 @@ from .layers import (
     Linear,
     MTPModule,
     Omni20TTinyGeometry,
+    Omni100TDsaGeometry,
     RMSNorm,
     SequenceState,
     StepCtx,
@@ -36,10 +37,9 @@ class TextBackbone(Module):
         self.embed = Embed(geometry, geometry.vocab_size, d)
         self.ple = Embed(geometry, geometry.vocab_size, geometry.n_layers * geometry.ple_dim)
         self.layers = ModuleList(DecoderLayer(geometry, layer) for layer in range(geometry.n_layers))
-        self.loop_inject = Linear(d, d)
-        self.halt = Linear(d, 1)
-        # Hard halting compares scores to a threshold, so the reference has no halt gradient.
-        self.halt.requires_grad_(False)
+        if not isinstance(geometry, Omni100TDsaGeometry):
+            self.loop_inject = Linear(d, d)
+            self.halt = Linear(d, 1).requires_grad_(False)
         self.final_mix = torch.nn.Parameter(torch.zeros(geometry.n_streams))
         self.norm = RMSNorm(geometry, d)
 
@@ -51,6 +51,10 @@ class TextBackbone(Module):
         ple = ple * (tokens >= 0)[..., None, None].to(ple.dtype)
         ctx = StepCtx(pos, SequenceState(), torch.cat((pad, tokens), dim=1), ple)
         x = embeddings[:, :, None].expand(batch, seq_len, c.n_streams, c.d_model).contiguous()
+        if isinstance(c, Omni100TDsaGeometry):
+            for layer in self.layers:
+                x = layer(x, ctx, True)
+            return self._mix_streams(x)
         for layer in self.layers[: c.core_start]:
             x = layer(x, ctx, True)
 
@@ -70,6 +74,9 @@ class TextBackbone(Module):
 
         for layer in self.layers[c.core_end :]:
             x = layer(x, ctx, True)
+        return self._mix_streams(x)
+
+    def _mix_streams(self, x: torch.Tensor) -> torch.Tensor:
         mix = torch.softmax(self.final_mix, 0).to(x.dtype)
         return self.norm(torch.einsum("n,btnd->btd", mix, x))
 
@@ -96,6 +103,8 @@ class Omni100TTrainingModel(BaseModel):
         def update_from_config(self, *, config, **kwargs) -> None:
             if config.training.seq_len < 2:
                 raise ValueError("Omni100T Tiny requires at least two tokens")
+            if isinstance(self.geometry, Omni100TDsaGeometry) and config.training.seq_len > self.geometry.max_ctx:
+                raise ValueError("Sequence length exceeds Omni100T DSA max_ctx")
             if config.training.dtype != "float32":
                 raise ValueError("Omni100T Tiny currently uses FP32 parameters")
 

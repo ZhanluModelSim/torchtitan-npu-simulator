@@ -116,3 +116,32 @@ def test_omni20t_fsdp_shards_experts_and_captures_optimizer_offload():
         annotations["memory_plan"].steady_state_optimizer_peak_active_bytes
         < base["memory_plan"].steady_state_optimizer_peak_active_bytes
     )
+
+
+def test_omni100t_dsa_uses_one_indexer_per_writer_and_no_ffn_on_retrieval_layers():
+    workload = simulate(SimulationConfig(config="omni100t_dsa_tiny", seq_len=8))
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert "model.layers.3.attn.wk.weight" in annotations["gradient_validation"]
+    assert "model.layers.11.attn.wq.weight" in annotations["gradient_validation"]
+    assert "model.layers.11.attn.wk.weight" not in annotations["parameter_layouts"]
+    assert "model.layers.11.attn.wq_idx.weight" not in annotations["parameter_layouts"]
+    assert "model.layers.7.attn.wq_idx.weight" in annotations["parameter_layouts"]
+    assert "model.layers.7.attn.wq_idx.weight" not in annotations["gradient_validation"]
+    assert "model.layers.3.mem.table" in annotations["gradient_validation"]
+    assert not any(name.startswith("model.layers.3.ffn.") for name in annotations["parameter_layouts"])
+
+    raw = workload.captured_workload or workload
+    forward = [
+        node
+        for template in raw.step_templates.values()
+        for node in template.nodes.values()
+        if node.annotations["phase"] == "forward"
+    ]
+    assert {
+        node.annotations.get("module_path")
+        for node in forward
+        if node.annotations["raw_op_type"] == "aten.topk.default"
+        and node.annotations.get("module_path", "").endswith(".attn")
+    } == {"model.layers.3.attn", "model.layers.7.attn", "model.layers.15.attn"}
+    assert sum(node.annotations["raw_op_type"] == "aten.nll_loss_forward.default" for node in forward) == 3

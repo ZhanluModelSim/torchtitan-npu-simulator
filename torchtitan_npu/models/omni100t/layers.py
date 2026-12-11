@@ -6,7 +6,8 @@
 """Text training layers adapted from Omni100T v3.
 
 Source: ZhanluModelSim/workload-collection at 31d293db1e4a5d1406dbed1bb56eadc932844e4e,
-omni100t/model-omni-100T-v3.py. Inference-only state and the accounting tracer are omitted.
+omni100t/model-omni-100T-v3.py. DSA follows the supplied 2030 model_100t_dsa.py
+reference pinned in the CPU parity test. Inference state and accounting are omitted.
 """
 
 import math
@@ -122,6 +123,57 @@ class Omni20TTinyGeometry(TinyGeometry):
         return int((offset + 1) * ratio) > int(offset * ratio)
 
 
+@dataclass(frozen=True, slots=True)
+class Omni100TDsaGeometry(TinyGeometry):
+    """Static-depth text geometry for the 2030 DSA/SWA reference."""
+
+    max_ctx: int = 64
+    global_kv_heads: int = 2
+    dsa_top_k: int = 6
+    dsa_index_heads: int = 2
+    dsa_index_dim: int = 8
+    dsa_tie_eps: float = 1e-4
+
+    @classmethod
+    def reference(cls) -> "Omni100TDsaGeometry":
+        return cls(
+            vocab_size=524288,
+            d_model=16384,
+            n_layers=192,
+            max_ctx=1 << 20,
+            rope_theta=1e7,
+            n_heads=128,
+            head_dim=128,
+            global_every=8,
+            swa_window=4096,
+            swa_kv_heads=8,
+            swa_kv_share=4,
+            global_kv_heads=8,
+            global_kv_share=4,
+            dsa_top_k=2048,
+            dsa_index_heads=8,
+            dsa_index_dim=128,
+            later_k=8,
+            dense_ff=57344,
+            n_experts=2048,
+            expert_ff=5120,
+            expert_groups=8,
+            shared_ff=5120,
+            k_min=15,
+            k_max=23,
+            k_avg=19.0,
+            mem_every=8,
+            mem_heads=8,
+            mem_dim=1024,
+            mem_rows=35_900_000,
+            fw_dim=2048,
+            fw_chunk=64,
+            core_start=40,
+            core_end=152,
+            ple_dim=256,
+        )
+
+
 class SequenceState:
     # Keep one cache per batch across all layers and loop passes. FSDP's
     # backward hook rebuilds input dataclasses and containers, so this mutable
@@ -129,6 +181,7 @@ class SequenceState:
     def __init__(self) -> None:
         self.kv: dict[int, dict[str, torch.Tensor]] = {}
         self.fw: dict[int, dict[str, torch.Tensor]] = {}
+        self.dsa_selection: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @dataclass
@@ -276,6 +329,73 @@ class GlobalAttention(Module):
 
         o = torch.einsum("bhtl,hld->bhtd", o_lat, self.w_uv)
         return self.wo(o.transpose(1, 2).reshape(B, T, H * hd))
+
+
+class DSAGlobalAttention(Module):
+    """Raw GQA K/V and hard token selection shared by a KV-writer group."""
+
+    def __init__(self, cfg: Omni100TDsaGeometry, idx: int):
+        super().__init__()
+        self.cfg, self.idx, self.writer = cfg, idx, cfg.kv_writer(idx)
+        self.wq = Linear(cfg.d_model, cfg.n_heads * cfg.head_dim)
+        self.wo = Linear(cfg.n_heads * cfg.head_dim, cfg.d_model)
+        if self.writer == idx:
+            self.wk = Linear(cfg.d_model, cfg.global_kv_heads * cfg.head_dim)
+            self.wv = Linear(cfg.d_model, cfg.global_kv_heads * cfg.head_dim)
+            # The reference uses only hard indices and has no indexer loss.
+            self.wq_idx = Linear(cfg.d_model, cfg.dsa_index_heads * cfg.dsa_index_dim).requires_grad_(False)
+            self.wk_idx = Linear(cfg.d_model, cfg.dsa_index_dim).requires_grad_(False)
+            self.w_ih = Linear(cfg.d_model, cfg.dsa_index_heads).requires_grad_(False)
+
+    @torch.no_grad()
+    def _select(self, x: torch.Tensor, key: torch.Tensor, pos: torch.Tensor):
+        c = self.cfg
+        b, t, _ = x.shape
+        q = self.wq_idx(x).view(b, t, c.dsa_index_heads, c.dsa_index_dim).float()
+        gates = self.w_ih(x).float().softmax(-1)
+        score = torch.einsum("bthd,bld->bthl", q, key.float()).relu()
+        score = torch.einsum("bthl,bth->btl", score, gates)
+        key_pos = torch.arange(key.shape[1], device=x.device)
+        distance = pos[:, None] - key_pos[None, :]
+        score = score + c.dsa_tie_eps / (1 + distance.clamp_min(0).float())
+        indices = score.masked_fill(distance < 0, float("-inf")).topk(min(c.dsa_top_k, key.shape[1]), -1).indices
+        valid = indices <= pos[None, :, None]
+        # The reference always keeps self, even when it ranks below top-k.
+        self_pos = pos[None, :, None].expand(b, t, 1)
+        extra_valid = ~(indices == self_pos).any(dim=-1, keepdim=True)
+        return torch.cat((indices, self_pos), dim=-1), torch.cat((valid, extra_valid), dim=-1)
+
+    def forward(self, x: torch.Tensor, ctx: StepCtx, write: bool) -> torch.Tensor:
+        c = self.cfg
+        b, t, _ = x.shape
+        h, kv_heads, hd = c.n_heads, c.global_kv_heads, c.head_dim
+        q = rope(self.wq(x).view(b, t, h, hd).transpose(1, 2), ctx.pos, c.rope_theta)
+        st = ctx.cache.kv.setdefault(self.writer, {})
+        if write:
+            st["gk"] = rope(self.wk(x).view(b, t, kv_heads, hd).transpose(1, 2), ctx.pos, c.rope_theta)
+            st["gv"] = self.wv(x).view(b, t, kv_heads, hd).transpose(1, 2)
+            st["ik"] = self.wk_idx(x)
+        if self.writer == self.idx:
+            ctx.cache.dsa_selection[self.writer] = self._select(x, st["ik"], ctx.pos)
+        k, v = st["gk"], st["gv"]
+        repeat = h // kv_heads
+        if t <= c.dsa_top_k:
+            result = F.scaled_dot_product_attention(
+                q, k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1), is_causal=True
+            )
+        else:
+            indices, valid = ctx.cache.dsa_selection[self.writer]
+            batches = torch.arange(b, device=x.device)[:, None, None]
+            k = k.transpose(1, 2)[batches, indices].transpose(2, 3).repeat_interleave(repeat, 2)
+            v = v.transpose(1, 2)[batches, indices].transpose(2, 3).repeat_interleave(repeat, 2)
+            result = (
+                F.scaled_dot_product_attention(
+                    q.transpose(1, 2).unsqueeze(-2), k, v, attn_mask=valid[:, :, None, None, :]
+                )
+                .squeeze(-2)
+                .transpose(1, 2)
+            )
+        return self.wo(result.transpose(1, 2).reshape(b, t, h * hd))
 
 
 class SWAttention(Module):
@@ -684,7 +804,12 @@ class DecoderLayer(Module):
         self.attn_mix = StreamMix(cfg, 3 * idx)
         self.attn_norm = RMSNorm(cfg, cfg.d_model)
         self.ple_proj = Linear(cfg.ple_dim, cfg.d_model)
-        self.attn = GlobalAttention(cfg, idx) if cfg.is_global(idx) else SWAttention(cfg, idx)
+        if cfg.is_global(idx):
+            self.attn = (
+                DSAGlobalAttention(cfg, idx) if isinstance(cfg, Omni100TDsaGeometry) else GlobalAttention(cfg, idx)
+            )
+        else:
+            self.attn = SWAttention(cfg, idx)
         if cfg.is_mem(idx):
             self.mem_mix = StreamMix(cfg, 3 * idx + 1)
             self.mem_norm = RMSNorm(cfg, cfg.d_model)
