@@ -8,6 +8,7 @@
 from dataclasses import dataclass, field
 
 import torch
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torchtitan.protocols.model import BaseModel
 from torchtitan.protocols.module import Module, ModuleList
 
@@ -30,6 +31,7 @@ class TextBackbone(Module):
         super().__init__()
         self.cfg = geometry
         self.core_loops = core_loops
+        self.run_all_core_loops = False
         d = geometry.d_model
         self.embed = Embed(geometry, geometry.vocab_size, d)
         self.ple = Embed(geometry, geometry.vocab_size, geometry.n_layers * geometry.ple_dim)
@@ -63,7 +65,7 @@ class TextBackbone(Module):
             if loop < self.core_loops - 1:
                 probability = torch.sigmoid(self.halt(x.mean(2)).squeeze(-1).float())
                 still = still & (probability < c.halt_threshold)
-                if not x.is_meta and not bool(still.any()):
+                if not self.run_all_core_loops and not x.is_meta and not bool(still.any()):
                     break
 
         for layer in self.layers[c.core_end :]:
@@ -142,13 +144,17 @@ class Omni100TTrainingModel(BaseModel):
             return
         with torch.device(device):
             initialized = Omni100TTrainingModel(self.config)
-        self.load_state_dict(initialized.state_dict())
+        state = initialized.state_dict()
+        for name, target in self.named_parameters():
+            if isinstance(target, DTensor):
+                state[name] = distribute_tensor(state[name], target.device_mesh, target.placements)
+        self.load_state_dict(state)
         for (_, target), (_, source) in zip(self.named_buffers(), initialized.named_buffers(), strict=True):
             target.copy_(source)
 
     def build_attention_masks(self, tokens, labels, extra_kwargs, *, cp_mesh=None, load_balancer_type=None):
         if cp_mesh is not None or load_balancer_type is not None:
-            raise ValueError("Omni100T Tiny supports single-rank, unpacked text batches")
+            raise ValueError("Omni100T Tiny supports unpacked text batches")
         return tokens, labels, extra_kwargs
 
     def forward(self, tokens: torch.Tensor, *, positions: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:

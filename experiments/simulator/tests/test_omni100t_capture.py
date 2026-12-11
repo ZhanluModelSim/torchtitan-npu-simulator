@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import replace
+
 import pytest
 from torchtitan_simulator.config import SimulationConfig, prepare_config
 from torchtitan_simulator.runner import simulate
@@ -83,6 +85,34 @@ def test_omni20t_capture_preserves_channel_group_gemms_and_core_layer_schedule()
         path = f"model.layers.{layer}.ffn"
         layer_ops = [node for node in forward if node.annotations.get("module_path") == path]
         assert sum(node.annotations["raw_op_type"] == "aten.topk.default" for node in layer_ops) == 2 * expected_calls
-        matmuls = [node for node in layer_ops if node.annotations["raw_op_type"] == "aten.mm.default"]
+        matmuls = [node for node in layer_ops if node.annotations["raw_op_type"] == "aten.bmm.default"]
         assert matmuls
-        assert {tuple(node.inputs[1].shape) for node in matmuls} == {(64, 8), (8, 64)}
+        assert {tuple(node.inputs[1].shape[-2:]) for node in matmuls} == {(64, 8), (8, 64)}
+
+
+def test_omni20t_fsdp_shards_experts_and_captures_optimizer_offload():
+    config = SimulationConfig(config="omni20t_tiny", world_size=2, data_parallel_shard_degree=2, seq_len=8)
+    resident = simulate(config)
+    offloaded = simulate(replace(config, memory_offload_optimizer_states=True))
+    base = resident.iteration.schedule.annotations
+    annotations = offloaded.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+
+    layout = annotations["parameter_layouts"]["model.layers.4.ffn.w_gate"]
+    assert layout["original_shape"] == (8, 32, 64)
+    assert layout["local_shape"] == (4, 32, 64)
+    assert annotations["parameter_layouts"] == base["parameter_layouts"]
+    assert "mtp_layers.1.proj.weight" in annotations["gradient_validation"]
+    fsdp = [event for event in annotations["communication_events"] if event["comm_dim"] == "fsdp"]
+    assert {"allgather", "reduce_scatter"} <= {event["comm_primitive"] for event in fsdp}
+    assert all(tuple(event["comm_ranks"][0]) == (0, 1) for event in fsdp)
+
+    optimizer = offloaded.step_templates["s0_OPTIMIZER"]
+    transfer_ops = [node.annotations["raw_op_type"] for node in optimizer.nodes.values()]
+    assert transfer_ops.count("simulator.optimizer_h2d") == 1
+    assert transfer_ops.count("simulator.optimizer_d2h") == 1
+    assert annotations["memory_plan"].optimizer_state_bytes == base["memory_plan"].optimizer_state_bytes
+    assert (
+        annotations["memory_plan"].steady_state_optimizer_peak_active_bytes
+        < base["memory_plan"].steady_state_optimizer_peak_active_bytes
+    )

@@ -36,11 +36,20 @@ python -m torchtitan_simulator --config kimi_k3_smoketest \
   --simulation.output-dir ./kimi-memory
 ```
 
-Omni100T v3 Tiny 和 Omni20T Tiny 用单 rank、FP32 和单微批捕获文本训练。序列长度 33 跨过 Tiny 的 24 token 阈值，触发全局注意力的压缩块选择。
+Omni100T v3 Tiny 和 Omni20T Tiny 均支持 FP32、单微批文本训练捕获。序列长度 33 跨过 Tiny 的 24 token 阈值，触发全局注意力的压缩块选择。
 
 ```bash
 python -m torchtitan_simulator --config omni100t_v3_tiny --training.seq-len 33
 python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 33
+```
+
+Omni20T Tiny 也支持纯 FSDP。以下命令捕获 8 个逻辑 rank 中的 rank 0，并导出 AdamW 状态卸载的显存预算。卸载不搬移模型权重或激活。这不是 Omni20T 全尺寸配置。
+
+```bash
+python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 8 \
+  --simulation.world-size 8 --parallelism.data-parallel-shard-degree 8 \
+  --simulation.memory-offload-optimizer-states --simulation.output-formats mem \
+  --simulation.output-dir ./omni20t-tiny-fsdp
 ```
 
 DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。

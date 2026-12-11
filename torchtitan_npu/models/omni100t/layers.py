@@ -10,8 +10,9 @@ omni100t/model-omni-100T-v3.py. Inference-only state and the accounting tracer a
 """
 
 import math
+from collections import defaultdict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -121,11 +122,13 @@ class Omni20TTinyGeometry(TinyGeometry):
         return int((offset + 1) * ratio) > int(offset * ratio)
 
 
-@dataclass
 class SequenceState:
-    # A fresh state per training batch. KV is shared by layers and loop passes.
-    kv: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
-    fw: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
+    # Keep one cache per batch across all layers and loop passes. FSDP's
+    # backward hook rebuilds input dataclasses and containers, so this mutable
+    # state must remain an object shared by reference.
+    def __init__(self) -> None:
+        self.kv: dict[int, dict[str, torch.Tensor]] = {}
+        self.fw: dict[int, dict[str, torch.Tensor]] = {}
 
 
 @dataclass
@@ -415,7 +418,7 @@ class MoE(Module):
 
 
 class ChannelGroupMoE(Module):
-    """Omni20T v2 routed experts, evaluated one selected channel group at a time."""
+    """Omni20T v2 routed experts, batched by the token count of each selected channel group."""
 
     def __init__(self, cfg: Omni20TTinyGeometry):
         super().__init__()
@@ -445,57 +448,79 @@ class ChannelGroupMoE(Module):
         weights = (weights / weights.sum(-1, keepdim=True)).to(tokens.dtype)
         active_groups = max(1, min(cfg.expert_groups, round(cfg.expert_groups * cfg.expert_width_avg)))
         group_ids = group_scores.topk(active_groups, -1).indices
-        group_mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(1, group_ids, True)
         if x.is_meta:
-            layout = self._meta_layout(tokens.shape[0], active_groups, x.device)
+            batches = self._meta_batches(tokens.shape[0], active_groups, x.device)
         else:
-            layout = self._expert_groups(selected, keep, group_mask)
+            batches = self._routed_batches(selected, keep, group_ids)
 
-        group_width = cfg.expert_ff // cfg.expert_groups
+        # Each batch contains (expert, channel group) pairs with exactly the
+        # same M. Batched GEMM is grouped GEMM within this bucket, without
+        # padding or casting the FP32 workload to the native _grouped_mm dtype.
+        split_gate = self.w_gate.unflatten(1, (cfg.expert_groups, -1))
+        split_up = self.w_up.unflatten(1, (cfg.expert_groups, -1))
+        split_down = self.w_down.unflatten(2, (cfg.expert_groups, -1)).transpose(1, 2)
         out = torch.zeros_like(tokens)
-        for expert, rows, slots, groups in layout:
-            expert_tokens = tokens[rows]
-            for group, local in groups:
-                start = group * group_width
-                channels = slice(start, start + group_width)
-                x_group = expert_tokens[local]
-                gate = F.linear(x_group, self.w_gate[expert, channels])
-                up = F.linear(x_group, self.w_up[expert, channels])
-                result = F.linear(F.silu(gate) * up, self.w_down[expert, :, channels])
-                group_rows = rows[local]
-                out.index_add_(0, group_rows, result * weights[group_rows, slots[local], None])
+        for experts, groups, rows, slots in batches:
+            packed = tokens[rows]
+            gate = torch.bmm(packed, split_gate[experts, groups].transpose(-2, -1))
+            up = torch.bmm(packed, split_up[experts, groups].transpose(-2, -1))
+            result = torch.bmm(F.silu(gate) * up, split_down[experts, groups].transpose(-2, -1))
+            out.index_add_(0, rows.flatten(), (result * weights[rows, slots, None]).flatten(0, 1))
         for shared in self.shared:
             out = out + shared(tokens)
         return out.view_as(x)
 
-    @staticmethod
-    def _expert_groups(selected: torch.Tensor, keep: torch.Tensor, group_mask: torch.Tensor):
-        for expert in selected[keep].unique().tolist():
-            rows, slots = ((selected == expert) & keep).nonzero(as_tuple=True)
-            expert_groups = group_mask[rows]
-            groups = [
-                (group, expert_groups[:, group].nonzero(as_tuple=True)[0])
-                for group in expert_groups.any(0).nonzero(as_tuple=True)[0].tolist()
-            ]
-            yield expert, rows, slots, groups
+    def _routed_batches(
+        self, selected: torch.Tensor, keep: torch.Tensor, group_ids: torch.Tensor
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        # Sort only the actual assignments. Offsets point into the packed
+        # rows/slots for each (expert, group); absent pairs consume no work.
+        rows, slots = keep.nonzero(as_tuple=True)
+        group_count = self.cfg.expert_groups
+        pair_ids = selected[rows, slots, None] * group_count + group_ids[rows]
+        sorted_pairs, order = pair_ids.flatten().sort(stable=True)
+        pairs, counts = sorted_pairs.unique_consecutive(return_counts=True)
+        offsets = counts.cumsum(0) - counts
+        for count in sorted(set(counts.tolist())):
+            bucket = (counts == count).nonzero(as_tuple=True)[0]
+            pairs_in_bucket = pairs[bucket]
+            positions = offsets[bucket, None] + torch.arange(count, device=selected.device)
+            routes = order[positions] // group_ids.shape[1]
+            yield pairs_in_bucket // group_count, pairs_in_bucket % group_count, rows[routes], slots[routes]
 
-    def _meta_layout(self, tokens: int, active_groups: int, device: torch.device):
-        # Round-robin experts, with each token's group selection rotated by row.
+    def _meta_route_plan(self, tokens: int, active_groups: int) -> dict[tuple[int, int], list[tuple[int, int]]]:
+        # Same balanced experts and rotated groups as the unbatched Meta path.
+        # Compute integer metadata on the host, without dispatching a Tensor
+        # construction for every expert or channel group.
         cfg = self.cfg
         k = round(cfg.k_avg)
-        for expert in range(min(cfg.n_experts, tokens * k)):
-            pairs = range(expert, tokens * k, cfg.n_experts)
-            rows = [pair // k for pair in pairs]
-            slots = [pair % k for pair in pairs]
-            phases = [row + row * k // cfg.n_experts for row in rows]
-            groups = []
-            for group in range(cfg.expert_groups):
-                local = [
-                    index for index, phase in enumerate(phases) if (group - phase) % cfg.expert_groups < active_groups
-                ]
-                if local:
-                    groups.append((group, torch.tensor(local, device=device)))
-            yield expert, torch.tensor(rows, device=device), torch.tensor(slots, device=device), groups
+        plan: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+        for row in range(tokens):
+            first_route = row * k
+            phase = row + first_route // cfg.n_experts
+            for slot in range(k):
+                expert = (first_route + slot) % cfg.n_experts
+                for offset in range(active_groups):
+                    group = (phase + offset) % cfg.expert_groups
+                    plan[expert, group].append((row, slot))
+        return plan
+
+    def _meta_batches(
+        self, tokens: int, active_groups: int, device: torch.device
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        buckets: dict[int, list[tuple[int, int, list[tuple[int, int]]]]] = defaultdict(list)
+        for (expert, group), routes in self._meta_route_plan(tokens, active_groups).items():
+            buckets[len(routes)].append((expert, group, routes))
+        for bucket in buckets.values():
+            experts = torch.tensor([expert for expert, _, _ in bucket], dtype=torch.long, device=device)
+            groups = torch.tensor([group for _, group, _ in bucket], dtype=torch.long, device=device)
+            rows = torch.tensor(
+                [[row for row, _ in routes] for _, _, routes in bucket], dtype=torch.long, device=device
+            )
+            slots = torch.tensor(
+                [[slot for _, slot in routes] for _, _, routes in bucket], dtype=torch.long, device=device
+            )
+            yield experts, groups, rows, slots
 
 
 class MemoryLayer(Module):
