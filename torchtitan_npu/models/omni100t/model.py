@@ -17,6 +17,7 @@ from .layers import (
     GlobalAttention,
     Linear,
     MTPModule,
+    Omni20TTinyGeometry,
     RMSNorm,
     SequenceState,
     StepCtx,
@@ -56,8 +57,8 @@ class TextBackbone(Module):
         for loop in range(self.core_loops):
             first = loop == 0
             next_x = x if first else x + injection[:, :, None]
-            for layer in self.layers[c.core_start : c.core_end]:
-                next_x = layer(next_x, ctx, first, loop < c.core_ffn_loops)
+            for index in range(c.core_start, c.core_end):
+                next_x = self.layers[index](next_x, ctx, first, c.run_core_ffn(index, loop))
             x = next_x if first else torch.where(still[..., None, None], next_x, x)
             if loop < self.core_loops - 1:
                 probability = torch.sigmoid(self.halt(x.mean(2)).squeeze(-1).float())
@@ -159,10 +160,14 @@ class Omni100TTrainingModel(BaseModel):
         if seq_len <= 2 or not self.mtp_layers:
             return tuple(heads)
         # Match the reference's separate embedding lookup for MTP inputs.
-        mtp_embeddings = self.tok_embeddings(tokens)
+        sliced_lookup = isinstance(self.config.geometry, Omni20TTinyGeometry)
+        mtp_embeddings = None if sliced_lookup else self.tok_embeddings(tokens)
         for offset, mtp in enumerate(self.mtp_layers, start=1):
             if seq_len - offset - 1 <= 0:
                 break
-            hidden = mtp(hidden[:, : seq_len - offset], mtp_embeddings[:, offset:])
+            next_tokens = (
+                self.tok_embeddings(tokens[:, offset:]) if mtp_embeddings is None else mtp_embeddings[:, offset:]
+            )
+            hidden = mtp(hidden[:, : seq_len - offset], next_tokens)
             heads.append(self.lm_head(hidden[:, :-1]))
         return tuple(heads)

@@ -74,6 +74,9 @@ class TinyGeometry:
     mtp_loss_weight: float = 0.3
     init_std: float = 0.02
 
+    def run_core_ffn(self, index: int, loop: int) -> bool:
+        return loop < self.core_ffn_loops
+
     def is_global(self, i: int) -> bool:
         return (i + 1) % self.global_every == 0
 
@@ -100,6 +103,22 @@ class TinyGeometry:
     @property
     def max_order(self) -> int:
         return max(self.ngram_orders)
+
+
+@dataclass(frozen=True, slots=True)
+class Omni20TTinyGeometry(TinyGeometry):
+    """Omni20T v2 Tiny geometry and core MoE schedule from the workload reference."""
+
+    global_every: int = 8
+    skip_ffn_on_mem: bool = False
+    repeat_core_moe_ratio: float = 0.25
+
+    def run_core_ffn(self, index: int, loop: int) -> bool:
+        if loop == 0 or not self.is_moe(index):
+            return True
+        offset = index - self.core_start
+        ratio = self.repeat_core_moe_ratio
+        return int((offset + 1) * ratio) > int(offset * ratio)
 
 
 @dataclass
@@ -395,6 +414,90 @@ class MoE(Module):
             yield expert, pair // k, pair % k, width
 
 
+class ChannelGroupMoE(Module):
+    """Omni20T v2 routed experts, evaluated one selected channel group at a time."""
+
+    def __init__(self, cfg: Omni20TTinyGeometry):
+        super().__init__()
+        self.cfg = cfg
+        experts, dim, width = cfg.n_experts, cfg.d_model, cfg.expert_ff
+        self.router = Linear(dim, experts)
+        # Only hard indices use these weights, so the reference yields no gradient.
+        self.channel_router = Linear(dim, cfg.expert_groups).requires_grad_(False)
+        self.route_bias = nn.Parameter(torch.zeros(experts), requires_grad=False)
+        self.w_gate = nn.Parameter(torch.empty(experts, width, dim))
+        self.w_up = nn.Parameter(torch.empty(experts, width, dim))
+        self.w_down = nn.Parameter(torch.empty(experts, dim, width))
+        for weight in (self.w_gate, self.w_up, self.w_down):
+            nn.init.normal_(weight, std=cfg.init_std)
+        self.shared = ModuleList(SwiGLU(dim, cfg.shared_ff) for _ in range(cfg.n_shared_experts))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        cfg = self.cfg
+        tokens = x.reshape(-1, cfg.d_model)
+        scores = torch.sigmoid(self.router(tokens).float())
+        group_scores = self.channel_router(tokens).float()
+        selected = (scores + self.route_bias).topk(cfg.k_max, -1).indices
+        values = scores.gather(-1, selected)
+        keep = values >= cfg.route_threshold
+        keep[:, : cfg.k_min] = True
+        weights = values * keep
+        weights = (weights / weights.sum(-1, keepdim=True)).to(tokens.dtype)
+        active_groups = max(1, min(cfg.expert_groups, round(cfg.expert_groups * cfg.expert_width_avg)))
+        group_ids = group_scores.topk(active_groups, -1).indices
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(1, group_ids, True)
+        if x.is_meta:
+            layout = self._meta_layout(tokens.shape[0], active_groups, x.device)
+        else:
+            layout = self._expert_groups(selected, keep, group_mask)
+
+        group_width = cfg.expert_ff // cfg.expert_groups
+        out = torch.zeros_like(tokens)
+        for expert, rows, slots, groups in layout:
+            expert_tokens = tokens[rows]
+            for group, local in groups:
+                start = group * group_width
+                channels = slice(start, start + group_width)
+                x_group = expert_tokens[local]
+                gate = F.linear(x_group, self.w_gate[expert, channels])
+                up = F.linear(x_group, self.w_up[expert, channels])
+                result = F.linear(F.silu(gate) * up, self.w_down[expert, :, channels])
+                group_rows = rows[local]
+                out.index_add_(0, group_rows, result * weights[group_rows, slots[local], None])
+        for shared in self.shared:
+            out = out + shared(tokens)
+        return out.view_as(x)
+
+    @staticmethod
+    def _expert_groups(selected: torch.Tensor, keep: torch.Tensor, group_mask: torch.Tensor):
+        for expert in selected[keep].unique().tolist():
+            rows, slots = ((selected == expert) & keep).nonzero(as_tuple=True)
+            expert_groups = group_mask[rows]
+            groups = [
+                (group, expert_groups[:, group].nonzero(as_tuple=True)[0])
+                for group in expert_groups.any(0).nonzero(as_tuple=True)[0].tolist()
+            ]
+            yield expert, rows, slots, groups
+
+    def _meta_layout(self, tokens: int, active_groups: int, device: torch.device):
+        # Round-robin experts, with each token's group selection rotated by row.
+        cfg = self.cfg
+        k = round(cfg.k_avg)
+        for expert in range(min(cfg.n_experts, tokens * k)):
+            pairs = range(expert, tokens * k, cfg.n_experts)
+            rows = [pair // k for pair in pairs]
+            slots = [pair % k for pair in pairs]
+            phases = [row + row * k // cfg.n_experts for row in rows]
+            groups = []
+            for group in range(cfg.expert_groups):
+                local = [
+                    index for index, phase in enumerate(phases) if (group - phase) % cfg.expert_groups < active_groups
+                ]
+                if local:
+                    groups.append((group, torch.tensor(local, device=device)))
+            yield expert, torch.tensor(rows, device=device), torch.tensor(slots, device=device), groups
+
+
 class MemoryLayer(Module):
     def __init__(self, cfg: TinyGeometry, idx: int):
         super().__init__()
@@ -525,7 +628,7 @@ class StreamMix(Module):
         nn.init.zeros_(self.proj.weight)
         self.pre_b = nn.Parameter(torch.zeros(n))
         post = torch.zeros(n)
-        if n > 1:
+        if n > 1 and not isinstance(cfg, Omni20TTinyGeometry):
             hi, lo = 0.75, (n / 2.0 - 0.75) / (n - 1)  # sigmoid targets; mean = 0.5
             post = post + math.log(lo / (1.0 - lo))
             post[slot % n] = math.log(hi / (1.0 - hi))
@@ -566,7 +669,10 @@ class DecoderLayer(Module):
         if cfg.has_ffn(idx):
             self.ffn_mix = StreamMix(cfg, 3 * idx + 2)
             self.ffn_norm = RMSNorm(cfg, cfg.d_model)
-            self.ffn = MoE(cfg) if cfg.is_moe(idx) else SwiGLU(cfg.d_model, cfg.dense_ff)
+            if cfg.is_moe(idx):
+                self.ffn = ChannelGroupMoE(cfg) if isinstance(cfg, Omni20TTinyGeometry) else MoE(cfg)
+            else:
+                self.ffn = SwiGLU(cfg.d_model, cfg.dense_ff)
         else:
             self.ffn = None  # attention(+memory)-only layer
 

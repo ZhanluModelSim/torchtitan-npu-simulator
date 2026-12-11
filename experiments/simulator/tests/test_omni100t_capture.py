@@ -60,3 +60,29 @@ def test_omni100t_capture_keeps_gradients_for_active_short_sequence_paths(seq_le
     assert {name for name in gradients if name.startswith("mtp_layers.") and name.endswith(".proj.weight")} == {
         f"mtp_layers.{index}.proj.weight" for index in range(active_mtp_heads)
     }
+
+
+def test_omni20t_capture_preserves_channel_group_gemms_and_core_layer_schedule():
+    workload = simulate(SimulationConfig(config="omni20t_tiny", seq_len=33))
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert annotations["model_configuration"]["num_mtp_layers"] == 2
+    assert "model.layers.7.ffn.w_gate" in annotations["gradient_validation"]
+    assert "model.layers.7.ffn.channel_router.weight" not in annotations["gradient_validation"]
+    assert "model.layers.7.ffn.route_bias" not in annotations["gradient_validation"]
+
+    raw = workload.captured_workload or workload
+    forward = [
+        node
+        for template in raw.step_templates.values()
+        for node in template.nodes.values()
+        if node.annotations["phase"] == "forward"
+    ]
+    assert sum(node.annotations["raw_op_type"] == "aten.nll_loss_forward.default" for node in forward) == 3
+    for layer, expected_calls in ((4, 1), (7, 2), (11, 2)):
+        path = f"model.layers.{layer}.ffn"
+        layer_ops = [node for node in forward if node.annotations.get("module_path") == path]
+        assert sum(node.annotations["raw_op_type"] == "aten.topk.default" for node in layer_ops) == 2 * expected_calls
+        matmuls = [node for node in layer_ops if node.annotations["raw_op_type"] == "aten.mm.default"]
+        assert matmuls
+        assert {tuple(node.inputs[1].shape) for node in matmuls} == {(64, 8), (8, 64)}

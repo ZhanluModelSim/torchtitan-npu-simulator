@@ -15,6 +15,7 @@ from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
+from .layers import Omni20TTinyGeometry, TinyGeometry
 from .model import Omni100TTrainingModel
 
 
@@ -54,20 +55,28 @@ def _single_rank(
     dump_folder,
 ):
     if parallel_dims.world_size != 1 or ac_config is not None or compile_config.enable:
-        raise ValueError("Omni100T Tiny supports one rank with eager execution and no activation checkpointing")
+        raise ValueError("Omni Tiny supports one rank with eager execution and no activation checkpointing")
     if training.global_batch_size not in {-1, training.local_batch_size}:
-        raise ValueError("Omni100T Tiny currently supports one microbatch per step")
+        raise ValueError("Omni Tiny currently supports one microbatch per step")
     return model
 
 
 def omni100t_v3_tiny(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    return _tiny_trainer(TinyGeometry(), flavor="v3_tiny", num_mtp_layers=num_mtp_layers)
+
+
+def omni20t_tiny(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    return _tiny_trainer(Omni20TTinyGeometry(), flavor="20t_tiny", num_mtp_layers=num_mtp_layers)
+
+
+def _tiny_trainer(geometry: TinyGeometry, *, flavor: str, num_mtp_layers: int) -> Trainer.Config:
     if num_mtp_layers not in (0, 2):
-        raise ValueError("Omni100T v3 Tiny includes the reference model's two MTP heads")
-    model = Omni100TTrainingModel.Config()
+        raise ValueError("Omni Tiny includes the reference model's two MTP heads")
+    model = Omni100TTrainingModel.Config(geometry=geometry)
     return Trainer.Config(
         model_spec=ModelSpec(
             name="omni100t",
-            flavor="v3_tiny",
+            flavor=flavor,
             model=model,
             parallelize_fn=_single_rank,
             pipelining_fn=None,
