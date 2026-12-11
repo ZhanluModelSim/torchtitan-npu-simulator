@@ -153,10 +153,8 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     hidden = raw.keys() - visible.keys()
     before = _frontiers(raw, hidden)
     after = _frontiers(raw, hidden, reverse=True)
-    # Frontier maps are filled in dependency order. Reuse those orders across
-    # layers instead of constructing a set-valued contraction per boundary.
-    orders = {True: tuple(before), False: tuple(after)}
-    positions = {entry: {key: i for i, key in enumerate(order)} for entry, order in orders.items()}
+    # The forward frontier map is filled in dependency order.
+    positions = {key: index for index, key in enumerate(before)}
     nodes = {
         key: replace(
             node,
@@ -179,20 +177,21 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         cache_key = (block.node_ids, entry)
         if cache_key not in boundaries:
             selected = set(block.node_ids)
-            links = "predecessors" if entry else "successors"
-            # Only reachability matters here: a path through a collective or
-            # wait still disqualifies a selected node from the frontier.
-            order = orders[entry]
-            indices = [positions[entry][key] for key in selected]
-            reachable: set[int] = set()
-            frontier = set()
-            for index in range(min(indices), max(indices) + 1):
-                key = order[index]
-                linked = any(parent in reachable for parent in getattr(raw[key], links))
-                if key in selected and not linked:
-                    frontier.add(key)
-                if linked or key in selected:
-                    reachable.add(key)
+            links = "successors" if entry else "predecessors"
+            indices = [positions[key] for key in selected]
+            first, last = min(indices), max(indices)
+            pending = [neighbor for key in selected for neighbor in getattr(raw[key], links)]
+            reached: set[int] = set()
+            while pending:
+                key = pending.pop()
+                if key in reached or not first <= positions[key] <= last:
+                    continue
+                reached.add(key)
+                # Selected nodes' neighbors were already seeded. Continue
+                # through intervening nodes such as collectives and waits.
+                if key not in selected:
+                    pending.extend(getattr(raw[key], links))
+            frontier = selected - reached
             mapping = after if entry else before
             boundaries[cache_key] = set().union(*(mapping[key] for key in frontier))
         return boundaries[cache_key]
