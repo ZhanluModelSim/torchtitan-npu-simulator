@@ -236,8 +236,12 @@ def validate_workload(workload: WorkloadGraph) -> dict:
     # Host-offload sparse tables (e.g. DeepSeek-V4.1 Engram) are optimizer-owned
     # but never produce dense parameter grads; the runner records their names.
     exempt = set(annotations.get("dense_gradient_exemptions", ()))
+    # Parameters on an inactive loss path remain optimizer-owned, but AdamW
+    # does not update them in the captured step.
+    inactive = set(annotations.get("inactive_gradient_parameters", ()))
+    _require(inactive.isdisjoint(set(gradients) | exempt), "inactive parameters produced gradients")
     _require(
-        len(declared) == len(set(declared)) and set(declared) == set(gradients) | exempt,
+        len(declared) == len(set(declared)) and set(declared) == set(gradients) | exempt | inactive,
         "optimizer ownership differs",
     )
     if exempt:

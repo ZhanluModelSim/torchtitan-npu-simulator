@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）与 system3；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）、system3、Omni100T v3 Tiny 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 ## 从哪里开始
 
@@ -34,6 +34,31 @@ python -m torchtitan_simulator --config deepseek_v4_smoketest
 python -m torchtitan_simulator --config kimi_k3_smoketest \
   --training.seq-len 16 --simulation.output-formats mem \
   --simulation.output-dir ./kimi-memory
+```
+
+Omni100T v3 Tiny 和 Omni20T Tiny 均支持 FP32、单微批文本训练捕获。序列长度 33 跨过 Tiny 的 24 token 阈值，触发全局注意力的压缩块选择。
+
+```bash
+python -m torchtitan_simulator --config omni100t_v3_tiny --training.seq-len 33
+python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 33
+```
+
+Omni20T Tiny 也支持纯 FSDP。以下命令捕获 8 个逻辑 rank 中的 rank 0，并导出 AdamW 状态卸载的显存预算。卸载不搬移模型权重或激活。这不是 Omni20T 全尺寸配置。
+
+```bash
+python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 8 \
+  --simulation.world-size 8 --parallelism.data-parallel-shard-degree 8 \
+  --simulation.memory-offload-optimizer-states --simulation.output-formats mem \
+  --simulation.output-dir ./omni20t-tiny-fsdp
+```
+
+2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。当前接入 FP32 单 rank 文本训练，不包含动态深度、多模态、投机解码或 FP8 内核。
+
+```bash
+# Tiny 捕获，序列长度超过 Tiny 的 DSA top-k 阈值
+python -m torchtitan_simulator --config omni100t_dsa_tiny --training.seq-len 8
+# 仅构建 192 层参考几何，不执行前反向或优化器
+python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 8 --build-only
 ```
 
 DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
