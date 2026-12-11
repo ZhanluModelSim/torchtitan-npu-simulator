@@ -64,7 +64,7 @@ def reference_model(request):
         yield preset, module
 
 
-@pytest.mark.parametrize(("batch", "seq", "seed"), [(1, 8, 41), (2, 24, 42), (1, 33, 43)])
+@pytest.mark.parametrize(("batch", "seq", "seed"), [(1, 4, 44), (1, 8, 41), (2, 24, 42), (1, 33, 43)])
 def test_omni_matches_cpu_reference(reference_model, batch, seq, seed):
     preset, reference = reference_model
     with torch.random.fork_rng(devices=[]):

@@ -6,7 +6,7 @@
 from dataclasses import replace
 
 import pytest
-from torchtitan_simulator.config import SimulationConfig, prepare_config
+from torchtitan_simulator.config import SimulationConfig, build_meta_model, prepare_config
 from torchtitan_simulator.runner import simulate
 
 
@@ -118,8 +118,9 @@ def test_omni20t_fsdp_shards_experts_and_captures_optimizer_offload():
     )
 
 
-def test_omni100t_dsa_uses_one_indexer_per_writer_and_no_ffn_on_retrieval_layers():
-    workload = simulate(SimulationConfig(config="omni100t_dsa_tiny", seq_len=8))
+@pytest.mark.parametrize("seq_len", [4, 8], ids=["short-prefix", "selected-kv"])
+def test_omni100t_dsa_uses_one_indexer_per_writer_and_no_ffn_on_retrieval_layers(seq_len):
+    workload = simulate(SimulationConfig(config="omni100t_dsa_tiny", seq_len=seq_len))
     annotations = workload.iteration.schedule.annotations
     assert annotations["capture_validation"]["graph_acyclic"]
     assert "model.layers.3.attn.wk.weight" in annotations["gradient_validation"]
@@ -144,4 +145,18 @@ def test_omni100t_dsa_uses_one_indexer_per_writer_and_no_ffn_on_retrieval_layers
         if node.annotations["raw_op_type"] == "aten.topk.default"
         and node.annotations.get("module_path", "").endswith(".attn")
     } == {"model.layers.3.attn", "model.layers.7.attn", "model.layers.15.attn"}
+    gathers_selected_kv = any(
+        node.annotations["raw_op_type"] == "aten.index.Tensor"
+        and node.annotations.get("module_path") == "model.layers.3.attn"
+        for node in forward
+    )
+    assert gathers_selected_kv == (seq_len == 8)
     assert sum(node.annotations["raw_op_type"] == "aten.nll_loss_forward.default" for node in forward) == 3
+
+
+def test_omni100t_dsa_reference_builds_on_meta():
+    prepared = prepare_config(SimulationConfig(config="omni100t_dsa", seq_len=8))
+    model = build_meta_model(prepared)
+    assert len(model.layers) == 192
+    assert all(parameter.is_meta for parameter in model.parameters())
+    assert sum(parameter.numel() for parameter in model.parameters()) == 99_897_605_121_028
