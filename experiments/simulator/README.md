@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）与 system3；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）、system3 与 Omni100T v3 Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 ## 从哪里开始
 
@@ -34,6 +34,12 @@ python -m torchtitan_simulator --config deepseek_v4_smoketest
 python -m torchtitan_simulator --config kimi_k3_smoketest \
   --training.seq-len 16 --simulation.output-formats mem \
   --simulation.output-dir ./kimi-memory
+```
+
+Omni100T v3 Tiny 用单 rank、FP32 和单微批捕获文本训练。序列长度 33 跨过 Tiny 的 24 token 阈值，触发全局注意力的压缩块选择。
+
+```bash
+python -m torchtitan_simulator --config omni100t_v3_tiny --training.seq-len 33
 ```
 
 DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。

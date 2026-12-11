@@ -330,6 +330,7 @@ PRESET_FACTORIES = {
     "deepseek_v4_pro": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_pro",
     "deepseek_v4_pro_20t": "torchtitan_simulator.presets.deepseek_v4_pro_20t",
     "qwen3_32b_smoketest": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b_smoketest",
+    "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",
     "system3_debugmodel_multimodal": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_multimodal",
@@ -401,10 +402,11 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "multi_head_moe",
         "system3",
         "glm5_next",
+        "omni100t",
     }:
         raise ValueError(
             "Supported model families are deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3 and glm5_next"
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3, glm5_next and omni100t"
         )
     adaptations = []
     if simulation.model_overrides is not None:
@@ -439,8 +441,17 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.activation_checkpoint_mode == "selective":
         trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
-    trainer.debug.moe_force_load_balance = True
-    adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
+    trainer.debug.moe_force_load_balance = trainer.model_spec.name != "omni100t"
+    if trainer.debug.moe_force_load_balance:
+        adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
+    else:
+        if simulation.world_size != 1 or simulation.activation_checkpoint_mode != "none":
+            raise ValueError("Omni100T Tiny requires one rank and no activation checkpointing")
+        if simulation.enable_quantized_training:
+            raise ValueError("Omni100T Tiny supports unquantized training only")
+        adaptations.append(
+            "Omni100T Meta uses a two-pass loop budget and balanced expert rows with configured mean channel width"
+        )
     if trainer.debug.seed is None:
         trainer.debug.seed = 42
     trainer.override.imports = list(
@@ -455,6 +466,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "qwen3_5": _QWEN3_5_OVERRIDES,
                 "system3": _SYSTEM3_OVERRIDES,
                 "glm5_next": _GLM5_NEXT_OVERRIDES,
+                "omni100t": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
@@ -487,6 +499,8 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         if getattr(trainer.training, name) not in choices:
             raise ValueError(f"Native training.{name} must be one of {sorted(choices)}")
     batch = TrainingBatch.from_trainer(trainer, simulation.world_size)
+    if trainer.model_spec.name == "omni100t" and batch.gradient_accumulation != 1:
+        raise ValueError("Omni100T Tiny currently supports one microbatch per step")
     return PreparedConfig(simulation, trainer, target, adaptations, batch)
 
 
