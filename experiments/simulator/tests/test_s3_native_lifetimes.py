@@ -19,7 +19,7 @@ def test_native_ac_lifetimes_and_accumulation_contract(mode, topology):
     if topology == "hsdp-ep":
         options["data_parallel_replicate_degree"] = 2
     elif topology == "cp-ep":
-        options["context_parallel_degree"] = 2
+        options.update(context_parallel_degree=2, seq_len=256)
     else:
         options.update(
             world_size=16,

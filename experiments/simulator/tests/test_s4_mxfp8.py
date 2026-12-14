@@ -206,7 +206,7 @@ def test_native_mxfp8_parallel_ac_preserves_quantized_storage_gradients_and_grap
     if topology == "hsdp-ep":
         options["data_parallel_replicate_degree"] = 2
     elif topology == "cp-ep":
-        options["context_parallel_degree"] = 2
+        options.update(context_parallel_degree=2, seq_len=256)
     else:
         options.update(
             world_size=16,
