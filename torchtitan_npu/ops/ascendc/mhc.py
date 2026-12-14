@@ -5,9 +5,18 @@
 
 """AscendC dispatcher registrations for DeepSeek-V4 mHC."""
 
-import cann_ops_transformer.ops.mhc_post_backward  # noqa: F401
 import torch
 import torch_npu  # noqa: F401
+
+# The real AscendC plugin exists only on NPU hosts; capture containers run on
+# the fake/meta registrations below (and the compat-layer Meta fakes), so the
+# plugin import and the autograd bindings on its ops are optional.
+try:
+    import cann_ops_transformer.ops.mhc_post_backward  # noqa: F401
+
+    _HAS_CANN_OPS_PLUGIN = True
+except ImportError:
+    _HAS_CANN_OPS_PLUGIN = False
 
 
 def _fake_mhc_sinkhorn_backward(grad_y, norm, sum_out, *_):
@@ -56,9 +65,10 @@ def _mhc_post_backward(ctx, grad_output):
     return torch.ops.cann_ops_transformer.mhc_post_backward(grad_output, x, h_res, h_out, h_post)
 
 
-torch.library.register_autograd(
-    "cann_ops_transformer::mhc_post", _mhc_post_backward, setup_context=_mhc_post_setup_context
-)
+if _HAS_CANN_OPS_PLUGIN:
+    torch.library.register_autograd(
+        "cann_ops_transformer::mhc_post", _mhc_post_backward, setup_context=_mhc_post_setup_context
+    )
 
 
 def _mhc_pre_sinkhorn_setup_context(ctx, inputs, output):
@@ -98,8 +108,9 @@ def _mhc_pre_sinkhorn_backward(ctx, grad_h_in, grad_h_post, grad_h_res, *_):
     return grad_x, grad_phi, grad_alpha, grad_bias, None, None, None, None, None
 
 
-torch.library.register_autograd(
-    "cann_ops_transformer::mhc_pre_sinkhorn",
-    _mhc_pre_sinkhorn_backward,
-    setup_context=_mhc_pre_sinkhorn_setup_context,
-)
+if _HAS_CANN_OPS_PLUGIN:
+    torch.library.register_autograd(
+        "cann_ops_transformer::mhc_pre_sinkhorn",
+        _mhc_pre_sinkhorn_backward,
+        setup_context=_mhc_pre_sinkhorn_setup_context,
+    )
