@@ -56,7 +56,7 @@ def registered_passes(monkeypatch):
 
 
 def test_deepseek_recipe_exposes_isolated_extra_pass_config():
-    recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text()
+    recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text(lm_head_grad_reuse=False)
     assert isinstance(recipe.compile, GraphTrainerCompileConfig)
     assert isinstance(recipe.compile, configs.GraphTrainerCompileConfig)
     assert recipe.compile.extra_passes == []

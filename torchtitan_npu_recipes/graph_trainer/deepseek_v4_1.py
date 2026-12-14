@@ -16,6 +16,7 @@ from torchtitan.experiments.graph_trainer.configs import (
 )
 from torchtitan.trainer import Trainer
 
+from torchtitan_npu.extensions.compile.lm_head_grad_reuse import reuse_lm_head_grad_buffer_pass
 from torchtitan_npu.models.deepseek_v4_1 import EngramArgs
 from torchtitan_npu.models.deepseek_v4_1.model import (
     GraphTrainerDeepSeekV41Model,
@@ -39,6 +40,7 @@ def _make_graph_trainer_config(
     hf_assets_path: str | None = None,
     engram: EngramArgs | None = None,
     engram_enabled: bool = True,
+    lm_head_grad_reuse: bool = True,
 ) -> DeepSeekV41GraphTrainer.Config:
     flavor = flavor or "deepseek_v4_1_flash_40layers_16experts_" + ("vision" if multimodal else "text")
     base = _make_trainer_config(
@@ -72,6 +74,7 @@ def _make_graph_trainer_config(
         memory_policy="full",
         pass_pipeline=f"{functionalize_recompute_mutations.PASS_PIPELINE_NAME}+npu_auto_overlap",
         disable_passes=["cudagraph_pass"],
+        extra_passes=[reuse_lm_head_grad_buffer_pass.__name__] if lm_head_grad_reuse else [],
     )
     return DeepSeekV41GraphTrainer.Config(
         **{f.name: getattr(graph, f.name) for f in fields(graph)},
