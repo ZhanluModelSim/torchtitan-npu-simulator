@@ -27,3 +27,9 @@
 ## 工作区公共开发建议
 
 参与 SimWorkspace 跨仓开发时参考[Python 开发与验收规范](https://github.com/ZhanluModelSim/sim-workspace/blob/main/.agents/standards/python-development.md)，统一明确类型、窄接口、必要注释、边界校验、分层测试与独立审查习惯。本仓仍以本地开发指南和目录规则为准，保留现有 120 列 Ruff 与 pre-commit 工具链，不套用新仓的 100 列配置或强制迁移工程布局。公共规范不构成安装或运行依赖。
+
+## 多 worktree 会话卫生（2026-12-08）
+
+- 共享仓的多 worktree **禁用 `git stash`**（stash 栈跨 worktree 共享，并行会话会互相吞掉改动）；用独立分支。
+- 多后台 `docker exec` 必须逐条内联 env（`VAR=x cmd1 & cmd2 &` 会把赋值困进第一个子 shell，后续作业拿空 PYTHONPATH，editable finder 会解析到 -sys2 旧 checkout——用 traceback 路径与 config.py 行号判别）。
+- 交付 run 记录模块解析溯源：`python3 -c "import torchtitan_simulator; print(torchtitan_simulator.__file__)"` 等三仓实际路径。

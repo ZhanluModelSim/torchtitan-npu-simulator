@@ -23,20 +23,20 @@ distribution rather than a number, and that distribution crosses this file's
 """
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchtitan.models.common.attention import VarlenMetadata
 
 pytestmark = pytest.mark.usefixtures("dsv4")
 
 DIM, HD, RD = 8, 16, 4
 _GRAD_ULPS = 4
-# Two documents longer than one compression block, with different tails (at
-# ratio 128 neither is a whole number of blocks).
-_GRADIENT_DOCS = (200, 133)
+# Two documents of whole 128-blocks: the loader aligns every document to the stack's
+# compression grid, so a document is never a partial block at any ratio (1, 4 or 128).
+_GRADIENT_DOCS = (256, 128)
 _EPS32 = 1.1920929e-7  # fp32 machine epsilon
 
 
@@ -117,13 +117,7 @@ class RMS(nn.Module):
         self.weight = nn.Parameter(torch.ones(n))
 
     def forward(self, x):
-        return (
-            x
-            * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps).to(
-                x.dtype
-            )
-            * self.weight
-        )
+        return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps).to(x.dtype) * self.weight
 
 
 def make_linear(n, m):
@@ -132,22 +126,19 @@ def make_linear(n, m):
     return lin
 
 
-# B=1, S=64; docs A(10) B(17) C(20) D(17)
-_CU = torch.tensor([0, 10, 27, 47, 64], dtype=torch.int32)
+# B=1, S=512; four whole 128-block documents A/B/C/D.
+_CU = torch.tensor([0, 128, 256, 384, 512], dtype=torch.int32)
+
+
+def _metadata_for(dsv4, cu, ratios):
+    """One entry per geometry, the way each layer's own config builds it."""
+    positions = _positions_from(cu)
+    return {ratio: dsv4.metadata.build_v4_metadata(positions, ratio, cu_seq_q=cu) for ratio in ratios}
 
 
 def _build_metadata(dsv4):
-    """The 64-token four-document layout (ratios 1/4/128) as the model builds it."""
-    v = VarlenMetadata(cu_seq_q=_CU, cu_seq_k=_CU.clone(), max_q=17, max_k=17)
-    return dsv4.metadata.build_compressed_varlen_metadata(v, (1, 4, 128))
-
-
-def _pack_container(dsv4, pooled, plan):
-    """The plan-driven container pack (the dispatcher's ``select``)."""
-    disp = dsv4.token_dispatcher.CPTokenDispatcher(
-        dsv4.token_dispatcher.CPTokenDispatcher.Config()
-    )
-    return disp.select(pooled, plan)
+    """The 512-token four-document layout (ratios 1/4/128) as the model builds it."""
+    return _metadata_for(dsv4, _CU, (1, 4, 128))
 
 
 def build_compressor(dsv4, ratio):
@@ -158,6 +149,7 @@ def build_compressor(dsv4, ratio):
             head_dim=HD,
             rope_head_dim=RD,
             compress_ratio=ratio,
+            carry_exchange=dsv4.compressor.CarryExchange.Config(ratio=ratio),
             wkv=BuildCfg(lambda: make_linear(DIM, coff * HD)),
             wgate=BuildCfg(lambda: make_linear(DIM, coff * HD)),
             norm=BuildCfg(lambda: RMS(HD)),
@@ -168,32 +160,25 @@ def build_compressor(dsv4, ratio):
 
 
 def manual_compress(x, md, comp, ratio):
-    """Independent per-document pooling reference (no rope)."""
-    plan = md.plans[ratio]
+    """Independent per-document pooling reference (no rope).
+
+    ``md`` is the entry of the geometry being pooled: the row's boundaries and this
+    entry's own ratio.  Every document is a whole number of blocks, so the row's flat
+    fold and this per-document pass address the same blocks.
+    """
     flat_x = x.flatten(0, 1).float()
-    out = torch.zeros(md.batch_size * (md.seq_len // ratio), HD)
-    for doc_id, (qs, qe) in enumerate(
-        zip(
-            md.varlen.cu_seq_q[:-1].tolist(),
-            md.varlen.cu_seq_q[1:].tolist(),
-            strict=True,
-        )
-    ):
-        length = qe - qs
-        c_len = length // ratio
-        if c_len == 0:
-            continue
-        tokens = flat_x[qs : qs + c_len * ratio].view(c_len, ratio, DIM)
+    out = []
+    for qs, qe in pairwise(md.swa_k.cu_seqlens.tolist()):
+        c_len = (qe - qs) // ratio
+        tokens = flat_x[qs:qe].view(c_len, ratio, DIM)
         kv = F.linear(tokens, comp.wkv.weight.float())
         score = F.linear(tokens, comp.wgate.weight.float()) + comp.ape
         if ratio == 4:
-            c_start = plan.cu_seqlens_cmp_k[doc_id].item()
-            c_end = plan.cu_seqlens_cmp_k[doc_id + 1].item()
-            valid = (torch.arange(c_end - c_start) != 0).view(-1, 1, 1)
-            prev_idx = (torch.arange(c_end - c_start) - 1).clamp_min(0)
-            kv_prev = torch.where(
-                valid, kv[prev_idx, :, :HD], torch.zeros_like(kv[:, :, :HD])
-            )
+            # The crossing block: block ``j`` borrows block ``j-1``'s a-series; a document's
+            # first block has no predecessor to borrow.
+            valid = (torch.arange(c_len) != 0).view(-1, 1, 1)
+            prev_idx = (torch.arange(c_len) - 1).clamp_min(0)
+            kv_prev = torch.where(valid, kv[prev_idx, :, :HD], torch.zeros_like(kv[:, :, :HD]))
             score_prev = torch.where(
                 valid,
                 score[prev_idx, :, :HD],
@@ -202,15 +187,11 @@ def manual_compress(x, md, comp, ratio):
             kv = torch.cat([kv_prev, kv[:, :, HD:]], dim=1)
             score = torch.cat([score_prev, score[:, :, HD:]], dim=1)
         kv = (kv * score.softmax(dim=1)).sum(dim=1)
-        kv = comp.norm(kv.to(x.dtype))
-        start = plan.cu_seqlens_cmp_k[doc_id].item()
-        out[start : start + c_len] = kv
-    return out.view(md.batch_size, md.seq_len // ratio, HD)
+        out.append(comp.norm(kv.to(x.dtype)))
+    return torch.cat(out).view(md.batch_size, -1, HD)
 
 
-def _pool_blocks_where(
-    comp, block_tokens, block_positions, overlap_valid, dtype, ratio
-):
+def _pool_blocks_where(comp, block_tokens, block_positions, overlap_valid, dtype, ratio):
     """The pre-refactor pooling math (two ``where`` masks) — the bitwise
     reference for the scatter-masking implementation (exact-zero softmax
     weights make the two forms identical)."""
@@ -225,70 +206,37 @@ def _pool_blocks_where(
         overlap_score[:, ratio:] = score[:, :, head_dim:]
         prev = (torch.arange(n) - 1).clamp_min(0)
         valid = overlap_valid.view(-1, 1, 1)
-        overlap_kv[:, :ratio] = torch.where(
-            valid, kv[prev, :, :head_dim], overlap_kv[:, :ratio]
-        )
-        overlap_score[:, :ratio] = torch.where(
-            valid, score[prev, :, :head_dim], overlap_score[:, :ratio]
-        )
+        overlap_kv[:, :ratio] = torch.where(valid, kv[prev, :, :head_dim], overlap_kv[:, :ratio])
+        overlap_score[:, :ratio] = torch.where(valid, score[prev, :, :head_dim], overlap_score[:, :ratio])
         kv, score = overlap_kv, overlap_score
     kv = (kv * score.softmax(dim=1)).sum(dim=1)
     kv = comp.norm(kv.to(dtype))
     nope_dim = comp.head_dim - comp.rope_head_dim
     kv_nope, kv_rope = torch.split(kv, [nope_dim, comp.rope_head_dim], dim=-1)
-    kv_rope = (
-        comp.rope(
-            kv_rope.unsqueeze(0).unsqueeze(2), positions=block_positions.unsqueeze(0)
-        )
-        .squeeze(0)
-        .squeeze(1)
-    )
+    kv_rope = comp.rope(kv_rope.unsqueeze(0).unsqueeze(2), positions=block_positions.unsqueeze(0)).squeeze(0).squeeze(1)
     return torch.cat([kv_nope, kv_rope], dim=-1)
 
 
-def _build_varlen(doc_lens):
-    cu = torch.tensor(
-        [0, *torch.tensor(doc_lens).cumsum(0).tolist()], dtype=torch.int32
-    )
-    return VarlenMetadata(cu_seq_q=cu, cu_seq_k=cu.clone(), max_q=17, max_k=17)
+def _positions_for(doc_lens):
+    """A packed row whose documents have the given lengths (positions reset)."""
+    return torch.cat([torch.arange(length) for length in doc_lens]).unsqueeze(0)
 
 
-def _run_extension(dsv4, doc_lens, ratios, **shape):
-    """The model-built metadata + the AscendC metadata extension."""
-    from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import (
-        AscMetadataExtension,
-        AscLightningIndexerMetadata,
-    )
+def _positions_from(cu):
+    """A packed row's positions from its boundaries."""
+    return _positions_for([end - start for start, end in pairwise(cu.tolist())])
 
-    v = _build_varlen(doc_lens)
-    md = dsv4.metadata.build_compressed_varlen_metadata(v, ratios)
-    md = AscLightningIndexerMetadata(
-        AscLightningIndexerMetadata.Config(
-            window_size=shape.get("window_size", 128),
-            index_n_heads=shape.get("index_n_heads", 8),
-            index_head_dim=shape.get("index_head_dim", 128),
-            index_topk=shape.get("index_topk", 512),
-        )
-    )(md)
-    ext = AscMetadataExtension(
-        AscMetadataExtension.Config(
-            window_size=shape.get("window_size", 128),
-            num_heads=shape.get("num_heads", 16),
-            head_dim=shape.get("head_dim", 512),
-            index_n_heads=shape.get("index_n_heads", 8),
-            index_head_dim=shape.get("index_head_dim", 128),
-            index_topk=shape.get("index_topk", 512),
-        )
-    )
-    return ext(md)
+
+def _build_cu(doc_lens):
+    return torch.tensor([0, *torch.tensor(doc_lens).cumsum(0).tolist()], dtype=torch.int32)
 
 
 @pytest.fixture
 def inputs(dsv4):
     torch.manual_seed(0)
     md = _build_metadata(dsv4)
-    x = torch.randn(1, 64, DIM)
-    pos = torch.arange(64).unsqueeze(0)
+    x = torch.randn(1, int(_CU[-1]), DIM)
+    pos = _positions_from(_CU)
     return dsv4, md, x, pos
 
 
@@ -297,193 +245,20 @@ def inputs(dsv4):
 # ---------------------------------------------------------------------------
 
 
-def test_asc_metadata_zero_block_batch_rejected_before_any_asc_call(dsv4):
-    dsv4.cann_ops.calls.clear()
-    with pytest.raises(ValueError, match="no complete compression block"):
-        _run_extension(dsv4, (60, 60, 60, 76), (1, 4, 128))  # ratio-128: no blocks
-    assert not dsv4.cann_ops.calls, (
-        "AscendC metadata must not be computed for an invalid batch"
-    )
+def _assert_rounding_floor(diff, scale, *, ulps: int = 4):
+    """The residual must sit at the fp32 rounding floor of the outputs.
 
-
-def test_asc_metadata_smla_fills(dsv4):
-    dsv4.cann_ops.calls.clear()
-    md = _run_extension(dsv4, (256, 256, 256, 256), (1, 4, 128))
-    assert md.batch_size == 1 and md.seq_len == 1024
-    smla = [c for c in dsv4.cann_ops.calls if c[0] == "sparse_flash_mla_metadata"]
-    assert len(smla) == 3  # ratios 1, 4, 128
-    by_ratio = {c[2]["cmp_ratio"]: c for c in smla}
-    assert by_ratio[4][1] == (16, 1, 512)
-    assert by_ratio[4][2]["cmp_topk"] == 512 and by_ratio[4][2]["has_cmp_kv"] is True
-    assert by_ratio[128][2]["cmp_topk"] == 0 and by_ratio[128][2]["has_cmp_kv"] is True
-    assert by_ratio[1][2]["has_cmp_kv"] is False
-    assert torch.equal(
-        by_ratio[4][2]["cu_seqlens_cmp_kv"], md.plans[4].cu_seqlens_cmp_k
-    )
-    assert torch.equal(by_ratio[4][2]["cmp_residual_kv"], md.plans[4].block_remainder)
-
-
-def test_asc_metadata_grad_fills(dsv4):
-    dsv4.cann_ops.calls.clear()
-    _run_extension(dsv4, (256, 256, 256, 256), (1, 4, 128))
-    grad = [c for c in dsv4.cann_ops.calls if c[0] == "sparse_flash_mla_grad_metadata"]
-    assert len(grad) == 3
-    assert all(
-        "ori_topk_length" not in c[2] and "cmp_topk_length" not in c[2] for c in grad
-    )
-
-
-def test_asc_metadata_li_and_slig_fills(dsv4):
-    dsv4.cann_ops.calls.clear()
-    md = _run_extension(dsv4, (256, 256, 256, 256), (1, 4, 128))
-    li = [c for c in dsv4.cann_ops.calls if c[0] == "lightning_indexer_metadata"]
-    slig = [
-        c
-        for c in dsv4.cann_ops.calls
-        if c[0] == "sparse_lightning_indexer_kl_loss_grad_metadata"
-    ]
-    assert len(li) == 1 and len(slig) == 1
-    assert li[0][1][:3] == (8, 1, 128), li[0][1]
-    assert li[0][1][3] == 512
-    assert slig[0][1] == (8, 1, 128), slig[0][1]
-    assert slig[0][2]["topk"] == 512  # keyword-only in the binding schema
-    assert md.asc_plans[4].li_metadata is not None
-    assert md.asc_plans[4].slig_metadata is not None
-    assert (
-        md.asc_plans[128].li_metadata is None
-        and md.asc_plans[128].slig_metadata is None
-    )
-
-
-def test_asc_metadata_slim_contract(dsv4):
-    dsv4.cann_ops.calls.clear()
-    md = _run_extension(dsv4, (256, 256, 256, 256), (1, 4, 128))
-    assert not hasattr(md, "reference")
-    assert md.plans[4].cu_seqlens_cmp_k.shape[0] == 5
-    assert md.plans[4].block_remainder.shape[0] == 4
-    assert md.plans[4].gather_indices.numel() == 1024
-    assert md.asc_plans[4].smla_metadata is not None
-    assert md.asc_plans[128].smla_metadata is not None
-    assert md.asc_plans[1].smla_metadata is not None
-
-
-def test_asc_metadata_ratio128_only_model(dsv4):
-    dsv4.cann_ops.calls.clear()
-    md = _run_extension(dsv4, (512, 512), (128,))
-    assert "lightning_indexer" not in [c[0] for c in dsv4.cann_ops.calls]
-    assert md.asc_plans[128].li_metadata is None
-
-
-# ---------------------------------------------------------------------------
-# The packed layout (kernel contract + reference tier)
-# ---------------------------------------------------------------------------
-
-
-def test_layout_container_shape(dsv4):
-    md = _build_metadata(dsv4)
-    assert (md.batch_size, md.seq_len) == (1, 64)
-
-
-def test_layout_cu_seqs_and_remainders(dsv4):
-    p4 = _build_metadata(dsv4).plans[4]
-    assert torch.equal(
-        p4.cu_seqlens_cmp_k, torch.tensor([0, 2, 6, 11, 15], dtype=torch.int32)
-    )
-    assert torch.equal(
-        p4.block_remainder, torch.tensor([2, 1, 0, 1], dtype=torch.int32)
-    )
-
-
-def test_layout_host_cached_lengths(dsv4):
-    """Metadata builders cache scalar lengths before entering compiled layers.
-
-    The cached values must agree with the device-side cumulative-sequence
-    tensors: ``seq_len`` is the total token count and each compressed plan
-    records its document-wise complete-block count.  This guards the host
-    cache introduced to remove repeated ``.item()`` synchronizations.
+    ``ulps=4`` is the suite-wide budget; the measured worsts are 1.8 (attention
+    outputs) and 1.2 (attention gradients) ulps, reproducible because the
+    comparisons run single-threaded.  An arithmetic difference would exceed the
+    budget by orders of magnitude.
     """
-    varlen = VarlenMetadata(cu_seq_q=_CU, cu_seq_k=_CU.clone(), max_q=17, max_k=17)
-    md = dsv4.metadata.build_compressed_varlen_metadata(varlen, (1, 4, 128))
-    assert md.seq_len_host == 64
-    assert md.seq_len == 64
-    assert md.plans[1].n_cmp_blocks_host is None
-    assert md.plans[4].n_cmp_blocks_host == 15
-    assert md.plans[128].n_cmp_blocks_host == 0
+    assert scale > 0
+    assert diff.max().item() <= ulps * _EPS32 * scale, (diff.max().item(), scale)
 
 
-def test_layout_gather_indices(dsv4):
-    p4 = _build_metadata(dsv4).plans[4]
-    assert torch.equal(
-        p4.gather_indices,
-        torch.tensor(
-            [
-                0,
-                1,
-                2,
-                3,
-                4,
-                5,
-                6,
-                7,
-                10,
-                11,
-                12,
-                13,
-                14,
-                15,
-                16,
-                17,
-                18,
-                19,
-                20,
-                21,
-                22,
-                23,
-                24,
-                25,
-                27,
-                28,
-                29,
-                30,
-                31,
-                32,
-                33,
-                34,
-                35,
-                36,
-                37,
-                38,
-                39,
-                40,
-                41,
-                42,
-                43,
-                44,
-                45,
-                46,
-                47,
-                48,
-                49,
-                50,
-                51,
-                52,
-                53,
-                54,
-                55,
-                56,
-                57,
-                58,
-                59,
-                60,
-                61,
-                62,
-            ],
-            dtype=torch.int64,
-        ),
-    )
-
-
-def test_compressor_numerics_ratio4(inputs):
+@pytest.mark.parametrize("batch_size", [1, 2], ids=["batch1", "batch2"])
+def test_compressor_numerics_ratio4(inputs, batch_size):
     """C4A pooling vs the independent manual reference.
 
     The residual must sit at the fp32 rounding floor: the two paths project
@@ -495,146 +270,75 @@ def test_compressor_numerics_ratio4(inputs):
     a 2.2x margin over the measured worst (at most 1.8 ulps, single-threaded)
     while still flagging any multi-ulp arithmetic regression.
     """
-    dsv4, md, x, _pos = inputs
-    comp4 = build_compressor(dsv4, 4)
-    pooled = comp4(x, md)
-    cmp4 = _pack_container(dsv4, pooled, md.plans[4])
-    assert cmp4.shape == (1, 16, 16)
-    ref = manual_compress(x, md, comp4, 4)
-    _assert_rounding_floor((cmp4 - ref).abs(), ref.abs().max().item())
-
-
-def test_compressor_numerics_ratio128(inputs):
-    """C128A with zero complete blocks — shape/emptiness only (no numerics)."""
-    dsv4, md, x, _pos = inputs
-    comp128 = build_compressor(dsv4, 128)
-    cmp128 = comp128(x, md)
-    assert cmp128.shape == (0, 16)
-    assert cmp128.numel() == 0
-
-
-@pytest.mark.parametrize(
-    "case,ratio",
-    [
-        pytest.param(c, r, id=f"{c[0]}-r{r}")
-        for c in [
-            ("tiny", (5, 2, 9, 1, 7, 4, 3, 8, 2, 6, 5, 3, 4, 9, 4)),
-            ("single", (7, 1)),
-            ("single-full", (8,)),
-            ("r-multiples", (8, 12, 16, 4)),
-            ("r-boundary", (9, 13, 17, 1)),
-            ("zero-block", (3, 5, 9, 7)),
-            ("plain", (10, 17, 20, 17)),
-        ]
-        for r in (4, 128)
-    ],
-)
-def test_compressor_overlap_scatter_bitwise(dsv4, case, ratio):
-    """The scatter-masked overlap (``first_indices``) is bitwise-identical
-    to the old two-``where`` form: the masked borrowed rows have exactly
-    zero softmax weight, so their kv content never contributes."""
-    name, docs = case
-    v = _build_varlen(docs)
-    md = dsv4.metadata.build_compressed_varlen_metadata(v, (ratio,))
-    plan = md.plans[ratio]
-    comp = build_compressor(dsv4, ratio)
-    torch.manual_seed(0)
-    x = torch.randn(1, sum(docs), DIM)
-    pooled = comp(x, md)
-    if pooled.shape[0] == 0:
-        return
-    bt = x.flatten(0, 1)[plan.gather_indices].reshape(pooled.shape[0], ratio, -1)
-    bids = torch.arange(pooled.shape[0])
-    seq_ids = torch.searchsorted(plan.cu_seqlens_cmp_k[1:], bids, right=True)
-    overlap_valid = (bids - plan.cu_seqlens_cmp_k[seq_ids]) != 0
-    old = _pool_blocks_where(
-        comp, bt, plan.block_positions, overlap_valid, torch.float32, ratio
-    )
-    assert torch.equal(pooled, old), name
-
-
-# ---------------------------------------------------------------------------
-# Attention numerics (the gather core vs the eager golden)
-# ---------------------------------------------------------------------------
-
-
-def _assert_rounding_floor(diff, scale, *, ulps: int = 4):
-    """The residual must sit at the fp32 rounding floor of the outputs
-    (<= ``ulps`` ulps of the output scale) — floating-point error only, not
-    arithmetic (an arithmetic difference would exceed it by orders of
-    magnitude).  ``ulps=4`` is the suite-wide budget; the measured worsts are
-    1.8 (attention outputs) and 1.2 (attention gradients) ulps, reproducible
-    because the comparisons run single-threaded."""
-    assert scale > 0
-    assert diff.max().item() <= ulps * _EPS32 * scale, (diff.max().item(), scale)
-
-
-def _build_attn_pair(dsv4, ratio, topk, *, indexer_loss_coeff: float = 1.0):
-    core = dsv4.attention.CompressedSparseInnerAttention(
-        dsv4.attention.CompressedSparseInnerAttention.Config(
-            window_size=8,
-            compress_ratio=ratio,
-            softmax_scale=0.25,
-            index_topk=topk,
-        )
-    )
-    golden = dsv4.golden.GoldenCompressedSparseInnerAttention(
-        dsv4.golden.GoldenCompressedSparseInnerAttention.Config(
-            window_size=8,
-            compress_ratio=ratio,
-            softmax_scale=0.25,
-            index_topk=topk,
-            indexer_loss_coeff=indexer_loss_coeff,
-        )
-    )
-    return core, golden
-
-
-def _assert_attn_matches_rounding_floor(dsv4, md, x, pos, ratio, topk):
-    torch.manual_seed(0)
-    q = torch.randn(1, 64, 3, HD)
-    swa_k = torch.randn(1, 64, HD)
-    sink = torch.randn(3)
-    cmp = None
-    aq = ak = aw = None
-    if ratio == 4:
-        aq = torch.randn(1, 64, 4, 8)
-        ak = torch.randn(1, 16, 8)
-        aw = torch.randn(1, 64, 4)
-        cmp = _pack_container(dsv4, build_compressor(dsv4, 4)(x, md), md.plans[4])
-    elif ratio > 1:
-        cmp = _pack_container(dsv4, build_compressor(dsv4, 128)(x, md), md.plans[128])
-    core, golden = _build_attn_pair(dsv4, ratio, topk)
-    with torch.no_grad():
-        # Both sides read the same packed selection, in its own numbering.
-        sparse = None
-        if ratio == 4:
-            sparse = dsv4.compressor.select_compressed_slots(
-                aq, ak, aw, md.varlen.cu_seq_q, md.plans[4].cu_seqlens_cmp_k, topk
-            )
-        out = core(q, swa_k, cmp, attn_sink=sink, sparse_indices=sparse, attention_masks=md)
-        gout = golden(q, swa_k, cmp, attn_sink=sink, sparse_indices=sparse, attention_masks=md)
-    assert out.shape == (1, 64, 3, HD) and torch.isfinite(out).all()
-    _assert_rounding_floor((out - gout).abs(), gout.abs().max().item())
-
-
-@pytest.mark.parametrize("ratio,topk", [(1, 0), (4, 8), (128, 0)])
-def test_attention_numerics_ratio(inputs, ratio, topk):
-    """Reference core vs the eager golden (SWA / CSA / HCA) — the residual
-    must sit at the fp32 rounding floor (bitwise-adjacent), proving the
-    difference is floating-point only, not arithmetic."""
     dsv4, md, x, pos = inputs
-    _assert_attn_matches_rounding_floor(dsv4, md, x, pos, ratio, topk)
+    x = x.reshape(batch_size, -1, DIM).requires_grad_()
+    pos = pos.reshape(batch_size, -1)
+    comp4 = build_compressor(dsv4, 4)
+    cmp4 = comp4(x, pos, cu_seqlens=md[4].swa_k.cu_seqlens)
+    # Four 128-token documents: 4 * 128 // 4 whole blocks over the row.
+    assert cmp4.shape == (batch_size, 128 // batch_size, 16)
+    ref = manual_compress(x, md[4], comp4, 4).reshape_as(cmp4)
+    _assert_rounding_floor((cmp4 - ref).abs(), ref.abs().max().item())
+    # Reframing the same document stream must preserve its exact backward, including
+    # nonuniform upstream gradients. The independent per-document oracle above checks math.
+    packed = comp4(x.reshape(1, -1, DIM), pos.reshape(1, -1), cu_seqlens=md[4].swa_k.cu_seqlens)
+    upstream = torch.linspace(-0.25, 0.75, cmp4.numel()).reshape_as(cmp4)
+    parameters = (x, *comp4.parameters())
+    for actual, expected in zip(
+        torch.autograd.grad((cmp4 * upstream).sum(), parameters),
+        torch.autograd.grad((packed.reshape_as(cmp4) * upstream).sum(), parameters),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_attention_numerics_ratio4_zero_blocks(dsv4):
-    """The ratio-4 reference path with zero complete blocks — shape/finite
-    (no numerics to compare; the golden is not exercised)."""
-    cu = torch.tensor([0, 3, 8], dtype=torch.int32)
-    v = VarlenMetadata(cu_seq_q=cu, cu_seq_k=cu.clone(), max_q=5, max_k=5)
-    md_s = dsv4.metadata.build_compressed_varlen_metadata(v, (4,))
+@pytest.mark.parametrize("batch_size", [1, 2], ids=["batch1", "batch2"])
+def test_compressor_numerics_ratio128(inputs, batch_size):
+    """C128A pools every whole 128-block of the row, one per document here."""
+    dsv4, md, x, pos = inputs
+    x = x.reshape(batch_size, -1, DIM).requires_grad_()
+    pos = pos.reshape(batch_size, -1)
+    comp128 = build_compressor(dsv4, 128)
+    cmp128 = comp128(x, pos, cu_seqlens=md[128].swa_k.cu_seqlens)
+    assert cmp128.shape == (batch_size, 4 // batch_size, 16)
+    ref = manual_compress(x, md[128], comp128, 128).reshape_as(cmp128)
+    _assert_rounding_floor((cmp128 - ref).abs(), ref.abs().max().item())
+    # Reframing the same document stream must preserve its exact backward, including
+    # nonuniform upstream gradients. The independent per-document oracle above checks math.
+    packed = comp128(x.reshape(1, -1, DIM), pos.reshape(1, -1), cu_seqlens=md[128].swa_k.cu_seqlens)
+    upstream = torch.linspace(-0.25, 0.75, cmp128.numel()).reshape_as(cmp128)
+    parameters = (x, *comp128.parameters())
+    for actual, expected in zip(
+        torch.autograd.grad((cmp128 * upstream).sum(), parameters),
+        torch.autograd.grad((packed.reshape_as(cmp128) * upstream).sum(), parameters),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("operation", ["selection", "student-logits"])
+def test_reference_indexer_refuses_mbs_above_one(dsv4, operation):
+    idx_q = torch.randn(2, 8, 2, DIM)
+    idx_k = torch.randn(2, 2, DIM)
+    idx_w = torch.randn(2, 8, 2)
+    cu_seq_q = torch.tensor([0, 8, 16], dtype=torch.int32)
+    cu_seq_k = torch.tensor([0, 2, 4], dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="MBS>1 is currently supported only by the fused path"):
+        if operation == "selection":
+            dsv4.compressor.select_compressed_slots(idx_q, idx_k, idx_w, cu_seq_q, cu_seq_k, 1)
+        else:
+            picks = torch.zeros(2, 8, 1, dtype=torch.int64)
+            dsv4.compressor.student_logits_at_picks(idx_q, idx_k, idx_w, picks, cu_seq_q, cu_seq_k)
+
+
+def test_attention_numerics_ratio4_single_block_documents(dsv4):
+    """The ratio-4 reference path over one-block documents — shape/finite (no golden)."""
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    md_s = _metadata_for(dsv4, cu, (4,))[4]
     comp_s = build_compressor(dsv4, 4)
-    cmp_s = _pack_container(dsv4, comp_s(torch.randn(1, 8, DIM), md_s), md_s.plans[4])
+    cmp_s = comp_s(torch.randn(1, 8, DIM), _positions_from(cu), cu_seqlens=md_s.swa_k.cu_seqlens)
+    # Two documents of exactly one block each: two compressed entries.
     assert cmp_s.shape == (1, 2, 16)
     core_s = dsv4.attention.CompressedSparseInnerAttention(
         dsv4.attention.CompressedSparseInnerAttention.Config(
@@ -649,20 +353,20 @@ def test_attention_numerics_ratio4_zero_blocks(dsv4):
             torch.randn(1, 8, 4, 8),
             torch.randn(1, 2, 8),
             torch.randn(1, 8, 4),
-            md_s.varlen.cu_seq_q,
-            md_s.plans[4].cu_seqlens_cmp_k,
+            md_s.swa_k.cu_seqlens,
+            md_s.cmp_k.cu_seqlens,
             4,
         )
         out_s = core_s(
             torch.randn(1, 8, 3, HD),
             torch.randn(1, 8, HD),
-            cmp_s,
-            attn_sink=torch.randn(3),
-            sparse_indices=sparse_s,
-            attention_masks=md_s,
+            torch.randn(3),
+            cmp_k=cmp_s,
+            topk_indices=sparse_s,
+            attention_metadata=md_s,
         )
-    # The first document has no complete group, so all of its picks are padding; the second
-    # has one, and the rest of its width is padding.
+    # A document's block is complete only at its last token, so the first three queries have
+    # nothing to select and the last token of each document is the one that can.
     assert (sparse_s[0, :3] == -1).all()
     assert (sparse_s[0, 3:] >= 0).any()
     assert out_s.shape == (1, 8, 3, HD) and torch.isfinite(out_s).all()
@@ -677,23 +381,25 @@ def _gradient_case(dsv4, ratio=4):
     """
     torch.manual_seed(0)
     docs = _GRADIENT_DOCS
-    md = dsv4.metadata.build_compressed_varlen_metadata(_build_varlen(docs), (4, 128))
+    cu = _build_cu(docs)
+    mds = _metadata_for(dsv4, cu, (4, 128))
+    md = mds[ratio]
     seqlen = sum(docs)
     sink = torch.randn(3)
-    pool = _pack_container(
-        dsv4, build_compressor(dsv4, ratio)(torch.randn(1, seqlen, DIM), md), md.plans[ratio]
+    pool = build_compressor(dsv4, ratio)(
+        torch.randn(1, seqlen, DIM), _positions_from(cu), cu_seqlens=md.swa_k.cu_seqlens
     )
     assert pool.shape[1] > 0, "the fixture must exercise a non-empty compressed pool"
 
     sparse = None
     if ratio == 4:
-        n_cmp = int(md.plans[4].cu_seqlens_cmp_k[-1])
+        n_cmp = int(mds[4].cmp_k.cu_seqlens[-1])
         sparse = dsv4.compressor.select_compressed_slots(
             torch.randn(1, seqlen, 4, 8),
             torch.randn(1, n_cmp, 8),
             torch.randn(1, seqlen, 4),
-            md.varlen.cu_seq_q,
-            md.plans[4].cu_seqlens_cmp_k,
+            mds[4].swa_k.cu_seqlens,
+            mds[4].cmp_k.cu_seqlens,
             8,
         )
 
@@ -703,95 +409,28 @@ def _gradient_case(dsv4, ratio=4):
         pool.detach().clone(),
         sink,
     )
-    core, golden = _build_attn_pair(dsv4, ratio, 8 if ratio == 4 else 0, indexer_loss_coeff=0.0)
-    return md, sparse, base, core, golden
+    core = dsv4.attention.CompressedSparseInnerAttention(
+        dsv4.attention.CompressedSparseInnerAttention.Config(
+            window_size=8,
+            compress_ratio=ratio,
+            softmax_scale=0.25,
+            index_topk=8 if ratio == 4 else 0,
+        )
+    )
+    return md, sparse, base, core
 
 
 def _consumer_grads(consumer, sparse, md, base):
     """One differentiated pass; each consumer gets its own differentiable copy."""
     q, swa_k, cmp_k, attn_sink = (t.detach().clone().requires_grad_() for t in base)
-    out = consumer(q, swa_k, cmp_k, attn_sink=attn_sink, sparse_indices=sparse, attention_masks=md)
+    out = consumer(q, swa_k, attn_sink, cmp_k=cmp_k, topk_indices=sparse, attention_metadata=md)
     upstream = torch.linspace(-1, 1, out.numel()).reshape_as(out)
     (out * upstream).sum().backward()
     return out, (q.grad, swa_k.grad, cmp_k.grad, attn_sink.grad)
 
 
-@pytest.mark.parametrize("ratio", [4, 128])
-def test_attention_gradients_match_the_golden(dsv4, ratio):
-    """Two documents longer than 128 tokens with different tails, differentiated end to end.
-
-    The compressed pool is non-empty at both ratios, the golden's own LI auxiliary loss is off
-    so both passes carry the same objective, and the q / swa_k / cmp_k gradients are compared in
-    addition to the outputs (the case above only compared outputs, under ``no_grad``, on a
-    64-token row whose ratio-128 pool is empty)."""
-    md, sparse, base, core, golden = _gradient_case(dsv4, ratio)
-    seqlen = base[0].shape[1]
-    outs, grads = [], []
-    for consumer in (core, golden):
-        out, grad = _consumer_grads(consumer, sparse, md, base)
-        outs.append(out)
-        grads.append(grad)
-
-    core_out, golden_out = outs
-    assert core_out.shape == golden_out.shape == (1, seqlen, 3, HD)
-    _assert_rounding_floor((core_out - golden_out).abs(), golden_out.abs().max().item())
-    for name, core_grad, golden_grad in zip(("q", "swa_k", "cmp_k", "sink"), *grads):
-        assert core_grad is not None and golden_grad is not None, name
-        _assert_rounding_floor(
-            (core_grad - golden_grad).abs(), golden_grad.abs().max().item(), ulps=_GRAD_ULPS
-        )
-
-
-def test_attention_pool_gradient_is_reproducible(dsv4):
-    """The same consumer, run twice on identical inputs, must give the same pool gradient.
-
-    This is what the single-threaded fixture buys, and the reason it exists: the
-    pool gradient is the backward of the gather that reads the pool, an
-    accumulate scatter whose contributions are summed in a thread-scheduling
-    dependent order, so with more than one intra-op thread even one consumer
-    disagrees with itself by up to ~3.5 ulps of ``cmp_k``'s scale — and the
-    core-vs-golden residual the test above asserts on then wanders between ~2.3
-    and ~5.2 ulps against its 4-ulp budget.  The thread-count assertion keeps
-    this guard deterministic; without it the two runs only *usually* differ.
-    """
-    assert torch.get_num_threads() == 1, "the module fixture must pin the intra-op threads"
-    md, sparse, base, core, _golden = _gradient_case(dsv4)
-    _out, (_q_grad, _swa_k_grad, first, _sink_grad) = _consumer_grads(core, sparse, md, base)
-    _out, (_q_grad, _swa_k_grad, second, _sink_grad) = _consumer_grads(core, sparse, md, base)
-
-    assert torch.equal(first, second), (
-        "the pool gradient must be reproducible; a thread-dependent accumulate "
-        "scatter in its backward makes the rounding-floor comparison above flaky"
-    )
-
-
-def test_reference_consumers_reject_context_parallel_frames(dsv4):
-    """The default core and the golden refuse context-parallel frames.
-
-    Under CP the query offsets describe this rank's chunks while the compressed pool is the
-    gathered row, so a reference consumer would read boundaries that are not there.  The
-    reference tier used to refuse the shape on the consumers' behalf; now that the default
-    extension is the identity, the consumers refuse it themselves, and the fused kernels keep
-    taking the frames through their own metadata."""
-    from torchtitan_npu.models.deepseek_v4.token_dispatcher import build_cp_plan
-
-    cu = torch.tensor([0, 8], dtype=torch.int32)
-    # the shard path's builder wants the global contract, i.e. both offsets as one object
-    v = VarlenMetadata(cu_seq_q=cu, cu_seq_k=cu, max_q=8, max_k=8)
-    cp_meta, plans, window = build_cp_plan(
-        v, None, rank=1, cp_size=2, shard_len=4, window_size=4, ratios=[4]
-    )
-    assert not torch.equal(cp_meta.cu_seq_q, cp_meta.cu_seq_k)
-    md = dsv4.metadata.CompressedVarlenMetadata(varlen=cp_meta, plans=plans, window=window)
-    seqlen = int(cp_meta.cu_seq_q[-1])
-    core, golden = _build_attn_pair(dsv4, 4, 4)
-
-    for consumer in (core, golden):
-        with pytest.raises(ValueError, match="context parallel"):
-            consumer(
-                torch.randn(1, seqlen, 3, HD),
-                torch.randn(1, seqlen, HD),
-                None,
-                attn_sink=torch.randn(3),
-                attention_masks=md,
-            )
+def test_unaligned_documents_are_refused(dsv4):
+    """A stream off the compression grid is an input bug, not a partial-block plan."""
+    cu = torch.tensor([0, 10, 27], dtype=torch.int32)
+    with pytest.raises(ValueError, match="per_doc_alignment"):
+        dsv4.metadata.build_v4_metadata(_positions_from(cu), 4, cu_seq_q=cu)

@@ -54,7 +54,6 @@ STEPS="${STEPS:-100}"
 # Debug
 USE_GOLDEN="${USE_GOLDEN:-0}"
 DEBUG_ARGS="
-    --debug.moe-force-load-balance
     --debug.print-config
 "
 
@@ -83,7 +82,7 @@ PARALLELISM_ARGS="
     --parallelism.context-parallel-degree ${CP}
     --parallelism.pipeline-parallel-degree ${PP}
     --parallelism.fsdp-reshard-after-forward always
-    --parallelism.context-parallel-load-balancer None
+    --parallelism.context-parallel-load-balancer doc_chunk
     --parallelism.enable-sequence-parallel
 "
 
@@ -180,6 +179,7 @@ fi
 # Wrapper defaults extend override.imports after the base targets.
 CLI_OVERRIDES="${CLI_OVERRIDES:-${DEFAULT_CLI_OVERRIDES}}"
 
+# To check performance under load-balanced MoE routing, append --debug.moe-force-load-balance.
 MODULE="${MODULE}" \
 CONFIG="${CONFIG}" \
 NODE_IPS="${NODE_IPS}" \

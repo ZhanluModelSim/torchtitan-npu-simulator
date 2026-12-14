@@ -95,7 +95,7 @@ def test_host_rows_and_gradient_reach_owners_and_sparse_optimizer(world, ep, ran
 
     nodes = [node for step in workload.step_templates.values() for node in step.nodes.values()]
     raw = Counter(n.annotations["raw_op_type"] for n in nodes)
-    assert raw["system3_sim.sparse_adam_update.default"] == 4
+    assert raw["virt.sparse_adam_update.default"] == 4
     assert raw["aten._grouped_mm.default"] == (90 if world > 1 else 0)
     assert not any(
         n.annotations["raw_op_type"] == "aten.embedding_dense_backward.default" and n.outputs[0].shape == (3988, 16)

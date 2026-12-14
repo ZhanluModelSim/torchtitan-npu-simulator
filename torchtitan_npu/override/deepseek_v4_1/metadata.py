@@ -35,9 +35,11 @@ hierarchy: it builds its own entry, of its own classes, in its own package.
     table.
 
 ``KernelFrame``
-    one tensor's coordinate frame: its ragged document boundaries, the per-document prefix this
-    consumer addresses, and the trailing partial group of a compressed axis.  An entry is three of
-    them (queries, sliding-window keys, compressed keys) plus the row.
+    the model-dir primitive (``models/deepseek_v4/metadata.py``) describing one tensor's coordinate
+    frame: its ragged document boundaries, the per-document prefix this consumer addresses, and
+    the trailing partial group of a compressed axis.  An entry is three of them (queries,
+    sliding-window keys, compressed keys) plus the row; the class is shared with the V4 stack, so
+    the two hierarchies cannot drift apart.
 
 Consumers read the fields: ``attention_metadata.cmp_k.seqused``,
 ``attention_metadata.aicpu_metadata.sparse_attn.bwd``.  There are no lookup helpers: the entry
@@ -53,34 +55,14 @@ builds its own entry from its own classes in its own package instead of adding f
 from dataclasses import dataclass
 
 import torch
-
-from torchtitan_npu.models.common.metadata_extension import (
-    register_pytree_node_for_dataclass,
-)
+from torch.utils._pytree import SUPPORTED_NODES, register_dataclass
 
 __all__ = [
     "AicpuGeometry",
     "AicpuMetadata",
     "AscLightningIndexerMetadata",
     "AscSparseAttentionMetadata",
-    "KernelFrame",
 ]
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class KernelFrame:
-    """One tensor's coordinate frame: the boundaries needed to address it.
-
-    ``cu_seqlens`` are the ragged document boundaries (``int32``, ``n_documents + 1``), the form
-    the kernels take as ``cu_seqlens_*``.  ``seqused`` is the per-document prefix this frame's
-    consumer addresses -- how an operator is told to read a prefix of its operand -- and
-    ``residual`` the trailing partial group of a compressed axis (``None`` where the axis is not
-    compressed, which the kernels reject a value for).
-    """
-
-    cu_seqlens: torch.Tensor
-    seqused: torch.Tensor
-    residual: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -140,8 +122,20 @@ class AicpuMetadata:
     lightning_indexer: AscLightningIndexerMetadata
 
 
-register_pytree_node_for_dataclass(KernelFrame)
-register_pytree_node_for_dataclass(AicpuGeometry)
-register_pytree_node_for_dataclass(AscLightningIndexerMetadata)
-register_pytree_node_for_dataclass(AscSparseAttentionMetadata)
-register_pytree_node_for_dataclass(AicpuMetadata)
+if AicpuGeometry not in SUPPORTED_NODES:
+    register_dataclass(AicpuGeometry, serialized_type_name=f"{AicpuGeometry.__module__}.{AicpuGeometry.__name__}")
+
+if AscLightningIndexerMetadata not in SUPPORTED_NODES:
+    register_dataclass(
+        AscLightningIndexerMetadata,
+        serialized_type_name=f"{AscLightningIndexerMetadata.__module__}.{AscLightningIndexerMetadata.__name__}",
+    )
+
+if AscSparseAttentionMetadata not in SUPPORTED_NODES:
+    register_dataclass(
+        AscSparseAttentionMetadata,
+        serialized_type_name=f"{AscSparseAttentionMetadata.__module__}.{AscSparseAttentionMetadata.__name__}",
+    )
+
+if AicpuMetadata not in SUPPORTED_NODES:
+    register_dataclass(AicpuMetadata, serialized_type_name=f"{AicpuMetadata.__module__}.{AicpuMetadata.__name__}")

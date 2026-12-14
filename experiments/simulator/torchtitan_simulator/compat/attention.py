@@ -285,7 +285,9 @@ class _NpuFusionAttentionMetaAutograd(torch.autograd.Function):
     def forward(ctx, query, key, value, head_num, scale, original):
         # Call the raw op, not the torch_npu wrapper: the wrapper queries the
         # device count, which fails in device-less Meta containers. The Meta
-        # kernels registered above make this dispatch pure.
+        # kernels registered at install time make this dispatch pure; a build
+        # that refuses registration raises during install and never reaches
+        # this class.
         result = torch.ops.npu.npu_fusion_attention.default(
             query, key, value, head_num, "BSND", scale=scale, keep_prob=1.0, sparse_mode=0
         )
@@ -346,9 +348,23 @@ def install_npu_fusion_attention_autograd(scope):
     # deregisters its impls and the vendor device-touching Meta kernel
     # would win the dispatch again.
     global _NPU_FA_META_LIBRARY
-    _NPU_FA_META_LIBRARY = torch.library.Library("npu", "FRAGMENT")
-    _NPU_FA_META_LIBRARY.impl("npu_fusion_attention", _npu_fusion_attention_meta, "Meta")
-    _NPU_FA_META_LIBRARY.impl("npu_fusion_attention_grad", _npu_fusion_attention_grad_meta, "Meta")
+    try:
+        _NPU_FA_META_LIBRARY = torch.library.Library("npu", "FRAGMENT")
+        _NPU_FA_META_LIBRARY.impl("npu_fusion_attention", _npu_fusion_attention_meta, "Meta")
+        _NPU_FA_META_LIBRARY.impl("npu_fusion_attention_grad", _npu_fusion_attention_grad_meta, "Meta")
+    except RuntimeError as error:
+        # Newer torch_npu ships its own device-touching python Meta kernel for
+        # these ops and refuses re-registration. In that build the dispatch
+        # would reach the vendor kernel, which fails without hardware, so the
+        # encoder attention nodes (npu_fusion_attention, npu_fusion_attention_grad)
+        # could not appear in the captured stream either way. Fail loudly
+        # instead of silently degrading to an attention-less capture.
+        raise RuntimeError(
+            "npu_fusion_attention/npu_fusion_attention_grad Meta registration was "
+            "refused by this torch_npu build; capture cannot record encoder "
+            "attention without hardware. Install the matching torch_npu version "
+            f"or run on a device: {error}"
+        ) from error
 
     seam = fusion_attention._encoder_fusion_attention
 

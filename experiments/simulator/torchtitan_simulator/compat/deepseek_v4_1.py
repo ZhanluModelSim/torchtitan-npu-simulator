@@ -19,6 +19,7 @@ F/B/O includes the sparse work the dense gradient contract exempts.
 """
 
 import torch
+from torch.distributed._functional_collectives import all_reduce
 from torch.profiler import record_function
 
 from torchtitan_simulator.capture.dispatch_capture import (
@@ -26,59 +27,7 @@ from torchtitan_simulator.capture.dispatch_capture import (
     host_only_work,
     record_host_boundary,
 )
-from torchtitan_simulator.capture.tensor_semantics import (
-    OperatorTensorSemantics,
-    TensorMeaning,
-    register_tensor_semantics,
-)
-
-
-@torch.library.custom_op("dsv41_sim::sparse_adam_update", mutates_args=("parameter", "exp_avg", "exp_avg_sq"))
-def sparse_adam_update(
-    parameter: torch.Tensor,
-    grad_indices: torch.Tensor,
-    grad_values: torch.Tensor,
-    exp_avg: torch.Tensor,
-    exp_avg_sq: torch.Tensor,
-    step: int,
-    lr: float,
-    beta1: float,
-    beta2: float,
-    eps: float,
-) -> None:
-    """Virtual boundary of one native SparseAdam table update.
-
-    The native functional coalesces the sparse gradient and masks the moments
-    through SparseMeta kernels that do not exist, so the simulator records the
-    update at this declared boundary instead: the same parameter selection,
-    state materialization and per-table work as production, executed only in
-    Meta capture. The sparse gradient enters as its dense index/value rows.
-    """
-    raise RuntimeError("DeepSeek-V4.1 virtual SparseAdam update is available only for Meta simulation")
-
-
-@sparse_adam_update.register_fake
-def _sparse_adam_update_meta(parameter, grad_indices, grad_values, exp_avg, exp_avg_sq, step, lr, beta1, beta2, eps):
-    return None
-
-
-register_tensor_semantics(
-    "dsv41_sim.sparse_adam_update.default",
-    OperatorTensorSemantics(
-        inputs=(
-            ("parameter", TensorMeaning("host_table_weight", ("table_row", "embedding_dim"))),
-            ("grad_indices", TensorMeaning("host_sparse_gradient_row_ids", ("sparse_dim", "sparse_entry"))),
-            ("grad_values", TensorMeaning("host_sparse_gradient_values", ("sparse_entry", "embedding_dim"))),
-            ("exp_avg", TensorMeaning("first_moment", ("table_row", "embedding_dim"))),
-            ("exp_avg_sq", TensorMeaning("second_moment", ("table_row", "embedding_dim"))),
-        ),
-        outputs=(
-            TensorMeaning("host_table_weight", ("table_row", "embedding_dim")),
-            TensorMeaning("first_moment", ("table_row", "embedding_dim")),
-            TensorMeaning("second_moment", ("table_row", "embedding_dim")),
-        ),
-    ),
-)
+from torchtitan_simulator.compat.virt_sparse_adam import sparse_adam_update
 
 
 def _meta_sparse_adam_step(self, closure=None):
@@ -263,13 +212,12 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
     group_squares: dict = {}
     for table in pending_tables:
         lookup_mesh = table.lookup_mesh
-        if lookup_mesh is not None and lookup_mesh.size() > 1:
-            # Single-process capture owns one logical rank: summing row
-            # squares across an EP group needs the multi-rank collective,
-            # which is outside the single-process capture contract.
-            raise RuntimeError("Host Engram row-squared reduction is outside the single-process capture contract")
         # Rows are owner-local at EP degree 1: the production all_reduce over
-        # the trivial row-ownership group is the identity.
+        # the trivial row-ownership group is the identity. At EP degree > 1
+        # the mesh-based functional collective models the production group
+        # reduction shape-visibly (single-process capture owns one logical
+        # rank; the swap is declared, not executed) -- the same convention the
+        # system3 host-Engram capture face uses.
         group = lookup_mesh.get_group() if lookup_mesh is not None else None
         if group not in group_squares:
             group_squares[group] = torch.zeros((), dtype=torch.float32)
@@ -284,9 +232,12 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         group_squares[group] = group_squares[group] + squares
     sparse_sq = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
     for group, local_sq in group_squares.items():
-        # The row-ownership group was verified trivial above; the production
-        # all_reduce is the identity, and the host scalar joins the device
-        # coefficient math like production's transfer to the dense device.
+        # Production all-reduces the row squares over the row-ownership group
+        # and then moves the host scalar next to the dense norm. The capture
+        # face models the group reduction with the same mesh-based functional
+        # collective the routed path uses, and the trivial group skips it.
+        if group is not None and local_sq.device.type == "meta":
+            local_sq = all_reduce(local_sq, "sum", group=group)
         sparse_sq = sparse_sq + local_sq.to(dense_norm.device)
     dense_norm_f32 = dense_norm.detach().float()
     total_norm = torch.sqrt(dense_norm_f32.pow(2) + sparse_sq)
@@ -362,9 +313,7 @@ def install_deepseek_v4_1_meta_support(scope):
         # Mirror the production seed derivation exactly; only the device
         # assertion is relaxed for meta, where init allocates nothing.
         if self.weight.device.type not in {"cpu", "meta"}:
-            raise RuntimeError(
-                f"Host-offload Engram weight must initialize on CPU or meta, got {self.weight.device}."
-            )
+            raise RuntimeError(f"Host-offload Engram weight must initialize on CPU or meta, got {self.weight.device}.")
         shard_rank = self._table_mesh.get_local_rank() if self._table_mesh is not None else self._ep_rank
         seed = (torch.initial_seed() + 1000003 * self.layer_id + 9176 * shard_rank) % (2**63 - 1)
         with torch.random.fork_rng(devices=[]):

@@ -11,6 +11,8 @@
 - https://github.com/pytorch/torchtitan/pull/4734
 - https://github.com/pytorch/torchtitan/pull/4708
 - https://github.com/pytorch/torchtitan/pull/4763
+- https://github.com/pytorch/torchtitan/pull/4934
+- https://github.com/pytorch/pytorch/pull/201621
 -->
 
 # TorchTitan 临时补丁
@@ -23,6 +25,7 @@
 
   ```python
   # Pending upstream PR: https://github.com/pytorch/torchtitan/pull/NNNN
+  # Pending upstream PR: https://github.com/pytorch/pytorch/pull/NNNN
   ```
 
 - 模块 docstring 需说明补丁内容，并以 "Remove this module after the TorchTitan dependency includes the PR." 结尾。
@@ -38,6 +41,9 @@ grep -L "Pending upstream PR: https://github.com/pytorch/torchtitan/pull/" \
 | PR | 说明 |
 | --- | --- |
 | [#3430](https://github.com/pytorch/torchtitan/pull/3430) | 为变长注意力补充 CP 和 Full DTensor 支持 |
+| [#4116](https://github.com/pytorch/torchtitan/pull/4116) | 把 post-dataloading 的预处理（含 CP shard）收敛到模型的 `preprocess_inputs`，对应 `models/common/decoder.py` |
+| [#4617](https://github.com/pytorch/torchtitan/pull/4617) | CP 的输入切分与 metadata 切分解耦：可配置的 load balancer 在 `Decoder._cp_shard` 里由 batch 构造，rank-local metadata 由后端自己准备；0.3.0 上以 `positions` 入参承载它的 balancer 输入 |
+| [#4897](https://github.com/pytorch/torchtitan/pull/4897) | 把 attention metadata 的所有权交给 attention 后端（`build_attention_metadata` / `attention_metadata_key`），对应 `models/common/attention_metadata.py` |
 | [#3634](https://github.com/pytorch/torchtitan/pull/3634) | 补充 DeepSeek-V4 所需的公共组件及训练接入 |
 | [#3864](https://github.com/pytorch/torchtitan/pull/3864) | 为 torchtitan 补充 AuxLoss 辅助损失框架 |
 | [#4474](https://github.com/pytorch/torchtitan/pull/4474) | 补齐部分初始化的 optimizer state，支持完整 checkpoint 恢复 |
@@ -56,8 +62,10 @@ grep -L "Pending upstream PR: https://github.com/pytorch/torchtitan/pull/" \
 | [#4664](https://github.com/pytorch/torchtitan/pull/4664) | 为每个 FSDP 参数组注册 TorchFT 梯度平均 hook，对应 `experiments/torchft/manager.py` |
 | [#4708](https://github.com/pytorch/torchtitan/pull/4708) | 修复 functionalize_recompute_mutations_pass 和 EpOverlap 的冲突 |
 | [#4763](https://github.com/pytorch/torchtitan/pull/4763) | 向 GraphTrainer graph pass 提供运行时上下文，用于 auto-overlap 调度时整图 profiling |
+| [#4934](https://github.com/pytorch/torchtitan/pull/4934) | FSDP unshard 去重时优先保留有消费者的输出，避免将 FP8 量化结果替换为未使用的 BF16 输出，对应 `experiments/graph_trainer/fsdp_passes.py` |
+| [#201621](https://github.com/pytorch/pytorch/pull/201621) | 为本地 FileSystemReader 增加可选 mmap 加载，对应 `distributed/checkpoint/filesystem` |
 
-上述 6 个 TorchTitan PR（#4534、#4575、#4578、#4598、#4663、#4664）已在上游合入，但 `v0.3.0` 尚未包含这些修复。
+上述 7 个 TorchTitan PR（#4534、#4575、#4578、#4598、#4663、#4664、#4934）已在上游合入，但 `v0.3.0` 尚未包含这些修复。
 
 四个 EP overlap 补丁的作用、启用方式与排查手段见
 [`docs/feature_guides/graph_trainer_ep_overlap.md`](../../../docs/feature_guides/graph_trainer_ep_overlap.md)。

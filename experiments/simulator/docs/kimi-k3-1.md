@@ -27,18 +27,20 @@ python -m torchtitan_simulator --config kimi_k3_1_smoketest --training.seq-len 1
 
 ## DSA 执行与交付
 
-K3.1 的模拟训练在长序列把 `W_UK` 吸收到 Q，在注意力后用 `W_UV` 恢复每头的 V 宽度，
-中间传一份共享 latent KV 和独立位置通道。Meta 抓图用 `npu_sparse_flash_attention` /
-`npu_sparse_flash_attention_grad` 表达前反向，保留实际 max、sum 和输出的保存关系；
-投影、归一化、输出门控和共享 KV 梯度加和位于融合边界外。学习型索引器仍使用
-`kimi_sim.dsa_indexer.default`，语言模型损失不会对硬 top-k 与索引器参数回传。
+`kimi_k3/attention.py` 提供共享投影与 attention 扩展点；`kimi_k3_1/attention.py` 实现 DSA 差异，保留原有 Q/K/V、输出门控和投影。`dsa.py` 新增两步计算：
 
-`seq_len <= topk` 默认跳过索引器，使用稠密因果 `npu_fusion_attention_v3` 和对应反向。
-要显式比较短序列稀疏路径，可在模拟器 CLI 加 `--simulation.kimi-k31-short-sparse`，
-或在 sim-platform TOML 的 `[training]` 中写 `kimi_k31_short_sparse = true`。
-该选项构造全覆盖因果索引，用 `-1` 填充到原生 ABI 的索引宽度。
-Scale 从原始 QK head dim 算，Cube/Vec 的有效配对仍按因果三角累计，物理索引读按填充形状计。
-Meta 兼容也支持 debug 小模型形状，其定位是抓图和公式回归。
+1. 从归一化 Q latent 投影索引 Q，从 hidden 投影共享索引 K 与各头权重。打分为 `sum_head(ReLU(Q·K) * weight)`；FP32 累加并施加因果 mask，选出每行最多 top-k 个 key。可见 key 不足 top-k 的槽位为 `-1`。
+2. 按索引读取 K/V，只对这些位置计算 QK、FP32 softmax 与 AV。查询分块限制单次 gather 的大小，但 autograd 仍保存各块所需的 K/V，不能据此认为总训练保存量有界；原生 autograd 保留真实 K/V 保存值和散加梯度。不会先算完整 attention 再用 mask 假装稀疏。
+
+索引打分仍遍历候选 key，不能将整层 DSA 视为线性复杂度。序列长度不超过 top-k 时所有因果 key 都可见，直接复用 K3 的 dense attention 边界并跳过索引器计算。
+
+Meta runtime 将 K3.1 训练注意力接入原生吸收 SFA 边界：长序列把 `W_UK` 吸收到 Q，注意力后用 `W_UV` 恢复每头 V 宽度，中间只传一份共享 latent KV 和独立位置通道。Meta 抓图用 `npu_sparse_flash_attention` / `npu_sparse_flash_attention_grad` 表达前反向，保留实际 max、sum 和输出的保存关系；投影、归一化、输出门控和共享 KV 梯度加和位于融合边界外。
+
+学习型索引器仍使用 `virt.dsa_indexer.default`（输入投影后的 Q、归一化 K 和已缩放的 FP32 weights，输出 int64 选取索引；索引器冻结，没有反向节点），语言模型损失不会对硬 top-k 与索引器参数回传。前反向节点带有 `attention_geometry` 事实（query/kv 长度、有效与全候选配对数、`pair_count_source`），算子仓据此解析逻辑语义；融合边界不暴露 gather、score 和 softmax 内部临时张量。
+
+普通设备模型仍执行 PyTorch 稀疏参考实现。捕获桥只用于显式 Meta 会话，在正常或异常退出时恢复方法；不会冒充原生 CANN kernel。KDA 与 SiTU 继续采用已有 Meta 兼容。
+
+`seq_len <= topk` 默认跳过索引器，使用稠密因果 `npu_fusion_attention_v3` 与对应反向。要显式比较短序列稀疏路径，可在模拟器 CLI 加 `--simulation.kimi-k31-short-sparse`，或在 sim-platform TOML 的 `[training]` 中写 `kimi_k31_short_sparse = true`。该选项构造全覆盖因果索引，用 `-1` 填充到原生 ABI 的索引宽度。Scale 从原始 QK head dim 算，Cube/Vec 的有效配对仍按因果三角累计，物理索引读按填充形状计。Meta 兼容也支持 debug 小模型形状，其定位是抓图和公式回归。
 
 ## 训练、状态与验证边界
 
