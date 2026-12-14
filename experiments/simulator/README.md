@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）、system3、Omni100T v3 Tiny 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 ## 从哪里开始
 
@@ -52,7 +52,7 @@ python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 8 \
   --simulation.output-dir ./omni20t-tiny-fsdp
 ```
 
-2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。当前接入 FP32 单 rank 文本训练，不包含动态深度、多模态、投机解码或 FP8 内核。
+2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。支持单 rank FP32 文本训练捕获，也可用 FSDP 和 EP 捕获一个逻辑 rank 的训练图。
 
 ```bash
 # Tiny 捕获，序列长度超过 Tiny 的 DSA top-k 阈值
@@ -60,6 +60,23 @@ python -m torchtitan_simulator --config omni100t_dsa_tiny --training.seq-len 8
 # 仅构建 192 层参考几何，不执行前反向或优化器
 python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 8 --build-only
 ```
+
+### Omni100T DSA 分布式 Meta 捕获
+
+下面两条命令分别捕获 Tiny 和 192 层参考配置的 rank 0。每个 rank 输入一个微批，TP、CP、PP 和 DP replicate 均为 1。EP 必须大于 1，同时整除专家数和 world size。
+
+```bash
+python -m torchtitan_simulator --config omni100t_dsa_tiny --training.seq-len 8 \
+  --simulation.world-size 8 --parallelism.data-parallel-shard-degree 8 \
+  --parallelism.expert-parallel-degree 2
+python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 2048 \
+  --simulation.world-size 12288 --parallelism.data-parallel-shard-degree 12288 \
+  --parallelism.expert-parallel-degree 128
+```
+
+普通参数在完整 DP 组内分片。专家权重按连续专家划分，每个 owner 把专家矩阵按行展开，交给同一 EP 位置的 FSDP 组分片。第二个示例每个 owner 负责 16 个专家，专家分片组有 96 个 rank。FSDP 聚齐后才恢复本地三维矩阵。记忆表仍按层聚齐，因此要单独核查静态峰值和单卡容量。
+
+动态阈值控制器保留原计算。分布式 Meta 按平均激活数轮转分配专家，沿用[EP 交换](docs/ep-single-transport.md)的全组 split 规则。每条派发行携带一个通道组数，返回时只传专家输出。普通参数和专家存储均为 FP32，专家 gate、up、down 使用 BF16 全宽 GMM，激活按每条路由的通道前缀掩码处理。该方案包含未激活通道的矩阵计算。均衡路由仅供模拟，无法反映数据相关的专家倾斜。序列很短时各 rank 从相同的首个专家开始分配，可能造成空收包。捕获成功仅表示生成了训练负载，实际性能和可部署性还需要下游验证。
 
 DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
 

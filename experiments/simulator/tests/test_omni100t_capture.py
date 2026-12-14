@@ -160,3 +160,50 @@ def test_omni100t_dsa_reference_builds_on_meta():
     assert len(model.layers) == 192
     assert all(parameter.is_meta for parameter in model.parameters())
     assert sum(parameter.numel() for parameter in model.parameters()) == 99_897_605_121_028
+
+
+def test_dsa_ep_uses_owner_weights_and_both_fsdp_meshes():
+    workload = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny", seq_len=8, world_size=12, logical_rank=11, expert_parallel_degree=4
+        )
+    )
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert annotations["capture_validation"]["peak_storage_unique"]
+    name = "model.layers.2.ffn.w_gate"
+    layout = annotations["parameter_layouts"][name]
+    assert layout["mesh_dim_names"] == ("efsdp", "ep")
+    assert layout["original_shape"] == (8, 32, 64)
+    # Rank 11 holds the final 20 of 64 rows (22 + 22 + 20) across two experts.
+    assert layout["local_shape"] == (20, 64)
+    assert annotations["gradient_validation"][name]["local_shape"] == layout["local_shape"]
+    events = annotations["communication_events"]
+    for ranks in ([3, 7, 11], list(range(12))):
+        primitives = {event["comm_primitive"] for event in events if event["comm_ranks"] == [ranks]}
+        assert {"allgather", "reduce_scatter"} <= primitives
+    exchanges = [event for event in events if event["comm_dim"] == "ep"]
+    # Ten routed layers, each with count, dispatch, combine and two reverse exchanges.
+    assert len(exchanges) == 50
+    assert all(event["comm_ranks"] == [[8, 9, 10, 11]] for event in exchanges)
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    gmms = [node for node in nodes if node.op_type == "grouped_mm"]
+    forward = [node for node in gmms if node.annotations["phase"] == "forward"]
+    assert len(forward) == 30
+    assert len(gmms) == 90
+    assert forward[0].inputs[1].shape == (2, 64, 32)
+    assert forward[0].inputs[2].shape == (2,)
+    assert not any(
+        node.annotations["raw_op_type"] == "aten.select_backward.default"
+        and node.outputs
+        and node.outputs[0].shape == (8, 32, 64)
+        for node in nodes
+    )
+
+
+@pytest.mark.parametrize("ep", [1, 16])
+def test_dsa_rejects_missing_or_oversized_ep(ep):
+    with pytest.raises(ValueError, match="dividing the expert count"):
+        prepare_config(
+            SimulationConfig(config="omni100t_dsa_tiny", seq_len=8, world_size=16, expert_parallel_degree=ep)
+        )

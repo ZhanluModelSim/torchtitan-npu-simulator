@@ -450,14 +450,23 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     else:
         if simulation.activation_checkpoint_mode != "none":
             raise ValueError("Omni Tiny does not support activation checkpointing")
-        if simulation.world_size != 1 and (
-            trainer.model_spec.flavor != "20t_tiny"
-            or simulation.data_parallel_replicate_degree != 1
-            or simulation.tensor_parallel_degree != 1
-            or simulation.context_parallel_degree != 1
-            or simulation.expert_parallel_degree != 1
-        ):
-            raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP")
+        if simulation.world_size != 1:
+            if any(
+                degree != 1
+                for degree in (
+                    simulation.data_parallel_replicate_degree,
+                    simulation.tensor_parallel_degree,
+                    simulation.context_parallel_degree,
+                )
+            ):
+                raise ValueError("Omni distributed capture requires fully sharded DP without TP/CP")
+            ep = simulation.expert_parallel_degree
+            if trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                if ep <= 1 or trainer.model_spec.model.geometry.n_experts % ep:
+                    raise ValueError("Omni100T DSA requires EP > 1 dividing the expert count")
+                adaptations.append("Omni100T Meta: round-robin mean top-k, full-width masked BF16 grouped MM")
+            elif trainer.model_spec.flavor != "20t_tiny" or ep != 1:
+                raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP or DSA with EP")
         if simulation.enable_quantized_training:
             raise ValueError("Omni Tiny supports unquantized training only")
         if trainer.model_spec.flavor == "20t_tiny":

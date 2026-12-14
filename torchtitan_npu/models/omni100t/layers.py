@@ -17,7 +17,9 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.nn import functional as F
+from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.protocols.module import Module, ModuleList
 
 
@@ -432,6 +434,21 @@ class SWAttention(Module):
         return self.wo(o.transpose(1, 2).reshape(B, T, H * hd))
 
 
+class ChannelDispatcher(AllToAllTokenDispatcher):
+    """Dispatch one channel count with each expert assignment."""
+
+    def _local_reorder(self, packed, scores, indices):
+        tokens, widths = packed.split([packed.size(1) - self.top_k, self.top_k], dim=1)
+        order = indices.reshape(-1).argsort(stable=True)
+        rows = order // self.top_k
+        payload = torch.cat((tokens[rows], widths.reshape(-1, 1)[order]), dim=1)
+        return payload, rows, scores.reshape(-1)[order]
+
+    def _unpermute(self, output, input_shape, permuted_indices):
+        # The extra channel count is consumed on the owner, not sent back.
+        return super()._unpermute(output, (input_shape[0], output.size(1)), permuted_indices)
+
+
 class MoE(Module):
     """Coarse experts with nested channel groups. Loop 1: dynamic top-k (threshold, k_min..k_max).
     Later core loops: fixed top-`later_k`. Each token's channel budget k * G * width_avg groups is
@@ -452,6 +469,53 @@ class MoE(Module):
         for w in (self.w_gate, self.w_up, self.w_down):
             nn.init.normal_(w, std=cfg.init_std)
         self.shared = ModuleList([SwiGLU(d, cfg.shared_ff) for _ in range(cfg.n_shared_experts)])
+
+    def shard_experts(self, mesh):
+        """Shard contiguous expert blocks before FSDP partitions their rows."""
+        if self.cfg.n_experts % mesh.size():
+            raise ValueError("Omni expert count must be divisible by EP")
+        self._debug_force_load_balance = True
+        self.token_dispatcher = ChannelDispatcher(
+            ChannelDispatcher.Config(num_experts=self.cfg.n_experts, top_k=round(self.cfg.k_avg))
+        )
+        self.token_dispatcher.wire_meshes(ep_mesh=mesh)
+        for name in ("w_gate", "w_up", "w_down"):
+            weight = getattr(self, name)
+            # Flatten the expert and row axes so E-FSDP can split even when
+            # there are fewer local experts than data-parallel ranks.
+            flat = weight.detach().flatten(0, 1)
+            setattr(self, name, nn.Parameter(distribute_tensor(flat, mesh, [Shard(0)])))
+
+    def _grouped_experts(self, payload, counts):
+        c = self.cfg
+        tokens = payload[:, : c.d_model].contiguous().bfloat16()
+        widths = payload[:, c.d_model :] * (c.expert_ff // c.expert_groups)
+        offsets = counts.cumsum(0, dtype=torch.int32)
+
+        def project(x, weight, rows, cols):
+            local = weight.to_local() if isinstance(weight, DTensor) else weight
+            matrices = local.view(counts.numel(), rows, cols).bfloat16()
+            return torch._grouped_mm(x, matrices.transpose(1, 2), offs=offsets)
+
+        gate = project(tokens, self.w_gate, c.expert_ff, c.d_model)
+        up = project(tokens, self.w_up, c.expert_ff, c.d_model)
+        mask = torch.arange(c.expert_ff, device=tokens.device) < widths
+        hidden = F.silu(gate) * up * mask
+        return project(hidden, self.w_down, c.d_model, c.expert_ff).to(payload.dtype)
+
+    def _dispatch_balanced(self, x, scores):
+        # Same round-robin geometry as the simulator's balanced EP split proof.
+        k = self.token_dispatcher.top_k
+        ids = torch.arange(x.size(0) * k, device=x.device).view(-1, k) % self.cfg.n_experts
+        values = scores.gather(1, ids)
+        weights = values / values.sum(-1, keepdim=True)
+        groups = self._channels(torch.ones_like(ids, dtype=torch.bool), weights)
+        counts = torch.zeros(self.cfg.n_experts, device=x.device, dtype=torch.int64)
+        counts.scatter_add_(0, ids.flatten(), torch.ones_like(ids).flatten())
+        packed = torch.cat((x, groups.to(x.dtype)), dim=1)
+        payload, local_counts, metadata = self.token_dispatcher.dispatch(packed, weights, ids, counts)
+        output = self._grouped_experts(payload, local_counts)
+        return self.token_dispatcher.combine(output, metadata, x)
 
     def _route(self, scores, later: bool = False):
         c = self.cfg
@@ -487,14 +551,30 @@ class MoE(Module):
         self.route_tau.add_(c.route_tau_lr * err).clamp_(0.01, 0.99)
 
     def forward(self, x: torch.Tensor, later: bool = False) -> torch.Tensor:
-        c = self.cfg
-        x2 = x.reshape(-1, c.d_model)
+        x2 = x.reshape(-1, self.cfg.d_model)
         scores = torch.sigmoid(self.router(x2).float())
         idx, keep, weights = self._route(scores, later)
+        if hasattr(self, "token_dispatcher"):
+            if not x.is_meta:
+                raise ValueError("Balanced Omni100T EP is only available for Meta capture")
+            # The threshold controller still observes its native top-k. Only
+            # the expert workload follows the synthetic mean fanout.
+            out = self._dispatch_balanced(x2, scores)
+        else:
+            out = self._local_experts(x2, idx, keep, weights, later)
+
+        if self.training and not later:
+            self._update_routing(idx, keep)
+        for shared in self.shared:
+            out = out + shared(x2)
+        return out.view_as(x)
+
+    def _local_experts(self, x2, idx, keep, weights, later):
+        c = self.cfg
         groups = self._channels(keep, weights)
         weights = weights.to(x2.dtype)
-        if x.is_meta:
-            layout = self._meta_layout(x2.shape[0], later, x.device)
+        if x2.is_meta:
+            layout = self._meta_layout(x2.shape[0], later, x2.device)
         else:
             layout = self._expert_layout(idx, keep, groups)
 
@@ -506,15 +586,11 @@ class MoE(Module):
             gate = F.linear(xe, self.w_gate[expert, :width])
             up = F.linear(xe, self.w_up[expert, :width])
             used_width = groups[rows, slots, None] * group_width
-            mask = torch.arange(width, device=x.device) < used_width
-            ye = F.linear(F.silu(gate) * up * mask.to(x.dtype), self.w_down[expert, :, :width])
+            mask = torch.arange(width, device=x2.device) < used_width
+            ye = F.linear(F.silu(gate) * up * mask.to(x2.dtype), self.w_down[expert, :, :width])
             out.index_add_(0, rows, ye * weights[rows, slots, None])
 
-        if self.training and not later:
-            self._update_routing(idx, keep)
-        for shared in self.shared:
-            out = out + shared(x2)
-        return out.view_as(x)
+        return out
 
     @staticmethod
     def _expert_layout(

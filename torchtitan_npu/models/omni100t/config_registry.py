@@ -22,7 +22,7 @@ from torchtitan.distributed.utils import dist_sum_tensor
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
-from .layers import Omni20TTinyGeometry, Omni100TDsaGeometry, TinyGeometry
+from .layers import MoE, Omni20TTinyGeometry, Omni100TDsaGeometry, TinyGeometry
 from .model import Omni100TTrainingModel
 
 
@@ -56,7 +56,7 @@ class Omni100TLoss(BaseLoss):
             counts = (1,) * len(auxiliary)
         else:
             counts_tensor = torch.stack([(target != IGNORE_INDEX).sum() for target in targets])
-            # The only supported distributed layout is pure FSDP, so WORLD
+            # EP partitions the DP ranks and does not replicate input batches. WORLD
             # is the data-parallel group. Combine all MTP counts in one sum.
             if dist.is_initialized() and dist.get_world_size() > 1:
                 counts_tensor = dist_sum_tensor(counts_tensor, extra_pg=dist.group.WORLD)
@@ -65,6 +65,22 @@ class Omni100TLoss(BaseLoss):
             head_loss = F.cross_entropy(logits.flatten(0, 1).float(), target.flatten(), reduction=reduction)
             loss = loss + self.mtp_weight * (head_loss / count)
         return loss, {}
+
+
+def _shard_moe_layer(layer, dims, options):
+    from torch.distributed.fsdp._fully_shard._fsdp_common import ShardPlacementResult
+    from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
+    from torch.distributed.tensor import Shard
+
+    layer.ffn.shard_experts(dims.get_mesh("ep"))
+    experts = {layer.ffn.w_gate, layer.ffn.w_up, layer.ffn.w_down}
+    expert_mesh = _get_mesh_info(dims.get_mesh("efsdp"), None)
+    dense_mesh = _get_mesh_info(options["mesh"], None)
+
+    def placement(param):
+        return ShardPlacementResult(placement=Shard(0), mesh_info=expert_mesh if param in experts else dense_mesh)
+
+    fully_shard(layer, **options, shard_placement_fn=placement)
 
 
 def _parallelize_omni(
@@ -78,24 +94,31 @@ def _parallelize_omni(
     dump_folder,
 ):
     if ac_config is not None or compile_config.enable:
-        raise ValueError("Omni Tiny supports eager execution without activation checkpointing")
+        raise ValueError("Omni supports eager execution without activation checkpointing")
     if training.global_batch_size not in {-1, training.local_batch_size * parallel_dims.world_size}:
         raise ValueError("Omni Tiny currently supports one microbatch per step")
     if parallel_dims.world_size == 1:
         return model
-    if not isinstance(model.config.geometry, Omni20TTinyGeometry) or parallel_dims.dp_shard != parallel_dims.world_size:
+    is_dsa = isinstance(model.config.geometry, Omni100TDsaGeometry)
+    if is_dsa and not model.tok_embeddings.weight.is_meta:
+        raise ValueError("Omni100T distributed capture requires Meta parameters")
+    if is_dsa and not parallel_dims.ep_enabled:
+        raise ValueError("Omni100T distributed capture requires EP")
+    if not is_dsa and (not isinstance(model.config.geometry, Omni20TTinyGeometry) or parallel_dims.ep_enabled):
         raise ValueError("Omni20T Tiny multi-rank supports only pure FSDP")
-    if any(degree != 1 for degree in (parallel_dims.tp, parallel_dims.cp, parallel_dims.ep, parallel_dims.pp)):
-        raise ValueError("Omni20T Tiny multi-rank supports only pure FSDP")
+    if parallel_dims.dp_shard != parallel_dims.world_size or any(
+        degree != 1 for degree in (parallel_dims.tp, parallel_dims.cp, parallel_dims.pp)
+    ):
+        raise ValueError("Omni distributed capture requires fully sharded DP without TP/CP/PP")
 
     if parallel_dims.spmd_backend != "partial_dtensor":
-        raise ValueError("Omni20T Tiny FSDP requires partial_dtensor")
+        raise ValueError("Omni FSDP requires partial_dtensor")
     mesh = parallel_dims.get_mesh("fsdp")
     # Every rank must enter the same core-layer collectives, even when all
     # its local tokens have halted. The existing token mask preserves outputs.
     model.model.run_all_core_loops = True
     if training.mixed_precision_param != "float32":
-        raise ValueError("Omni20T Tiny FSDP requires FP32 model compute")
+        raise ValueError("Omni FSDP requires FP32 model compute")
     policy = MixedPrecisionPolicy(
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
         cast_forward_inputs=False,
@@ -105,7 +128,10 @@ def _parallelize_omni(
     # Independent units keep the reused embedding, head and core layers from
     # gathering all of the model's weights in a single operation.
     for module in (model.tok_embeddings, *model.layers, *model.mtp_layers, model.lm_head):
-        fully_shard(module, **options)
+        if is_dsa and isinstance(getattr(module, "ffn", None), MoE):
+            _shard_moe_layer(module, parallel_dims, options)
+        else:
+            fully_shard(module, **options)
     fully_shard(model, **options)
     disable_fsdp_gradient_division(model)
     return model
