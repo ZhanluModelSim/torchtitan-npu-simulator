@@ -279,7 +279,10 @@ def _simulate(simulation, timings: HostTimings):
             from torchtitan.components.loss import ChunkedLossWrapper
 
             chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
-            if chunked_head:
+            # Upstream chunked wrappers and our model-family losses (e.g.
+            # sys2mot, whose forward drops "hidden" unless _skip_lm_head) both
+            # require the wired head; other upstream losses must stay unwired.
+            if chunked_head or hasattr(loss_fn, "set_lm_head"):
                 loss_fn.set_lm_head(model.lm_head)
                 model._skip_lm_head = True
             if teacher is not None:
