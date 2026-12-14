@@ -67,6 +67,9 @@ class SimulationConfig:
     # Opt-in virtual SLA2 branch fusions for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
     enable_sla2_fusion: bool = False
+    # Opt-in fused retrieval/linear-scan boundaries for block_diffusion
+    # capture. Default off: the model runs its own tiled eager operators.
+    enable_block_diffusion_fusion: bool = False
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
@@ -92,6 +95,8 @@ class SimulationConfig:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.enable_sla2_fusion) is not bool:
             raise ValueError("enable_sla2_fusion must be boolean")
+        if type(self.enable_block_diffusion_fusion) is not bool:
+            raise ValueError("enable_block_diffusion_fusion must be boolean")
         preset, separator, precision = self.config.rpartition("_baseline_")
         if (
             separator

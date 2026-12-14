@@ -101,6 +101,13 @@ class RuntimeSession:
             self.capabilities["multi_head_moe_sla2_virtual_fusions"] = (
                 "dispatcher Meta/autograd; opt-in sparse and linear SLA2 branch fusion boundaries"
             )
+        if prepared.trainer.model_spec.name == "block_diffusion" and prepared.simulation.enable_block_diffusion_fusion:
+            from torchtitan_simulator.compat.block_diffusion import install_block_diffusion_fusion
+
+            install_block_diffusion_fusion(self.patches)
+            self.capabilities["block_diffusion_fused_boundaries"] = (
+                "dispatcher Meta/autograd; opt-in gated retrieval tiles and linear attention scan fusion boundaries"
+            )
         if prepared.trainer.model_spec.name == "glm5_next":
             from torchtitan_simulator.compat.flash_attention import install_meta_flash_attention
             from torchtitan_simulator.compat.glm5_next import (

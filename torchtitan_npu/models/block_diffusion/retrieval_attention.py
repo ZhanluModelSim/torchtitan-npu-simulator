@@ -27,6 +27,74 @@ class RetrievalCache:
         return self.key.shape[2]
 
 
+def run_gated_retrieval_tiles(
+    qf: torch.Tensor,
+    clean_kf: torch.Tensor,
+    clean_v: torch.Tensor,
+    noisy_kf: torch.Tensor,
+    noisy_v: torch.Tensor,
+    iq: torch.Tensor,
+    block_index: torch.Tensor,
+    block_size: int,
+    window: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fusion boundary for the no-pruning training retrieval tiles.
+
+    Default path: the reference's own tiled eager operations below (per-tile
+    score/gate/normalize linear-attention einsums). The simulator's opt-in
+    fusion replaces exactly this function with a single fused boundary op;
+    the math is unchanged either way (Katharopoulos et al. 2020 positive
+    features with per-block sigmoid gates, GLA-style chunked evaluation).
+    """
+    b, hkv, groups, total_q, _ = qf.shape
+    hq = hkv * groups
+    offset = total_q // 2
+    device = qf.device
+    tile = max(1, 256 // block_size) * block_size
+    out = []
+    for noisy in (True, False):
+        base = 0 if noisy else offset
+        for lo in range(0, offset, tile):
+            hi = min(lo + tile, offset)
+            query_pos = torch.arange(lo, hi, device=device)
+            limits = query_pos // block_size * block_size if noisy else query_pos + 1
+            end = (hi - 1) // block_size * block_size if noisy else hi
+            remote = max(0, end - window) // block_size
+            key_pos = torch.arange(end, device=device)
+            mask = key_pos[None, :] < limits[:, None]
+            qrows = qf[:, :, :, base + lo : base + hi]
+            weights = torch.einsum("bhgqf,bhkf->bhgqk", qrows, clean_kf[:, :, :end])
+            if remote:
+                summary = block_index[:, :remote].to(iq.dtype).float()
+                scores = torch.einsum("bqi,bri->bqr", iq[:, base + lo : base + hi].float(), summary)
+                scores = (scores / math.sqrt(iq.shape[-1])).sigmoid()
+                remote_rows = remote * block_size
+                remote_limit = (limits - window).clamp_min(0) // block_size
+                older = torch.arange(remote, device=device)[None, :] < remote_limit[:, None]
+                gates = torch.where(older[None], scores, 1).repeat_interleave(block_size, dim=-1)
+                weights = torch.cat(
+                    (weights[..., :remote_rows] * gates[:, None, None], weights[..., remote_rows:]), dim=-1
+                )
+            weights = weights.masked_fill(~mask[None, None, None], 0)
+            den = weights.sum(dim=-1, keepdim=True)
+            if noisy:
+                ks = noisy_kf[:, :, lo:hi]
+                vs = noisy_v[:, :, lo:hi]
+                w = torch.einsum("bhgqf,bhkf->bhgqk", qrows, ks)
+                same_block = query_pos[:, None] // block_size == query_pos[None, :] // block_size
+                w = w.masked_fill(~same_block[None, None, None], 0)
+                den = den + w.sum(dim=-1, keepdim=True)
+            den = den.clamp_min(1e-12)
+            y = torch.einsum("bhgqk,bhkd->bhgqd", weights / den, clean_v[:, :, :end])
+            if noisy:
+                y = y + torch.einsum("bhgqk,bhkd->bhgqd", w / den, vs)
+            out.append(y)
+    return (
+        torch.cat(out, dim=3).reshape(b, hq, 2 * offset, -1).transpose(1, 2).reshape(b, 2 * offset, -1).to(out_dtype)
+    )
+
+
 class RetrievalAttention(nn.Module):
     def __init__(self, args):
         super().__init__()
@@ -140,49 +208,17 @@ class RetrievalAttention(nn.Module):
         clean_v = clean.value.float()
         noisy_kf = F.elu(self.k_feature(k[:, :, :offset]).float()) + 1
         noisy_v = v[:, :, :offset].float()
-        block = self.block_size
-        # Align batch boundaries with diffusion blocks, including nonstandard sizes.
-        tile = max(1, 256 // block) * block
-        out = []
-        for noisy in (True, False):
-            base = 0 if noisy else offset
-            for lo in range(0, offset, tile):
-                hi = min(lo + tile, offset)
-                query_pos = torch.arange(lo, hi, device=q.device)
-                limits = query_pos // block * block if noisy else query_pos + 1
-                end = (hi - 1) // block * block if noisy else hi
-                remote = max(0, end - self.window) // block
-                key_pos = torch.arange(end, device=q.device)
-                mask = key_pos[None, :] < limits[:, None]
-                qrows = qf[:, :, :, base + lo : base + hi]
-                weights = torch.einsum("bhgqf,bhkf->bhgqk", qrows, clean_kf[:, :, :end])
-                if remote:
-                    summary = clean.block_index[:, :remote].to(iq.dtype).float()
-                    scores = torch.einsum("bqi,bri->bqr", iq[:, base + lo : base + hi].float(), summary)
-                    scores = (scores / math.sqrt(iq.shape[-1])).sigmoid()
-                    remote_rows = remote * block
-                    remote_limit = (limits - self.window).clamp_min(0) // block
-                    older = torch.arange(remote, device=q.device)[None, :] < remote_limit[:, None]
-                    gates = torch.where(older[None], scores, 1).repeat_interleave(block, dim=-1)
-                    weights = torch.cat(
-                        (weights[..., :remote_rows] * gates[:, None, None], weights[..., remote_rows:]), dim=-1
-                    )
-                weights = weights.masked_fill(~mask[None, None, None], 0)
-                den = weights.sum(dim=-1, keepdim=True)
-                if noisy:
-                    ks = noisy_kf[:, :, lo:hi]
-                    vs = noisy_v[:, :, lo:hi]
-                    w = torch.einsum("bhgqf,bhkf->bhgqk", qrows, ks)
-                    same_block = query_pos[:, None] // block == query_pos[None, :] // block
-                    w = w.masked_fill(~same_block[None, None, None], 0)
-                    den = den + w.sum(dim=-1, keepdim=True)
-                den = den.clamp_min(1e-12)
-                y = torch.einsum("bhgqk,bhkd->bhgqd", weights / den, clean_v[:, :, :end])
-                if noisy:
-                    y = y + torch.einsum("bhgqk,bhkd->bhgqd", w / den, vs)
-                out.append(y)
-        return (
-            torch.cat(out, dim=3).reshape(b, hq, 2 * offset, -1).transpose(1, 2).reshape(b, 2 * offset, -1).to(q.dtype)
+        return run_gated_retrieval_tiles(
+            qf,
+            clean_kf,
+            clean_v,
+            noisy_kf,
+            noisy_v,
+            iq,
+            clean.block_index,
+            self.block_size,
+            self.window,
+            q.dtype,
         )
 
     def forward(self, x, rope, cache, phase):

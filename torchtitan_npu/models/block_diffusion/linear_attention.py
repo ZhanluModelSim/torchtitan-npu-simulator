@@ -16,6 +16,51 @@ class LinearCache:
     key_sum: torch.Tensor  # [batch, kv_heads, feature_dim], fp32
 
 
+def run_linear_attention_scan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    state: torch.Tensor,
+    normalizer: torch.Tensor,
+    block_size: int,
+    clean_start: int,
+    include_noisy: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fusion boundary for the chunked positive-feature scan (training/causal).
+
+    Default path: the reference's own chunked eager operations below (per-chunk
+    einsums with a sequential KV state accumulation). The simulator's opt-in
+    fusion replaces exactly this function with a single fused boundary op; the
+    math is unchanged either way (Katharopoulos et al. 2020 normalized linear
+    attention; GLA-style chunked scan, Yang et al. 2023).
+    """
+    n = q.shape[3]
+
+    def attend(start, stop, causal):
+        query = q[:, :, :, start:stop]
+        key, value = k[:, :, start:stop], v[:, :, start:stop]
+        scores = torch.einsum("bhgqf,bhkf->bhgqk", query, key)
+        if causal:
+            scores = scores.tril()
+        numer = torch.einsum("bhgqf,bhfd->bhgqd", query, state)
+        numer = numer + torch.einsum("bhgqk,bhkd->bhgqd", scores, value)
+        denom = torch.einsum("bhgqf,bhf->bhgq", query, normalizer) + scores.sum(-1)
+        return numer / denom.clamp_min(1e-12).unsqueeze(-1)
+
+    out_clean, out_noisy = [], []
+    for start in range(0, n - clean_start, block_size):
+        stop = min(start + block_size, n - clean_start)
+        if include_noisy:
+            out_noisy.append(attend(start, stop, False))
+        lo, hi = clean_start + start, clean_start + stop
+        out_clean.append(attend(lo, hi, True))
+        kc = k[:, :, lo:hi]
+        state = state + kc.transpose(-1, -2) @ v[:, :, lo:hi]
+        normalizer = normalizer + kc.sum(2)
+    attended = torch.cat(out_noisy + out_clean, dim=3)
+    return attended, state, normalizer
+
+
 class LinearAttention(Attention):
     def __init__(self, args):
         super().__init__(args)
@@ -57,31 +102,18 @@ class LinearAttention(Attention):
             else:
                 state, normalizer = cache.key_value, cache.key_sum
 
-            def attend(start, stop, causal):
-                query = q[:, :, :, start:stop]
-                key, value = k[:, :, start:stop], v[:, :, start:stop]
-                scores = torch.einsum("bhgqf,bhkf->bhgqk", query, key)
-                if causal:
-                    scores = scores.tril()
+            if phase == "denoise":
+                query = q
+                scores = torch.einsum("bhgqf,bhkf->bhgqk", query, k)
                 numer = torch.einsum("bhgqf,bhfd->bhgqd", query, state)
-                numer = numer + torch.einsum("bhgqk,bhkd->bhgqd", scores, value)
+                numer = numer + torch.einsum("bhgqk,bhkd->bhgqd", scores, v)
                 denom = torch.einsum("bhgqf,bhf->bhgq", query, normalizer) + scores.sum(-1)
-                return numer / denom.clamp_min(1e-12).unsqueeze(-1)
-
-            out_clean, out_noisy = [], []
-            clean_start = n // 2 if phase == "training" else 0
-            chunk = n if phase == "denoise" else self.block_size
-            for start in range(0, n - clean_start, chunk):
-                stop = min(start + chunk, n - clean_start)
-                if phase == "training":
-                    out_noisy.append(attend(start, stop, False))
-                lo, hi = clean_start + start, clean_start + stop
-                out_clean.append(attend(lo, hi, phase != "denoise"))
-                if phase != "denoise":
-                    kc = k[:, :, lo:hi]
-                    state = state + kc.transpose(-1, -2) @ v[:, :, lo:hi]
-                    normalizer = normalizer + kc.sum(2)
-            attended = torch.cat(out_noisy + out_clean, dim=3)
+                attended = numer / denom.clamp_min(1e-12).unsqueeze(-1)
+            else:
+                attended, state, normalizer = run_linear_attention_scan(
+                    q, k, v, state, normalizer, self.block_size, n // 2 if phase == "training" else 0,
+                    phase == "training",
+                )
         output = self.o_proj(
             attended.reshape(b, self.n_heads, n, self.head_dim).transpose(1, 2).reshape(b, n, -1).to(x.dtype)
         )
