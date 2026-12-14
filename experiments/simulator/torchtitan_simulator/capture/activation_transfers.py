@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from torchtitan_simulator.capture.fsdp_communication_view import _frontiers, is_fsdp_bookkeeping
-from torchtitan_simulator.capture.op_mapping import communication_primitive
+from torchtitan_simulator.capture.op_mapping import communication_primitive, is_metadata_view_op
 from torchtitan_simulator.ir.op_node import OpNode
 from torchtitan_simulator.memory.layer_scope import activation_layer_scope
 
@@ -45,6 +45,13 @@ class ActivationTransferPlan:
     backward_start_seq: int
 
 
+def _is_host_metadata(node: OpNode) -> bool:
+    raw = node.annotations.get("raw_op_type", "")
+    return node.annotations.get("stream_id") is None and (
+        is_metadata_view_op(raw) or raw.startswith("profiler._record_function_")
+    )
+
+
 def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
     groups: list[tuple[str, list[OpNode]]] = []
     for node in sorted(nodes.values(), key=lambda item: item.seq_idx):
@@ -62,9 +69,13 @@ def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
         if not groups or groups[-1][0] != layer:
             groups.append((layer, []))
         groups[-1][1].append(node)
+    # Root-scoped views and profiler markers between FSDP layers do not
+    # provide a compute window for D2H. Keep their original DAG edges and
+    # retain real non-layer work (e.g. the head before MTP) as a window.
     return [
         ExecutionBlock(layer, tuple(n.op_id for n in members), members[0].seq_idx, members[-1].seq_idx)
         for layer, members in groups
+        if phase != "forward" or layer or not all(_is_host_metadata(node) for node in members)
     ]
 
 

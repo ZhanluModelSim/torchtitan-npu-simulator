@@ -356,11 +356,37 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     assert dispatch.annotations["stream_id"] != gate.annotations["stream_id"]
 
     def downstream(node, events):
-        reachable = {node.op_id}
-        for event in sorted(events, key=lambda item: item.seq_idx):
-            if reachable.intersection(event.predecessors):
-                reachable.add(event.op_id)
+        # Modeled waits can share their consumer's sequence index.
+        successors = {event.op_id: event.successors for event in events}
+        reachable = set()
+        pending = [node.op_id]
+        while pending:
+            key = pending.pop()
+            if key not in reachable:
+                reachable.add(key)
+                pending.extend(successors.get(key, ()))
         return reachable
+
+    # Layer 2 offload may overlap layer 3 compute and layer 4 prefetch,
+    # but layer 4 must wait for the activation buffer before computing.
+    copy = next(
+        node for node in fwd if node.op_type == "activation_d2h" and node.annotations["module_path"] == "layers.2"
+    )
+    blocked = downstream(copy, fwd)
+    gathers = [
+        node
+        for node in fwd
+        if node.op_type == "allgather" and node.annotations.get("fsdp_module_fqn") == "model.layers.4"
+    ]
+    assert len(gathers) == 2 and all(node.op_id not in blocked for node in gathers)
+    for index in (3, 4):
+        projections = [
+            node
+            for node in fwd
+            if node.annotations.get("module_path", "").startswith(f"model.layers.{index}.")
+            and node.annotations["raw_op_type"] == "aten.mm.default"
+        ]
+        assert projections and all((node.op_id in blocked) == (index == 4) for node in projections)
 
     first = downstream(dispatch, fwd)
     second = downstream(combine, fwd)

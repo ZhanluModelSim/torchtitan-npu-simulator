@@ -145,6 +145,45 @@ def test_transfers_use_full_dependency_frontiers_and_wait_before_recompute():
     assert result.iteration.schedule.annotations["native_dispatch_op_ids"] == list(range(1, 13))
 
 
+@pytest.mark.parametrize(
+    ("raw_op", "stream", "wait_target", "release_seq"),
+    [
+        ("aten.view.default", None, 5, 4),
+        ("aten.clone.default", 0, 4, 3),
+        ("aten.view.default", 0, 4, 3),
+    ],
+)
+def test_forward_offload_window_requires_more_than_root_metadata(raw_op, stream, wait_target, release_seq):
+    raw = _workload()
+    memory = raw.iteration.schedule.annotations["memory_plan"]
+    # Decoder 0 -> root profiler + view/copy -> decoder 1 -> decoder 2.
+    for key, name, stream_id in ((2, "profiler._record_function_enter_new.default", None), (3, raw_op, stream)):
+        node = _nodes(raw)[key]
+        node.op_type = "unknown"
+        node.annotations.update(module_path="model", raw_op_type=name)
+        if stream_id is None:
+            node.annotations.pop("stream_id")
+        else:
+            node.annotations["stream_id"] = stream_id
+        memory.raw_events[key - 1] = replace(
+            memory.raw_events[key - 1], module_path="model", raw_op_type=name, op_type=node.op_type
+        )
+
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    nodes = _nodes(result)
+    copy = _copies(result)["d2h", "layers.0"]
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert wait.successors == [wait_target]
+    assert nodes[2].predecessors == [1]
+    assert nodes[3].predecessors == [2]
+    if wait_target == 5:
+        assert nodes[4].predecessors == [3]
+    buffers = result.iteration.schedule.annotations["memory_plan"].activation_buffer_lifetimes
+    (saved,) = [item for item in buffers if item.storage_key == "a0" and item.birth_seq == 1]
+    assert saved.death_seq == release_seq
+    assert all(step.is_acyclic for step in result.step_templates.values())
+
+
 def test_first_backward_consumer_without_head_has_explicit_entry_copy():
     result = insert_activation_transfers(project_fsdp_communication_view(_workload(backward_head=False)))
     nodes, copies = _nodes(result), _copies(result)
