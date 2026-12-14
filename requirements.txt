@@ -2,7 +2,12 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
---extra-index-url https://download.pytorch.org/whl/cpu
+# Scope PyTorch CPU wheel lookups to specific packages instead of --extra-index-url:
+# https://download.pytorch.org/whl/cpu proxies the full PyPI Simple API and redirects
+# ordinary packages (such as numpy) to files.pythonhosted.org, bypassing PyPI mirrors.
+--find-links https://download.pytorch.org/whl/cpu/torch/
+--find-links https://download.pytorch.org/whl/cpu/torchvision/
+--find-links https://download.pytorch.org/whl/cpu/torchao/
 torch==2.14.0
 torchvision==0.29.0
 --find-links https://cann-ai.obs.cn-north-4.myhuaweicloud.com/torchtitan-npu/simple/torch-npu/index.html
@@ -13,7 +18,7 @@ pybind11==3.0.4
 numpy
 PyYAML
 ninja
---extra-index-url https://triton-ascend.osinfra.cn/pypi/simple
+--find-links https://repo.huaweicloud.com/ascend/repos/pypi/triton-ascend/
 triton-ascend==3.2.1
 scipy==1.13.1
 safetensors==0.8.0
