@@ -176,16 +176,31 @@ class ActivationBoundaryOffload:
         invocation), ``kwargs`` are not excluded to avoid silently skipping the
         primary activation.
         """
-        for tensor in (*module.parameters(), *module.buffers()):
+
+        def _add_ptrs(t: Tensor) -> None:
+            flatten = getattr(t, "__tensor_flatten__", None)
+            if callable(flatten):
+                with suppress(RuntimeError, AttributeError, TypeError):
+                    flattened = flatten()
+                    if isinstance(flattened, tuple) and flattened and isinstance(flattened[0], (list, tuple)):
+                        for name in flattened[0]:
+                            if isinstance(name, str):
+                                inner = getattr(t, name, None)
+                                if isinstance(inner, Tensor) and inner is not t:
+                                    _add_ptrs(inner)
             with suppress(RuntimeError, AttributeError):
-                excl.add(tensor.untyped_storage().data_ptr())
+                ptr = t.untyped_storage().data_ptr()
+                if ptr:
+                    excl.add(ptr)
+
+        for tensor in (*module.parameters(), *module.buffers()):
+            _add_ptrs(tensor)
         if not args:
             return
         for extra in (*args[1:], *kwargs.values()):
             for value in tree_flatten(extra)[0]:
                 if isinstance(value, Tensor):
-                    with suppress(RuntimeError, AttributeError):
-                        excl.add(value.untyped_storage().data_ptr())
+                    _add_ptrs(value)
 
     def _attach_backward_prefetch(self, out: Any) -> None:
         """Trigger H2D prefetch of the topmost offloaded layers as soon as backward starts."""
@@ -574,19 +589,33 @@ class ActivationBoundaryOffload:
             pending = []
             for token in group.tokens:
                 tensor = token.tensor
-                if tensor is None or token.duplicate or self._output_aliases(output, tensor):
+                if (
+                    tensor is None
+                    or token.duplicate
+                    or self._output_aliases(output, tensor)
+                    or not self._has_compact_activation_storage(tensor)
+                ):
                     self._remove_token(token)
                     continue
                 pending.append(token)
         else:
-            boundary = [t for t in group.tokens if not t.sac and not t.duplicate]
-            selected = max(boundary, key=lambda t: t.tensor.numel(), default=None)
+            boundary = [
+                t
+                for t in group.tokens
+                if not t.sac
+                and not t.duplicate
+                and t.tensor is not None
+                and self._has_compact_activation_storage(t.tensor)
+            ]
+            selected = max(boundary, key=lambda t: t.tensor.numel() if t.tensor is not None else -1, default=None)
             pending = []
             for token in group.tokens:
                 tensor = token.tensor
                 if tensor is None:
                     continue
-                if not token.sac and (token is not selected or self._output_aliases(output, tensor)):
+                if (
+                    not token.sac and (token is not selected or self._output_aliases(output, tensor))
+                ) or not self._has_compact_activation_storage(tensor):
                     self._remove_token(token)
                     continue
                 pending.append(token)

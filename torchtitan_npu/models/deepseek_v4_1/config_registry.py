@@ -330,6 +330,13 @@ def deepseek_v4_1_flash_40layers_24experts_text() -> TrainerEx.Config:
     return _make_trainer_config("deepseek_v4_1_flash_40layers_24experts_text")
 
 
+def deepseek_v4_1_flash_40layers_24experts_text_deepep() -> TrainerEx.Config:
+    return _make_trainer_config(
+        "deepseek_v4_1_flash_40layers_24experts_text",
+        moe_comm_backend="deepep",
+    )
+
+
 def deepseek_v4_1_debugmodel_multimodal() -> TrainerEx.Config:
     return _make_trainer_config("deepseek_v4_1_debugmodel")
 

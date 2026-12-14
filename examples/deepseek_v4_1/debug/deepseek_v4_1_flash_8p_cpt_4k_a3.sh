@@ -117,9 +117,11 @@ CHECKPOINT_ARGS="
 # Profiler
 PROFILER_ARGS="
     --profiler.no-enable-profiling
-    --profiler.profile-freq 10
-    --profiler.profiler-active 10
-    --profiler.profiler-warmup 0
+    --profiler.save-traces-folder profiling_path
+    --profiler.extension.enable-online-parse
+    --profiler.extension.profiler-start 6
+    --profiler.extension.profiler-end 7
+    --profiler.extension.profile-ranks 0
 "
 
 # Communication

@@ -542,10 +542,8 @@ def test_compiled_activation_offload_fullgraph_excludes_params_and_prefetches(of
     assert sched._stats["d2h_batches"] == 4
     assert sched._stats["prefetch"] == 4
     shared_ptr = shared.untyped_storage().data_ptr()
-    buffer_ptrs = {
-        blk._checkpoint_wrapped_module.scale.untyped_storage().data_ptr()
-        for blk in list(m_opt.layers.values())[:4]
-    }
+    layers = list(m_opt.layers.values())[:4]
+    buffer_ptrs = {blk._checkpoint_wrapped_module.scale.untyped_storage().data_ptr() for blk in layers}
     param_ptrs = {p.untyped_storage().data_ptr() for p in m_opt.parameters()}
     assert shared_ptr in excluded_hits
     assert buffer_ptrs <= excluded_hits
@@ -757,3 +755,62 @@ def test_pinned_cpu_storage_configure_and_training_config_validation():
             PinnedCpuStorage.configure(max_cached_bytes=-2)
     finally:
         PinnedCpuStorage.shutdown()
+
+
+def test_record_excluded_ptrs_unwraps_tensor_subclass_flatten(offload_module, monkeypatch):
+    """Tensor subclasses in buffers and extra inputs are excluded via tensor flattening."""
+    module, _ = offload_module
+
+    class _WrappedTensor(torch.Tensor):
+        _inner: torch.Tensor
+
+        def untyped_storage(self):
+            raise RuntimeError("wrapper subclass has no direct storage")
+
+    def _wrap(inner: torch.Tensor) -> _WrappedTensor:
+        obj = torch.Tensor._make_subclass(_WrappedTensor, torch.empty(0))
+        obj._inner = inner
+        monkeypatch.setattr(obj, "__tensor_flatten__", lambda: (["_inner"], None), raising=False)
+        return obj
+
+    inner_buf = torch.randn(4, 4)
+    inner_extra = torch.randn(4, 4)
+    mod = nn.Module()
+    mod.register_buffer("wrapped_buf", _wrap(inner_buf))
+
+    excl: set[int] = set()
+    primary = torch.randn(4, 4)
+    module.ActivationBoundaryOffload._record_excluded_ptrs(mod, (primary, _wrap(inner_extra)), {}, excl)
+    assert inner_buf.untyped_storage().data_ptr() in excl
+    assert inner_extra.untyped_storage().data_ptr() in excl
+    assert primary.untyped_storage().data_ptr() not in excl
+
+
+@pytest.mark.parametrize("compiled", [True, False], ids=["compiled", "eager"])
+def test_finish_group_skips_resharded_zero_storage_tensors(offload_module, compiled):
+    """Zero-storage tensors resharded before _finish_group are dropped without shadowing valid activations."""
+    module, backend = offload_module
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=compiled, compiled=compiled)
+
+    resharded = torch.randn(16, 16)
+    valid = torch.randn(4, 4)
+    group = module._ActivationGroup(index=0)
+    tok_resharded = module._ActivationToken(tensor=resharded, restored=None, name="layer0_resharded", group=group)
+    tok_valid = module._ActivationToken(tensor=valid, restored=None, name="layer0_valid", group=group)
+    group.tokens.extend([tok_resharded, tok_valid])
+    manager._active_group = group
+
+    # Simulate FSDP2 post-forward reshard releasing storage before _finish_group runs.
+    resharded.untyped_storage().resize_(0)
+
+    manager._finish_group(group, output=torch.randn(2, 2))
+    tok_resharded.tensor = None
+    del resharded
+
+    assert tok_resharded.state == "resident"
+    assert tok_resharded.name not in backend.host
+    assert tok_resharded.name not in manager._live_names
+    assert tok_valid.state == "offloaded"
+    assert tok_valid.name in backend.host
+    assert tok_valid.name in manager._live_names
+    manager.close()
