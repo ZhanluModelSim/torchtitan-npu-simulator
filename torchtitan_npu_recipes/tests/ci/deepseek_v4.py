@@ -17,6 +17,7 @@ from torchtitan.components.data import (
 )
 from torchtitan.components.optim import AdamW
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 
 from torchtitan_npu.config import OptimizerConfig
 from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
@@ -26,11 +27,42 @@ from torchtitan_npu.models.deepseek_v4.chat_encoder import DSV4EncoderConfig
 from torchtitan_npu.models.deepseek_v4.chat_processor import DeepSeekV4ChatProcessor
 from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
 from torchtitan_npu_recipes.models.deepseek_v4 import _flash_config, _trainer_config
+from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
 if TYPE_CHECKING:
     from torchtitan.config.transform import ModelConfigConverter
 
     from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+
+
+def _megamoe_smoke(override: str) -> TrainerEx.Config:
+    config = deepseek_v4_debugmodel(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=2,
+            expert_parallel_degree=2,
+            fsdp_reshard_after_forward="always",
+        ),
+        seq_len=512,
+    )
+    config.override.imports.append(override)
+    config.activation_remat = FullActivationRematConfig()
+    config.training.steps = 3
+    config.metrics.enable_tensorboard = True
+    config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
+    return config
+
+
+def dsv4_hmc_megamoe_ep2_fsdp2() -> TrainerEx.Config:
+    """Run eager MegaMoE with FSDP2, EP2, and full activation recomputation."""
+    return _megamoe_smoke("torchtitan_npu.override.common.hmc_megamoe.bf16")
+
+
+def dsv4_hmc_megamoe_ep2_graph_trainer() -> TrainerEx.Config:
+    """Run MegaMoE in a GraphTrainer joint FX graph with full recomputation."""
+    from torchtitan_npu_recipes.graph_trainer.deepseek_v4 import _to_graph_config
+
+    config = _megamoe_smoke("torchtitan_npu.override.common.hmc_megamoe.bf16_graph")
+    return _to_graph_config(config, enable_ep_overlap=False)
 
 
 def deepseek_v4_flash(

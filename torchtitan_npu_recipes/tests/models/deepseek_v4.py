@@ -143,7 +143,7 @@ def deepseek_v4_flash_43layers_16experts_mega_moe_bf16(
     data_files: str = "tests/assets/c4_test/data.json",
     per_doc_alignment: int = 128,
 ) -> TrainerEx.Config:
-    """Build the 8-rank A3 Flash eager BF16 recipe with fused MegaMoE experts."""
+    """Build the 8-rank A3 Flash eager BF16 recipe with CANN MegaMoE."""
     config = deepseek_v4_flash_43layers_16experts_eager_bf16(
         num_mtp_layers=num_mtp_layers,
         parallelism=parallelism,
@@ -164,6 +164,29 @@ def deepseek_v4_flash_43layers_16experts_mega_moe_bf16(
     config.override.imports.append(
         ("torchtitan_npu.override.common.mega_moe.asc", {"num_max_tokens_per_rank": capacity})
     )
+    return config
+
+
+def deepseek_v4_flash_43layers_16experts_eager_bf16_hmc_megamoe(
+    *,
+    num_mtp_layers: int = 0,
+    parallelism: ParallelismConfig | None = None,
+    seq_len: int = 4096,
+    hf_assets_path: str | None = None,
+    data_files: str = "tests/assets/c4_test/data.json",
+    per_doc_alignment: int = 128,
+) -> TrainerEx.Config:
+    """Build the A3 Flash eager BF16 recipe with HyperMulticore routed experts."""
+    config = deepseek_v4_flash_43layers_16experts_eager_bf16(
+        num_mtp_layers=num_mtp_layers,
+        parallelism=parallelism,
+        seq_len=seq_len,
+        hf_assets_path=hf_assets_path,
+        data_files=data_files,
+        per_doc_alignment=per_doc_alignment,
+    )
+    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
+    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16")
     return config
 
 
@@ -255,12 +278,11 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8_qat(
     return config
 
 
-def deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5(
+def _flash_43layers_16experts_bf16_a5(
     *,
     hf_assets_path: str = "tests/assets/deepseek_v3",
     data_files: str = "tests/assets/c4_test/data.json",
 ) -> TrainerEx.Config:
-    """Build a five-step 8-rank A5 Flash example with BF16, Full AC and local compilation."""
     config = deepseek_v4_flash_43layers_16experts_eager_bf16(
         hf_assets_path=hf_assets_path,
         data_files=data_files,
@@ -269,7 +291,31 @@ def deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5(
     config.training.num_tokens_per_microbatch_per_dp_rank = 2 * config.training.max_context_length
     config.training.steps = 5
     config.debug.seed = 42
+    return config
+
+
+def deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5(
+    *,
+    hf_assets_path: str = "tests/assets/deepseek_v3",
+    data_files: str = "tests/assets/c4_test/data.json",
+) -> TrainerEx.Config:
+    """Build a five-step 8-rank A5 Flash example with BF16, Full AC and local compilation."""
+    config = _flash_43layers_16experts_bf16_a5(hf_assets_path=hf_assets_path, data_files=data_files)
     config.model.local_compile_regions = ["loss", "fp32_to_bf16_split", "rope"]
+    return config
+
+
+def deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5_hmc_megamoe(
+    *,
+    hf_assets_path: str = "tests/assets/deepseek_v3",
+    data_files: str = "tests/assets/c4_test/data.json",
+) -> TrainerEx.Config:
+    """Build the 8-rank A5 Flash BF16 recipe with MegaMoE, Full AC and local compilation."""
+    config = deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5(
+        hf_assets_path=hf_assets_path, data_files=data_files
+    )
+    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
+    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16")
     return config
 
 

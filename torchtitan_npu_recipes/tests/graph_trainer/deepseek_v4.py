@@ -35,7 +35,11 @@ if TYPE_CHECKING:
     from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 
 
-def _flash_8p_config() -> TrainerEx.Config:
+def _flash_8p_config(
+    *,
+    hf_assets_path: str = "/path/to/DeepSeekV4_tokenizer",
+    data_files: str = "tests/assets/c4_test/data.json",
+) -> TrainerEx.Config:
     """Build the shared 43-layer, 16-expert training configuration before graph conversion."""
     parallelism = ParallelismConfig(
         expert_parallel_degree=8,
@@ -50,14 +54,14 @@ def _flash_8p_config() -> TrainerEx.Config:
     model.local_compile_regions = []
     optimizer = _dsv4_optimizer_config(model, lr=1e-5)
     config = TrainerEx.Config(
-        hf_assets_path="/path/to/DeepSeekV4_tokenizer",
+        hf_assets_path=hf_assets_path,
         model=model,
         loss=ChunkedLossWrapper.Config(loss_fn=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model))),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(
                 dataset=SingleDatasetConfig(
                     source=HuggingFaceRandomAccessSource.Config(
-                        path="json", split="train", load_dataset_kwargs={"data_files": "tests/assets/c4_test/data.json"}
+                        path="json", split="train", load_dataset_kwargs={"data_files": data_files}
                     ),
                     processor=AlignedTextProcessor.Config(per_doc_alignment=128),
                     post_filters=(lambda sample: sample is not None,),
@@ -100,9 +104,10 @@ def _flash_8p_config() -> TrainerEx.Config:
     return config
 
 
-def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3() -> TrainerEx.Config:
-    """Build 8-rank Flash graph CPT on A3 with 43 layers, 16 experts and BF16; currently deferred."""
+def _flash_8p_a3_config() -> TrainerEx.Config:
     config = _flash_8p_config()
+    # TorchTitan 0.4.0 requires one microbatch with EP overlap or a custom pass pipeline.
+    config.training.num_tokens_per_train_step = -1
     config.override.imports = [
         "torchtitan_npu.override.common.rms_norm.asc",
         "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
@@ -113,26 +118,27 @@ def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3() -> TrainerEx.Config:
         "torchtitan_npu.override.common.optimizer.swap_optimizer",
         "torchtitan_npu.override.common.rope.asc_complex",
     ]
-    return _to_graph_config(config)
+    return config
 
 
-def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5() -> TrainerEx.Config:
-    """Build 8-rank Flash graph CPT on A5 with 43 layers, 16 experts and block-FP8; currently deferred."""
-    config = _flash_8p_config()
+def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3() -> TrainerEx.Config:
+    """Build 8-rank Flash graph CPT on A3 with 43 layers, 16 experts and BF16."""
+    return _to_graph_config(_flash_8p_a3_config())
+
+
+def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3_hmc_megamoe() -> TrainerEx.Config:
+    """Build an A3 EP8 BF16 Flash joint graph with MegaMoE routed experts."""
+    config = _flash_8p_a3_config()
+    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
+    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16_graph")
+    return _to_graph_config(config, enable_ep_overlap=False)
+
+
+def _configure_flash_8p_a5(config: TrainerEx.Config) -> TrainerEx.Config:
     config.training.num_tokens_per_microbatch_per_dp_rank = 8192
+    config.training.num_tokens_per_train_step = -1
     config.training.steps = 20
     config.activation_remat = DefaultActivationRematConfig()
-    quantization = config.extension.quantization
-    quantization.enable_quantized_training = True
-    quantization.recipe = "all_block_fp8"
-    quantization.enable_fsdp_prequantize = True
-    quantization.fsdp_prequantize_fqns = None
-    quantization.li_quantization = "fp8"
-    quantization.kv_norm_quantization = KVNormQuantizationConfig(
-        format="mxfp8",
-        fqns=[".attention.kv_norm", ".attention.compressor.norm"],
-        block_size=64,
-    )
     config.override.imports = [
         "torchtitan_npu.override.deepseek_v4.common.rms_norm",
         "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
@@ -145,9 +151,40 @@ def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5() -> TrainerEx.Config:
         "torchtitan_npu.override.common.swiglu_group.asc",
         "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
     ]
+    return config
+
+
+def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5() -> TrainerEx.Config:
+    """Build 8-rank Flash graph CPT on A5 with 43 layers, 16 experts and block-FP8; currently deferred."""
+    config = _configure_flash_8p_a5(_flash_8p_config())
+    quantization = config.extension.quantization
+    quantization.enable_quantized_training = True
+    quantization.recipe = "all_block_fp8"
+    quantization.enable_fsdp_prequantize = True
+    quantization.fsdp_prequantize_fqns = None
+    quantization.li_quantization = "fp8"
+    quantization.kv_norm_quantization = KVNormQuantizationConfig(
+        format="mxfp8",
+        fqns=[".attention.kv_norm", ".attention.compressor.norm"],
+        block_size=64,
+    )
     config = _to_graph_config(config)
     # The NPU memory-policy registry owns this deferred custom policy.
     cast(
         "GraphTrainerCompileConfig", config.compile
     ).memory_policy = "dsv4-mhc-moe-save"  # pyrefly: ignore [bad-assignment]
     return config
+
+
+def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_hmc_megamoe(
+    *,
+    hf_assets_path: str = "tests/assets/deepseek_v3",
+    data_files: str = "tests/assets/c4_test/data.json",
+) -> TrainerEx.Config:
+    """Build an A5 EP8 BF16 Flash joint graph with MegaMoE routed experts."""
+    config = _configure_flash_8p_a5(_flash_8p_config(hf_assets_path=hf_assets_path, data_files=data_files))
+    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
+    config.override.imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
+    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16_graph")
+    # The fused routed experts do not expose the W13 nodes required by dsv4-mhc-moe-save.
+    return _to_graph_config(config, enable_ep_overlap=False)

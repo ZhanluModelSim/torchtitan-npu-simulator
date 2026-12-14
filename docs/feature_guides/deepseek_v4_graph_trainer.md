@@ -8,9 +8,13 @@ GraphTrainer 使用 `minimal_fx_tracer` 将前向、loss 和反向捕获为联�
 
 | 设备 | Python 配方 | 默认步数 |
 | --- | --- | ---: |
-| A3 八卡 | [`graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3`](../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L103) | 100 |
-| A5 八卡 | [`graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5`](../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L119) | 20 |
-| A5 多机（128 卡） | [`graph_trainer_deepseek_v4_flash_cpt_4k_a5`](../../torchtitan_npu_recipes/graph_trainer/deepseek_v4.py#L49) | 20 |
+| A3 八卡 | `graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3` | 100 |
+| A3 八卡 | `graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3_hmc_megamoe` | 100 |
+| A5 八卡 | `graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5` | 20 |
+| A5 八卡 | `graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_hmc_megamoe` | 20 |
+| A5 多机（128 卡） | `graph_trainer_deepseek_v4_flash_cpt_4k_a5` | 20 |
+
+两条 MegaMoE 配方使用 BF16 专家计算，关闭 EP overlap，使用 `pass_pipeline="mutation-functionalization"`。依赖安装和适用范围见 [MegaMoE 安装说明](hmc_megamoe.md)。
 
 训练步数由 Python 配方中的 `training.steps` 设置，配置方法见 [recipe 指南](../../torchtitan_npu_recipes/README.md)。TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合。
 
@@ -30,7 +34,7 @@ NPU recipe 通过 `disable_passes=["cudagraph_pass"]` 禁用 CUDA Graph capture�
 
 ### 配置入口
 
-图训练 recipe 复用对应的 Flash 配置，经 `to_graph_trainer_config` 转换后返回 `GraphTrainerEx.Config`。CP=1 时，模型配置使用 `GraphTrainerDeepSeekV4Model.Config`。三个示例均选择 `mutation-functionalization+npu_auto_overlap`。A5 八卡示例默认使用 `dsv4-mhc-moe-save` 选重策略，其余两个使用 `full`。
+图训练 recipe 复用对应的 Flash 配置，经 `to_graph_trainer_config` 转换后返回 `GraphTrainerEx.Config`。CP=1 时，模型配置使用 `GraphTrainerDeepSeekV4Model.Config`。三条普通配方均选择 `mutation-functionalization+npu_auto_overlap`。普通 A5 八卡配方使用 `dsv4-mhc-moe-save` 选重策略，其余配方使用 `full`。MegaMoE 将路由专家的 W13 计算封装在融合算子内，图上没有供该选重策略匹配的独立 W13 节点。
 
 CP>1 时，模型先经 `configure_context_parallel` 转换，再由 `_to_graph_config` 选择 `GraphTrainerV4DocumentCPModel.Config`。该分支默认 `enable_passes=False`、`memory_policy="none"`，关闭 EP overlap 和 CUDA Graph capture。文档边界、窗口索引和交换 split 作为动态运行时输入，训练图可跨文档布局复用；静态输入结构变化仍会重新构图。
 

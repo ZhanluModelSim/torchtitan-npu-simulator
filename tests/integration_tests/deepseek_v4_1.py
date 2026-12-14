@@ -52,6 +52,37 @@ def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
     return [text, multimodal, *text_cases]
 
 
+def build_deepseek_v4_1_hmc_megamoe_test_list() -> list[OverrideDefinitions]:
+    return [
+        OverrideDefinitions(
+            test_name="dsv41_text_hmc_megamoe_ep4_fsdp2",
+            test_descr="V4.1 eager BF16 text with MegaMoE, EP4 and FSDP2",
+            env_vars={
+                "MODULE": _CI_RECIPES,
+                "CONFIG": "deepseek_v4_1_debugmodel_text_hmc_megamoe",
+            },
+            override_args=[()],
+            expected_steps=((1, 2, 3),),
+            ngpu=4,
+            check_loss=False,
+            timeout=1800,
+        ),
+        OverrideDefinitions(
+            test_name="dsv41_text_hmc_megamoe_ep4_graph_trainer",
+            test_descr="V4.1 BF16 text with MegaMoE, EP4 and GraphTrainer",
+            env_vars={
+                "MODULE": "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1",
+                "CONFIG": "graph_trainer_deepseek_v4_1_debugmodel_text_hmc_megamoe",
+            },
+            override_args=[()],
+            expected_steps=((1, 2, 3),),
+            ngpu=4,
+            check_loss=False,
+            timeout=1800,
+        ),
+    ]
+
+
 def build_deepseek_v4_1_graph_engram_test_list() -> list[OverrideDefinitions]:
     # Base and Auto Overlap exercise distinct graph builders/runners.
     return [

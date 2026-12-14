@@ -277,12 +277,8 @@ def _flash_overrides(
         result.append("torchtitan_npu.override.common.optimizer.swap_optimizer")
     result.append(f"torchtitan_npu.override.common.rope.{'asc_partial' if a5 else 'asc_complex'}")
     if a5:
-        result.extend(
-            [
-                "torchtitan_npu.override.common.swiglu_group.asc",
-                "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
-            ]
-        )
+        result.append("torchtitan_npu.override.common.swiglu_group.asc")
+        result.append("torchtitan_npu.override.common.swiglu_group.asc_shared_experts")
     if fused_attention:
         result.extend(
             [
@@ -436,6 +432,14 @@ def deepseek_v4_1_debugmodel_multimodal(*, hf_assets_path: str | None = None) ->
     return _make_trainer_config("deepseek_v4_1_debugmodel", hf_assets_path=hf_assets_path)
 
 
+def deepseek_v4_1_debugmodel_text_hmc_megamoe() -> TrainerEx.Config:
+    """Build the eager BF16 text recipe for four A3 ranks with FSDP2 and EP4."""
+    config = deepseek_v4_1_debugmodel_text(
+        parallelism=ParallelismConfig(data_parallel_shard_degree=4, expert_parallel_degree=4),
+    )
+    return _with_hmc_megamoe(config)
+
+
 def deepseek_v4_1_debugmodel_multimodal_sft(
     *,
     dataset_path: str = "/path/to/train.jsonl",
@@ -464,7 +468,7 @@ def deepseek_v4_1_flash_40layers_16experts_text() -> TrainerEx.Config:
 
 
 def deepseek_v4_1_flash_40layers_16experts_text_mega_moe() -> TrainerEx.Config:
-    """Build the 8-rank A3 text recipe with fused MegaMoE experts."""
+    """Build the 8-rank A3 text recipe with CANN MegaMoE."""
     config = deepseek_v4_1_flash_40layers_16experts_text()
     capacity = dispatcher_capacity(
         num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
@@ -480,6 +484,21 @@ def deepseek_v4_1_flash_40layers_16experts_text_mega_moe() -> TrainerEx.Config:
     return config
 
 
+def _with_hmc_megamoe(config: TrainerEx.Config, *, variant: Literal["bf16", "bf16_graph"] = "bf16") -> TrainerEx.Config:
+    replaced_overrides = (
+        "torchtitan_npu.override.common.token_dispatcher.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc",
+    )
+    config.override.imports = [entry for entry in config.override.imports if entry not in replaced_overrides]
+    config.override.imports.append(f"torchtitan_npu.override.common.hmc_megamoe.{variant}")
+    return config
+
+
+def deepseek_v4_1_flash_40layers_16experts_text_hmc_megamoe() -> TrainerEx.Config:
+    """Use HyperMulticore routed experts in the eight-rank A3 Flash text eager recipe."""
+    return _with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_text())
+
+
 def deepseek_v4_1_flash_40layers_16experts_multimodal() -> TrainerEx.Config:
     """Build the 16-expert multimodal pretraining recipe for eight A3 ranks at 2K context."""
     config = _make_trainer_config(
@@ -489,6 +508,11 @@ def deepseek_v4_1_flash_40layers_16experts_multimodal() -> TrainerEx.Config:
     )
     config.override.imports = _flash_overrides(a5=False, fused_attention=True)
     return config
+
+
+def deepseek_v4_1_flash_40layers_16experts_multimodal_hmc_megamoe() -> TrainerEx.Config:
+    """Use MegaMoE routed experts in the eight-rank A3 Flash multimodal eager recipe."""
+    return _with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_multimodal())
 
 
 def deepseek_v4_1_flash_40layers_16experts_multimodal_sft() -> TrainerEx.Config:
@@ -517,19 +541,36 @@ def deepseek_v4_1_flash_40layers_16experts_text_lora() -> TrainerEx.Config:
     return config
 
 
-def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16() -> TrainerEx.Config:
-    """Build the 24-expert multimodal BF16 pretraining recipe for eight A5 ranks."""
+def _flash_40layers_24experts_bf16_a5(
+    *, multimodal: bool, moe_comm_backend: Literal["standard", "deepep"] = "deepep"
+) -> TrainerEx.Config:
+    flavor = "deepseek_v4_1_flash_40layers_24experts_" + ("multimodal" if multimodal else "text")
     config = _make_trainer_config(
-        "deepseek_v4_1_flash_40layers_24experts_multimodal",
-        moe_comm_backend="deepep",
+        flavor,
+        moe_comm_backend=moe_comm_backend,
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=8,
             expert_parallel_degree=8,
             fsdp_reshard_after_forward="always",
         ),
     )
-    config.override.imports = _flash_overrides(a5=True, fused_attention=True, moe_comm_backend="deepep")
+    config.override.imports = _flash_overrides(a5=True, fused_attention=True, moe_comm_backend=moe_comm_backend)
     return config
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16() -> TrainerEx.Config:
+    """Build the 24-expert multimodal BF16 pretraining recipe for eight A5 ranks."""
+    return _flash_40layers_24experts_bf16_a5(multimodal=True)
+
+
+def deepseek_v4_1_flash_40layers_24experts_text_bf16_a5_hmc_megamoe() -> TrainerEx.Config:
+    """Build the eight-rank A5 text eager recipe with BF16 MegaMoE."""
+    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=False, moe_comm_backend="standard"))
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_a5_hmc_megamoe() -> TrainerEx.Config:
+    """Build the eight-rank A5 multimodal eager recipe with BF16 MegaMoE."""
+    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=True, moe_comm_backend="standard"))
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.Config:

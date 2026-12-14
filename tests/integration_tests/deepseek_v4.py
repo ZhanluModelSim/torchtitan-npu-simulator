@@ -11,6 +11,24 @@ from tests.integration_tests import OverrideDefinitions
 _OPTIONAL_RECIPES = "tests.integration_tests.v4_optional_recipes"
 
 
+def build_deepseek_v4_hmc_megamoe_test_list() -> list[OverrideDefinitions]:
+    return [
+        OverrideDefinitions(
+            test_name=name,
+            test_descr=description,
+            env_vars={"MODULE": "torchtitan_npu_recipes.tests.ci.deepseek_v4", "CONFIG": name},
+            expected_steps=((1, 2, 3),),
+            ngpu=2,
+            check_loss=False,
+            timeout=1800,
+        )
+        for name, description in (
+            ("dsv4_hmc_megamoe_ep2_fsdp2", "DeepSeek-V4 eager BF16 MegaMoE with EP2 and FSDP2"),
+            ("dsv4_hmc_megamoe_ep2_graph_trainer", "DeepSeek-V4 BF16 MegaMoE with EP2 and GraphTrainer"),
+        )
+    ]
+
+
 def build_deepseek_v4_checkpoint_resume_test_list() -> list[OverrideDefinitions]:
     """Compare two resumed steps with uninterrupted FSDP2/EP2 training."""
     checkpoint_case = OverrideDefinitions(

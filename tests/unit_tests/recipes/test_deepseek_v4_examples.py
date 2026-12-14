@@ -6,9 +6,11 @@
 """Resolve example recipes through the production configuration loader."""
 
 import pytest
+from torchtitan.config import apply_overrides
 from torchtitan.config.loader import ConfigLoader
 
 import torchtitan_npu  # noqa: F401
+from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
 
 pytestmark = pytest.mark.cpu
 
@@ -63,12 +65,42 @@ def test_reduced_dsv4_recipe_surface_contains_only_verified_entries():
     } == {
         "deepseek_v4_debugmodel",
         "deepseek_v4_flash_43layers_16experts_eager_bf16",
+        "deepseek_v4_flash_43layers_16experts_eager_bf16_hmc_megamoe",
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
         "deepseek_v4_flash_43layers_16experts_eager_fp8_qat",
         "deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5",
+        "deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5_hmc_megamoe",
         "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
         "deepseek_v4_flash_1p_2k",
     }
+
+
+def test_a5_graph_hmc_megamoe_reuses_graph_baseline_configuration(monkeypatch):
+    module = "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4"
+    name = "graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5"
+    baseline = _load(name, recipe_module=module)
+    megamoe = _load(f"{name}_hmc_megamoe", recipe_module=module)
+    monkeypatch.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+
+    assert megamoe.training == baseline.training
+    assert megamoe.optim == baseline.optim
+    assert megamoe.parallelism == baseline.parallelism
+    assert megamoe.debug.seed == baseline.debug.seed
+    assert megamoe.override.imports == [
+        entry
+        for entry in baseline.override.imports
+        if entry not in {
+            "torchtitan_npu.override.common.token_dispatcher.asc",
+            "torchtitan_npu.override.common.swiglu_group.asc",
+        }
+    ] + ["torchtitan_npu.override.common.hmc_megamoe.bf16_graph"]
+    assert not megamoe.extension.quantization.enable_quantized_training
+    assert not megamoe.compile.ep_overlap.enabled
+    assert megamoe.compile.pass_pipeline == "mutation-functionalization"
+    assert megamoe.compile.memory_policy == "full"
+
+    apply_overrides(megamoe.override, megamoe)
+    assert isinstance(megamoe.model.layers[0].feed_forward.routed_experts, MegaMoeRoutedExperts.Config)
 
 
 def test_eager_fp8_recipe_pins_quantization_and_prequantize_whitelist():

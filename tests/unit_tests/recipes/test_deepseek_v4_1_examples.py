@@ -14,6 +14,7 @@ import torchtitan_npu  # noqa: F401
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
 
 _MODULE = "torchtitan_npu_recipes.models.deepseek_v4_1"
+_EAGER_MODULE = "torchtitan_npu_recipes.tests.models.deepseek_v4_1"
 _GRAPH_MODULE = "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1"
 
 
@@ -94,22 +95,36 @@ def test_a5_eight_rank_multimodal_qat_recipe(example_environment):
 
 
 @pytest.mark.cpu
-def test_mega_moe_text_recipe_swaps_the_dispatcher_override_for_the_fused_op(example_environment):
-    """MegaMoE does its own dispatch, so its entry replaces the dispatcher override."""
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("mega_moe", ("torchtitan_npu.override.common.mega_moe.asc", {"num_max_tokens_per_rank": 2048})),
+        ("hmc_megamoe", "torchtitan_npu.override.common.hmc_megamoe.bf16"),
+    ],
+    ids=["cann", "hyper-multicore"],
+)
+def test_mega_moe_text_recipe_selects_one_backend(example_environment, suffix, expected):
     config = ConfigLoader().load(
         [
             "--module",
             "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
             "--config",
-            "deepseek_v4_1_flash_40layers_16experts_text_mega_moe",
+            f"deepseek_v4_1_flash_40layers_16experts_text_{suffix}",
         ]
     )
 
-    assert (
-        "torchtitan_npu.override.common.mega_moe.asc",
-        {"num_max_tokens_per_rank": 2048},
-    ) in config.override.imports
-    assert "torchtitan_npu.override.common.token_dispatcher.asc" not in config.override.imports
+    overrides = [
+        entry
+        for entry in config.override.imports
+        if (entry[0] if isinstance(entry, tuple) else entry).startswith(
+            (
+                "torchtitan_npu.override.common.mega_moe.",
+                "torchtitan_npu.override.common.hmc_megamoe.",
+                "torchtitan_npu.override.common.token_dispatcher.",
+            )
+        )
+    ]
+    assert overrides == [expected]
 
 
 @pytest.mark.cpu
@@ -135,6 +150,52 @@ def test_compiled_a5_engram_projection_round_trips_hf_weight(example_environment
     torch.testing.assert_close(adapter.to_hf(native)[hf_key], weight, rtol=0, atol=0)
     muon = next(group for group in config.optim.optimizer.optimizers if hasattr(group, "compute_sharding_by_fqn"))
     assert native_key in muon.compute_sharding_by_fqn
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph-trainer"])
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+def test_a5_hmc_megamoe_recipes_only_replace_routed_experts(example_environment, graph, multimodal):
+    from torchtitan.config import apply_overrides
+
+    from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+    from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
+
+    example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+    example_environment.setattr("torchtitan_npu.override.deepseek_v4_1.mhc._require_premix_operator", lambda: None)
+
+    if graph:
+        module = _GRAPH_MODULE
+        name = "graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5"
+        if multimodal:
+            name += "_multimodal"
+        name += "_hmc_megamoe"
+    else:
+        module = _EAGER_MODULE
+        mode = "multimodal" if multimodal else "text"
+        name = f"deepseek_v4_1_flash_40layers_24experts_{mode}_bf16_a5_hmc_megamoe"
+    config = ConfigLoader().load(["--module", module, "--config", name])
+
+    assert config.parallelism.data_parallel_shard_degree == config.parallelism.expert_parallel_degree == 8
+    assert config.model.max_context_length == 4096
+    assert not config.extension.quantization.enable_quantized_training
+    assert "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_premix" in config.override.imports
+    assert "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post" in config.override.imports
+    if graph:
+        assert not config.compile.ep_overlap.enabled
+        assert config.compile.pass_pipeline == "mutation-functionalization"
+        assert config.compile.memory_policy == "full"
+        assert config.training.num_tokens_per_train_step == -1
+        assert (
+            "torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa" in config.override.imports
+        ) == multimodal
+
+    apply_overrides(config.override, config)
+    moe = config.model.layers[0].feed_forward
+    assert moe.router.num_experts == 24
+    assert isinstance(moe.routed_experts, MegaMoeRoutedExperts.Config)
+    assert moe.routed_experts.use_fx == graph
+    assert isinstance(moe.shared_experts.activation_fn, AscSwiGLU.Config)
 
 
 @pytest.mark.cpu

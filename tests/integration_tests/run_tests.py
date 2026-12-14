@@ -29,6 +29,7 @@ from tests.integration_tests.a5 import build_a5_test_list
 from tests.integration_tests.deepseek_cp import build_deepseek_cp_test_list, build_deepseek_graph_cp_test_list
 from tests.integration_tests.deepseek_v4 import (
     build_deepseek_v4_checkpoint_resume_test_list,
+    build_deepseek_v4_hmc_megamoe_test_list,
     build_deepseek_v4_quantized_test_list,
     build_deepseek_v4_test_list,
 )
@@ -38,6 +39,7 @@ from tests.integration_tests.deepseek_v4_1 import (
     build_deepseek_v4_1_golden_test_list,
     build_deepseek_v4_1_graph_cp_test_list,
     build_deepseek_v4_1_graph_engram_test_list,
+    build_deepseek_v4_1_hmc_megamoe_test_list,
     build_deepseek_v4_1_quantized_test_list,
     build_deepseek_v4_1_reference_multimodal_test_list,
     build_deepseek_v4_1_test_list,
@@ -96,9 +98,11 @@ _TEST_SUITES_FUNCTION = {
     "models": build_models_test_list,
     "deepseek_cp": build_deepseek_cp_test_list,
     "deepseek_v4": build_deepseek_v4_test_list,
+    "deepseek_v4_hmc_megamoe": build_deepseek_v4_hmc_megamoe_test_list,
     "deepseek_v4_1": build_deepseek_v4_1_test_list,
     "deepseek_v4_1_graph_engram": build_deepseek_v4_1_graph_engram_test_list,
     "deepseek_v4_1_graph_cp": build_deepseek_v4_1_graph_cp_test_list,
+    "deepseek_v4_1_hmc_megamoe": build_deepseek_v4_1_hmc_megamoe_test_list,
     "deepseek_v4_1_checkpoint": build_deepseek_v4_1_checkpoint_test_list,
     "deepseek_v4_1_fused": build_deepseek_v4_1_fused_test_list,
     "deepseek_v4_1_golden": build_deepseek_v4_1_golden_test_list,

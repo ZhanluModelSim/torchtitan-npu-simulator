@@ -30,6 +30,12 @@ bash scripts/run_train.sh
 | `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_multimodal` | 单图多模态 | 关闭 |
 | `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5` | 纯文本 | `all_block_fp8` |
 | `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_multimodal` | 单图多模态 | `all_block_fp8` |
+| `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_hmc_megamoe` | 纯文本 | 关闭 |
+| `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_multimodal_hmc_megamoe` | 单图多模态 | 关闭 |
+| `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_hmc_megamoe` | 纯文本 | 关闭 |
+| `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_multimodal_hmc_megamoe` | 单图多模态 | 关闭 |
+
+MegaMoE recipe 使用 BF16 专家计算，关闭 EP overlap，并将 `pass_pipeline` 设为 `mutation-functionalization`。安装方法和适用范围见 [MegaMoE 指南](hmc_megamoe.md)。
 
 默认 8 卡、4K、40 步、FSDP8/EP8，A3 使用 40 层 / 16 experts，A5 使用 40 层 / 24 experts。`num_tokens_per_train_step=-1` 由框架推导 token budget，保持每步一个 microbatch。层数、步数和其他训练字段在 Python recipe 中修改，配置组织见 [recipe 指南](../../torchtitan_npu_recipes/README.md)。
 
@@ -52,7 +58,7 @@ bash scripts/run_train.sh
 | --- | --- | --- |
 | 基础 GraphTrainer | `False` | `mutation-functionalization` |
 | EP overlap | `True` | `mutation-functionalization` |
-| Auto Overlap（默认） | `True` | `mutation-functionalization+npu_auto_overlap` |
+| Auto Overlap（普通配方默认） | `True` | `mutation-functionalization+npu_auto_overlap` |
 
 三种模式保留相同的模型、Host Engram 和优化器配置。Auto Overlap 在正式训练前执行候选图校准，首步耗时包含抓图、校准及编译。
 
@@ -72,7 +78,7 @@ NPU recipe 显式设置 `disable_passes=["cudagraph_pass"]`，不启用上游 CU
 图训练 recipe 复用 DSV4.1 的模型和优化器配置，接入上游 GraphTrainingEngine，并提供以下能力：
 
 - **文本与单图多模态**：保留跨层稀疏注意力和 Lightning Indexer 训练逻辑，多模态路径支持视觉编码、图像特征对齐和图像 token 路由。
-- **MoE 通信重叠**：支持基础 GraphTrainer、EP overlap 和 Auto Overlap，默认开启 Auto Overlap；多模态的图像 mask 与 token 一起切分。
+- **MoE 通信重叠**：普通配方支持基础 GraphTrainer、EP overlap 和 Auto Overlap，默认开启 Auto Overlap。多模态的图像 mask 与 token 一起切分。
 - **Torch Host Engram**：与 FSDP2 一样默认开启，CPU 表使用独立 SparseAdam，稠密参数使用 Muon / AdamW。候选图校准与正式训练的稀疏梯度状态隔离。
 - **CANN Host Engram**：Ascend 950 通过 `override.imports` 选择 `torchtitan_npu.override.deepseek_v4_1.engram.host_offload`（FP32 查表）或 `torchtitan_npu.override.deepseek_v4_1.engram.host_offload_mxfp8`（MXFP8 数据与 E8M0 scale）。使用支持训练和 Host 存储注册的 `cann_ops_transformer`，设置 EP 大于 1，并使 `num_max_tokens_per_rank` 覆盖单卡最大 token 数乘每 token 的哈希行数。联合图调用 Fetch 和 FetchGrad。MXFP8 前向将查表结果解量化为 BF16，反向以 FP32 累积稀疏梯度。SparseAdam 更新 CPU 上的 FP32 主权重后，MXFP8 路径重新量化本步更新的行。
 

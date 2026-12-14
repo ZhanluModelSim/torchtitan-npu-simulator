@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 
 
-def _to_graph_config(base: TrainerEx.Config) -> TrainerEx.Config:
+def _to_graph_config(base: TrainerEx.Config, *, enable_ep_overlap: bool = True) -> TrainerEx.Config:
     """Convert the training recipe with the existing NPU graph policy and guard."""
     from torchtitan.config import derive
     from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
@@ -59,11 +59,14 @@ def _to_graph_config(base: TrainerEx.Config) -> TrainerEx.Config:
             ep_overlap=EpOverlapConfig(enabled=False),
         )
     else:
+        pass_pipeline = _functionalize_mutations.PASS_PIPELINE_NAME
+        if enable_ep_overlap:
+            pass_pipeline += "+npu_auto_overlap"
         graph.compile = GraphTrainerCompileConfig(
             memory_policy="full",
-            pass_pipeline=f"{_functionalize_mutations.PASS_PIPELINE_NAME}+npu_auto_overlap",
+            pass_pipeline=pass_pipeline,
             disable_passes=["cudagraph_pass"],
-            ep_overlap=EpOverlapConfig(enabled=True, chunk_dim="seq", module_fqn="layers.*.feed_forward"),
+            ep_overlap=EpOverlapConfig(enabled=enable_ep_overlap, chunk_dim="seq", module_fqn="layers.*.feed_forward"),
         )
     return derive(graph, GraphTrainerEx.Config, extension=base.extension)
 

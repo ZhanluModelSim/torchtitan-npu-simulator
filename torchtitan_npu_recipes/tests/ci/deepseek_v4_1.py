@@ -28,6 +28,15 @@ def lora_rope_workaround(cfg: SplitComplexRoPEConfig) -> WorkaroundComplexRoPE.C
     return workaround(cfg)
 
 
+def deepseek_v4_1_debugmodel_text_hmc_megamoe():
+    config = model_recipes.deepseek_v4_1_debugmodel_text_hmc_megamoe()
+    config.hf_assets_path = "tests/assets/deepseek_v3"
+    config.training.steps = 3
+    config.metrics.enable_tensorboard = True
+    config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
+    return config
+
+
 def _reference_text(*, ngpu: int, sequence_length: int, steps: int) -> DeepSeekV41Trainer.Config:
     config = model_recipes.deepseek_v4_1_debugmodel_text(
         parallelism=ParallelismConfig(
