@@ -24,6 +24,9 @@ torchft = [
 include = ["torchtitan_npu*"]
 exclude = ["tests*", "CI*", "third_party*"]
 
+[tool.setuptools.package-data]
+"torchtitan_npu.models.deepseek_v4" = ["geometry.json"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 markers = [

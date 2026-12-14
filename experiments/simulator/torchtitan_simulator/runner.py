@@ -28,7 +28,7 @@ from torchtitan_simulator.step import run_simulation_step
 from torchtitan_simulator.warmup import warmup_training_iteration
 
 
-def _gradient_manifest(model):
+def _gradient_manifest(model, inactive_parameters=()):
     manifest = {}
     exemptions = []
     missing = []
@@ -61,7 +61,8 @@ def _gradient_manifest(model):
             continue
         gradient = parameter.grad
         if gradient is None:
-            missing.append(name)
+            if name not in inactive_parameters:
+                missing.append(name)
             continue
         if gradient.shape != parameter.shape or gradient.dtype != parameter.dtype:
             raise RuntimeError(f"Gradient metadata differs from parameter {name}")
@@ -275,8 +276,12 @@ def _simulate(simulation, timings: HostTimings):
 
             runtime.capabilities.update(install_head_parallel_facts(runtime.patches, model))
             loss_fn = config.loss.build(compile_config=config.compile)
-            loss_fn.set_lm_head(model.lm_head)
-            model._skip_lm_head = True
+            from torchtitan.components.loss import ChunkedLossWrapper
+
+            chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
+            if chunked_head:
+                loss_fn.set_lm_head(model.lm_head)
+                model._skip_lm_head = True
             if teacher is not None:
                 loss_fn.set_teacher(teacher)
                 model._distill_capture = True
@@ -347,6 +352,8 @@ def _simulate(simulation, timings: HostTimings):
                 teacher_loss_inputs["teacher_hidden"] = torch.zeros(
                     (batch_size, seq_len, config.model_spec.model.dim), dtype=torch.float32, device="meta"
                 )
+            declare_inactive = getattr(model, "inactive_gradient_parameters", None)
+            inactive_parameters = declare_inactive(seq_len) if declare_inactive is not None else ()
             gradient_manifest = {}
             dense_gradient_exemptions = set()
             from torchtitan.distributed.utils import clip_grad_norm_, get_spmd_context
@@ -368,7 +375,7 @@ def _simulate(simulation, timings: HostTimings):
                         )
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
-                manifest, exemptions = _gradient_manifest(model)
+                manifest, exemptions = _gradient_manifest(model, inactive_parameters)
                 gradient_manifest.update(manifest)
                 dense_gradient_exemptions.update(exemptions)
                 return loss
@@ -545,12 +552,16 @@ def _simulate(simulation, timings: HostTimings):
             }
             annotations["gradient_validation"] = gradient_manifest
             annotations["dense_gradient_exemptions"] = sorted(dense_gradient_exemptions)
+            if inactive_parameters:
+                annotations["inactive_gradient_parameters"] = sorted(inactive_parameters)
             annotations["runtime_capabilities"] = dict(runtime.capabilities)
             annotations["simulation_assumptions"] = prepared.adaptations
             annotations["input_source"] = "synthetic single-document positions and valid next-token labels"
             annotations["loss_execution"] = (
                 "F owns native model/loss forward including interleaved chunked-head backward; "
                 "B owns decoder backward. Per-op phase and execution_kind retain actual autograd execution."
+                if chunked_head
+                else "F owns native model, head and loss forward; B owns their full autograd backward."
             )
     from torchtitan_simulator.validation import validate_workload
 
