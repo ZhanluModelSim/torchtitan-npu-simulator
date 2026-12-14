@@ -5,19 +5,25 @@
 
 """Dispatcher-visible fusion boundaries for Block Diffusion attention.
 
-The two boundaries collapse the per-tile/per-chunk eager loops of the
-retrieval attention and the linear attention into single capture ops:
+The three boundaries collapse the eager decomposition of the Block
+Diffusion training attention family into single capture ops:
 
 - ``block_diffusion_sim::gated_retrieval_tiles``: no-pruning training
   retrieval (positive linear features with per-block sigmoid gates).
 - ``block_diffusion_sim::linear_attention_scan``: chunked normalized
   positive-feature scan with sequential KV state accumulation.
+- ``block_diffusion_sim::block_attention``: the full-attention layers'
+  masked SDPA, which Meta decomposes into fp32 [1, 64, 16384, 16384]
+  score materializations; a fused NPU attention kernel (CANN
+  ``npu_fusion_attention`` / FlashAttention boundary, already modeled in
+  OPM) never materializes the score grid.
 
 Fusion basis (recorded per the 2026-12-14 fusion rule): OPM already models
 this op family (``roofline/mix/sla2_linear_attention``, ``roofline/cube/
 gdn2`` chunked scans, ``roofline/mix/flash_attention`` fused boundary);
 kernel granularity follows chunked linear attention (Katharopoulos et al.
-2020; Yang et al. 2023 gated linear attention) with QKV/o projections kept
+2020; Yang et al. 2023 gated linear attention) and the FlashAttention
+tiled-score boundary (Dao et al. 2022) with QKV/o projections kept
 outside, mirroring the CANN ``npu_fusion_attention`` boundary. Forward
 kernels execute the reference math so CPU forward validation stays exact;
 backwards are virtual Meta-only boundaries like the system3 fusions —
@@ -78,6 +84,12 @@ def _scan_math(q, k, v, state, normalizer, block_size, clean_start, include_nois
     from torchtitan_npu.models.block_diffusion.linear_attention import run_linear_attention_scan
 
     return run_linear_attention_scan(q, k, v, state, normalizer, block_size, clean_start, include_noisy)
+
+
+def _block_attention_math(q, k, v, mask, scale, enable_gqa):
+    return torch.nn.functional.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, scale=scale, enable_gqa=enable_gqa
+    )
 
 
 @torch.library.custom_op("block_diffusion_sim::gated_retrieval_tiles", mutates_args=())
@@ -213,6 +225,63 @@ def _scan_backward(ctx, dy, d_state, d_normalizer):
 linear_attention_scan.register_autograd(_scan_backward, setup_context=_scan_setup)
 
 
+@torch.library.custom_op("block_diffusion_sim::block_attention", mutates_args=())
+def block_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: torch.Tensor,
+    scale: float,
+    enable_gqa: bool,
+    block_size: int,
+) -> torch.Tensor:
+    return _block_attention_math(q, k, v, mask, scale, enable_gqa)
+
+
+@block_attention.register_fake
+def _block_attention_fake(q, k, v, mask, scale, enable_gqa, block_size):
+    return q.new_empty(q.shape)
+
+
+@torch.library.custom_op("block_diffusion_sim::block_attention_grad", mutates_args=())
+def block_attention_grad(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+    enable_gqa: bool,
+    block_size: int,
+    dy: torch.Tensor,
+) -> list[torch.Tensor]:
+    raise RuntimeError("block_diffusion virtual block_attention_grad is available only for Meta simulation")
+
+
+@block_attention_grad.register_fake
+def _block_attention_grad_fake(q, k, v, scale, enable_gqa, block_size, dy):
+    return [torch.empty_like(t) for t in (q, k, v)]
+
+
+def _block_attention_setup(ctx, inputs, output):
+    ctx.save_for_backward(inputs[0], inputs[1], inputs[2])
+    ctx.scale = inputs[4]
+    ctx.enable_gqa = inputs[5]
+    ctx.block_size = inputs[6]
+
+
+def _block_attention_backward(ctx, dy):
+    q, k, v = ctx.saved_tensors
+    return (
+        *block_attention_grad(q, k, v, ctx.scale, ctx.enable_gqa, ctx.block_size, dy),
+        None,  # the visibility mask is not differentiable
+        None,
+        None,
+        None,
+    )
+
+
+block_attention.register_autograd(_block_attention_backward, setup_context=_block_attention_setup)
+
+
 def _register_fusion_semantics(forward, backward, inputs, outputs, output_is_list):
     register_tensor_semantics(str(forward._opoverload), OperatorTensorSemantics(inputs, outputs))
     if output_is_list:
@@ -249,10 +318,37 @@ register_tensor_semantics(
     ),
 )
 
+_Q4 = ("batch", "query_head", "query", "feature")
+_KV4 = ("batch", "kv_head", "key", "feature")
+_MASK = ("query", "key")
+_BLOCK_INPUTS = (
+    ("q", TensorMeaning("query", _Q4, unknown_leading_axes=True)),
+    ("k", TensorMeaning("key", _KV4, unknown_leading_axes=True)),
+    ("v", TensorMeaning("value", _KV4, unknown_leading_axes=True)),
+    ("mask", TensorMeaning("visibility_mask", _MASK, unknown_leading_axes=True)),
+)
+_BLOCK_OUTPUT = TensorMeaning("attention_output", _Q4, unknown_leading_axes=True)
+register_tensor_semantics(str(block_attention._opoverload), OperatorTensorSemantics(_BLOCK_INPUTS, (_BLOCK_OUTPUT,)))
+register_tensor_semantics(
+    str(block_attention_grad._opoverload),
+    OperatorTensorSemantics(
+        (
+            *_BLOCK_INPUTS[:3],
+            ("dy", TensorMeaning("output_gradient", _Q4, True)),
+        ),
+        (
+            TensorMeaning("query_gradient", _Q4, True),
+            TensorMeaning("key_gradient", _KV4, True),
+            TensorMeaning("value_gradient", _KV4, True),
+        ),
+    ),
+)
+
 
 def install_block_diffusion_fusion(scope):
     """Replace the eager seam functions with the fused boundary bridges."""
     from torchtitan_npu.models.block_diffusion import linear_attention as linear_owner
+    from torchtitan_npu.models.block_diffusion import reference as reference_owner
     from torchtitan_npu.models.block_diffusion import retrieval_attention as retrieval_owner
 
     def _tiles_bridge(qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, block_index, block_size, window, out_dtype):
@@ -263,11 +359,22 @@ def install_block_diffusion_fusion(scope):
     def _scan_bridge(q, k, v, state, normalizer, block_size, clean_start, include_noisy):
         return linear_attention_scan(q, k, v, state, normalizer, block_size, clean_start, include_noisy)
 
+    def _block_attention_bridge(q, k, v, mask, scale, enable_gqa, block_size):
+        if mask is None:
+            # The inference prefix path can be maskless; keep the eager SDPA there.
+            return torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, scale=scale, enable_gqa=enable_gqa
+            )
+        return block_attention(q, k, v, mask, scale, enable_gqa, block_size)
+
     scope.replace(retrieval_owner, "run_gated_retrieval_tiles", _tiles_bridge)
     scope.replace(linear_owner, "run_linear_attention_scan", _scan_bridge)
+    scope.replace(reference_owner, "run_block_attention", _block_attention_bridge)
 
 
 __all__ = [
+    "block_attention",
+    "block_attention_grad",
     "gated_retrieval_tiles",
     "gated_retrieval_tiles_grad",
     "install_block_diffusion_fusion",

@@ -72,6 +72,8 @@ OP_MAPPING: dict[str, str] = {
     "block_diffusion_sim.gated_retrieval_tiles_grad.default": "gated_retrieval_tiles",
     "block_diffusion_sim.linear_attention_scan.default": "linear_attention_scan",
     "block_diffusion_sim.linear_attention_scan_grad.default": "linear_attention_scan",
+    "block_diffusion_sim.block_attention.default": "flash_attention_fwd",
+    "block_diffusion_sim.block_attention_grad.default": "flash_attention_bwd",
     "multi_head_moe_sim.sla2_linear_attention.default": "sla2_linear_attention",
     "multi_head_moe_sim.sla2_linear_attention_grad.default": "sla2_linear_attention",
     "qwen3_5_sim.gated_delta_rule.default": "gated_delta_rule",

@@ -217,6 +217,16 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return (y * cos + torch.cat((-y2, y1), dim=-1) * sin).to(x.dtype)
 
 
+def run_block_attention(q, k, v, mask, scale, enable_gqa, block_size):
+    """Seam for the full-attention SDPA boundary; the simulator may fuse this.
+
+    ``block_size`` is the Block Diffusion token-block size. It does not change
+    the eager SDPA math; it lets the fused boundary price the structured
+    visibility analytically instead of reading the dense mask.
+    """
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale, enable_gqa=enable_gqa)
+
+
 class Attention(nn.Module):
     """Grouped-query attention over [cached prefix | current tokens]."""
 
@@ -232,9 +242,9 @@ class Attention(nn.Module):
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, args.hidden_size, bias=False, dtype=dtype)
         self.q_norm = RMSNorm(self.head_dim, args.rms_norm_eps, dtype) if args.qk_norm else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim, args.rms_norm_eps, dtype) if args.qk_norm else nn.Identity()
+        self.block_size = args.block_size
 
-    def forward(
-        self,
+    def forward(        self,
         x: torch.Tensor,
         rope: tuple[torch.Tensor, torch.Tensor],
         kv: tuple[torch.Tensor, torch.Tensor] | None,
@@ -257,7 +267,9 @@ class Attention(nn.Module):
             # the cache may be stored in another dtype; convert on read
             k = torch.cat((kv[0].to(x.dtype), k), dim=2)
             v = torch.cat((kv[1].to(x.dtype), v), dim=2)
-        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.n_heads != self.n_kv_heads)
+        o = run_block_attention(
+            q, k, v, mask, self.head_dim**-0.5, self.n_heads != self.n_kv_heads, self.block_size
+        )
         return self.o_proj(o.transpose(1, 2).reshape(bsz, seqlen, -1)), new_kv
 
 
