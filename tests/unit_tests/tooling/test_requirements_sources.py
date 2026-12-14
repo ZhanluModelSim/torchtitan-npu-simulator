@@ -18,6 +18,8 @@ def test_requirements_scopes_external_wheel_sources_via_find_links() -> None:
     ]
     extra_indexes = [line for line in lines if line.startswith("--extra-index-url")]
     assert extra_indexes == [], f"Unexpected global --extra-index-url entries: {extra_indexes}"
+    index_urls = [line for line in lines if line.startswith("--index-url") or line.startswith("-i ") or line == "-i"]
+    assert index_urls == [], f"Unexpected --index-url entries: {index_urls}"
 
     find_links = [line.split(maxsplit=1)[1] for line in lines if line.startswith("--find-links")]
     assert "https://download.pytorch.org/whl/cpu/torch/" in find_links
