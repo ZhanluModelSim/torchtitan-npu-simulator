@@ -184,7 +184,8 @@ class SequenceState:
     def __init__(self) -> None:
         self.kv: dict[int, dict[str, torch.Tensor]] = {}
         self.fw: dict[int, dict[str, torch.Tensor]] = {}
-        self.dsa_selection: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.dsa_selection: dict[int, torch.Tensor | None] = {}
+        self.rotary_tables: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @dataclass
@@ -193,6 +194,9 @@ class StepCtx:
     cache: SequenceState
     ids_ctx: torch.Tensor
     ple: torch.Tensor
+
+    def rotate(self, x: torch.Tensor, theta: float) -> torch.Tensor:
+        return rope(x, self.pos, theta)
 
 
 class Linear(nn.Linear, Module):
@@ -218,15 +222,22 @@ class RMSNorm(Module):
         return (y * self.weight.float()).to(x.dtype)
 
 
+def rotary_tables(pos: torch.Tensor, half: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (theta ** (torch.arange(0, half, device=pos.device, dtype=torch.float32) / half))
+    ang = pos.to(torch.float32)[:, None] * freqs[None]
+    return ang.cos(), ang.sin()
+
+
 def rope(x: torch.Tensor, pos: torch.Tensor, theta: float) -> torch.Tensor:
     """x [..., T, D], pos [T]."""
-    D = x.shape[-1]
-    half = D // 2
-    freqs = 1.0 / (theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
-    ang = pos.to(torch.float32)[:, None] * freqs[None]
-    cos, sin = ang.cos(), ang.sin()
+    half = x.shape[-1] // 2
+    cos, sin = rotary_tables(pos, half, theta)
     x1, x2 = x[..., :half].float(), x[..., half:].float()
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).to(x.dtype)
+
+
+def gated_activation(up: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return F.silu(gate) * up
 
 
 class SwiGLU(Module):
@@ -235,7 +246,8 @@ class SwiGLU(Module):
         self.w1, self.w3, self.w2 = Linear(d, ff), Linear(d, ff), Linear(ff, d)
 
     def forward(self, x):
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        gate = self.w1(x)
+        return self.w2(gated_activation(self.w3(x), gate))
 
 
 class GlobalAttention(Module):
@@ -334,6 +346,14 @@ class GlobalAttention(Module):
         return self.wo(o.transpose(1, 2).reshape(B, T, H * hd))
 
 
+def causal_gqa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """Causal self-attention over one whole document with shared KV heads."""
+    repeat = query.shape[1] // key.shape[1]
+    if repeat != 1:
+        key, value = key.repeat_interleave(repeat, 1), value.repeat_interleave(repeat, 1)
+    return F.scaled_dot_product_attention(query, key, value, is_causal=True)
+
+
 class DSAGlobalAttention(Module):
     """Raw GQA K/V and hard token selection shared by a KV-writer group."""
 
@@ -362,41 +382,35 @@ class DSAGlobalAttention(Module):
         distance = pos[:, None] - key_pos[None, :]
         score = score + c.dsa_tie_eps / (1 + distance.clamp_min(0).float())
         indices = score.masked_fill(distance < 0, float("-inf")).topk(min(c.dsa_top_k, key.shape[1]), -1).indices
-        valid = indices <= pos[None, :, None]
-        # The reference always keeps self, even when it ranks below top-k.
-        self_pos = pos[None, :, None].expand(b, t, 1)
-        extra_valid = ~(indices == self_pos).any(dim=-1, keepdim=True)
-        return torch.cat((indices, self_pos), dim=-1), torch.cat((valid, extra_valid), dim=-1)
+        if x.is_meta and key.shape[1] <= c.dsa_top_k:
+            # Capture supplies positions 0..T-1. Every causal key fits.
+            return None
+        # One [B,T,L] selection shared by the writer and its readers.
+        # Preserve self even when it falls outside the selected top-k.
+        selection = torch.zeros_like(score, dtype=torch.bool)
+        selection.scatter_(-1, indices, True)
+        return (selection & (distance >= 0)) | (distance == 0)
 
     def forward(self, x: torch.Tensor, ctx: StepCtx, write: bool) -> torch.Tensor:
         c = self.cfg
         b, t, _ = x.shape
         h, kv_heads, hd = c.n_heads, c.global_kv_heads, c.head_dim
-        q = rope(self.wq(x).view(b, t, h, hd).transpose(1, 2), ctx.pos, c.rope_theta)
+        q = ctx.rotate(self.wq(x).view(b, t, h, hd).transpose(1, 2), c.rope_theta)
         st = ctx.cache.kv.setdefault(self.writer, {})
         if write:
-            st["gk"] = rope(self.wk(x).view(b, t, kv_heads, hd).transpose(1, 2), ctx.pos, c.rope_theta)
+            st["gk"] = ctx.rotate(self.wk(x).view(b, t, kv_heads, hd).transpose(1, 2), c.rope_theta)
             st["gv"] = self.wv(x).view(b, t, kv_heads, hd).transpose(1, 2)
             st["ik"] = self.wk_idx(x)
         if self.writer == self.idx:
             ctx.cache.dsa_selection[self.writer] = self._select(x, st["ik"], ctx.pos)
         k, v = st["gk"], st["gv"]
-        repeat = h // kv_heads
-        if t <= c.dsa_top_k:
-            result = F.scaled_dot_product_attention(
-                q, k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1), is_causal=True
-            )
+        selection = ctx.cache.dsa_selection[self.writer]
+        if selection is None:
+            result = causal_gqa(q, k, v)
         else:
-            indices, valid = ctx.cache.dsa_selection[self.writer]
-            batches = torch.arange(b, device=x.device)[:, None, None]
-            k = k.transpose(1, 2)[batches, indices].transpose(2, 3).repeat_interleave(repeat, 2)
-            v = v.transpose(1, 2)[batches, indices].transpose(2, 3).repeat_interleave(repeat, 2)
-            result = (
-                F.scaled_dot_product_attention(
-                    q.transpose(1, 2).unsqueeze(-2), k, v, attn_mask=valid[:, :, None, None, :]
-                )
-                .squeeze(-2)
-                .transpose(1, 2)
+            repeat = h // kv_heads
+            result = F.scaled_dot_product_attention(
+                q, k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1), attn_mask=selection[:, None]
             )
         return self.wo(result.transpose(1, 2).reshape(b, t, h * hd))
 
@@ -417,10 +431,10 @@ class SWAttention(Module):
         B, T, _ = x.shape
         H, Hk, hd, W = c.n_heads, c.swa_kv_heads, c.head_dim, c.swa_window
         pos, cache = ctx.pos, ctx.cache
-        q = rope(self.wq(x).view(B, T, H, hd).transpose(1, 2), pos, c.rope_theta)
+        q = ctx.rotate(self.wq(x).view(B, T, H, hd).transpose(1, 2), c.rope_theta)
         st = cache.kv.setdefault(self.writer, {})
         if write:
-            k = rope(self.wk(x).view(B, T, Hk, hd).transpose(1, 2), pos, c.rope_theta)
+            k = ctx.rotate(self.wk(x).view(B, T, Hk, hd).transpose(1, 2), c.rope_theta)
             v = self.wv(x).view(B, T, Hk, hd).transpose(1, 2)
             if "k" not in st:
                 st["k"], st["v"] = k[:, :, :0], v[:, :, :0]
@@ -428,10 +442,15 @@ class SWAttention(Module):
             st["v"] = torch.cat([st["v"], v], 2)
         K, V = st["k"], st["v"]
         Lk = K.shape[2]
-        kpos = torch.arange(Lk, device=x.device)
-        mask = (kpos[None, :] <= pos[:, None]) & ((pos[:, None] - kpos[None, :]) < W)
-        rep = H // Hk
-        o = F.scaled_dot_product_attention(q, K.repeat_interleave(rep, 1), V.repeat_interleave(rep, 1), attn_mask=mask)
+        if isinstance(c, Omni100TDsaGeometry) and x.is_meta and Lk == T and T <= W:
+            o = causal_gqa(q, K, V)
+        else:
+            kpos = torch.arange(Lk, device=x.device)
+            mask = (kpos[None, :] <= pos[:, None]) & ((pos[:, None] - kpos[None, :]) < W)
+            rep = H // Hk
+            o = F.scaled_dot_product_attention(
+                q, K.repeat_interleave(rep, 1), V.repeat_interleave(rep, 1), attn_mask=mask
+            )
         return self.wo(o.transpose(1, 2).reshape(B, T, H * hd))
 
 
@@ -489,34 +508,47 @@ class MoE(Module):
 
     def _grouped_experts(self, payload, counts):
         c = self.cfg
-        tokens = payload[:, : c.d_model].contiguous().bfloat16()
+        # A zero/one-row narrow can be contiguous with a D+1 row stride.
+        # The grouped matmul ABI requires an aligned row even on empty owners.
+        tokens = payload[:, : c.d_model].to(dtype=torch.bfloat16, memory_format=torch.contiguous_format, copy=True)
+        # Meta knows the reference mean active width, not the maximum
+        # channel prefix per expert. Storage and FSDP retain all channels.
+        active = c.expert_ff
+        if tokens.is_meta:
+            active = max(1, round(c.expert_groups * c.expert_width_avg)) * (c.expert_ff // c.expert_groups)
         widths = payload[:, c.d_model :] * (c.expert_ff // c.expert_groups)
         offsets = counts.cumsum(0, dtype=torch.int32)
 
         def project(x, weight, rows, cols):
             local = weight.to_local() if isinstance(weight, DTensor) else weight
-            matrices = local.view(counts.numel(), rows, cols).bfloat16()
-            return torch._grouped_mm(x, matrices.transpose(1, 2), offs=offsets)
+            matrices = local.view(counts.numel(), rows, cols)
+            if active < c.expert_ff:
+                matrices = matrices.narrow(2 if weight is self.w_down else 1, 0, active)
+            return torch._grouped_mm(x, matrices.bfloat16().transpose(1, 2), offs=offsets)
 
         gate = project(tokens, self.w_gate, c.expert_ff, c.d_model)
         up = project(tokens, self.w_up, c.expert_ff, c.d_model)
-        mask = torch.arange(c.expert_ff, device=tokens.device) < widths
-        hidden = F.silu(gate) * up * mask
+        mask = torch.arange(active, device=tokens.device) < widths
+        hidden = gated_activation(up, gate) * mask
         return project(hidden, self.w_down, c.d_model, c.expert_ff).to(payload.dtype)
 
-    def _dispatch_balanced(self, x, scores):
+    def _dispatch_balanced(self, x, keep, weights):
         # Same round-robin geometry as the simulator's balanced EP split proof.
         k = self.token_dispatcher.top_k
         ids = torch.arange(x.size(0) * k, device=x.device).view(-1, k) % self.cfg.n_experts
-        values = scores.gather(1, ids)
-        weights = values / values.sum(-1, keepdim=True)
-        groups = self._channels(torch.ones_like(ids, dtype=torch.bool), weights)
+        # Only owner placement and fanout are synthetic. Preserve the native
+        # threshold, normalization, width budget and router gradient path.
+        groups = self._channels(keep, weights)[:, :k]
+        weights = weights[:, :k]
         counts = torch.zeros(self.cfg.n_experts, device=x.device, dtype=torch.int64)
         counts.scatter_add_(0, ids.flatten(), torch.ones_like(ids).flatten())
         packed = torch.cat((x, groups.to(x.dtype)), dim=1)
+        return self._ep_experts(x, packed, weights, ids, counts)
+
+    def _ep_experts(self, x, packed, weights, ids, counts):
         payload, local_counts, metadata = self.token_dispatcher.dispatch(packed, weights, ids, counts)
         output = self._grouped_experts(payload, local_counts)
-        return self.token_dispatcher.combine(output, metadata, x)
+        return self.token_dispatcher.combine(output, metadata, x), None
 
     def _route(self, scores, later: bool = False):
         c = self.cfg
@@ -555,19 +587,23 @@ class MoE(Module):
         x2 = x.reshape(-1, self.cfg.d_model)
         scores = torch.sigmoid(self.router(x2).float())
         idx, keep, weights = self._route(scores, later)
+        shared_output = None
         if hasattr(self, "token_dispatcher"):
             if not x.is_meta:
                 raise ValueError("Balanced Omni100T EP is only available for Meta capture")
             # The threshold controller still observes its native top-k. Only
             # the expert workload follows the synthetic mean fanout.
-            out = self._dispatch_balanced(x2, scores)
+            out, shared_output = self._dispatch_balanced(x2, keep, weights)
         else:
             out = self._local_experts(x2, idx, keep, weights, later)
 
         if self.training and not later:
             self._update_routing(idx, keep)
-        for shared in self.shared:
-            out = out + shared(x2)
+        if shared_output is None:
+            for shared in self.shared:
+                out = out + shared(x2)
+        else:
+            out = out + shared_output
         return out.view_as(x)
 
     def _local_experts(self, x2, idx, keep, weights, later):
@@ -588,7 +624,7 @@ class MoE(Module):
             up = F.linear(xe, self.w_up[expert, :width])
             used_width = groups[rows, slots, None] * group_width
             mask = torch.arange(width, device=x2.device) < used_width
-            ye = F.linear(F.silu(gate) * up * mask.to(x2.dtype), self.w_down[expert, :, :width])
+            ye = F.linear(gated_activation(up, gate) * mask.to(x2.dtype), self.w_down[expert, :, :width])
             out.index_add_(0, rows, ye * weights[rows, slots, None])
 
         return out
@@ -841,6 +877,23 @@ class MemoryLayer(Module):
         return out
 
 
+def sinkhorn(logits: torch.Tensor, iterations: int) -> torch.Tensor:
+    matrix = torch.exp(logits)
+    for _ in range(iterations):
+        matrix = matrix / matrix.sum(-1, keepdim=True)
+        matrix = matrix / matrix.sum(-2, keepdim=True)
+    return matrix
+
+
+def collapse_streams(stream: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+    return torch.einsum("btn,btnd->btd", pre.to(stream.dtype), stream)
+
+
+def expand_streams(stream: torch.Tensor, matrix: torch.Tensor, post: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    mixed = torch.einsum("btij,btjd->btid", matrix.to(stream.dtype), stream)
+    return mixed + post.to(stream.dtype)[..., None] * y[:, :, None, :]
+
+
 class StreamMix(Module):
     """X [B,T,n,d]:  x_in = sum_i a_i X_i ;  y = f(x_in) ;  X' = H X + b ⊗ y,
     a = sigmoid(.), b = 2 sigmoid(.), H = Sinkhorn(exp(.)) doubly stochastic; all input-dependent.
@@ -869,14 +922,9 @@ class StreamMix(Module):
         dyn = self.proj(self.norm(X.reshape(B, T, n * d))).float()
         a = torch.sigmoid(self.pre_b + dyn[..., :n])
         b = 2 * torch.sigmoid(self.post_b + dyn[..., n : 2 * n])
-        Hm = torch.exp(self.res_b + dyn[..., 2 * n :].view(B, T, n, n))
-        for _ in range(c.sinkhorn_iters):
-            Hm = Hm / Hm.sum(-1, keepdim=True)
-            Hm = Hm / Hm.sum(-2, keepdim=True)
-        x_in = torch.einsum("btn,btnd->btd", a.to(X.dtype), X)
-        y = fn(x_in)
-        Xn = torch.einsum("btij,btjd->btid", Hm.to(X.dtype), X) + b.to(X.dtype)[..., None] * y[:, :, None, :]
-        return Xn
+        matrix = sinkhorn(self.res_b + dyn[..., 2 * n :].view(B, T, n, n), c.sinkhorn_iters)
+        y = fn(collapse_streams(X, a))
+        return expand_streams(X, matrix, b, y)
 
 
 class DecoderLayer(Module):
@@ -942,7 +990,7 @@ class EncBlock(Module):
         B, T, d = x.shape
         H, hd = self.h, d // self.h
         q, k, v = self.qkv(self.n1(x)).view(B, T, 3, H, hd).permute(2, 0, 3, 1, 4)
-        o = F.scaled_dot_product_attention(q, k, v, is_causal=self.causal)
+        o = causal_gqa(q, k, v) if self.causal else F.scaled_dot_product_attention(q, k, v)
         x = x + self.o(o.transpose(1, 2).reshape(B, T, d))
         return x + self.fc2(F.gelu(self.fc1(self.n2(x))))
 

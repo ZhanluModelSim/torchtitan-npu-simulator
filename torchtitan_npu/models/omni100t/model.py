@@ -105,6 +105,8 @@ class Omni100TTrainingModel(BaseModel):
                 raise ValueError("Omni100T Tiny requires at least two tokens")
             if isinstance(self.geometry, Omni100TDsaGeometry) and config.training.seq_len > self.geometry.max_ctx:
                 raise ValueError("Sequence length exceeds Omni100T DSA max_ctx")
+            if isinstance(self.geometry, Omni100TDsaGeometry) and config.training.mixed_precision_param != "float32":
+                raise ValueError("Omni100T DSA requires FP32 model compute")
             if config.training.dtype != "float32":
                 raise ValueError("Omni100T Tiny currently uses FP32 parameters")
 

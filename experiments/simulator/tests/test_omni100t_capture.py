@@ -150,8 +150,21 @@ def test_omni100t_dsa_uses_one_indexer_per_writer_and_no_ffn_on_retrieval_layers
         and node.annotations.get("module_path") == "model.layers.3.attn"
         for node in forward
     )
-    assert gathers_selected_kv == (seq_len == 8)
-    assert sum(node.annotations["raw_op_type"] == "aten.nll_loss_forward.default" for node in forward) == 3
+    assert not gathers_selected_kv
+    selections = [
+        node
+        for node in forward
+        if node.annotations["raw_op_type"] == "aten.scatter_.value"
+        and node.annotations.get("module_path", "").endswith(".attn")
+    ]
+    assert len(selections) == (3 if seq_len == 8 else 0)
+    assert all(node.outputs[0].shape == (1, seq_len, seq_len) for node in selections)
+    assert annotations["batch_configuration"]["global_valid_tokens"] == seq_len - 1
+    assert [
+        node.inputs[0].shape[0]
+        for node in forward
+        if node.annotations["raw_op_type"] == "aten.nll_loss_forward.default"
+    ] == [seq_len - 1, seq_len - 2, seq_len - 3]
 
 
 def test_omni100t_dsa_reference_builds_on_meta():
@@ -191,7 +204,17 @@ def test_dsa_ep_uses_owner_weights_and_both_fsdp_meshes():
     forward = [node for node in gmms if node.annotations["phase"] == "forward"]
     assert len(forward) == 30
     assert len(gmms) == 90
-    assert forward[0].inputs[1].shape == (2, 64, 32)
+    assert forward[0].inputs[1].shape == (2, 64, 24)
+    assert forward[2].inputs[1].shape == (2, 24, 64)
+    assert annotations["batch_configuration"]["global_valid_tokens"] == 7 * 12
+    router_gathers = [
+        node
+        for node in nodes
+        if node.annotations["phase"] == "forward"
+        and node.annotations.get("module_path") == "model.layers.2.ffn"
+        and node.annotations["raw_op_type"] == "aten.gather.default"
+    ]
+    assert [node.outputs[0].shape for node in router_gathers] == [(8, 3)]
     assert forward[0].inputs[2].shape == (2,)
     assert not any(
         node.annotations["raw_op_type"] == "aten.select_backward.default"
@@ -206,4 +229,170 @@ def test_dsa_rejects_missing_or_oversized_ep(ep):
     with pytest.raises(ValueError, match="dividing the expert count"):
         prepare_config(
             SimulationConfig(config="omni100t_dsa_tiny", seq_len=8, world_size=16, expert_parallel_degree=ep)
+        )
+
+
+@pytest.mark.parametrize("world,ep", [(1, 1), (8, 2)])
+def test_dsa_rejects_unimplemented_mixed_precision(world, ep):
+    with pytest.raises(ValueError, match="FP32 model compute"):
+        prepare_config(
+            SimulationConfig(
+                config="omni100t_dsa_tiny",
+                seq_len=4,
+                world_size=world,
+                expert_parallel_degree=ep,
+                mixed_precision_param="bfloat16",
+            )
+        )
+
+
+def test_dsa_empty_expert_owner_keeps_backward_and_collectives():
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host", seq_len=2, world_size=8, expert_parallel_degree=8, logical_rank=7
+        )
+    )
+    annotations = run.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert annotations["batch_configuration"]["global_valid_tokens"] == 8
+    assert "model.layers.2.ffn.w_gate" in annotations["gradient_validation"]
+    assert any(
+        node.op_type == "grouped_mm" and node.inputs[0].shape == (0, 64)
+        for node in run.step_templates["s0_F"].nodes.values()
+    )
+    # EP and WORLD have the same membership here. The canonical domain
+    # label can resolve to WORLD. Check the actual collective and its ranks.
+    exchanges = [event for event in annotations["communication_events"] if event["comm_primitive"] == "all_to_all"]
+    assert len(exchanges) >= 50
+    assert all(event["comm_ranks"] == [list(range(8))] for event in exchanges)
+
+
+@pytest.mark.parametrize(("seq_len", "full_causal_layers"), [(4, 18), (8, 14), (9, 2)])
+def test_omni_fusion_respects_dsa_and_swa_limits(seq_len, full_causal_layers):
+    run = simulate(SimulationConfig(config="omni100t_dsa_tiny", seq_len=seq_len, enable_omni_fusion=True))
+    raw = run.captured_workload or run
+    ops = [
+        node.annotations["raw_op_type"] for template in raw.step_templates.values() for node in template.nodes.values()
+    ]
+    assert ops.count("npu.npu_fusion_attention_v3.default") == full_causal_layers
+    assert ops.count("npu.npu_fusion_attention_grad_v3.default") == full_causal_layers
+    assert ops.count("aten.cos.default") == ops.count("aten.sin.default") == 1
+    assert "npu.npu_rms_norm.default" in ops
+    rotary = [
+        node
+        for node in raw.step_templates["s0_F"].nodes.values()
+        if node.annotations["raw_op_type"] == "npu.npu_rotary_mul.default"
+    ]
+    assert len(rotary) == 26
+    for node in rotary:
+        x, cos, sin = node.inputs[:3]
+        assert cos.shape == sin.shape == (1, 1, seq_len, x.shape[-1])
+
+
+def test_omni_fusion_is_specific_to_dsa():
+    with pytest.raises(ValueError, match="requires Omni100T DSA"):
+        prepare_config(SimulationConfig(config="omni100t_v3_tiny", enable_omni_fusion=True))
+
+
+def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
+    from collections import Counter
+
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            world_size=8,
+            expert_parallel_degree=2,
+            seq_len=8,
+            enable_omni_fusion=True,
+            memory_offload_ac_saved_tensors=True,
+            memory_offload_optimizer_states=True,
+        )
+    )
+    annotations = run.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert len(annotations["gradient_validation"]) == 395
+    assert "model.layers.2.ffn.router.weight" in annotations["gradient_validation"]
+    fwd = list(run.step_templates["s0_F"].nodes.values())
+    bwd = list(run.step_templates["s0_B"].nodes.values())
+    prefetched = [
+        node.annotations["fsdp_module_fqn"]
+        for node in fwd
+        if node.op_type == "allgather" and node.annotations.get("fsdp_prefetch_type") == "forward"
+    ]
+    assert prefetched[:3] == ["model.embed", "model.ple", "model.layers.0"]
+    assert prefetched[-1] == "lm_head"
+    sources = [
+        node.annotations["fsdp_prefetch_source_fqn"]
+        for node in fwd
+        if node.op_type == "allgather" and node.annotations.get("fsdp_module_fqn") == "model.layers.2"
+    ]
+    assert sources == ["model.layers.1", "model.layers.1"]
+    assert {f"model.layers.{i}" for i in range(16)} <= set(prefetched)
+    assert sum(node.op_type == "allgather" for node in fwd) == 35
+    assert sum(node.op_type == "allgather" for node in bwd) == 34
+    assert sum(node.op_type == "reduce_scatter" for node in bwd) == 32
+    assert sum(node.op_type == "all_to_all" for node in fwd + bwd) == 82
+
+    # A delayed EP payload must hold back its consumer without blocking
+    # the independent shared projections. Count exchange is separate.
+    path = "model.layers.2.ffn"
+    layer = [node for node in fwd if node.annotations.get("module_path") == path]
+    _, dispatch, combine = [node for node in layer if node.op_type == "all_to_all"]
+    gate, up, down = [
+        node
+        for node in fwd
+        if node.annotations.get("module_path", "").startswith(f"{path}.shared.")
+        and node.annotations["raw_op_type"] == "aten.mm.default"
+    ]
+    grouped = next(node for node in layer if node.annotations["raw_op_type"] == "aten._grouped_mm.default")
+    assert dispatch.annotations["stream_id"] == combine.annotations["stream_id"]
+    assert gate.annotations["stream_id"] == up.annotations["stream_id"] == down.annotations["stream_id"]
+    assert dispatch.annotations["stream_id"] != gate.annotations["stream_id"]
+
+    def downstream(node):
+        reachable = {node.op_id}
+        for event in sorted(fwd, key=lambda item: item.seq_idx):
+            if reachable.intersection(event.predecessors):
+                reachable.add(event.op_id)
+        return reachable
+
+    first = downstream(dispatch)
+    second = downstream(combine)
+    assert gate.op_id not in first and grouped.op_id in first
+    assert not second.intersection({up.op_id, down.op_id})
+    joined = second & downstream(down)
+    assert any(node.op_type == "stream_wait" and node.op_id in joined for node in fwd)
+
+    ops = Counter(node.annotations["raw_op_type"] for node in fwd + bwd)
+    for op, count in (("mhc_collapse", 32), ("mhc_expand", 32), ("mhc_sinkhorn_unclamped", 32), ("swiglu_clamp", 22)):
+        assert ops[f"virt.{op}.default"] == ops[f"virt.{op}_backward.default"] == count
+    assert ops["aten.silu.default"] == 0
+    assert ops["npu.npu_moe_token_permute.default"] == 20
+    # Only the token permutation participates in backward. The other
+    # permutation carries a discrete, non-differentiable channel count.
+    assert ops["npu.npu_moe_token_permute_grad.default"] == 10
+    assert ops["torchtitan_npu.npu_moe_re_routing.default"] == 10
+    assert ops["npu.npu_moe_token_unpermute_grad.default"] == 10
+    assert ops["torchtitan_npu.npu_moe_token_unpermute_grad_unweighted.default"] == 10
+    for node in fwd + bwd:
+        if node.annotations["raw_op_type"].startswith("virt.mhc_"):
+            assert node.attrs["tensor_semantics"]["version"] == 1
+    assert all(
+        node.inputs[0].shape[-1] == 65
+        for node in fwd
+        if node.annotations["raw_op_type"] == "torchtitan_npu.npu_moe_re_routing.default"
+    )
+
+
+def test_dsa_fused_ep_rejects_excessive_permute_indices():
+    with pytest.raises(ValueError, match="local route indices"):
+        prepare_config(
+            SimulationConfig(
+                config="omni100t_dsa",
+                enable_omni_fusion=True,
+                seq_len=1 << 20,
+                world_size=16384,
+                expert_parallel_degree=128,
+                local_batch_size=1,
+            )
         )

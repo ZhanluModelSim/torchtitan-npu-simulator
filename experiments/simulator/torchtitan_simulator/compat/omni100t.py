@@ -1,0 +1,119 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Closed-document labels and optional capture boundaries for Omni100T DSA."""
+
+import torch
+from torchtitan.components.loss import IGNORE_INDEX
+
+
+def document_labels(tokens: torch.Tensor) -> torch.Tensor:
+    """Shift within the document. Never supervise the next synthetic sample."""
+    labels = torch.full_like(tokens, IGNORE_INDEX)
+    labels[:, :-1] = tokens[:, 1:]
+    return labels
+
+
+def _rotary_factors(pos: torch.Tensor, half: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
+    from torchtitan_npu.models.omni100t.layers import rotary_tables
+
+    cos, sin = rotary_tables(pos, half, theta)
+    # npu_rotary_mul "half" rotates cat(-x2, x1). Both halves use the
+    # same coefficients, with factors broadcast over batch and heads.
+    return torch.cat((cos, cos), -1)[None, None], torch.cat((sin, sin), -1)[None, None]
+
+
+def install_omni_fusions(scope) -> dict[str, str]:
+    import torch_npu
+
+    from torchtitan_npu.models.omni100t import layers
+    from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher
+    from torchtitan_simulator.compat.attention import causal_fusion_attention_v3
+    from torchtitan_simulator.compat.norm import install_meta_norm_autograd
+    from torchtitan_simulator.compat.permute import install_meta_permute_autograd
+    from torchtitan_simulator.compat.sys2mot_mhc import mhc_collapse, mhc_expand
+    from torchtitan_simulator.compat.virt_sinkhorn import mhc_sinkhorn_unclamped
+    from torchtitan_simulator.compat.virt_swiglu import swiglu_clamp
+
+    class AscChannelDispatcher(AscAllToAllTokenDispatcher):
+        def _permute_input(self, tokens, expert_ids):
+            # One copy of each token per route, but only one width per
+            # assignment. Apply the same stable expert order to both.
+            features, widths = tokens.split([tokens.size(1) - self.top_k, self.top_k], dim=1)
+            rows, restore = super()._permute_input(features.contiguous(), expert_ids)
+            ordered, _ = super()._permute_input(widths.detach().reshape(-1, 1), expert_ids.reshape(-1, 1))
+            return torch.cat((rows, ordered), dim=1), restore
+
+    sequential_ep = layers.MoE._ep_experts
+
+    exchange_stream = None
+
+    def ep_experts(self, x, packed, weights, ids, counts):
+        nonlocal exchange_stream
+        dispatcher = self.token_dispatcher
+        if len(self.shared) != 1 or dispatcher.ep_mesh is None:
+            return sequential_ep(self, x, packed, weights, ids, counts)
+
+        # Both shared projections depend only on local tokens. Feed EP
+        # from the main stream, then join before consuming each result.
+        # One exchange stream per capture prevents cross-layer reordering.
+        device = torch.get_device_module(x.device)
+        if exchange_stream is None:
+            exchange_stream = device.Stream()
+        main = device.current_stream()
+        shared = self.shared[0]
+        exchange_stream.wait_stream(main)
+        with device.stream(exchange_stream):
+            payload, local_counts, metadata = dispatcher.dispatch(packed, weights, ids, counts)
+        gate = shared.w1(x)
+        main.wait_stream(exchange_stream)
+        routed = self._grouped_experts(payload, local_counts)
+        exchange_stream.wait_stream(main)
+        with device.stream(exchange_stream):
+            output = dispatcher.combine(routed, metadata, x)
+        shared_output = shared.w2(layers.gated_activation(shared.w3(x), gate))
+        main.wait_stream(exchange_stream)
+        return output, shared_output
+
+    def expand(stream, matrix, post, y):
+        # The shared expansion takes [source, destination]. Omni stores
+        # [destination, source]. A transpose preserves both gradient paths.
+        return mhc_expand(stream, matrix.transpose(-1, -2), post, y)
+
+    def activation(up, gate):
+        return swiglu_clamp(up, gate, None)
+
+    def rms_norm(self, x):
+        return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
+
+    def rotate(self, x, theta):
+        # All layers share positions in a single document. A fresh
+        # SequenceState on each forward prevents warmup graph reuse.
+        tables = self.cache.rotary_tables
+        half = x.shape[-1] // 2
+        key = (half, theta)
+        if key not in tables:
+            tables[key] = _rotary_factors(self.pos, half, theta)
+        return torch_npu.npu_rotary_mul(x, *tables[key], rotary_mode="half")
+
+    status = install_meta_norm_autograd(scope)
+    permute = install_meta_permute_autograd(scope)
+    scope.replace(layers, "ChannelDispatcher", AscChannelDispatcher)
+    scope.replace(layers.MoE, "_ep_experts", ep_experts)
+    scope.replace(layers, "gated_activation", activation)
+    scope.replace(layers, "collapse_streams", mhc_collapse)
+    scope.replace(layers, "expand_streams", expand)
+    scope.replace(layers, "sinkhorn", mhc_sinkhorn_unclamped)
+    scope.replace(layers.RMSNorm, "forward", rms_norm)
+    scope.replace(layers.StepCtx, "rotate", rotate)
+    scope.replace(layers, "causal_gqa", causal_fusion_attention_v3)
+    return {
+        "omni100t_causal_attention": "npu_fusion_attention_v3 BNSD",
+        "rms_norm_meta_autograd": status,
+        "omni100t_ep_schedule": "shared expert gate during dispatch, up and down during combine",
+        "omni100t_rotary": "npu_rotary_mul half-mode",
+        "token_permute_meta_autograd": permute,
+        "omni100t_virtual_boundaries": "unclamped Sinkhorn, stream collapse/expand, unclamped SwiGLU",
+    }

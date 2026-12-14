@@ -297,8 +297,6 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         # reduction shape-visibly (single-process capture owns one logical
         # rank; the swap is declared, not executed).
         group = lookup_mesh.get_group() if lookup_mesh is not None else None
-        if group not in group_squares:
-            group_squares[group] = torch.zeros((), dtype=torch.float32)
         pending = table.pending_sparse_grad()
         assert pending is not None
         # The sparse square is host-computed in production; only its scalar
@@ -307,7 +305,7 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         with host_only_work():
             squares = pending.values().detach().float().pow(2).sum()
         record_host_boundary(getattr(table.weight, "_pending_grad_sources", ()), squares)
-        group_squares[group] = group_squares[group] + squares
+        group_squares[group] = group_squares[group] + squares if group in group_squares else squares
     sparse_sq = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
     for group, local_sq in group_squares.items():
         # Production all-reduces the row squares over the row-ownership group

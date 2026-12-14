@@ -41,8 +41,10 @@ class RuntimeSession:
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
-        if prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"} or (
-            "torchtitan_npu.override.common.varlen_attention.asc" in prepared.trainer.override.imports
+        if (
+            prepared.simulation.enable_omni_fusion
+            or prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"}
+            or ("torchtitan_npu.override.common.varlen_attention.asc" in prepared.trainer.override.imports)
         ):
             import spmd_types
 
@@ -59,6 +61,10 @@ class RuntimeSession:
 
             install_kimi_dsa_native_capture(self.patches, short_sparse=prepared.simulation.kimi_k31_short_sparse)
             self.capabilities["kimi_dsa_native_capture"] = "absorbed SFA with shared latent KV and native gradients"
+        if prepared.simulation.enable_omni_fusion:
+            from torchtitan_simulator.compat.omni100t import install_omni_fusions
+
+            self.capabilities.update(install_omni_fusions(self.patches))
         if prepared.trainer.model_spec.name == "omni100t" and getattr(
             prepared.trainer.model_spec.model.geometry, "host_engram", False
         ):

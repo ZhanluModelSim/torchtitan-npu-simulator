@@ -140,6 +140,9 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     class Config(AllToAllTokenDispatcher.Config):
         pass
 
+    def _permute_input(self, tokens: torch.Tensor, expert_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch_npu.npu_moe_token_permute(tokens, expert_ids)
+
     # pyrefly: ignore [bad-override]
     def dispatch(
         self,
@@ -176,10 +179,7 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         # Fused NPU permute: replaces _local_reorder (argsort + index_select).
         # sorted_indices_N is the inverse permutation Q; npu_moe_token_unpermute
         # consumes Q directly in combine.
-        routed_input_ND, sorted_indices_N = torch_npu.npu_moe_token_permute(
-            x_TD,
-            topk_expert_ids_TK,
-        )
+        routed_input_ND, sorted_indices_N = self._permute_input(x_TD, topk_expert_ids_TK)
 
         if self.absorb_router_scores:
             routed_scores_ND, _ = torch_npu.npu_moe_token_permute(

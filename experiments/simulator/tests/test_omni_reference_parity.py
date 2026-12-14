@@ -44,10 +44,13 @@ def _reference_key(name):
 
 @pytest.fixture(scope="module", params=tuple(_REFERENCES))
 def reference_model(request):
+    yield from _load_reference(request.param)
+
+
+def _load_reference(preset):
     reference_dir = os.environ.get("OMNI_REFERENCE_DIR")
     if reference_dir is None:
         pytest.skip("set OMNI_REFERENCE_DIR to the directory with the pinned Omni references")
-    preset = request.param
     filename, sha = _REFERENCES[preset]
     path = Path(reference_dir) / filename
     if not path.is_file():
@@ -79,8 +82,13 @@ def test_omni_matches_cpu_reference(reference_model, batch, seq, seed):
     ref_labels = tokens.clone()
     if batch > 1:
         ref_labels[1, 4] = -100
-    labels = torch.full_like(ref_labels, -100)
-    labels[:, :-1] = ref_labels[:, 1:]
+    if preset == "omni100t_dsa_tiny":
+        from torchtitan_simulator.compat.omni100t import document_labels
+
+        labels = document_labels(ref_labels)
+    else:
+        labels = torch.full_like(ref_labels, -100)
+        labels[:, :-1] = ref_labels[:, 1:]
 
     expected = expected_model(tokens, n_loops=2, labels=ref_labels)
     logits = model(tokens)
@@ -168,3 +176,76 @@ def test_channel_dispatch_and_grouped_experts_match_individual_projections():
         torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, inputs, upstream), strict=True
     ):
         torch.testing.assert_close(got, want, rtol=0.03, atol=5e-4)
+
+
+@pytest.fixture(scope="module")
+def dsa_reference():
+    yield from _load_reference("omni100t_dsa_tiny")
+
+
+@pytest.mark.parametrize("preset", ["omni100t_dsa", "omni100t_dsa_host"])
+def test_full_dsa_text_parameters_match_source(dsa_reference, preset):
+    from torchtitan_simulator.config import SimulationConfig, build_meta_model, prepare_capture_config
+
+    _, reference = dsa_reference
+    cfg = reference.Omni100TConfig.reference_100t()
+    assert not cfg.dynamic_depth
+    # The one-pass text loss never enters encoders, draft, latent or loop modules.
+    inactive = ("model.encoders.", "model.loop_inject.", "model.mod_gate.", "model.latent_in.", "drafter.")
+    with torch.device("meta"):
+        expected = reference.Omni100TForCausalLM(cfg)
+    params = {
+        name: (param.shape, param.dtype) for name, param in expected.named_parameters() if not name.startswith(inactive)
+    }
+    prepared = prepare_capture_config(
+        SimulationConfig(config=preset, seq_len=2048, world_size=16384, expert_parallel_degree=128)
+    )
+    actual = build_meta_model(prepared)
+    assert len(actual.layers) == cfg.n_layers == 192
+    assert len(actual.mtp_layers) == cfg.mtp_depth == 2
+    for index in range(cfg.n_layers):
+        assert actual.config.geometry.kv_writer(index) == cfg.kv_writer(index)
+        assert actual.config.geometry.is_global(index) == cfg.is_global(index)
+    mapped = {
+        _reference_key(name).replace("mem.table.weight", "mem.table"): (param.shape, param.dtype)
+        for name, param in actual.named_parameters()
+    }
+    assert len(mapped) == len(list(actual.parameters()))
+    assert mapped == params
+
+
+def test_dsa_preserves_self_even_outside_topk(dsa_reference):
+    _, reference = dsa_reference
+    cfg = reference.Omni100TConfig.tiny()
+    expected = reference.Omni100TForCausalLM(cfg).model.layers[3].attn
+    actual = config_registry.omni100t_dsa_tiny().model_spec.model.build().model.layers[3].attn
+    with torch.no_grad():
+        expected.wq_idx.weight.fill_(1.0)
+        expected.w_ih.weight.zero_()
+        actual.load_state_dict(expected.state_dict())
+        seq = cfg.dsa_top_k + 1
+        x = torch.ones(1, seq, cfg.d_model)
+        keys = torch.ones(1, seq, cfg.dsa_index_dim)
+        keys[:, -1] = -1
+        pos = torch.arange(seq)
+        mask = actual._select(x, keys, pos)
+        assert mask[0, -1].sum() == seq
+        assert torch.equal(mask, expected._select(x, {"ik": keys}, pos))
+
+
+@pytest.mark.parametrize("width", [16, 128])
+def test_dsa_half_rotary_matches_reference_forward_and_gradient(width):
+    from torchtitan_simulator.compat.omni100t import _rotary_factors
+
+    from torchtitan_npu.models.omni100t.layers import rope
+
+    pos = torch.arange(9)
+    x = torch.linspace(-1, 1, 2 * 4 * 9 * width).view(2, 4, 9, width).requires_grad_()
+    cos, sin = _rotary_factors(pos, width // 2, 10_000.0)
+    assert cos.shape == sin.shape == (1, 1, 9, width)
+    x1, x2 = x.chunk(2, dim=-1)
+    result = cos * x + sin * torch.cat((-x2, x1), dim=-1)
+    expected = rope(x, pos, 10_000.0)
+    torch.testing.assert_close(result, expected)
+    grad = x.flip(-1).detach()
+    torch.testing.assert_close(torch.autograd.grad(result, x, grad)[0], torch.autograd.grad(expected, x, grad)[0])

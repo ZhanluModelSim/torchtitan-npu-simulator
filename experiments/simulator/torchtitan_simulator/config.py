@@ -71,6 +71,7 @@ class SimulationConfig:
     # rms_norm / rotary_mul boundaries, CSA2, engram, mHC, MoE helpers).
     # Default off per the fusion switch policy; delivered tomls opt in.
     enable_sys2mot_fusion: bool = False
+    enable_omni_fusion: bool = False
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
@@ -96,6 +97,8 @@ class SimulationConfig:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.enable_sla2_fusion) is not bool:
             raise ValueError("enable_sla2_fusion must be boolean")
+        if type(self.enable_omni_fusion) is not bool:
+            raise ValueError("enable_omni_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
             raise ValueError("enable_sys2mot_fusion must be boolean")
         preset, separator, precision = self.config.rpartition("_baseline_")
@@ -469,6 +472,13 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.activation_checkpoint_mode == "selective":
         trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
+    if simulation.enable_omni_fusion:
+        if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
+            raise ValueError("enable_omni_fusion requires Omni100T DSA")
+        adaptations.append(
+            "Omni100T Meta: fused RMSNorm, rotary and causal attention; masked paths use SDPA."
+            " Virtual unclamped SwiGLU, Sinkhorn and stream mixing."
+        )
     trainer.debug.moe_force_load_balance = trainer.model_spec.name != "omni100t"
     if trainer.debug.moe_force_load_balance:
         adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
@@ -489,7 +499,15 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
             if trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
                 if ep <= 1 or trainer.model_spec.model.geometry.n_experts % ep:
                     raise ValueError("Omni100T DSA requires EP > 1 dividing the expert count")
-                adaptations.append("Omni100T Meta: round-robin mean top-k, full-width masked BF16 grouped MM")
+                if simulation.enable_omni_fusion:
+                    slots = trainer.training.local_batch_size * simulation.seq_len * round(model.geometry.k_avg)
+                    if slots >= 16_777_215:
+                        raise ValueError(
+                            "Omni100T fused token permute requires fewer than 16777215 local route indices"
+                        )
+                adaptations.append(
+                    "Omni100T Meta: round-robin mean fanout, mean-width BF16 grouped MM, full parameter storage"
+                )
             elif trainer.model_spec.flavor != "20t_tiny" or ep != 1:
                 raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP or DSA with EP")
         if simulation.enable_quantized_training:

@@ -312,6 +312,11 @@ def _simulate(simulation, timings: HostTimings):
             source = torch.arange(batch_size * (seq_len + 1)).reshape(batch_size, seq_len + 1)
             source %= config.model_spec.model.vocab_size
             tokens, labels = source[:, :-1].contiguous(), source[:, 1:].contiguous()
+            closed_document = config.model_spec.name == "omni100t" and config.loss.closed_document
+            if closed_document:
+                from torchtitan_simulator.compat.omni100t import document_labels
+
+                labels = document_labels(tokens)
             valid_tokens = int((labels != -100).sum().item())
             positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
             cp_mesh = dims.get_optional_mesh("cp")
@@ -446,7 +451,7 @@ def _simulate(simulation, timings: HostTimings):
                     }
             # Install observers only after native lazy state has been initialized.
             # torch_npu may install its final FSDP layer on first fully_shard.
-            install_fsdp_residency_hooks(runtime.patches)
+            install_fsdp_residency_hooks(runtime.patches, model)
             buffers_before = _buffer_signature(model)
             execution = "capture"
             with timings.measure("capture_step"):
@@ -559,7 +564,11 @@ def _simulate(simulation, timings: HostTimings):
                 annotations["inactive_gradient_parameters"] = sorted(inactive_parameters)
             annotations["runtime_capabilities"] = dict(runtime.capabilities)
             annotations["simulation_assumptions"] = prepared.adaptations
-            annotations["input_source"] = "synthetic single-document positions and valid next-token labels"
+            annotations["input_source"] = (
+                "synthetic closed text document, T-1 next-token targets with ignored terminal label"
+                if closed_document
+                else "synthetic single-document positions and valid next-token labels"
+            )
             annotations["loss_execution"] = (
                 "F owns native model/loss forward including interleaved chunked-head backward; "
                 "B owns decoder backward. Per-op phase and execution_kind retain actual autograd execution."

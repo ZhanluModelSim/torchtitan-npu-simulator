@@ -6,6 +6,7 @@
 """TorchTitan configuration for the Omni100T v3 Tiny text workload."""
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import torch
 import torch.distributed as dist
@@ -30,9 +31,11 @@ class Omni100TLoss(BaseLoss):
     @dataclass(kw_only=True, slots=True)
     class Config(BaseLoss.Config):
         mtp_weight: float
+        closed_document: bool = False
 
     def __init__(self, config: Config, *, compile_config=None) -> None:
         self.mtp_weight = config.mtp_weight
+        self.closed_document = config.closed_document
 
     def __call__(
         self,
@@ -45,6 +48,10 @@ class Omni100TLoss(BaseLoss):
         # TorchTitan supplies next-token labels. Each MTP head predicts
         # further ahead and therefore has its own number of valid targets.
         targets = [labels[:, offset : offset + logits.shape[1]] for offset, logits in enumerate(auxiliary, start=1)]
+        if self.closed_document:
+            # The 2030 reference supervises T-1 positions. The runner has
+            # already excluded the terminal label from global_valid_tokens.
+            main, labels = main[:, :-1], labels[:, :-1]
         reduction = "mean" if global_valid_tokens is None else "sum"
         loss = F.cross_entropy(main.flatten(0, 1).float(), labels.flatten(), reduction=reduction)
         if global_valid_tokens is not None:
@@ -59,6 +66,8 @@ class Omni100TLoss(BaseLoss):
             # EP partitions the DP ranks and does not replicate input batches. WORLD
             # is the data-parallel group. Combine all MTP counts in one sum.
             if dist.is_initialized() and dist.get_world_size() > 1:
+                if labels.numel() * dist.get_world_size() <= torch.iinfo(torch.int32).max:
+                    counts_tensor = counts_tensor.int()
                 counts_tensor = dist_sum_tensor(counts_tensor, extra_pg=dist.group.WORLD)
             counts = counts_tensor.clamp_min(1).unbind()
         for logits, target, count in zip(auxiliary, targets, counts, strict=True):
@@ -139,7 +148,22 @@ def _parallelize_omni(
             _shard_moe_layer(module, parallel_dims, options)
         else:
             fully_shard(module, **options)
+    if is_dsa:
+        # The per-layer embedding is read only once. Leaving its 96 GiB
+        # reference weight in the root keeps it gathered across all layers.
+        fully_shard(model.model.ple, **options)
     fully_shard(model, **options)
+    if is_dsa:
+        # Static DSA visits each decoder once. As in DeepSeek V4, prefetch
+        # the next unit's dense and expert groups on the FSDP stream.
+        # Embeddings and lm_head are reused by MTP and must not repeatedly
+        # trigger the decoder. Other backprop edges retain native ordering.
+        model.set_modules_to_forward_prefetch([model.tok_embeddings, model.model.ple])
+        model.model.ple.set_modules_to_forward_prefetch([model.layers[0]])
+        for current, following in pairwise(model.layers):
+            current.set_modules_to_forward_prefetch([following])
+            following.set_modules_to_backward_prefetch([current])
+        model.layers[-1].set_modules_to_forward_prefetch([model.lm_head])
     disable_fsdp_gradient_division(model)
     return model
 
@@ -174,7 +198,9 @@ def _tiny_trainer(geometry: TinyGeometry, *, flavor: str, num_mtp_layers: int) -
             post_optimizer_build_fn=None,
             state_dict_adapter=None,
         ),
-        loss=Omni100TLoss.Config(mtp_weight=model.geometry.mtp_loss_weight),
+        loss=Omni100TLoss.Config(
+            mtp_weight=model.geometry.mtp_loss_weight, closed_document=isinstance(geometry, Omni100TDsaGeometry)
+        ),
         optimizer=default_adamw(lr=8e-4),
         parallelism=ParallelismConfig(context_parallel_load_balancer=None, spmd_backend="partial_dtensor"),
         training=TrainingConfig(
