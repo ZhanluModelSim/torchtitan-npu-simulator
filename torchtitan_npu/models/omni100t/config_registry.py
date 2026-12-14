@@ -125,6 +125,13 @@ def _parallelize_omni(
     )
     reshard = get_fsdp_reshard_after_forward_policy(parallelism.fsdp_reshard_after_forward, False)
     options = dict(mesh=mesh, mp_policy=policy, reshard_after_forward=reshard)
+    if is_dsa and model.config.geometry.host_engram:
+        from .host_engram import OmniHostTable
+
+        tables = [module for module in model.modules() if isinstance(module, OmniHostTable)]
+        for table in tables:
+            table.shard_meta_rows(parallel_dims)
+        options["ignored_params"] = {table.weight for table in tables}
     # Independent units keep the reused embedding, head and core layers from
     # gathering all of the model's weights in a single operation.
     for module in (model.tok_embeddings, *model.layers, *model.mtp_layers, model.lm_head):

@@ -59,6 +59,12 @@ class RuntimeSession:
 
             install_kimi_dsa_native_capture(self.patches, short_sparse=prepared.simulation.kimi_k31_short_sparse)
             self.capabilities["kimi_dsa_native_capture"] = "absorbed SFA with shared latent KV and native gradients"
+        if prepared.trainer.model_spec.name == "omni100t" and getattr(
+            prepared.trainer.model_spec.model.geometry, "host_engram", False
+        ):
+            from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+            self.capabilities["omni_engram_host_table"] = install_system3_engram_meta_support(self.patches)
         if prepared.trainer.model_spec.name == "system3":
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
             from torchtitan_simulator.compat.system3_fusions import install_system3_virtual_fusions

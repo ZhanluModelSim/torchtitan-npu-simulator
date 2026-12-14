@@ -86,6 +86,14 @@ DeepSeek V4 的 CP 窗口和压缩块交换从模型的全局路由计划保留�
 
 反向使用实际 autograd 节点保存的对应计划，交换收发方向。如果可微的 CP 交换已有前向路由证据，但捕获器找不到对应的反向节点，本次模拟首次遇到该情况时会记录警告，列出观察到的节点和安装的软件包版本。该交换的反向全组路由保持缺失。非对称收发和反向节点变更的回归见 [test_cp_exchange_facts.py](../tests/capture/test_cp_exchange_facts.py)。
 
+### Omni100T 主机记忆表
+
+`omni100t_dsa_host` 和 `omni100t_dsa_tiny_host` 复用 System3 的主机梯度累加、联合裁剪和 SparseAdam 边界。Omni 已按阶数和头计算行偏移。全局行号 `i` 对应 `owner = i % world_size` 和 `local_row = i // world_size`。当总行数不能整除组大小时，排在前面的余数个 rank 各多一行。主机表及其两份 FP32 状态计入 `host_param_bytes` 和 `host_optimizer_state_bytes`，不进入普通 FSDP 或普通优化器搬运量。
+
+分布式 Meta 使用 `[efsdp, ep]` 的 rank 顺序。每个非平凡维度各有一次计数、一次行号、一次查询结果、一次反向梯度交换。先按行号的低位分派到 EP，再按高位分派到专家 FSDP。查询结果沿相反顺序返回，逐跳恢复索引顺序。反向复用前向排列和分组。每跳请求数在各目的之间均分，余数从每个源的本地 rank 起轮转，保证各行各列总数相同。全组事实来源为 `omni_engram_balanced_lookup_v1`。该近似保留掩码前、去重前的所有位置，不模拟热点。
+
+主机边界提供 `simulator.engram_d2h` 和 `simulator.engram_h2d`。前向先传出 int64 本地行号，再传入 FP32 查询行。反向传出 FP32 梯度行。每笔传输的 `engram_transfer` 包含方向、字节数和表路径，并保留输入输出及生产依赖。CPU 查表和合并重复行在主机执行。稀疏更新由 `system3_sim.sparse_adam_update` 表示。捕获这些事实不代表下游已对 CPU 工作计时。参见[回归样例](../tests/test_omni_host_engram.py)。
+
 ## 4. 阶段与图引用
 
 `comp_type` 组织 F/B/O action，`phase`／`execution_kind` 描述实际 autograd 与重算。chunked loss 的 head backward 可以发生在 F action 内；按 `phase` 全局重新分阶段会破坏已捕获路径。`is_recompute` 与 module path 保留供下游统计。

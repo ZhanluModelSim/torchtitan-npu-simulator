@@ -135,6 +135,7 @@ class Omni100TDsaGeometry(TinyGeometry):
     dsa_index_heads: int = 2
     dsa_index_dim: int = 8
     dsa_tie_eps: float = 1e-4
+    host_engram: bool = False
 
     @classmethod
     def reference(cls) -> "Omni100TDsaGeometry":
@@ -724,8 +725,14 @@ class MemoryLayer(Module):
         super().__init__()
         self.cfg, self.idx = cfg, idx
         O, Hm, Dm, R = len(cfg.ngram_orders), cfg.mem_heads, cfg.mem_dim, cfg.mem_rows
-        self.table = nn.Parameter(torch.empty(O * Hm * R, Dm))
-        nn.init.normal_(self.table, std=cfg.init_std)
+        if isinstance(cfg, Omni100TDsaGeometry) and cfg.host_engram:
+            from .host_engram import OmniHostTable
+
+            self.table = OmniHostTable(OmniHostTable.Config(capacity=R, num_heads=O * Hm, head_dim=Dm, layer_idx=idx))
+            nn.init.normal_(self.table.weight, std=cfg.init_std)
+        else:
+            self.table = nn.Parameter(torch.empty(O * Hm * R, Dm))
+            nn.init.normal_(self.table, std=cfg.init_std)
         self.register_buffer("mult", torch.empty(O, Hm, dtype=torch.long), persistent=False)
         self.register_buffer("add", torch.empty(O, Hm, dtype=torch.long), persistent=False)
         self.reset_hash()
@@ -744,7 +751,7 @@ class MemoryLayer(Module):
         self.fw_o = Linear(f, cfg.d_model)
 
     def reset_hash(self) -> None:
-        if self.table.is_meta:
+        if self.mult.is_meta:
             return
         generator = torch.Generator(device="cpu").manual_seed(1234 + self.idx)
         self.mult.copy_(torch.randint(1, 2**30, self.mult.shape, generator=generator, device="cpu") * 2 + 1)
@@ -768,8 +775,8 @@ class MemoryLayer(Module):
                 valid_all.append(valid)
         idx = torch.stack(idx_all, -1)  # [B,T,O*Hm]
         valid = torch.stack(valid_all, -1)
-        emb = F.embedding(idx, self.table) * valid[..., None].to(self.table.dtype)
-        return emb.flatten(-2)
+        emb = self.table(idx, valid) if isinstance(self.table, nn.Module) else F.embedding(idx, self.table)
+        return (emb * valid[..., None].to(emb.dtype)).flatten(-2)
 
     # ---- per-session fast weights: exact delta rule, chunkwise-parallel (WY/UT) form ----------
     #   S_t = S_{t-1} + u_t k_t^T,   u_t = b_t (v_t - S_{t-1} k_t),   o_t = S_t q_t

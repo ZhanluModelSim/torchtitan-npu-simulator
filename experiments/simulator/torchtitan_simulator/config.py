@@ -333,6 +333,8 @@ PRESET_FACTORIES = {
     "omni20t_tiny": "torchtitan_npu.models.omni100t.config_registry.omni20t_tiny",
     "omni100t_dsa_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa_tiny",
     "omni100t_dsa": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa",
+    "omni100t_dsa_tiny_host": "torchtitan_simulator.presets.omni100t_dsa_tiny_host",
+    "omni100t_dsa_host": "torchtitan_simulator.presets.omni100t_dsa_host",
     "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",
@@ -473,6 +475,11 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
             adaptations.append("Omni20T Meta uses two passes with balanced expert and channel-group assignments")
         elif trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
             adaptations.append("Omni100T DSA uses static depth with balanced Meta expert rows and channel widths")
+            if model.geometry.host_engram:
+                adaptations.append(
+                    "Omni Engram: host SparseAdam, row ownership across EP and expert FSDP, "
+                    "balanced pre-deduplication requests on each routing axis"
+                )
         else:
             adaptations.append(
                 "Omni100T Meta uses a two-pass loop budget and balanced expert rows with configured mean channel width"

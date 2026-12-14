@@ -195,3 +195,37 @@ def glm5_next(*, num_mtp_layers: int = 0):
 
 def glm5_next_910b_test(*, num_mtp_layers: int = 0):
     return _glm5_next_trainer_config("glm5_next_910b_test", num_mtp_layers=num_mtp_layers)
+
+
+def _omni_host_trainer(trainer):
+    from torchtitan.components.optimizer import ParamGroupConfig
+
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+
+    model = trainer.model_spec.model
+    model.geometry = replace(model.geometry, host_engram=True)
+    adamw = trainer.optimizer
+    tables = ParamGroupConfig(
+        pattern=r".*\.mem\.table\.weight$",
+        optimizer_name="SparseAdam",
+        optimizer_kwargs={"lr": 8e-4},
+    )
+    trainer.optimizer = HostSparseOptimizersContainer.Config(
+        name="AdamW",
+        param_groups=[tables, *adamw.param_groups],
+        implementation=adamw.implementation,
+        optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
+    )
+    return trainer
+
+
+def omni100t_dsa_tiny_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa_tiny
+
+    return _omni_host_trainer(omni100t_dsa_tiny(num_mtp_layers=num_mtp_layers))
+
+
+def omni100t_dsa_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa
+
+    return _omni_host_trainer(omni100t_dsa(num_mtp_layers=num_mtp_layers))
