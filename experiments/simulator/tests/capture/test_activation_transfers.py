@@ -5,10 +5,15 @@
 """Hand-computed dependency and storage oracles for activation transfer policy."""
 
 from dataclasses import replace
+from random import Random
 
 import pytest
-from torchtitan_simulator.capture.activation_transfers import insert_activation_transfers
-from torchtitan_simulator.capture.fsdp_communication_view import project_fsdp_communication_view
+from torchtitan_simulator.capture.activation_transfers import (
+    ExecutionBlock,
+    _block_frontiers,
+    insert_activation_transfers,
+)
+from torchtitan_simulator.capture.fsdp_communication_view import _frontiers, project_fsdp_communication_view
 from torchtitan_simulator.capture.step_boundary import build_step_graphs
 from torchtitan_simulator.capture.workload_builder import build_workload_graph
 from torchtitan_simulator.ir.op_node import OpNode
@@ -242,3 +247,30 @@ def test_entry_restore_budget_overlaps_unattributed_backward_prelude():
     # Entry restore 30 + a short-lived 100-byte prelude + 7 persistent bytes.
     assert budget.steady_state_backward_peak_active_bytes == 137
     assert any(item.storage_key == "a2" and item.birth_seq == 7 for item in budget.activation_buffer_lifetimes)
+
+
+@pytest.mark.parametrize("entry", [True, False])
+def test_batched_block_frontiers_match_independent_contraction(entry):
+    # Non-monotone ids, disconnected branches, hidden nodes and >64 blocks.
+    rng = Random(919)
+    keys = rng.sample(range(10_000), 450)
+    raw = {i: OpNode(i, "mm", [], [], {}, [], []) for i in reversed(keys)}
+    for i, node_id in enumerate(keys):
+        parents = rng.sample(keys[:i], min(i, rng.randrange(6)))
+        raw[node_id].predecessors.extend(parents)
+        for parent in parents:
+            raw[parent].successors.append(node_id)
+    hidden = set(keys[::5])
+    before = _frontiers(raw, hidden)
+    after = _frontiers(raw, hidden, reverse=True)
+    blocks = {ExecutionBlock(str(i), tuple(keys[i::83]), i, i + 400) for i in range(73)}
+    order, anchors = (before, after) if entry else (after, before)
+    actual = _block_frontiers(raw, blocks, order, anchors, entry=entry)
+    for block in blocks:
+        contracted = _frontiers(raw, raw.keys() - set(block.node_ids), reverse=not entry)
+        expected = set()
+        for key in block.node_ids:
+            peers = raw[key].predecessors if entry else raw[key].successors
+            if not any(contracted[parent] for parent in peers):
+                expected.update(anchors[key])
+        assert actual[block] == expected

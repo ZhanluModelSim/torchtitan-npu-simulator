@@ -44,6 +44,7 @@ def is_fsdp_bookkeeping(node: OpNode) -> bool:
 
 
 def _frontiers(nodes, hidden, *, reverse=False):
+    """Map each node to visible anchors in topological (reverse if requested) insertion order."""
     links = {key: node.successors if reverse else node.predecessors for key, node in nodes.items()}
     pending = {key: len(set(parents)) for key, parents in links.items()}
     followers = {key: node.predecessors if reverse else node.successors for key, node in nodes.items()}
