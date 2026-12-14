@@ -366,10 +366,11 @@ class DeepEPTokenDispatcher(TorchTitanDeepEPTokenDispatcher):
     @dataclass(kw_only=True, slots=True)
     class Config(TorchTitanDeepEPTokenDispatcher.Config):
         absorb_router_scores: bool = False
-        # MoonEP sizes its private HCCL symmetric heap in ``init_buffer`` during
-        # parallelize and only sees this config, so ``make_routed_experts_config``
-        # (the sole pre-override place seeing both it and ``inner_experts.hidden_dim``)
-        # fills the width here. Plain DeepEP ignores it.
+        # MoonEP sizes its weight window and gradient region in ``init_buffer``
+        # during parallelize and only sees this config, so
+        # ``make_routed_experts_config`` (the sole pre-override place seeing both
+        # it and ``inner_experts.hidden_dim``) fills the expert FFN width here.
+        # Plain DeepEP ignores it.
         expert_hidden_dim: int | None = None
 
     def __init__(self, config: Config):

@@ -6,9 +6,9 @@
 
 # A5 wrapper around the common DeepSeek-V4 Flash CPT launcher. Keep the shared
 # model and parallelism defaults in the A3 script; this entrypoint supplies
-# A5-specific runtime, quantization, batch, and recompute settings.
+# A5-specific runtime, batch, and recompute settings.
 # Append CLI arguments to override the defaults below:
-#   ./examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5.sh --training.steps 5
+#   ./examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5_moonep.sh --training.steps 5
 
 set -euo pipefail
 
@@ -37,47 +37,15 @@ export OPTIMIZER_OVERRIDES=""
 # Allowed values: selective | full | memory-budget | none (memory-budget requires compile).
 AC_MODE="${AC_MODE:-selective}"
 
-# A5 defaults to block-FP8 quantized training. Append
-# --extension.quantization.no-enable-quantized-training for BF16 training.
-#
-# fsdp-prequantize keeps the explicit whitelist below; weights are excluded
-# for one of two reasons:
-#   1) the dp-sharded dim0 breaks the 64-alignment the path requires (the
-#      runtime guard fails fast at startup);
-#   2) the FSDP mesh is size 1, so no all-gather runs: pre-quantizing saves no
-#      communication and only keeps an extra quantized copy of the weight
-#      resident. Here efsdp = dp_shard * cp * tp / ep = 1 (DP_SHARD=8, EP=8),
-#      which excludes the routed experts; add
-#      .moe.routed_experts.inner_experts back when an override makes efsdp > 1.
-#
-# At DP_SHARD=8 every listed entry is aligned (wkv dim0=512 -> 64 rows/rank);
-# at DP_SHARD=16 wkv shards to 32 rows, so drop the offending pattern from the
-# comma-joined argument (one argument, no spaces), e.g. excluding wkv:
-#   --extension.quantization.fsdp-prequantize-fqns \
-#   .attention.wq_a,.attention.wq_b,.attention.wo_a,.attention.wo_b,\
-#   .attention.indexer.wq_b,.moe.shared_experts.w1,.moe.shared_experts.w2,\
-#   .moe.shared_experts.w3,.moe.routed_experts.inner_experts
-# A user whitelist fails fast on any pattern absent from the model, so drop
-# the .moe.shared_experts.* entries on a model without shared experts.
-PREQUANTIZE_FQNS=(
-    .attention.wq_a
-    .attention.wq_b
-    .attention.wkv
-    .attention.wo_a
-    .attention.wo_b
-    .attention.indexer.wq_b
-    .moe.shared_experts.w1
-    .moe.shared_experts.w2
-    .moe.shared_experts.w3
-)
-# The CLI takes the whitelist as one comma-joined argument.
-PREQUANTIZE_FQNS_JOINED="$(IFS=,; printf '%s' "${PREQUANTIZE_FQNS[*]}")"
 
-
-# Cache the MoonEP plan; let selective AC recompute prefetched expert weights.
+# Cache the MoonEP plan and its MoonEP-owned dispatch/combine; let selective AC
+# recompute prefetched expert weights. Dispatch/combine must be saved so
+# activation recompute never re-runs token communication.
 # # Drop mm and bmm from the saved op list using update_save_ops override to avoid OOM
 SELECTIVE_AC_SAVE_OP_EDITS=(
     +torch.ops.torchtitan_npu.moonep_plan.default
+    +torch.ops.torchtitan_npu.moonep_dispatch.default
+    +torch.ops.torchtitan_npu.moonep_combine.default
     # -torch.ops.aten.bmm.default
     # -torch.ops.aten.mm.default
 )
