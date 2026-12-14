@@ -92,7 +92,7 @@ DeepSeek V4 的 CP 窗口和压缩块交换从模型的全局路由计划保留�
 
 分布式 Meta 使用 `[efsdp, ep]` 的 rank 顺序。每个非平凡维度各有一次计数、一次行号、一次查询结果、一次反向梯度交换。先按行号的低位分派到 EP，再按高位分派到专家 FSDP。查询结果沿相反顺序返回，逐跳恢复索引顺序。反向复用前向排列和分组。每跳请求数在各目的之间均分，余数从每个源的本地 rank 起轮转，保证各行各列总数相同。全组事实来源为 `omni_engram_balanced_lookup_v1`。该近似保留掩码前、去重前的所有位置，不模拟热点。
 
-主机边界提供 `simulator.engram_d2h` 和 `simulator.engram_h2d`。前向先传出 int64 本地行号，再传入 FP32 查询行。反向传出 FP32 梯度行。每笔传输的 `engram_transfer` 包含方向、字节数和表路径，并保留输入输出及生产依赖。CPU 查表和合并重复行在主机执行。稀疏更新由 `system3_sim.sparse_adam_update` 表示。捕获这些事实不代表下游已对 CPU 工作计时。参见[回归样例](../tests/test_omni_host_engram.py)。
+主机边界提供 `simulator.engram_d2h` 和 `simulator.engram_h2d`。前向先传出 int64 本地行号，再传入 FP32 查询行。反向传出 FP32 梯度行。每笔传输的 `engram_transfer` 包含方向、字节数和表路径，并保留输入输出及生产依赖。CPU 查表和合并重复行在主机执行。稀疏更新由 `virt.sparse_adam_update` 表示。捕获这些事实不代表下游已对 CPU 工作计时。参见[回归样例](../tests/test_omni_host_engram.py)。
 
 ## 4. 阶段与图引用
 
