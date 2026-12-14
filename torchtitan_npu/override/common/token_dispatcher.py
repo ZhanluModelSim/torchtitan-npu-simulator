@@ -40,6 +40,7 @@ argument's dtype. This is at least as precise as the upstream
 fp32-score-multiply + bf16 ``scatter_add``.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
@@ -150,8 +151,13 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         num_local_tokens_per_expert_E: torch.Tensor,
+        *,
+        before_dispatch: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, AllToAllDispatchMetadata | LocalDispatchMetadata]:
         """Reorder tokens, then all-to-all dispatch to expert-parallel ranks.
+
+        Optional independent work can be submitted on another stream
+        after count synchronization and before the EP payload launch.
 
         ``npu_moe_token_permute`` replaces ``_local_reorder``: it fuses the
         argsort + ``index_select`` into one kernel and returns the inverse
@@ -241,6 +247,8 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                     ep_size,
                 )
 
+            if before_dispatch is not None:
+                before_dispatch()
             routed_input_RD = self._dispatch_token_exchange(
                 routed_input_ND,
                 pg,
@@ -293,8 +301,13 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         routed_output_RD: torch.Tensor,
         metadata: AllToAllDispatchMetadata,
         x_TD: torch.Tensor,
+        *,
+        after_combine_launch: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Reverse the dispatch: unpermute + all-to-all + fused unpermute.
+
+        The optional EP callback runs after the reverse payload launch
+        and before the weighted unpermute consumes its result.
 
         ``npu_moe_token_unpermute`` replaces the upstream score multiply +
         ``deterministic_scatter_add``: the kernel scatters each routed row
@@ -348,6 +361,8 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             # dense mesh reinterpret
             routed_output_RD = spmd.reinterpret_mesh(routed_output_RD, spmd.current_mesh())
 
+        if after_combine_launch is not None:
+            after_combine_launch()
         # Fused NPU unpermute: scatter + score x probs + sum over top-K.
         return npu_moe_token_unpermute(
             routed_output_RD,

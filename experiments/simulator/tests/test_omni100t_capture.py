@@ -246,10 +246,16 @@ def test_dsa_rejects_unimplemented_mixed_precision(world, ep):
         )
 
 
-def test_dsa_empty_expert_owner_keeps_backward_and_collectives():
+@pytest.mark.parametrize("fused", [False, True])
+def test_dsa_empty_expert_owner_keeps_backward_and_collectives(fused):
     run = simulate(
         SimulationConfig(
-            config="omni100t_dsa_tiny_host", seq_len=2, world_size=8, expert_parallel_degree=8, logical_rank=7
+            config="omni100t_dsa_tiny_host",
+            seq_len=2,
+            world_size=8,
+            expert_parallel_degree=8,
+            logical_rank=7,
+            enable_omni_fusion=fused,
         )
     )
     annotations = run.iteration.schedule.annotations
@@ -349,19 +355,54 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     assert gate.annotations["stream_id"] == up.annotations["stream_id"] == down.annotations["stream_id"]
     assert dispatch.annotations["stream_id"] != gate.annotations["stream_id"]
 
-    def downstream(node):
+    def downstream(node, events):
         reachable = {node.op_id}
-        for event in sorted(fwd, key=lambda item: item.seq_idx):
+        for event in sorted(events, key=lambda item: item.seq_idx):
             if reachable.intersection(event.predecessors):
                 reachable.add(event.op_id)
         return reachable
 
-    first = downstream(dispatch)
-    second = downstream(combine)
+    first = downstream(dispatch, fwd)
+    second = downstream(combine, fwd)
     assert gate.op_id not in first and grouped.op_id in first
     assert not second.intersection({up.op_id, down.op_id})
-    joined = second & downstream(down)
+    joined = second & downstream(down, fwd)
     assert any(node.op_type == "stream_wait" and node.op_id in joined for node in fwd)
+
+    # The inverse of combine carries D, the inverse of dispatch carries
+    # D+1 (the extra channel slot). Delay each independently. Its wait
+    # must guard routed consumers but never the local shared projections.
+    reverse = sorted(
+        (node for node in bwd if node.annotations.get("module_path", "").split(".shared.")[0] == path),
+        key=lambda node: node.seq_idx,
+    )
+    send, receive = [node for node in reverse if node.op_type == "all_to_all"]
+    assert [node.inputs[0].shape[-1] for node in (send, receive)] == [64, 65]
+    shared_grads = [node for node in reverse if node.annotations["raw_op_type"] == "aten.mm.default"]
+    assert len(shared_grads) == 6
+    for exchange, independent, consumer_op in (
+        (send, shared_grads[:4], "torchtitan_npu.npu_moe_token_unpermute_grad_unweighted.default"),
+        (receive, shared_grads[4:], "npu.npu_moe_token_permute_grad.default"),
+    ):
+        (producer,) = [node for node in reverse if node.op_id in exchange.predecessors]
+        (wait,) = [
+            node
+            for node in reverse
+            if node.annotations["raw_op_type"] == "_c10d_functional.wait_tensor.default"
+            and exchange.op_id in node.predecessors
+        ]
+        assert all(
+            node.annotations["stream_id"] == dispatch.annotations["stream_id"] for node in (producer, exchange, wait)
+        )
+        (consumer,) = [node for node in reverse if node.annotations["raw_op_type"] == consumer_op]
+        assert consumer.op_id in downstream(wait, bwd)
+        assert producer.seq_idx < independent[0].seq_idx
+        blocked = downstream(exchange, bwd)
+        for mm in independent:
+            assert mm.annotations["stream_id"] == gate.annotations["stream_id"]
+            assert mm.op_id not in blocked
+            assert exchange.op_id not in downstream(mm, bwd)
+    assert receive.op_id in downstream(send, bwd)
 
     ops = Counter(node.annotations["raw_op_type"] for node in fwd + bwd)
     for op, count in (("mhc_collapse", 32), ("mhc_expand", 32), ("mhc_sinkhorn_unclamped", 32), ("swiglu_clamp", 22)):
