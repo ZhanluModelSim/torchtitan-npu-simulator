@@ -34,3 +34,15 @@
 - 纯 eager 实现的小算子版本应执行融合：不需要保真，但必须记录（融合内容、依据、预期收益）。
 - 融合依据只能来自：算子建模仓（OPM）已有融合算子建模、CANN 算子包、权威公开技术报告/论文；不得臆想瞎融。
 - 融合流程：修改模型代码构造融合算子 → 捕获融合版本 → 在算子仓建模适配或匹配已有算子模型（参考既有模型做法）。
+## 融合算子命名与分类(用户 2026-12-15 指令,高优先级,历史上反复违反)
+
+- 融合边界算子统一命名为 `fused::<算子名>`,**不得出现"模型名+sim+算子名"形式**
+  (如 `BlockDiffusionSimXxx` / `block_diffusion_sim::xxx` / `xxx_sim::yyy`):去掉模型名与 sim,
+  只保留算子本身;捕获规范名随 raw op 自动为 `FusedXxx`。
+- 算子仓(OPM)侧 family/adaptor/model 注册名同步用 `fused_*`(family)与 `fused-xxx`(显示名);
+  mask 比例来源标签统一 `fused_structure`。
+- **混合 cube+vec 的融合边界(attention/检索/扫描族)必须同步注册进平台分类表**
+  (sim-platform `graph/operators.py` 的 `_MIX`),分类为 mix;禁止落到默认 vec。
+  新增融合算子时,模型 op、OPM 注册、平台分类三处一次改齐,缺一不可。
+- 纯向量融合(如 `fused::rms_norm`)分类为 vec 是正确语义;`models/roofline/mix/` 这类
+  目录名不等于分类,不要按目录猜分类,按算子是否含 cube 工作量判断。
