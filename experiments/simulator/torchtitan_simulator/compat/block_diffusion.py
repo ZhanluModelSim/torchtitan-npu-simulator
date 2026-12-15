@@ -8,11 +8,11 @@
 The three boundaries collapse the eager decomposition of the Block
 Diffusion training attention family into single capture ops:
 
-- ``block_diffusion_sim::gated_retrieval_tiles``: no-pruning training
+- ``fused::gated_retrieval_tiles``: no-pruning training
   retrieval (positive linear features with per-block sigmoid gates).
-- ``block_diffusion_sim::linear_attention_scan``: chunked normalized
+- ``fused::linear_attention_scan``: chunked normalized
   positive-feature scan with sequential KV state accumulation.
-- ``block_diffusion_sim::block_attention``: the full-attention layers'
+- ``fused::block_attention``: the full-attention layers'
   masked SDPA, which Meta decomposes into fp32 [1, 64, 16384, 16384]
   score materializations; a fused NPU attention kernel (CANN
   ``npu_fusion_attention`` / FlashAttention boundary, already modeled in
@@ -92,7 +92,7 @@ def _block_attention_math(q, k, v, mask, scale, enable_gqa):
     )
 
 
-@torch.library.custom_op("block_diffusion_sim::gated_retrieval_tiles", mutates_args=())
+@torch.library.custom_op("fused::gated_retrieval_tiles", mutates_args=())
 def gated_retrieval_tiles(
     qf: torch.Tensor,
     clean_kf: torch.Tensor,
@@ -115,7 +115,7 @@ def _gated_retrieval_tiles_fake(qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, bl
     return qf.new_empty((b, total_q, hkv * groups * head_dim), dtype=out_dtype)
 
 
-@torch.library.custom_op("block_diffusion_sim::gated_retrieval_tiles_grad", mutates_args=())
+@torch.library.custom_op("fused::gated_retrieval_tiles_grad", mutates_args=())
 def gated_retrieval_tiles_grad(
     qf: torch.Tensor,
     clean_kf: torch.Tensor,
@@ -159,7 +159,7 @@ def _tiles_backward(ctx, dy):
 gated_retrieval_tiles.register_autograd(_tiles_backward, setup_context=_tiles_setup)
 
 
-@torch.library.custom_op("block_diffusion_sim::linear_attention_scan", mutates_args=())
+@torch.library.custom_op("fused::linear_attention_scan", mutates_args=())
 def linear_attention_scan(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -181,7 +181,7 @@ def _linear_attention_scan_fake(q, k, v, state, normalizer, block_size, clean_st
     return attended, torch.empty_like(state), torch.empty_like(normalizer)
 
 
-@torch.library.custom_op("block_diffusion_sim::linear_attention_scan_grad", mutates_args=())
+@torch.library.custom_op("fused::linear_attention_scan_grad", mutates_args=())
 def linear_attention_scan_grad(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -225,7 +225,7 @@ def _scan_backward(ctx, dy, d_state, d_normalizer):
 linear_attention_scan.register_autograd(_scan_backward, setup_context=_scan_setup)
 
 
-@torch.library.custom_op("block_diffusion_sim::block_attention", mutates_args=())
+@torch.library.custom_op("fused::block_attention", mutates_args=())
 def block_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -243,7 +243,7 @@ def _block_attention_fake(q, k, v, mask, scale, enable_gqa, block_size):
     return q.new_empty(q.shape)
 
 
-@torch.library.custom_op("block_diffusion_sim::block_attention_grad", mutates_args=())
+@torch.library.custom_op("fused::block_attention_grad", mutates_args=())
 def block_attention_grad(
     q: torch.Tensor,
     k: torch.Tensor,
