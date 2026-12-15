@@ -88,6 +88,7 @@ def test_logical_device_selection_does_not_inherit_host_a5_flags(monkeypatch):
             "torchtitan_npu.override",
             "torchtitan_npu.override.deepseek_v4.mhc.ascendc",
             "torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc",
+            "torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc",
         )
     ]
     for owner in owners:
@@ -162,3 +163,45 @@ def test_invalid_gbs_rejected_by_prepare_and_execution_before_runtime(monkeypatc
     for entry in (prepare_config, runner.simulate):
         with pytest.raises(ValueError, match=r"global_batch_size=3.*local_batch_size=1.*data_parallel_degree=4"):
             entry(config)
+
+
+@pytest.mark.parametrize(
+    ("preset", "overrides", "expected_heads", "expected_index_heads"),
+    [
+        ("deepseek_v4_smoketest", None, 16, 8),
+        ("deepseek_v4_flash", None, 64, 64),
+        ("deepseek_v4_pro", None, 128, 64),
+        ("deepseek_v4_pro_20t", None, 192, 64),
+        ("deepseek_v4_smoketest", {"n_heads": 32, "index_n_heads": 16}, 32, 16),
+    ],
+    ids=["smoketest", "flash", "pro", "pro-20t", "custom-overrides"],
+)
+def test_dsv4_default_overrides_apply_registered_fused_geometry(
+    preset, overrides, expected_heads, expected_index_heads
+):
+    from torchtitan_simulator.config import prepare_config
+    from torchtitan_simulator.model_overrides import ModelOverrides
+
+    from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import AscLightningIndexer
+    from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import AscCompressedSparseInnerAttention
+
+    simulation = SimulationConfig(
+        config=preset,
+        num_mtp_modules=1,
+        model_overrides=ModelOverrides(**overrides) if overrides is not None else None,
+    )
+    prepared = prepare_config(simulation)
+    model = prepared.trainer.model_spec.model
+    all_layers = [*model.layers, *model.mtp_layers]
+    assert all(
+        isinstance(layer.attention.inner_attention, AscCompressedSparseInnerAttention.Config) for layer in all_layers
+    )
+    for layer in all_layers:
+        inner = layer.attention.inner_attention
+        assert inner.num_heads == expected_heads
+        assert inner.head_dim == 512
+        assert inner.index_num_heads == expected_index_heads
+        assert inner.index_head_dim == 128
+    ratio4_layers = [layer for layer in all_layers if layer.attention.compress_ratio == 4]
+    assert ratio4_layers
+    assert all(isinstance(layer.attention.lightning_indexer, AscLightningIndexer.Config) for layer in ratio4_layers)

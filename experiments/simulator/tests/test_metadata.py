@@ -237,3 +237,38 @@ def test_native_smoke_with_opaque_metadata_wrappers_keeps_gradients_and_memory(m
     assert actual["capture_validation"]["graph_acyclic"]
     assert actual["capture_validation"]["peak_storage_unique"]
     assert all(getattr(ascendc, name) is opaque for name in METADATA_OPERATORS)
+
+
+def test_dsv4_carry_bounds_meta_bridge_preserves_multidoc_shape_and_restores_scope():
+    from torchtitan_simulator.compat.deepseek_v4 import (
+        install_deepseek_v4_input_adapter,
+        install_deepseek_v4_meta_support,
+    )
+    from torchtitan_simulator.compat.patches import PatchScope
+
+    from torchtitan_npu.models.deepseek_v4.cp_compressor import CarryExchange
+    from torchtitan_npu.models.deepseek_v4.metadata import KernelFrame
+    from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
+
+    original_bounds = CarryExchange._bounds
+    had_build_masks = hasattr(DeepSeekV4Model, "build_attention_masks")
+    carry = CarryExchange(CarryExchange.Config(ratio=4))
+    frame = to_meta_metadata(
+        KernelFrame(
+            cu_seqlens=torch.tensor([0, 64, 160, 256], dtype=torch.int32),
+            seqused=torch.tensor([64, 96, 96], dtype=torch.int32),
+        )
+    )
+    with pytest.raises(RuntimeError, match="abort"), PatchScope() as scope:
+        install_deepseek_v4_input_adapter(scope)
+        install_deepseek_v4_meta_support(scope)
+        assert hasattr(DeepSeekV4Model, "build_attention_masks")
+        bounds = carry._bounds(frame.cu_seqlens, first=124, width=132)
+        assert bounds.device.type == "meta" and bounds.dtype == torch.int32
+        assert bounds.shape == (3,)
+        assert bounds._sim_host_attention_values == (0, 36, 132)
+        with pytest.raises(RuntimeError, match="host cu_seqlens"):
+            carry._bounds(torch.empty(3, dtype=torch.int32, device="meta"), first=0, width=128)
+        raise RuntimeError("abort")
+    assert CarryExchange._bounds is original_bounds
+    assert hasattr(DeepSeekV4Model, "build_attention_masks") is had_build_masks

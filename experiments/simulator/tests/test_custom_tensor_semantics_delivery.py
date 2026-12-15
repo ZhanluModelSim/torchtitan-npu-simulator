@@ -83,3 +83,34 @@ def test_deepseek_v4_native_smla_captures_original_and_compressed_lengths():
             (1,),
             (32,),
         ]
+
+
+@pytest.mark.parametrize(
+    ("logical_rank", "expected_kv", "expected_cmp"),
+    [
+        (0, (128,), [(1,), (32,)]),
+        (1, (256,), [(2,), (64,)]),
+    ],
+    ids=["cp-rank0", "cp-rank1"],
+)
+def test_deepseek_v4_cp_smla_captures_rank_local_reach_lengths(logical_rank, expected_kv, expected_cmp):
+    workload = simulate(
+        SimulationConfig(
+            config="deepseek_v4_smoketest",
+            world_size=2,
+            logical_rank=logical_rank,
+            context_parallel_degree=2,
+            seq_len=256,
+        )
+    )
+    for primitive in ("sparse_flash_mla", "sparse_flash_mla_grad"):
+        nodes = [
+            node
+            for template in workload.step_templates.values()
+            for node in template.nodes.values()
+            if node.annotations["raw_op_type"] == f"cann_ops_transformer.{primitive}.default"
+        ]
+        assert len(nodes) == 4
+        geometries = [dict(node.attrs["attention_geometry"]) for node in nodes]
+        assert all(facts["query_lens"] == (128,) and facts["kv_lens"] == expected_kv for facts in geometries)
+        assert sorted(facts["compressed_lens"] for facts in geometries if "compressed_lens" in facts) == expected_cmp
