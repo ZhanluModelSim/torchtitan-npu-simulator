@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from _support.testing_utils import _SizeOnlyMesh, target_devices
 from torch.distributed._tensor import DeviceMesh, DTensor, Shard
