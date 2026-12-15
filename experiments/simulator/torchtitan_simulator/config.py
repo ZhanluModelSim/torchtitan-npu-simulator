@@ -591,6 +591,15 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
             "for a storage-only estimate. Build-only can still inspect the native bfloat16 model.",
             "training_dtype",
         )
+    if prepared.trainer.model_spec.name == "deepseek_v4_1" and prepared.trainer.training.dtype != "float32":
+        raise ConfigurationCheckError(
+            "capture_dtype",
+            "DeepSeek V4.1 capture requires training.dtype=float32: native FSDP expects uniform original "
+            "parameter dtype, but base bfloat16 mixes with explicit float32 attn_sink/mHC parameters. "
+            "Use mixed_precision_param=bfloat16 for native BF16 compute, or memory_parameter_storage_dtype "
+            "for a storage-only estimate. Build-only can still inspect the native bfloat16 model.",
+            "training_dtype",
+        )
     if prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1"} and prepared.trainer.training.dtype != "float32":
         raise ConfigurationCheckError(
             "capture_dtype",

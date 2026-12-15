@@ -146,7 +146,7 @@ class RuntimeSession:
             install_deepseek_v4_1_meta_support(self.patches)
             install_deepseek_v4_1_input_adapter(self.patches)
             self.capabilities["deepseek_v4_1_engram_meta_bridge"] = (
-                "Meta init for the host-offload Engram table; real residency stays CPU"
+                "Meta parameter and buffer init for the host-offload Engram table; real residency stays CPU"
             )
             self.capabilities["deepseek_v4_1_metadata_map"] = (
                 "build_attention_masks adapter producing the per-backend AttentionMetadataMap"

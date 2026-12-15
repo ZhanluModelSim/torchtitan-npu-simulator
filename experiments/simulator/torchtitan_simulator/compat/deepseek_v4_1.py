@@ -6,10 +6,13 @@
 """Meta-capture support for DeepSeek-V4.1's host-offload Engram table.
 
 The production Engram table is CPU-resident (``uses_host_offload``) and its
-initialization asserts a CPU weight. Meta capture builds the model on the meta
-device, where the assertion is wrong but nothing else changes: initialization
-performs no allocation and the table's real-device residency stays CPU, which
-is a memory-budget fact rather than a graph fact.
+initialization asserts a CPU weight while loading tokenizer compression maps
+from disk into non-persistent metadata buffers. Meta capture builds the model
+on the meta device, where the CPU assertion does not apply and moving NumPy
+buffers to meta discards their values anyway: initialization performs no
+allocation, materializes the five metadata buffers directly on meta without
+external tokenizer assets, and keeps the table's real-device residency as CPU
+(a memory-budget fact rather than a graph fact).
 
 The host sparse-gradient side effects are bridged explicitly for Meta (PR #19
 review): the pending sparse gradient accumulates on meta tensors instead of
@@ -307,6 +310,7 @@ def install_deepseek_v4_1_meta_support(scope):
     from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
         HostSparseOptimizersContainer,
     )
+    from torchtitan_npu.models.deepseek_v4_1.engram.core import EngramTable
     from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 
     def _meta_init_self_parameters(self):
@@ -319,6 +323,30 @@ def install_deepseek_v4_1_meta_support(scope):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(seed)
             self._init_param("weight", self.weight)
+
+    _production_init_self_buffers = EngramTable._init_self_buffers
+
+    def _meta_init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
+        device = buffer_device if buffer_device is not None else self.weight.device
+        resolved_device = torch.device(device)
+        if resolved_device.type != "meta":
+            return _production_init_self_buffers(self, buffer_device=buffer_device)
+        if self.vocab_size <= 0:
+            raise ValueError("Engram token compression map is empty.")
+        expected = self.expected_compressed_vocab_size
+        if expected is not None and expected <= 0:
+            raise ValueError(f"Engram expected compressed_vocab_size must be positive, got {expected}.")
+        # Meta buffers carry shape and dtype only: production's
+        # ``torch.from_numpy(...).to(device="meta")`` discards every concrete
+        # value after reading the tokenizer/map file from disk. Materialize the
+        # five non-persistent metadata buffers directly on meta so graph
+        # structure, sharding, and memory accounting stay identical without
+        # requiring external tokenizer or .npy assets.
+        self.token_id_map = torch.empty((self.vocab_size,), dtype=torch.int64, device=resolved_device)
+        self.head_vocab_sizes = torch.empty((len(self._head_vocab_sizes),), dtype=torch.int64, device=resolved_device)
+        self.offsets = torch.empty((len(self._head_vocab_sizes),), dtype=torch.int64, device=resolved_device)
+        self.hash_multipliers = torch.empty((max(self.ngram_orders),), dtype=torch.int64, device=resolved_device)
+        self.compressed_pad_id = torch.empty((), dtype=torch.int64, device=resolved_device)
 
     def _meta_container_clip_grad_norm(self, parameters, max_norm, **kwargs):
         from torchtitan.distributed.utils import clip_grad_norm_
@@ -333,6 +361,7 @@ def install_deepseek_v4_1_meta_support(scope):
         )
 
     scope.replace(HostEngramTable, "_init_self_parameters", _meta_init_self_parameters)
+    scope.replace(EngramTable, "_init_self_buffers", _meta_init_self_buffers)
     # The production accumulator moves rows to CPU and reads ids by value,
     # neither of which exists on meta; the meta twin keeps the FP32 sparse
     # accumulation structure (PR #19 review).

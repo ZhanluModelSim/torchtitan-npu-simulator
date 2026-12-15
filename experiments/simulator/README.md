@@ -67,7 +67,7 @@ DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和�
 
 运行时会在安装临时 patch 前检查所用 FSDP 私有调用边界；独立诊断及软件栈记录方法见[开发导航](docs/developer-guide.md#先核对环境)。该检查不替代真实负载捕获验证。
 
-模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`，Engram 表 Meta 桥）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
+模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`／`deepseek_v4_1_flash_text`，Engram 表 Meta 参数与缓冲桥）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
 
 ## 主要边界
 
