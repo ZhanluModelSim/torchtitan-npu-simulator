@@ -2,6 +2,7 @@
 待合入的上游 PR：
 - https://github.com/pytorch/torchtitan/pull/3634
 - https://github.com/pytorch/torchtitan/pull/4411
+- https://github.com/pytorch/torchtitan/pull/5468
 - https://github.com/pytorch/torchtitan/pull/4474
 - https://github.com/pytorch/torchtitan/pull/4734
 - https://github.com/pytorch/torchtitan/pull/4708
@@ -43,6 +44,7 @@ grep -L -E "Pending upstream PR: https://github.com/pytorch/(torchtitan|pytorch)
 | [#3634](https://github.com/pytorch/torchtitan/pull/3634) | 补充 DeepSeek-V4 所需的公共组件及训练接入 |
 | [#4474](https://github.com/pytorch/torchtitan/pull/4474) | 补齐部分初始化的 optimizer state，支持完整 checkpoint 恢复 |
 | [#4411](https://github.com/pytorch/torchtitan/pull/4411) | 为 DistMuon 补充 HSDP replica compute 去重 |
+| [#5468](https://github.com/pytorch/torchtitan/pull/5468) | 在固定 Local 负载基础上均衡 Owned、Shard、BlockShard 的计算块，保留原 NS 矩阵边界。依赖包含该功能后删除 `distributed/flex_shard/` 下的 `dist_muon.py`、`_optimizer_reshard_schedule.py` 及其启用入口 |
 | [#4734](https://github.com/pytorch/torchtitan/pull/4734) | 在支持的一维 SimpleFSDP 场景下，将 GraphTrainer 每个 microbatch 的 chunk-loss head 梯度 ReduceScatter 合并为一次，对应 `experiments/graph_trainer/chunked_loss` |
 | [#4708](https://github.com/pytorch/torchtitan/pull/4708) | 修复 functionalize_recompute_mutations_pass 和 EpOverlap 的冲突 |
 | [#4763](https://github.com/pytorch/torchtitan/pull/4763) | 向 GraphTrainer graph pass 提供运行时上下文，用于 auto-overlap 调度时整图 profiling |

@@ -7,3 +7,6 @@
 
 from ..models import base  # noqa: F401
 from . import fsdp  # noqa: F401
+
+# isort: split
+from . import flex_shard  # noqa: F401

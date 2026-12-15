@@ -34,7 +34,8 @@
       ".compile.dynamo_config"
     ],
     "torchtitan_npu/patches/torchtitan/distributed/__init__.py": [
-      ".fsdp"
+      ".fsdp",
+      ".flex_shard"
     ],
     "torchtitan_npu/patches/torchtitan/__init__.py": [
       ".components.metrics",
