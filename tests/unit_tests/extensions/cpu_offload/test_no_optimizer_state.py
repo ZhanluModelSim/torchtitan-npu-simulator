@@ -68,7 +68,14 @@ def test_cpu_offload_muon_factory_consumes_disabled_replica_dedup(monkeypatch) -
     monkeypatch.setattr(cpu_offload_muon, "CpuOffloadDistributedMuon", FakeMuon)
     monkeypatch.setattr(cpu_offload_muon, "LocalPrefetchRuntime", FakeLocalPrefetchRuntime)
 
-    staging = type("FakeStaging", (), {"stream": object()})()
+    local_stream = object()
+
+    def create_stream(*, device):
+        captured["stream_device"] = device
+        return local_stream
+
+    monkeypatch.setattr(cpu_offload_muon.torch_npu.npu, "Stream", create_stream)
+    staging = type("FakeStaging", (), {"stream": object(), "device": torch.device("npu:2")})()
     config = _muon_factory_config(staging=staging, enable_hsdp_replica_dedup=False)
     optimizer = config.build(params=[])
 
@@ -78,6 +85,9 @@ def test_cpu_offload_muon_factory_consumes_disabled_replica_dedup(monkeypatch) -
     assert captured["ns_steps"] == 3
     assert captured["compute_sharding_by_fqn"] == {}
     assert captured["bucket_configs"] == ()
+    assert captured["stream_device"] == torch.device("npu:2")
+    assert captured["local_stream"] is local_stream
+    assert captured["local_stream"] is not staging.stream
 
 
 def test_cpu_offload_muon_factory_rejects_enabled_replica_dedup() -> None:
@@ -245,8 +255,23 @@ def test_adamw_restore_continues_on_compute_device() -> None:
     assert state["exp_avg_sq"].device.type == "npu"
 
 
+@pytest.fixture
+def _muon_cpu_mesh(tmp_path):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    owns_process_group = not dist.is_initialized()
+    if owns_process_group:
+        dist.init_process_group("gloo", init_method=(tmp_path / "muon-store").as_uri(), rank=0, world_size=1)
+    try:
+        yield init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
+    finally:
+        if owns_process_group:
+            dist.destroy_process_group()
+
+
 @requires_npu
-def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
+def test_muon_checkpoint_roundtrip_steps_on_compute_device(_muon_cpu_mesh) -> None:
     """Save -> fresh optimizer -> real load_state_dict -> step again.
 
     Exercises the production restore chain: PyTorch's load cast sends the
@@ -255,24 +280,12 @@ def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
     ``step()`` re-validates the momentum storage layout before the bucket
     pipeline runs.
     """
-    import os
-    import socket
-
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Replicate, distribute_tensor
     from torchtitan.distributed.flex_shard.optimizer_reshard import BucketConfig, ComputeLayout, Owned
 
     from torchtitan_npu.extensions.cpu_offload.cpu_offload_muon import build_cpu_offload_distributed_muon
 
-    if not dist.is_initialized():
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(port))
-        dist.init_process_group(backend="gloo", rank=0, world_size=1)
-    mesh = init_device_mesh("cpu", mesh_shape=(1,), mesh_dim_names=("dp_shard",))
+    mesh = _muon_cpu_mesh
     device = torch.device("npu", torch_npu.npu.current_device())
 
     def make_parameter():
