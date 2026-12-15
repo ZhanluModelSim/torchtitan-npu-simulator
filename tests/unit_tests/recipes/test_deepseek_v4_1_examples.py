@@ -71,6 +71,36 @@ def recipe():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("precision", ["bf16", "block_fp8"])
+def test_a5_flash_text_recipe_limits_muon_to_four_layers(example_environment, precision):
+    config = ConfigLoader().load(
+        [
+            "--module",
+            "tests.integration_tests.v4_optional_recipes",
+            "--config",
+            f"dsv41_flash_a5_4p_ep4_eager_{precision}",
+        ]
+    )
+    assert config.model.n_layers == len(config.model.layers) == 4
+    assert config.model.kv_source_layers == config.model.index_source_layers == (2,)
+    assert config.model.candidate_source_layer == -1
+    assert "torchtitan_npu.override.common.rope.asc_half_rotation" not in config.override.imports
+
+    muon = next(group for group in config.optim.optimizer.optimizers if hasattr(group, "compute_sharding_by_fqn"))
+    assert {int(fqn.split(".")[1]) for fqn in muon.compute_sharding_by_fqn} == {0, 1, 2, 3}
+    assert len(muon.bucket_configs) == 4
+    assert {fqn for bucket in muon.bucket_configs for fqn in bucket.patterns} == set(muon.compute_sharding_by_fqn)
+
+    quantization = config.extension.quantization
+    assert quantization.enable_quantized_training == (precision == "block_fp8")
+    if precision == "block_fp8":
+        assert quantization.recipe == "all_block_fp8"
+        assert quantization.enable_fsdp_prequantize
+        assert ".attention.indexer.wq_b" in quantization.fsdp_prequantize_fqns
+        assert ".engram.gate.wkv" not in quantization.fsdp_prequantize_fqns
+
+
+@pytest.mark.cpu
 def test_a5_eight_rank_multimodal_qat_recipe(example_environment):
     config = ConfigLoader().load(
         [

@@ -54,7 +54,7 @@ python -m tests.integration_tests.run_tests \
 
 以下为已注册 Suite 的用途，不表示所有用例均已完成 0.4.0 迁移。实际执行还受 runner 的迁移门禁和硬件条件限制：
 * **`models`**：DeepSeek-V4、DeepSeek-V4.1 多卡基础训练冒烟与 Loss 对齐校验；
-* **`a5`** 在四张 Ascend 950 上运行两步 DeepSeek-V4 Flash EP4/FSDP4 训练，检查每步的全局平均 loss 是否为有限值。运行命令为 `.ci/integration_test.sh --test_suite a5`。
+* **`a5`** 在四张 Ascend 950 上运行 DeepSeek-V4 与 DeepSeek-V4.1 的 Flash 训练用例：四个用例各占四卡（EP4/FSDP4），覆盖 V4 与 V4.1 的 BF16 与 block-FP8，其中 V4 用例使用 43 层模型，V4.1 用例使用 24 专家模型的前四层。V4 的 block-FP8 用例还启用 FP8 Lightning Indexer 和 MXFP8 KV Norm，V4.1 的 block-FP8 用例仅启用 `all_block_fp8`。各用例训练两步，并检查每步的全局平均 loss 是否为有限值。运行命令为 `.ci/integration_test.sh --test_suite a5`。
 * **`deepseek_cp`**：V4 和 V4.1 BF16 双卡逐文档 CP 冒烟，只覆盖连续切分，各跑两步；单独运行；
 * **`torchft_last_words`**：单机四卡组成两个 FSDP2/EP2 的 TorchFT 副本，使用 DeepSeek-V4 小模型、MTP 和共享 checkpoint 目录。`dsv4_torchft_last_words_emergency_save_2x2` 在第 3 步开始前退出一个故障 rank，核对健康副本两个 rank 完成保存后正常退出，外部重启从第 2 步的临终 checkpoint 续训至第 6 步。`dsv4_torchft_last_words_numerical_2x2` 使用共同初态与逐 microbatch 输入，对比当前关闭和开启遗言时逐步的 loss、grad norm。要同时验证独立历史基线，需将 `LAST_WORDS_BASELINE_REPO` 指向 `71f3a5d47e0b004fc085a7ccb42d7479430f0e3e` 的完整干净源码。运行前安装 TorchFT 0.2.0，准备仓内 C4、DeepSeek tokenizer 测试资产及至少 96 GiB 可用磁盘。
 * **`deepseek_v4_checkpoint`**：DeepSeek-V4 分布式断点续训两阶段比对；

@@ -11,6 +11,7 @@ from torchtitan.components.optim import EMA
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import TokenDispatcherTransform, transform_model_config_
 
+from torchtitan_npu.config import QuantizationExtensionConfig
 from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
 from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import DeepEPTokenDispatcher
 from torchtitan_npu_recipes.tests.ci.deepseek_v4 import deepseek_v4_debugmodel_sft
@@ -18,6 +19,7 @@ from torchtitan_npu_recipes.tests.models.deepseek_v4 import (
     deepseek_v4_debugmodel,
     deepseek_v4_flash_43layers_16experts_eager_fp8,
 )
+from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_flash_4layers_24experts_text_a5
 
 
 def _integration_run(config):
@@ -29,20 +31,28 @@ def _integration_run(config):
     return config
 
 
-def dsv4_flash_a5_4p_ep4_eager():
-    seq_len = 512
-    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
-        parallelism=ParallelismConfig(
-            data_parallel_shard_degree=4,
-            expert_parallel_degree=4,
-            fsdp_reshard_after_forward="always",
-        ),
-        hf_assets_path="tests/assets/deepseek_v3",
-        seq_len=seq_len,
+def _a5_four_cards():
+    return ParallelismConfig(
+        data_parallel_shard_degree=4,
+        expert_parallel_degree=4,
+        fsdp_reshard_after_forward="always",
     )
+
+
+def _a5_flash_run(config):
+    seq_len = config.training.max_context_length
     config.training.num_tokens_per_microbatch_per_dp_rank = seq_len
     config.training.num_tokens_per_train_step = 4 * seq_len
     config.debug.seed = 42
+    return _integration_run(config)
+
+
+def _a5_v4_flash(seq_len=512):
+    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
+        parallelism=_a5_four_cards(),
+        hf_assets_path="tests/assets/deepseek_v3",
+        seq_len=seq_len,
+    )
     transform_model_config_(
         config.model,
         [
@@ -67,7 +77,27 @@ def dsv4_flash_a5_4p_ep4_eager():
         "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
         "torchtitan_npu.override.common.token_dispatcher.asc_deepep",
     ]
-    return _integration_run(config)
+    return _a5_flash_run(config)
+
+
+def dsv4_flash_a5_4p_ep4_eager():
+    return _a5_v4_flash()
+
+
+def dsv4_flash_a5_4p_ep4_eager_bf16():
+    config = _a5_v4_flash()
+    # Same A5 fused operators as the FP8 case; only the precision differs.
+    config.extension.quantization = QuantizationExtensionConfig()
+    return config
+
+
+def dsv41_flash_a5_4p_ep4_eager_bf16():
+    return _a5_flash_run(deepseek_v4_1_flash_4layers_24experts_text_a5(parallelism=_a5_four_cards()))
+
+
+def dsv41_flash_a5_4p_ep4_eager_block_fp8():
+    config = deepseek_v4_1_flash_4layers_24experts_text_a5(parallelism=_a5_four_cards(), block_fp8=True)
+    return _a5_flash_run(config)
 
 
 def dsv4_mxfp4_communication_fsdp2():

@@ -59,15 +59,15 @@ _DEFAULT_HF_ASSETS_PATH = "/path/to/DeepSeekV41_tokenizer"
 _DEFAULT_TEXT_DATA_FILES = "tests/assets/c4_test/data.json"
 _DEFAULT_SFT_DATASET = "/path/to/train.jsonl"
 
-_A5_PREQUANTIZE_FQNS = [
+_A5_TEXT_PREQUANTIZE_FQNS = [
     ".attention.wq_b",
     ".attention.wkv",
     ".attention.wo_a",
     ".attention.wo_b",
     ".attention.indexer.wq_b",
     ".feed_forward.shared_experts.w2",
-    ".engram.gate.wkv",
 ]
+_A5_PREQUANTIZE_FQNS = [*_A5_TEXT_PREQUANTIZE_FQNS, ".engram.gate.wkv"]
 
 # The 128-rank full recipe uses this.
 _A5_PREQUANTIZE_FQNS_FULL = [
@@ -406,6 +406,40 @@ def _make_trainer_config(
             ),
         ),
     )
+
+
+def deepseek_v4_1_flash_4layers_24experts_text_a5(
+    *, parallelism: ParallelismConfig, block_fp8: bool = False
+) -> DeepSeekV41Trainer.Config:
+    """Run the first four Flash layers with the A5 fused text operators and DeepEP."""
+    config = _make_trainer_config(
+        "deepseek_v4_1_flash_40layers_24experts_text",
+        seq_len=512,
+        parallelism=parallelism,
+        hf_assets_path="tests/assets/deepseek_v3",
+        moe_comm_backend="deepep",
+        engram_enabled=False,
+    )
+    # Retain the V4.1 A5 Muon swap path in both precisions, without the vision tower.
+    config.override.imports = _flash_overrides(
+        a5=True, fused_attention=True, moe_comm_backend="deepep", vision_rope=False, swap_optimizer=True
+    )
+    model = config.model
+    model.layers = model.layers[:4]
+    model.n_layers = len(model.layers)
+    model.compress_ratios = model.compress_ratios[: model.n_layers]
+    model.kv_source_layers = tuple(i for i in model.kv_source_layers if i < model.n_layers)
+    model.index_source_layers = tuple(i for i in model.index_source_layers if i < model.n_layers)
+    # The candidate pool starts at layer 20, outside this prefix.
+    model.candidate_source_layer = -1
+    config.optim.optimizer = _v41_optimizer_config(model)
+    if block_fp8:
+        quantization = config.extension.quantization
+        quantization.enable_quantized_training = True
+        quantization.recipe = "all_block_fp8"
+        quantization.enable_fsdp_prequantize = True
+        quantization.fsdp_prequantize_fqns = list(_A5_TEXT_PREQUANTIZE_FQNS)
+    return config
 
 
 def _apply_lora(config: TrainerEx.Config) -> TrainerEx.Config:
