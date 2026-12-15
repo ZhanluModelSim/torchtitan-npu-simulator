@@ -26,7 +26,7 @@
 
 ## Qwen 27B 文本 SFT
 
-以 Qwen3.5-27B 为例，默认使用 16 张 NPU。按[Qwen 训练环境说明](../../torchtitan_npu/models/qwen3_5/README.md#1-安装训练环境)准备依赖和编译器。将 `/models/Qwen3.5-27B` 替换为包含官方权重、tokenizer 和 chat template 的本地 HF 目录。以下命令使用[仓内对话样本](../../tests/assets/qwen3_5/alpaca.jsonl)，输出目录请选择本次短测的新目录。
+以 Qwen3.5-27B 为例，使用 8 张 Atlas A3 物理卡，每卡提供 2 个逻辑 NPU。启动脚本默认设置 `NGPU=16`，每个逻辑 NPU 对应一个训练进程。按[Qwen 训练环境说明](../../torchtitan_npu/models/qwen3_5/README.md#1-安装训练环境)准备依赖和编译器。将 `/models/Qwen3.5-27B` 替换为包含官方权重、tokenizer 和 chat template 的本地 HF 目录。以下命令使用[仓内对话样本](../../tests/assets/qwen3_5/alpaca.jsonl)，输出目录请选择本次短测的新目录。
 
 ```bash
 bash examples/qwen3_5/run_qwen_sft.sh \
