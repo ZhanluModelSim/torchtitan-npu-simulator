@@ -262,10 +262,16 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
                 parents.add(previous_copy[direction])
             copy_id = add_node(plan, direction, parents, block)
             previous_copy[direction] = copy_id
-            target = plan.forward_wait if direction == "d2h" else plan.backward
-            if target is not None:
-                wait_id = add_node(plan, direction, {copy_id}, target, wait=True)
-                for entry in boundary(target, entry=True):
+            # D2H copies overlap the neighbor forward window: their completion
+            # must not gate any forward compute. Real buffer reuse after the
+            # copy is allocator-mediated (record_stream), not a stream-level
+            # wait, and the DES has no allocator model; a forward barrier here
+            # serialized every layer copy between compute regions (measured
+            # 127/128 exposed D2H and +2.7s F span at 300B). H2D keeps its
+            # barrier: the backward block consumes the reloaded data.
+            if direction == "h2d" and plan.backward is not None:
+                wait_id = add_node(plan, direction, {copy_id}, plan.backward, wait=True)
+                for entry in boundary(plan.backward, entry=True):
                     nodes[entry].predecessors = sorted(set(nodes[entry].predecessors) | {wait_id})
     for node in nodes.values():
         for parent in node.predecessors:

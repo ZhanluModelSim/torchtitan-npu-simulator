@@ -133,7 +133,16 @@ def test_transfers_use_full_dependency_frontiers_and_wait_before_recompute():
     assert copies["h2d", "layers.2"].predecessors == []
     assert copies["h2d", "layers.1"].predecessors == sorted([7, copies["h2d", "layers.2"].op_id])
     assert any(copies["h2d", "layers.2"].op_id in nodes[parent].predecessors for parent in nodes[8].predecessors)
-    assert any(copies["d2h", "layers.0"].op_id in nodes[parent].predecessors for parent in nodes[5].predecessors)
+    # D2H completion must not gate any forward compute: the copy overlaps the
+    # neighbor window and later buffer reuse is allocator-mediated, not a
+    # stream-level wait. D2H completion waits no longer exist; only H2D keeps
+    # its backward-side barrier.
+    assert all(
+        copies["d2h", "layers.0"].op_id not in nodes[other].predecessors
+        for other in nodes
+        if nodes[other].annotations.get("comp_type") == "F"
+        and not nodes[other].annotations.get("raw_op_type", "").startswith("simulator.")
+    )
     assert nodes[4].predecessors == [3]
     assert _nodes(raw)[5].predecessors == [4]
     assert all(step.is_acyclic for step in result.step_templates.values())
