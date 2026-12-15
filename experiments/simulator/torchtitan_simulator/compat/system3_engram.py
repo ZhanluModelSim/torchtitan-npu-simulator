@@ -31,7 +31,12 @@ from torch.distributed._functional_collectives import all_reduce, all_to_all_sin
 from torch.distributed.device_mesh import DeviceMesh
 from torch.profiler import record_function
 
-from torchtitan_simulator.capture.collective_facts import collective_fact_scope
+from torchtitan_simulator.capture.collective_facts import (
+    collective_fact_scope,
+    retain_backward_facts,
+    uniform_split_rows,
+)
+from torchtitan_simulator.capture.comm_events import collective_dependencies
 from torchtitan_simulator.capture.dispatch_capture import (
     annotate_active_capture_events,
     get_active_capture,
@@ -424,7 +429,10 @@ def _exchange_engram_rows(
         "uniform_across_ranks": len(set(input_shapes)) == len(set(output_shapes)) == 1,
     }
     with collective_fact_scope(facts):
-        return all_to_all_single(tensor, receives[rank], sends[rank], mesh)
+        result = all_to_all_single(tensor, list(receives[rank]), list(sends[rank]), mesh)
+    if result.requires_grad:
+        retain_backward_facts(result, facts, source=tensor)
+    return result
 
 
 def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
@@ -528,13 +536,19 @@ def _balanced_omni_lookup(ctx, weight, row_ids, table):
         count, remainder = divmod(ids.numel(), size)
         # Rotate the remainder among sources. Rows and columns both sum to
         # the local request count, even on non-divisible Tiny batches.
-        requests = [[count + int((dst - src) % size < remainder) for dst in range(size)] for src in range(size)]
-        replies = [list(column) for column in zip(*requests, strict=True)]
-        order = torch.argsort(ids % size)
-        counts = torch.empty(size, dtype=torch.int64, device=ids.device)
-        count_rows = [[1] * size] * size
-        _exchange_omni_rows(counts, mesh, count_rows, count_rows)
-        ids = _exchange_omni_rows(ids.index_select(0, order), mesh, requests, replies) // size
+        if remainder:
+            requests = [[count + int((dst - src) % size < remainder) for dst in range(size)] for src in range(size)]
+            replies = [list(column) for column in zip(*requests, strict=True)]
+        else:
+            requests = replies = uniform_split_rows(size, count)
+        destinations = ids % size
+        counts = torch.zeros(size, dtype=torch.int64, device=ids.device)
+        counts.scatter_add_(0, destinations, torch.ones_like(destinations))
+        count_rows = uniform_split_rows(size, 1)
+        incoming = _exchange_omni_rows(counts, mesh, count_rows, count_rows)
+        order = torch.argsort(destinations)
+        with collective_dependencies(incoming):
+            ids = _exchange_omni_rows(ids.index_select(0, order), mesh, requests, replies) // size
         permutations.append(order)
         routes.append((mesh, requests, replies))
 

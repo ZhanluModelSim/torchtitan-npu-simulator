@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 from torchtitan_simulator.config import SimulationConfig, build_meta_model, prepare_config
+from torchtitan_simulator.memory.layer_scope import activation_layer_scope
 from torchtitan_simulator.runner import simulate
 
 
@@ -197,7 +198,7 @@ def test_dsa_ep_uses_owner_weights_and_both_fsdp_meshes():
         assert {"allgather", "reduce_scatter"} <= primitives
     exchanges = [event for event in events if event["comm_dim"] == "ep"]
     # Ten routed layers, each with count, dispatch, combine and two reverse exchanges.
-    assert len(exchanges) == 50
+    assert len(exchanges) == 50 + 3 * 4
     assert all(event["comm_ranks"] == [[8, 9, 10, 11]] for event in exchanges)
     nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
     gmms = [node for node in nodes if node.op_type == "grouped_mm"]
@@ -233,17 +234,57 @@ def test_dsa_rejects_missing_or_oversized_ep(ep):
 
 
 @pytest.mark.parametrize("world,ep", [(1, 1), (8, 2)])
-def test_dsa_rejects_unimplemented_mixed_precision(world, ep):
-    with pytest.raises(ValueError, match="FP32 model compute"):
-        prepare_config(
-            SimulationConfig(
-                config="omni100t_dsa_tiny",
-                seq_len=4,
-                world_size=world,
-                expert_parallel_degree=ep,
-                mixed_precision_param="bfloat16",
-            )
+def test_dsa_bf16_mm_preserves_fp32_master_weights_and_gradients(world, ep):
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            seq_len=8,
+            world_size=world,
+            expert_parallel_degree=ep,
+            mixed_precision_param="bfloat16",
+            enable_omni_fusion=True,
+            activation_checkpoint_mode="full",
         )
+    )
+    matrices = [
+        n
+        for step in run.step_templates.values()
+        for n in step.nodes.values()
+        if n.annotations["raw_op_type"] in {"aten.mm.default", "aten._grouped_mm.default"}
+    ]
+    assert {n.annotations["execution_kind"] for n in matrices} == {"original_forward", "backward", "recompute"}
+    assert all([x.dtype for x in n.inputs[:2]] == ["bfloat16", "bfloat16"] for n in matrices)
+    # Explicit dX and dW products in the streamed loss do not use Linear.
+    if world > 1:
+        assert any(n.annotations["raw_op_type"] == "aten._grouped_mm.default" for n in matrices)
+        assert any(n.inputs[0].shape == (18, 128) and n.inputs[1].shape == (128, 64) for n in matrices)
+    ann = run.iteration.schedule.annotations
+    for name in ("model.embed.weight", "model.layers.0.attn.wq.weight", "lm_head.weight"):
+        assert ann["parameter_layouts"][name]["dtype"] == "torch.float32"
+        assert ann["gradient_validation"][name]["dtype"] == "torch.float32"
+
+
+def test_dsa_full_checkpoint_offloads_one_ple_slice_per_layer():
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            seq_len=8,
+            activation_checkpoint_mode="full",
+            memory_offload_ac_saved_tensors=True,
+        )
+    )
+    plan = run.iteration.schedule.annotations["memory_plan"]
+    inputs = [r for r in plan.checkpoint_tensors if r.role == "input" and r.dtype == "float32"]
+    assert not any(r.shape == (1, 8, 16, 8) for r in inputs)
+    slices = [r for r in inputs if r.shape == (1, 8, 8) and r.residency_policy == "offloaded"]
+    assert len(slices) == 16
+    assert {activation_layer_scope(r.checkpoint_id) for r in slices} == {f"layers.{i}" for i in range(16)}
+    lifetimes = {t.tensor_id: t for t in plan.tensor_lifetimes}
+    assert len({lifetimes[r.tensor_id].storage_key for r in slices}) == 16
+
+    # Layer 0 has four FP32 residual streams, one PLE slice, positions and two history IDs.
+    transfers = {r["layer"]: r["transfer_bytes"] for r in plan.to_summary_dict()["activation_offload_by_layer"]}
+    assert transfers["layers.0"] == 8 * (4 * 64 + 8) * 4 + (8 + 8 + 2) * 8
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -273,15 +314,26 @@ def test_dsa_empty_expert_owner_keeps_backward_and_collectives(fused):
     assert all(event["comm_ranks"] == [list(range(8))] for event in exchanges)
 
 
-@pytest.mark.parametrize(("seq_len", "full_causal_layers"), [(4, 18), (8, 14), (9, 2)])
-def test_omni_fusion_respects_dsa_and_swa_limits(seq_len, full_causal_layers):
+@pytest.mark.parametrize(("seq_len", "full_causal_layers", "masked_layers"), [(4, 18, 0), (8, 14, 4), (9, 2, 4)])
+def test_omni_fusion_respects_dsa_and_swa_limits(seq_len, full_causal_layers, masked_layers):
     run = simulate(SimulationConfig(config="omni100t_dsa_tiny", seq_len=seq_len, enable_omni_fusion=True))
     raw = run.captured_workload or run
     ops = [
         node.annotations["raw_op_type"] for template in raw.step_templates.values() for node in template.nodes.values()
     ]
-    assert ops.count("npu.npu_fusion_attention_v3.default") == full_causal_layers
-    assert ops.count("npu.npu_fusion_attention_grad_v3.default") == full_causal_layers
+    assert ops.count("npu.npu_fusion_attention_v3.default") == full_causal_layers + masked_layers
+    assert ops.count("npu.npu_fusion_attention_grad_v3.default") == full_causal_layers + masked_layers
+    masked = [
+        node
+        for node in raw.step_templates["s0_F"].nodes.values()
+        if node.annotations["raw_op_type"] == "npu.npu_fusion_attention_v3.default"
+        and node.inputs[3].shape == (1, 1, seq_len, seq_len)
+    ]
+    assert len(masked) == masked_layers
+    for node in masked:
+        q, k, v, mask = node.inputs[:4]
+        assert q.shape[1] > k.shape[1] and k.shape == v.shape
+        assert mask.dtype == "bool"
     assert ops.count("aten.cos.default") == ops.count("aten.sin.default") == 1
     assert "npu.npu_rms_norm.default" in ops
     rotary = [
@@ -325,8 +377,8 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
         for node in fwd
         if node.op_type == "allgather" and node.annotations.get("fsdp_prefetch_type") == "forward"
     ]
-    assert prefetched[:3] == ["model.embed", "model.ple", "model.layers.0"]
-    assert prefetched[-1] == "lm_head"
+    assert prefetched[0] == "model.layers.0"
+    assert not {"model.embed", "model.ple", "lm_head"}.intersection(prefetched)
     sources = [
         node.annotations["fsdp_prefetch_source_fqn"]
         for node in fwd
@@ -334,10 +386,44 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     ]
     assert sources == ["model.layers.1", "model.layers.1"]
     assert {f"model.layers.{i}" for i in range(16)} <= set(prefetched)
-    assert sum(node.op_type == "allgather" for node in fwd) == 35
-    assert sum(node.op_type == "allgather" for node in bwd) == 34
-    assert sum(node.op_type == "reduce_scatter" for node in bwd) == 32
-    assert sum(node.op_type == "all_to_all" for node in fwd + bwd) == 82
+    # 29 ordinary FSDP groups and one streamed projection shared by all three heads.
+    for nodes in (fwd, bwd):
+        gathers = [node for node in nodes if node.op_type == "allgather"]
+        assert len(gathers) == 29 + 8
+        blocks = [node.outputs[0].shape for node in gathers if len(node.outputs[0].shape) == 2]
+        assert blocks == [(128, 64)] * 7 + [(104, 64)]
+    reductions = [node for node in bwd if node.op_type == "reduce_scatter"]
+    assert len(reductions) == 29 + 8
+    head_grads = [node for node in reductions if len(node.outputs[0].shape) == 2]
+    assert len(head_grads) == 8
+    assert all(node.annotations["gradient_reduction"] for node in head_grads)
+    assert all(node.annotations["communication_owner"] == "L1_STAGE" for node in head_grads)
+    assert all(node.inputs[0].dtype == "bfloat16" for node in head_grads)
+    assert all(node.attrs["collective_facts"]["reduction"]["operation"] == "SUM" for node in head_grads)
+    assert sum(node.op_type == "all_to_all" for node in fwd + bwd) == 82 + 24
+    for name, width in (("model.embed", 64), ("model.ple", 128), ("lm_head", 64)):
+        layout = annotations["parameter_layouts"][f"{name}.weight"]
+        assert layout["mesh_dim_names"] == ("fsdp",)
+        assert layout["local_shape"] == (125, width)
+        assert annotations["gradient_validation"][f"{name}.weight"]["local_shape"] == (125, width)
+    memory = annotations["memory_plan"]
+    assert not any(m.module_fqn in {"model.embed", "model.ple", "lm_head"} for m in memory.fsdp_residency_events)
+    embedding_grads = [
+        r.outputs[0].shape for r in memory.raw_events if r.raw_op_type == "aten.embedding_dense_backward.default"
+    ]
+    assert sorted(embedding_grads) == [(125, 64), (125, 64), (125, 128)]
+    short = "model.layers.3.mem.fw_b.weight"
+    assert annotations["parameter_layouts"][short]["original_shape"] == (1, 64)
+    assert annotations["parameter_layouts"][short]["local_shape"] == (8,)
+    assert annotations["gradient_validation"][short]["local_shape"] == (8,)
+    assert "model.layers.3.attn.wq_idx.weight" not in annotations["gradient_validation"]
+    assert annotations["gradient_validation"]["lm_head.weight"]["dtype"] == "torch.float32"
+    updates = {
+        name
+        for node in run.step_templates["s0_OPTIMIZER"].nodes.values()
+        for name in node.annotations.get("optimizer_updated_parameter_names", ())
+    }
+    assert {short, "model.embed.weight", "model.ple.weight", "lm_head.weight"} <= updates
 
     # A delayed EP payload must hold back its consumer without blocking
     # the independent shared projections. Count exchange is separate.
@@ -431,8 +517,10 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     assert receive.op_id in downstream(send, bwd)
 
     ops = Counter(node.annotations["raw_op_type"] for node in fwd + bwd)
-    for op, count in (("mhc_collapse", 32), ("mhc_expand", 32), ("mhc_sinkhorn_unclamped", 32), ("swiglu_clamp", 22)):
+    for op, count in (("omni_mhc_pre", 32), ("mhc_expand", 32), ("swiglu_clamp", 22)):
         assert ops[f"virt.{op}.default"] == ops[f"virt.{op}_backward.default"] == count
+    assert ops["virt.mhc_sinkhorn_unclamped.default"] == ops["virt.mhc_collapse.default"] == 0
+    assert ops["aten._safe_softmax.default"] == 0
     assert ops["aten.silu.default"] == 0
     assert ops["npu.npu_moe_token_permute.default"] == 20
     # Only the token permutation participates in backward. The other
@@ -442,7 +530,7 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     assert ops["npu.npu_moe_token_unpermute_grad.default"] == 10
     assert ops["torchtitan_npu.npu_moe_token_unpermute_grad_unweighted.default"] == 10
     for node in fwd + bwd:
-        if node.annotations["raw_op_type"].startswith("virt.mhc_"):
+        if node.annotations["raw_op_type"].startswith(("virt.mhc_", "virt.omni_mhc_")):
             assert node.attrs["tensor_semantics"]["version"] == 1
     assert all(
         node.inputs[0].shape[-1] == 65
@@ -463,3 +551,48 @@ def test_dsa_fused_ep_rejects_excessive_permute_indices():
                 local_batch_size=1,
             )
         )
+
+
+def test_masked_dsa_preserves_nontriangular_selection_and_grouped_gradients(monkeypatch):
+    import torch
+    import torch_npu
+    from torch.nn import functional as F
+    from torchtitan_simulator.compat.attention import masked_fusion_attention_v3
+
+    from torchtitan_npu.models.omni100t.layers import masked_gqa
+
+    # Two different selections, with rectangular CP-local query / global KV lengths.
+    visible = torch.tensor(
+        [[[[1, 0, 1, 0, 0], [0, 1, 0, 1, 0], [1, 0, 0, 0, 1]]], [[[0, 1, 1, 0, 0], [1, 0, 0, 1, 0], [0, 0, 1, 0, 1]]]],
+        dtype=torch.bool,
+    )
+    rng = torch.Generator().manual_seed(24)
+    q, k, v = (
+        torch.randn(2, h, t, 8, dtype=torch.float64, generator=rng, requires_grad=True)
+        for h, t in ((4, 3), (2, 5), (2, 5))
+    )
+    upstream = torch.randn(q.shape, dtype=q.dtype, generator=rng)
+
+    def grouped(query, key, value, atten_mask, head_num, input_layout, sparse_mode, scale):
+        assert head_num == 4 and input_layout == "BNSD" and sparse_mode == 0
+        assert key.shape == value.shape == (2, 2, 5, 8)
+        assert torch.equal(atten_mask, ~visible)
+        return F.scaled_dot_product_attention(query, key, value, attn_mask=~atten_mask, enable_gqa=True, scale=scale)
+
+    def forward(query, key, value, atten_mask, head_num, input_layout, sparse_mode, scale, **kwargs):
+        out = grouped(query, key, value, atten_mask, head_num, input_layout, sparse_mode, scale)
+        return out, torch.empty(0), torch.empty(0)
+
+    def backward(query, key, value, atten_mask, head_num, input_layout, sparse_mode, scale_value, dy, **kwargs):
+        with torch.enable_grad():
+            output = grouped(query, key, value, atten_mask, head_num, input_layout, sparse_mode, scale_value)
+            return torch.autograd.grad(output, (query, key, value), dy)
+
+    monkeypatch.setattr(torch_npu, "npu_fusion_attention_v3", forward)
+    monkeypatch.setattr(torch.ops.npu, "npu_fusion_attention_grad_v3", backward)
+    reference = masked_gqa(q, k, v, visible)
+    actual = masked_fusion_attention_v3(q, k, v, visible)
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (q, k, v), upstream), torch.autograd.grad(reference, (q, k, v), upstream)
+    )

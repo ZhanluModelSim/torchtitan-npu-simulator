@@ -13,7 +13,7 @@ from torchtitan_npu.models.system3.model import System3HostHashTable
 
 
 class OmniHostTable(System3HostHashTable):
-    """Own disjoint rows over EP and expert FSDP, without DP replicas."""
+    """Own disjoint host rows even when HBM shards are replicated."""
 
     routing_meshes: tuple[DeviceMesh, ...] = ()
 
@@ -32,9 +32,12 @@ class OmniHostTable(System3HostHashTable):
     def shard_meta_rows(self, dims) -> None:
         if not self.weight.is_meta:
             raise ValueError("Omni distributed host tables require Meta capture")
-        self._ep_mesh = dims.get_mesh("fsdp")
-        self.routing_meshes = tuple(mesh for mesh in (dims.get_mesh("ep"), dims.get_mesh("efsdp")) if mesh.size() > 1)
-        # ParallelDims orders the sparse mesh [efsdp, ep]. Owner = id % world,
+        self._ep_mesh = dims.get_mesh("loss" if dims.dp_replicate_enabled else "fsdp")
+        axes = ["ep", "efsdp"]
+        if dims.dp_replicate_enabled:
+            axes.append("dp_replicate")
+        self.routing_meshes = tuple(mesh for name in axes if (mesh := dims.get_mesh(name)).size() > 1)
+        # Sparse mesh order is [dp_replicate, efsdp, ep]. Owner = id % world,
         # local row = id // world. The first remainder ranks own one extra row.
         self._ep_size = self._ep_mesh.size()
         self._ep_rank = self._ep_mesh.get_local_rank()

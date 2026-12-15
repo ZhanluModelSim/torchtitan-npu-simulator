@@ -62,7 +62,7 @@ def test_full_host_engram_keeps_all_parameters_and_table_shapes():
     assert sum(param.numel() for param in model.parameters()) == 99_897_605_121_028
 
 
-@pytest.mark.parametrize(("world", "ep", "rank"), [(1, 1, 0), (8, 2, 0), (12, 4, 11)])
+@pytest.mark.parametrize(("world", "ep", "rank"), [(1, 1, 0), (8, 2, 0), (12, 4, 11), (64, 4, 63)])
 def test_host_rows_and_gradient_reach_owners_and_sparse_optimizer(world, ep, rank):
     workload = simulate(
         SimulationConfig(
@@ -125,9 +125,139 @@ def test_host_rows_and_gradient_reach_owners_and_sparse_optimizer(world, ep, ran
             assert plan["recv_rows"] == [list(col) for col in zip(*sends, strict=True)]
             assert all(sum(row) in {len(sends), 28} for row in sends)
         exchanges = [event for event in annotations["communication_events"] if event["comm_primitive"] == "all_to_all"]
-        # 50 MoE exchanges. Each table adds counts, ids, returned rows and gradient rows per axis.
-        assert len(exchanges) == 50 + 4 * 4 * 2
+        # Four host tables plus two token lookups and one PLE lookup.
+        # Each adds counts, ids, returned rows and gradient rows per axis.
+        vocab = [
+            n for n in nodes if n.attrs.get("collective_facts", {}).get("source") == "omni_vocab_balanced_lookup_v1"
+        ]
+        assert Counter(n.annotations["phase"] for n in vocab) == {"forward": 18, "backward": 6}
+        # Counts must reach the ID exchange before the variable-size payload is issued.
+        forward = [n for n in vocab if n.annotations["phase"] == "forward"]
+        by_id = {n.op_id: n for n in nodes}
+        for offset in range(0, len(forward), 6):
+            for axis in (0, 2):
+                counts, requests = forward[offset + axis : offset + axis + 2]
+                assert any(counts.op_id in by_id[op].predecessors for op in requests.predecessors)
+        if world == 64:
+            # 1000 rows split into shards of 16 leaves the final rank empty.
+            # It still requests its own tokens, and services no peer requests.
+            assert layouts["model.embed.weight"]["local_shape"] == (0, 64)
+            assert layouts["model.ple.weight"]["local_shape"] == (0, 128)
+            assert all(node.outputs[0].shape == (0,) for node in forward[3::6])
+            assert all(node.outputs[0].shape[0] == 7 for node in forward[5::6])
+        assert len(exchanges) == 50 + 7 * 4 * 2
         assert Counter(tuple(event["comm_ranks"][0]) for event in exchanges) == {
-            tuple(range(rank // ep * ep, rank // ep * ep + ep)): 50 + 16,
-            tuple(range(rank % ep, world, ep)): 16,
+            tuple(range(rank // ep * ep, rank // ep * ep + ep)): 50 + 28,
+            tuple(range(rank % ep, world, ep)): 28,
         }
+
+
+@pytest.mark.parametrize(
+    ("replicas", "mode", "offload"), [(2, "full", True), (4, "selective", False), (4, "none", True)]
+)
+def test_hsdp_gradient_groups_and_checkpoint_replay(replicas, mode, offload):
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            seq_len=8,
+            world_size=8,
+            logical_rank=7,
+            expert_parallel_degree=2,
+            data_parallel_replicate_degree=replicas,
+            enable_omni_fusion=True,
+            activation_checkpoint_mode=mode,
+            memory_offload_ac_saved_tensors=True,
+            memory_offload_optimizer_states=offload,
+        )
+    )
+    ann = run.iteration.schedule.annotations
+    assert ann["capture_validation"]["graph_acyclic"]
+    assert ann["memory_plan"].offload_optimizer_states is offload
+    layouts = ann["parameter_layouts"]
+    for name in ("model.ple.weight", "lm_head.weight", "model.embed.weight"):
+        assert layouts[name]["mesh_shape"] == (replicas, 8 // replicas)
+        assert layouts[name]["local_shape"][0] == 1000 // (8 // replicas)
+        assert layouts[name]["local_shape"] == ann["gradient_validation"][name]["local_shape"]
+    assert layouts["model.layers.2.ffn.w_gate"]["local_shape"][0] == 8 // 2 * 32 // (4 // replicas)
+    assert layouts["model.layers.3.mem.table.weight"]["local_shape"] == (498, 16)
+    events = ann["communication_events"]
+    sums = [event for event in events if event["comm_primitive"] == "allreduce" and event["gradient_reduction"]]
+    # 16 decoder layers, two MTP heads, root, ten expert groups,
+    # two token lookups, PLE and the streamed output projection.
+    assert len(sums) == 16 + 2 + 1 + 10 + 4
+    assert all(event["dtype"] == "bfloat16" for event in sums)
+    assert all(
+        ann["gradient_validation"][name]["dtype"] == "torch.float32"
+        for name in ("model.ple.weight", "lm_head.weight", "model.embed.weight")
+    )
+    assert all(tuple(event["comm_ranks"][0]) == tuple(range(8 // replicas - 1, 8, 8 // replicas)) for event in sums)
+    nodes = [node for template in run.step_templates.values() for node in template.nodes.values()]
+    assert sum(node.annotations["raw_op_type"] == "virt.sparse_adam_update.default" for node in nodes) == 4
+    lookup = [
+        node
+        for node in nodes
+        if node.annotations["phase"] == "forward"
+        and node.attrs.get("collective_facts", {}).get("source") == "omni_engram_balanced_lookup_v1"
+    ]
+    axes = 3 if replicas == 2 else 2
+    assert len(lookup) == 4 * axes * 3
+    by_id = {node.op_id: node for node in nodes}
+    for offset in range(0, len(lookup), axes * 3):
+        for axis in range(axes):
+            start = offset + axis * 2
+            counts, requests = lookup[start : start + 2]
+            assert any(counts.op_id in by_id[op].predecessors for op in requests.predecessors)
+    replay = [node for node in nodes if node.annotations.get("is_recompute", False)]
+    assert bool(replay) == (mode != "none")
+    if replay:
+        assert any(node.annotations["raw_op_type"] == "aten.linalg_solve_triangular.default" for node in replay)
+        exchanges = [node for node in replay if node.op_type == "all_to_all"]
+        assert bool(exchanges) == (mode == "full")
+
+
+def test_context_sharding_captures_separate_activation_and_replica_reductions():
+    workload = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            seq_len=14,
+            world_size=8,
+            logical_rank=7,
+            expert_parallel_degree=2,
+            data_parallel_replicate_degree=2,
+            context_parallel_degree=2,
+            activation_checkpoint_mode="selective",
+            enable_omni_fusion=True,
+            memory_offload_ac_saved_tensors=True,
+        )
+    )
+    ann = workload.iteration.schedule.annotations
+    assert ann["parameter_layouts"]["model.ple.weight"]["local_shape"] == (250, 128)
+    events = ann["communication_events"]
+    activation_rs = [r for r in events if r["comm_primitive"] == "reduce_scatter" and not r["gradient_reduction"]]
+    # Ten KV writer pairs, four fast-weight inputs, two MTP KV pairs.
+    assert len(activation_rs) == 2 * 10 + 4 + 2 * 2
+    assert all(tuple(r["comm_ranks"][0]) == (6, 7) for r in activation_rs)
+    replay = [
+        n
+        for step in workload.step_templates.values()
+        for n in step.nodes.values()
+        if n.annotations.get("is_recompute", False) and "engram_transfer" in n.attrs
+    ]
+    assert Counter((n.attrs["engram_transfer"]["direction"], n.attrs["engram_transfer"]["bytes"]) for n in replay) == {
+        ("d2h", 7 * 4 * 8): 4,
+        ("h2d", 7 * 4 * 16 * 4): 4,
+    }
+
+
+@pytest.mark.parametrize(("cp", "seq"), [(2, 7), (4, 16)])
+def test_context_sharding_rejects_unsupported_partitions(cp, seq):
+    with pytest.raises(ValueError, match="Omni CP"):
+        prepare_config(
+            SimulationConfig(
+                config="omni100t_dsa_tiny_host",
+                seq_len=seq,
+                world_size=8,
+                expert_parallel_degree=2,
+                context_parallel_degree=cp,
+            )
+        )

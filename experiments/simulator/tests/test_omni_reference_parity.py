@@ -249,3 +249,53 @@ def test_dsa_half_rotary_matches_reference_forward_and_gradient(width):
     torch.testing.assert_close(result, expected)
     grad = x.flip(-1).detach()
     torch.testing.assert_close(torch.autograd.grad(result, x, grad)[0], torch.autograd.grad(expected, x, grad)[0])
+
+
+@pytest.mark.parametrize("policy", ["full", "selective"])
+def test_dsa_replay_matches_reference_loss_and_gradients(dsa_reference, policy, monkeypatch):
+    from types import SimpleNamespace
+
+    from torchtitan.distributed.activation_checkpoint import FullAC
+    from torchtitan_simulator.compat.checkpoint import logical_named_parameters
+    from torchtitan_simulator.compat.omni100t import document_labels
+    from torchtitan_simulator.selective_ac import SimulatorSelectiveAC
+
+    monkeypatch.setattr("torchtitan.distributed.activation_checkpoint._disable_dynamo_lru_cache", lambda: None)
+    # No accelerator tensors participate in this CPU oracle.
+    monkeypatch.setattr(torch.utils.checkpoint.DefaultDeviceType, "_default_device_type", "cpu")
+    _, reference = dsa_reference
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(83)
+        expected = reference.Omni100TForCausalLM(reference.Omni100TConfig.tiny()).train()
+        config = config_registry.omni100t_dsa_tiny(num_mtp_layers=2)
+        model = config.model_spec.model.build().train()
+        ref_state = expected.state_dict()
+        model.load_state_dict({name: ref_state[_reference_key(name)] for name in model.state_dict()})
+        tokens = torch.randint(0, expected.cfg.vocab_size, (2, 13))
+    config.model_spec.parallelize_fn(
+        model,
+        parallel_dims=SimpleNamespace(world_size=1, cp=1),
+        training=config.training,
+        parallelism=config.parallelism,
+        compile_config=config.compile,
+        ac_config=(FullAC if policy == "full" else SimulatorSelectiveAC).Config(),
+        dump_folder="",
+    )
+    calls = []
+    model.layers[3]._checkpoint_wrapped_module.register_forward_pre_hook(lambda *_: calls.append(1))
+    labels = document_labels(tokens)
+    loss_fn = config.loss.build(compile_config=config.compile)
+    loss, _ = loss_fn(model(tokens), labels, global_valid_tokens=(labels != -100).sum())
+    oracle = expected(tokens, n_loops=2, labels=tokens)["loss"]
+    torch.testing.assert_close(loss, oracle, rtol=2e-6, atol=2e-6)
+    loss.backward()
+    oracle.backward()
+    assert len(calls) == 2
+    for index, layer in enumerate(model.layers):
+        if hasattr(layer.ffn, "route_tau"):
+            ref_ffn = expected.model.layers[index].ffn
+            torch.testing.assert_close(layer.ffn.route_tau, ref_ffn.route_tau)
+            torch.testing.assert_close(layer.ffn.route_bias, ref_ffn.route_bias)
+    params = dict(expected.named_parameters())
+    for name, param in logical_named_parameters(model):
+        torch.testing.assert_close(param.grad, params[_reference_key(name)].grad, rtol=2e-4, atol=2e-6, msg=name)

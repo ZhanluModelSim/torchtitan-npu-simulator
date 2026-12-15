@@ -54,6 +54,33 @@ def causal_fusion_attention_v3(query, key, value, scale=None):
     )
 
 
+def masked_fusion_attention_v3(query, key, value, visible):
+    """Full BNSD mask for hard-selected GQA. The mask already includes causality."""
+    import torch_npu
+
+    if visible.dtype != torch.bool or visible.shape != (query.size(0), 1, query.size(2), key.size(2)):
+        raise ValueError("Masked GQA requires a boolean [batch, 1, query, key] visibility mask")
+    if key.shape != value.shape or query.size(1) % key.size(1):
+        raise ValueError("Masked GQA requires matching KV and a whole number of query groups")
+    # NPU masks exclude True positions, opposite to SDPA. A compressed
+    # triangular template cannot encode the per-query top-k selection.
+    return _FusionAttentionV3MetaAutograd.apply(
+        query,
+        key,
+        value,
+        ~visible,
+        None,
+        query.size(1),
+        query.size(-1) ** -0.5,
+        2147483647,
+        2147483647,
+        torch_npu.npu_fusion_attention_v3,
+        "BNSD",
+        0,
+        None,
+    )
+
+
 class _FusionAttentionV3MetaAutograd(torch.autograd.Function):
     @staticmethod
     def forward(

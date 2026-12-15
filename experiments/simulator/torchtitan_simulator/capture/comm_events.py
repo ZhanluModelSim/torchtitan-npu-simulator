@@ -25,7 +25,18 @@ if TYPE_CHECKING:
     from torchtitan_simulator.ir.tensor_meta import TensorMeta
 
 _event_counter = itertools.count()
+_explicit_gradient_reduction = contextvars.ContextVar("simulator_explicit_gradient_reduction", default=False)
 _collective_dependencies = contextvars.ContextVar("simulator_collective_dependencies", default=())
+
+
+@contextmanager
+def explicit_gradient_reduction() -> Iterator[None]:
+    """Identify an owner-sharded weight reduction outside FSDPParamGroup hooks."""
+    token = _explicit_gradient_reduction.set(True)
+    try:
+        yield
+    finally:
+        _explicit_gradient_reduction.reset(token)
 
 
 @contextmanager
@@ -484,7 +495,10 @@ def _record_comm_with_l0(
                 ]
     except ImportError:
         pass
-    event.gradient_reduction = bool(event.fsdp_group_id) and comm_primitive in {"reduce_scatter", "allreduce"}
+    event.gradient_reduction = (bool(event.fsdp_group_id) or _explicit_gradient_reduction.get()) and comm_primitive in {
+        "reduce_scatter",
+        "allreduce",
+    }
     # For FSDP collective comm (allgather/reduce_scatter), record the active
     # stage so build_schedule_plan can match the plan's UNSHARD/RESHARD action
     # (by stage) to this CommEvent + its L0 op_id. (P2P events already set

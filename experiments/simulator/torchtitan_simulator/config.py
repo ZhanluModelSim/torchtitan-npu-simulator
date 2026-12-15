@@ -483,24 +483,37 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if trainer.debug.moe_force_load_balance:
         adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
     else:
-        if simulation.activation_checkpoint_mode != "none":
+        dsa = trainer.model_spec.flavor in {"dsa", "dsa_tiny"}
+        if dsa and trainer.training.mixed_precision_param == "bfloat16":
+            adaptations.append("Omni BF16 matrix products including output loss and gradients, FP32 master weights")
+        if not dsa and simulation.activation_checkpoint_mode != "none":
             raise ValueError("Omni Tiny does not support activation checkpointing")
         if simulation.world_size != 1:
-            if any(
-                degree != 1
-                for degree in (
-                    simulation.data_parallel_replicate_degree,
-                    simulation.tensor_parallel_degree,
-                    simulation.context_parallel_degree,
+            cp = simulation.context_parallel_degree
+            if simulation.tensor_parallel_degree != 1:
+                raise ValueError("Omni distributed capture requires TP=1")
+            if cp > 1:
+                if not dsa or cp != 2 or simulation.seq_len % cp:
+                    raise ValueError("Omni CP requires DSA, CP=2 and an even sequence length")
+                adaptations.append(
+                    "Omni CP: contiguous shards, full K/V and index keys, full-sequence fast weights on each "
+                    "rank, document-level n-gram history and padded MTP targets"
                 )
-            ):
-                raise ValueError("Omni distributed capture requires fully sharded DP without TP/CP")
+            if simulation.data_parallel_replicate_degree > 1:
+                if not dsa:
+                    raise ValueError("Omni DP replication requires DSA")
+                adaptations.append("Omni HSDP: replica gradient sums for dense, expert and vocabulary shards")
             ep = simulation.expert_parallel_degree
             if trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                model.fsdp_capture_layout = True
+                adaptations.append(
+                    "Omni FSDP: balanced request routing to nonempty vocabulary shards, streamed full-vocabulary "
+                    "loss shared with MTP, and flat shards for uneven linear weights"
+                )
                 if ep <= 1 or trainer.model_spec.model.geometry.n_experts % ep:
                     raise ValueError("Omni100T DSA requires EP > 1 dividing the expert count")
                 if simulation.enable_omni_fusion:
-                    slots = trainer.training.local_batch_size * simulation.seq_len * round(model.geometry.k_avg)
+                    slots = trainer.training.local_batch_size * (simulation.seq_len // cp) * round(model.geometry.k_avg)
                     if slots >= 16_777_215:
                         raise ValueError(
                             "Omni100T fused token permute requires fewer than 16777215 local route indices"
@@ -518,7 +531,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
             adaptations.append("Omni100T DSA uses static depth with balanced Meta expert rows and channel widths")
             if model.geometry.host_engram:
                 adaptations.append(
-                    "Omni Engram: host SparseAdam, row ownership across EP and expert FSDP, "
+                    "Omni Engram: host SparseAdam, unique row ownership across EP, expert FSDP and DP replicas, "
                     "balanced pre-deduplication requests on each routing axis"
                 )
         else:

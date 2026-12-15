@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.distributed import _functional_collectives as funcol
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.nn import functional as F
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
@@ -177,6 +179,14 @@ class Omni100TDsaGeometry(TinyGeometry):
         )
 
 
+class LayerReplay:
+    """Each checkpoint invocation keeps its own pre-update router state."""
+
+    def __init__(self, cp_mesh: DeviceMesh | None) -> None:
+        self.cp_mesh = cp_mesh
+        self.routing: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
 class SequenceState:
     # Keep one cache per batch across all layers and loop passes. FSDP's
     # backward hook rebuilds input dataclasses and containers, so this mutable
@@ -188,23 +198,61 @@ class SequenceState:
         self.rotary_tables: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def _gather_sequence(tensor, axis: int, mesh: DeviceMesh | None):
+    if mesh is None:
+        return tensor
+    # Gather in sequence order. Autograd sums contributions to each local
+    # shard via reduce-scatter, including gradients from later query ranks.
+    local = tensor.movedim(axis, 0).contiguous()
+    return funcol.all_gather_single(local, 0, mesh).movedim(0, axis)
+
+
 @dataclass
 class StepCtx:
     pos: torch.Tensor
     cache: SequenceState
     ids_ctx: torch.Tensor
     ple: torch.Tensor
+    cp_mesh: DeviceMesh | None = None
 
     def rotate(self, x: torch.Tensor, theta: float) -> torch.Tensor:
         return rope(x, self.pos, theta)
 
 
+def _projection(x, weight, dtype):
+    # Keep the surrounding residuals, router and fast-weight recurrence in
+    # their input precision. Autograd uses the same matrix dtype for dX/dW.
+    if dtype is None:
+        return F.linear(x, weight)
+    return F.linear(x.to(dtype), weight.to(dtype)).to(x.dtype)
+
+
 class Linear(nn.Linear, Module):
+    mm_dtype: torch.dtype | None = None
+
     def __init__(self, in_features: int, out_features: int) -> None:
         super().__init__(in_features, out_features, bias=False)
 
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        weight = self.weight
+        if weight.ndim == 1:
+            weight = weight.view(self.out_features, self.in_features)
+        return _projection(input, weight, self.mm_dtype)
+
 
 class Embed(nn.Embedding, Module):
+    routing_meshes: tuple = ()
+    vocab_reduce_dtype: torch.dtype = torch.float32
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if not self.routing_meshes:
+            return super().forward(input)
+        from .vocabulary import local_weight, lookup_rows
+
+        return lookup_rows(
+            local_weight(self.weight, self.vocab_reduce_dtype), input, self.num_embeddings, self.routing_meshes
+        )
+
     def __init__(self, cfg: TinyGeometry, n: int, d: int):
         super().__init__(n, d)
         nn.init.normal_(self.weight, std=cfg.init_std)
@@ -354,6 +402,14 @@ def causal_gqa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> t
     return F.scaled_dot_product_attention(query, key, value, is_causal=True)
 
 
+def masked_gqa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, visible: torch.Tensor) -> torch.Tensor:
+    """Use the writer's exact visibility mask, including the query token itself."""
+    repeat = query.shape[1] // key.shape[1]
+    return F.scaled_dot_product_attention(
+        query, key.repeat_interleave(repeat, 1), value.repeat_interleave(repeat, 1), attn_mask=visible
+    )
+
+
 class DSAGlobalAttention(Module):
     """Raw GQA K/V and hard token selection shared by a KV-writer group."""
 
@@ -382,7 +438,7 @@ class DSAGlobalAttention(Module):
         distance = pos[:, None] - key_pos[None, :]
         score = score + c.dsa_tie_eps / (1 + distance.clamp_min(0).float())
         indices = score.masked_fill(distance < 0, float("-inf")).topk(min(c.dsa_top_k, key.shape[1]), -1).indices
-        if x.is_meta and key.shape[1] <= c.dsa_top_k:
+        if x.is_meta and key.shape[1] == t and t <= c.dsa_top_k:
             # Capture supplies positions 0..T-1. Every causal key fits.
             return None
         # One [B,T,L] selection shared by the writer and its readers.
@@ -400,18 +456,14 @@ class DSAGlobalAttention(Module):
         if write:
             st["gk"] = ctx.rotate(self.wk(x).view(b, t, kv_heads, hd).transpose(1, 2), c.rope_theta)
             st["gv"] = self.wv(x).view(b, t, kv_heads, hd).transpose(1, 2)
-            st["ik"] = self.wk_idx(x)
+            st["gk"] = _gather_sequence(st["gk"], 2, ctx.cp_mesh)
+            st["gv"] = _gather_sequence(st["gv"], 2, ctx.cp_mesh)
+            st["ik"] = _gather_sequence(self.wk_idx(x), 1, ctx.cp_mesh)
         if self.writer == self.idx:
             ctx.cache.dsa_selection[self.writer] = self._select(x, st["ik"], ctx.pos)
         k, v = st["gk"], st["gv"]
         selection = ctx.cache.dsa_selection[self.writer]
-        if selection is None:
-            result = causal_gqa(q, k, v)
-        else:
-            repeat = h // kv_heads
-            result = F.scaled_dot_product_attention(
-                q, k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1), attn_mask=selection[:, None]
-            )
+        result = causal_gqa(q, k, v) if selection is None else masked_gqa(q, k, v, selection[:, None])
         return self.wo(result.transpose(1, 2).reshape(b, t, h * hd))
 
 
@@ -436,6 +488,8 @@ class SWAttention(Module):
         if write:
             k = ctx.rotate(self.wk(x).view(B, T, Hk, hd).transpose(1, 2), c.rope_theta)
             v = self.wv(x).view(B, T, Hk, hd).transpose(1, 2)
+            k = _gather_sequence(k, 2, ctx.cp_mesh)
+            v = _gather_sequence(v, 2, ctx.cp_mesh)
             if "k" not in st:
                 st["k"], st["v"] = k[:, :, :0], v[:, :, :0]
             st["k"] = torch.cat([st["k"], k], 2)
@@ -481,6 +535,7 @@ class MoE(Module):
         self.router = Linear(d, E)
         # Training-time controllers, not gradient-trained: bias balances expert load (selection
         # only), tau steers the mean k toward k_avg. Both are frozen in eval mode.
+        self.mm_dtype: torch.dtype | None = None
         self.register_buffer("route_bias", torch.zeros(E))
         self.register_buffer("route_tau", torch.full((), float(cfg.route_threshold)))
         self.w_gate = nn.Parameter(torch.empty(E, ff, d))
@@ -550,15 +605,16 @@ class MoE(Module):
         output = self._grouped_experts(payload, local_counts)
         return self.token_dispatcher.combine(output, metadata, x), None
 
-    def _route(self, scores, later: bool = False):
+    def _route(self, scores, later: bool = False, *, routing=None):
         c = self.cfg
+        bias, tau = (self.route_bias, self.route_tau) if routing is None else routing
         k = c.later_k if later else c.k_max
-        _, idx = (scores + self.route_bias).topk(k, -1)
+        _, idx = (scores + bias).topk(k, -1)
         vals = scores.gather(-1, idx)
         if later:
             keep = torch.ones_like(vals, dtype=torch.bool)
         else:
-            keep = vals >= self.route_tau
+            keep = vals >= tau
             keep[:, : c.k_min] = True
         w = vals * keep
         return idx, keep, w / w.sum(-1, keepdim=True)
@@ -572,21 +628,35 @@ class MoE(Module):
         return torch.where(keep, g, torch.zeros_like(g))
 
     @torch.no_grad()
-    def _update_routing(self, idx, keep):
+    def _update_routing(self, idx, keep, cp_mesh=None):
         c = self.cfg
         if idx.is_meta:
             load = torch.zeros_like(self.route_bias)
             load.scatter_add_(0, idx.flatten(), keep.flatten().to(load.dtype))
         else:
             load = torch.bincount(idx[keep], minlength=c.n_experts).to(self.route_bias.dtype)
+        if cp_mesh is not None:
+            load = funcol.all_reduce(load, "sum", cp_mesh)
+            fanout = load.sum() / (keep.size(0) * cp_mesh.size())
+        else:
+            fanout = keep.sum(-1).float().mean()
         self.route_bias -= c.route_bias_lr * torch.sign(load - load.mean())
-        err = (keep.sum(-1).float().mean() - c.k_avg) / c.k_avg
+        err = (fanout - c.k_avg) / c.k_avg
         self.route_tau.add_(c.route_tau_lr * err).clamp_(0.01, 0.99)
 
-    def forward(self, x: torch.Tensor, later: bool = False) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, later: bool = False, *, replay: LayerReplay | None = None, cp_mesh=None
+    ) -> torch.Tensor:
         x2 = x.reshape(-1, self.cfg.d_model)
         scores = torch.sigmoid(self.router(x2).float())
-        idx, keep, weights = self._route(scores, later)
+        update = self.training and not later
+        if replay is not None and update:
+            # Both checkpoint passes must use the original threshold and bias.
+            # Only the first pass advances the controller for the next batch.
+            update = replay.routing is None
+            if update:
+                replay.routing = (self.route_bias.clone(), self.route_tau.clone())
+        idx, keep, weights = self._route(scores, later, routing=replay.routing if replay else None)
         shared_output = None
         if hasattr(self, "token_dispatcher"):
             if not x.is_meta:
@@ -597,8 +667,8 @@ class MoE(Module):
         else:
             out = self._local_experts(x2, idx, keep, weights, later)
 
-        if self.training and not later:
-            self._update_routing(idx, keep)
+        if update:
+            self._update_routing(idx, keep, cp_mesh)
         if shared_output is None:
             for shared in self.shared:
                 out = out + shared(x2)
@@ -620,11 +690,13 @@ class MoE(Module):
         for expert, rows, slots, max_groups in layout:
             width = max_groups * group_width
             xe = x2[rows]
-            gate = F.linear(xe, self.w_gate[expert, :width])
-            up = F.linear(xe, self.w_up[expert, :width])
+            gate = _projection(xe, self.w_gate[expert, :width], self.mm_dtype)
+            up = _projection(xe, self.w_up[expert, :width], self.mm_dtype)
             used_width = groups[rows, slots, None] * group_width
             mask = torch.arange(width, device=x2.device) < used_width
-            ye = F.linear(gated_activation(up, gate) * mask.to(x2.dtype), self.w_down[expert, :, :width])
+            ye = _projection(
+                gated_activation(up, gate) * mask.to(x2.dtype), self.w_down[expert, :, :width], self.mm_dtype
+            )
             out.index_add_(0, rows, ye * weights[rows, slots, None])
 
         return out
@@ -873,7 +945,12 @@ class MemoryLayer(Module):
         g = torch.sigmoid((self.gate_nx(x) * self.gate_nk(kx)).sum(-1, keepdim=True) / math.sqrt(c.d_model))
         out = g * vx
         st = ctx.cache.fw.setdefault(self.idx, {})
-        out = out + self.fw_o(self._fast_weights(x, st, write))
+        # Fast weights depend on the prefix state and incomplete prior
+        # chunks. Replay the full recurrence and project only local outputs.
+        fast = self._fast_weights(_gather_sequence(x, 1, ctx.cp_mesh), st, write)
+        if ctx.cp_mesh is not None:
+            fast = fast.narrow(1, ctx.cp_mesh.get_local_rank() * T, T)
+        out = out + self.fw_o(fast)
         return out
 
 
@@ -916,15 +993,18 @@ class StreamMix(Module):
         self.post_b = nn.Parameter(post)
         self.res_b = nn.Parameter(torch.eye(n) * 4.0)
 
-    def forward(self, X, fn: Callable):
+    def _pre(self, X):
         c, n = self.cfg, self.n
         B, T, _, d = X.shape
         dyn = self.proj(self.norm(X.reshape(B, T, n * d))).float()
         a = torch.sigmoid(self.pre_b + dyn[..., :n])
         b = 2 * torch.sigmoid(self.post_b + dyn[..., n : 2 * n])
         matrix = sinkhorn(self.res_b + dyn[..., 2 * n :].view(B, T, n, n), c.sinkhorn_iters)
-        y = fn(collapse_streams(X, a))
-        return expand_streams(X, matrix, b, y)
+        return collapse_streams(X, a), b, matrix
+
+    def forward(self, X, fn: Callable):
+        collapsed, post, matrix = self._pre(X)
+        return expand_streams(X, matrix, post, fn(collapsed))
 
 
 class DecoderLayer(Module):
@@ -957,8 +1037,22 @@ class DecoderLayer(Module):
         else:
             self.ffn = None  # attention(+memory)-only layer
 
-    def forward(self, x: torch.Tensor, ctx: StepCtx, first_pass: bool, run_ffn: bool = True) -> torch.Tensor:
-        ple = ctx.ple[:, :, self.idx]
+    def forward(
+        self, x: torch.Tensor, ctx: StepCtx | LayerReplay, first_pass: bool, run_ffn: bool = True, *checkpoint_inputs
+    ):
+        replay = ctx if isinstance(ctx, LayerReplay) else None
+        if replay is not None:
+            # Replay must neither append to SWA state nor advance fast weights.
+            pos, ids_ctx, ple, *shared = checkpoint_inputs
+            ctx = StepCtx(pos, SequenceState(), ids_ctx, ple, replay.cp_mesh)
+            keys = ("gk", "gv") if self.cfg.is_global(self.idx) else ("k", "v")
+            if not self.is_writer:
+                k, v, selection = shared
+                writer = self.attn.writer
+                ctx.cache.kv[writer] = dict(zip(keys, (k, v), strict=True))
+                ctx.cache.dsa_selection[writer] = selection
+        else:
+            ple = ctx.ple[:, :, self.idx]
         x = self.attn_mix(
             x,
             lambda y: self.attn(
@@ -970,9 +1064,16 @@ class DecoderLayer(Module):
         if self.mem is not None and first_pass:
             x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), ctx, True))
         if isinstance(self.ffn, MoE) and run_ffn:
-            x = self.ffn_mix(x, lambda y: self.ffn(self.ffn_norm(y), later=not first_pass))
+            x = self.ffn_mix(
+                x, lambda y: self.ffn(self.ffn_norm(y), later=not first_pass, replay=replay, cp_mesh=ctx.cp_mesh)
+            )
         elif self.ffn is not None and run_ffn:
             x = self.ffn_mix(x, lambda y: self.ffn(self.ffn_norm(y)))
+        if replay is not None:
+            if not self.is_writer:
+                return (x,)
+            kv = ctx.cache.kv[self.idx]
+            return x, kv[keys[0]], kv[keys[1]], ctx.cache.dsa_selection.get(self.idx)
         return x
 
 
@@ -986,11 +1087,18 @@ class EncBlock(Module):
         self.qkv, self.o = Linear(d, 3 * d), Linear(d, d)
         self.fc1, self.fc2 = Linear(d, ff), Linear(ff, d)
 
-    def forward(self, x):
+    def forward(self, x, cp_mesh=None):
         B, T, d = x.shape
         H, hd = self.h, d // self.h
         q, k, v = self.qkv(self.n1(x)).view(B, T, 3, H, hd).permute(2, 0, 3, 1, 4)
-        o = causal_gqa(q, k, v) if self.causal else F.scaled_dot_product_attention(q, k, v)
+        if cp_mesh is not None:
+            k = _gather_sequence(k, 2, cp_mesh)
+            v = _gather_sequence(v, 2, cp_mesh)
+            pos = torch.arange(T, device=x.device) + cp_mesh.get_local_rank() * T
+            mask = torch.arange(k.size(2), device=x.device)[None, :] <= pos[:, None]
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        else:
+            o = causal_gqa(q, k, v) if self.causal else F.scaled_dot_product_attention(q, k, v)
         x = x + self.o(o.transpose(1, 2).reshape(B, T, d))
         return x + self.fc2(F.gelu(self.fc1(self.n2(x))))
 
@@ -1003,5 +1111,5 @@ class MTPModule(Module):
         self.proj = Linear(2 * d, d)
         self.block = EncBlock(cfg, d, cfg.n_heads, cfg.dense_ff, causal=True)
 
-    def forward(self, h, e):
-        return self.block(self.proj(torch.cat([self.nh(h), self.ne(e)], -1)))
+    def forward(self, h, e, cp_mesh=None):
+        return self.block(self.proj(torch.cat([self.nh(h), self.ne(e)], -1)), cp_mesh=cp_mesh)

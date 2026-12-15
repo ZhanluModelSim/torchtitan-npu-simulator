@@ -25,16 +25,72 @@ def _rotary_factors(pos: torch.Tensor, half: int, theta: float) -> tuple[torch.T
     return torch.cat((cos, cos), -1)[None, None], torch.cat((sin, sin), -1)[None, None]
 
 
+def install_vocab_routing(scope):
+    """Meta cannot read peer counts. Rotate the remainder to balance request and reply totals."""
+    from torchtitan_npu.models.omni100t import vocabulary
+    from torchtitan_simulator.capture.collective_facts import uniform_split_rows
+    from torchtitan_simulator.capture.comm_events import collective_dependencies, explicit_gradient_reduction
+    from torchtitan_simulator.compat.system3_engram import _exchange_engram_rows
+
+    route_ids = vocabulary._route_ids
+    exchange = vocabulary._exchange
+
+    def gradient_reduction(fn):
+        def wrapped(grad, mesh):
+            with explicit_gradient_reduction():
+                return fn(grad, mesh)
+
+        return wrapped
+
+    def balanced_exchange(tensor, mesh, sends, receives):
+        if not tensor.is_meta:
+            return exchange(tensor, mesh, sends, receives)
+        return _exchange_engram_rows(tensor, mesh, sends, receives, source="omni_vocab_balanced_lookup_v1")
+
+    def balanced_route(flat, destinations, mesh, valid_owners):
+        if not destinations.is_meta:
+            return route_ids(flat, destinations, mesh, valid_owners)
+        size = mesh.size()
+        counts = torch.zeros(size, dtype=torch.int64, device=destinations.device)
+        counts.scatter_add_(0, destinations, torch.ones_like(destinations))
+        ones = uniform_split_rows(size, 1)
+        incoming = balanced_exchange(counts, mesh, ones, ones)
+        order = torch.argsort(destinations)
+        # Contiguous Shard(0) assigns no rows to some trailing ranks.
+        # These ranks can request rows but cannot service any lookups.
+        if valid_owners == 0 and destinations.numel():
+            raise ValueError("Non-empty vocabulary exchange without a row owner")
+        active = max(1, valid_owners)
+        base, remainder = divmod(destinations.numel(), active)
+        if valid_owners == size and not remainder:
+            sends = receives = uniform_split_rows(size, base)
+        else:
+            sends = [
+                [base + int((dst - src) % active < remainder) if dst < valid_owners else 0 for dst in range(size)]
+                for src in range(size)
+            ]
+            receives = [list(col) for col in zip(*sends, strict=True)]
+        requests = flat.index_select(0, order)
+        with collective_dependencies(incoming):
+            ids = balanced_exchange(requests, mesh, sends, receives)
+        return ids, sends, receives, order
+
+    for name in ("_reduce_weight_grad", "_reduce_replica_grad"):
+        scope.replace(vocabulary, name, gradient_reduction(getattr(vocabulary, name)))
+    scope.replace(vocabulary, "_exchange", balanced_exchange)
+    scope.replace(vocabulary, "_route_ids", balanced_route)
+
+
 def install_omni_fusions(scope) -> dict[str, str]:
     import torch_npu
 
     from torchtitan_npu.models.omni100t import layers
     from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher
-    from torchtitan_simulator.compat.attention import causal_fusion_attention_v3
+    from torchtitan_simulator.compat.attention import causal_fusion_attention_v3, masked_fusion_attention_v3
     from torchtitan_simulator.compat.norm import install_meta_norm_autograd
+    from torchtitan_simulator.compat.omni_mhc import fused_pre
     from torchtitan_simulator.compat.permute import install_meta_permute_autograd
-    from torchtitan_simulator.compat.sys2mot_mhc import mhc_collapse, mhc_expand
-    from torchtitan_simulator.compat.virt_sinkhorn import mhc_sinkhorn_unclamped
+    from torchtitan_simulator.compat.sys2mot_mhc import mhc_expand
     from torchtitan_simulator.compat.virt_swiglu import swiglu_clamp
 
     class AscChannelDispatcher(AscAllToAllTokenDispatcher):
@@ -105,7 +161,7 @@ def install_omni_fusions(scope) -> dict[str, str]:
         return swiglu_clamp(up, gate, None)
 
     def rms_norm(self, x):
-        return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
+        return torch_npu.npu_rms_norm(x, self.weight.to(x.dtype), self.eps)[0]
 
     def rotate(self, x, theta):
         # All layers share positions in a single document. A fresh
@@ -122,17 +178,18 @@ def install_omni_fusions(scope) -> dict[str, str]:
     scope.replace(layers, "ChannelDispatcher", AscChannelDispatcher)
     scope.replace(layers.MoE, "_ep_experts", ep_experts)
     scope.replace(layers, "gated_activation", activation)
-    scope.replace(layers, "collapse_streams", mhc_collapse)
+    scope.replace(layers.StreamMix, "_pre", fused_pre)
     scope.replace(layers, "expand_streams", expand)
-    scope.replace(layers, "sinkhorn", mhc_sinkhorn_unclamped)
+    scope.replace(layers, "masked_gqa", masked_fusion_attention_v3)
     scope.replace(layers.RMSNorm, "forward", rms_norm)
     scope.replace(layers.StepCtx, "rotate", rotate)
     scope.replace(layers, "causal_gqa", causal_fusion_attention_v3)
     return {
+        "omni100t_masked_attention": "npu_fusion_attention_v3 BNSD full exclusion mask",
         "omni100t_causal_attention": "npu_fusion_attention_v3 BNSD",
         "rms_norm_meta_autograd": status,
         "omni100t_ep_schedule": "native forward and backward EP streams with shared expert overlap",
         "omni100t_rotary": "npu_rotary_mul half-mode",
         "token_permute_meta_autograd": permute,
-        "omni100t_virtual_boundaries": "unclamped Sinkhorn, stream collapse/expand, unclamped SwiGLU",
+        "omni100t_virtual_boundaries": "Omni mHC pre with unclamped Sinkhorn, stream expansion, unclamped SwiGLU",
     }
