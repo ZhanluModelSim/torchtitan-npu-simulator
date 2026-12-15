@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | A：计算、layout 与融合机会 | [分析职责](../../../agents/analyst.md)、[profiling](../../train-profile-analysis/SKILL.md)、[算子替换](../../train-operator-replacement/SKILL.md) | 热点序列到源码、真实 shape 分布、前后向及重算、已有算子检索、适配限制与候选片段；仅静态片段不视为实施 |
 | B：通信暴露与慢 rank | 分析职责、[并行与通信](../../train-parallel-tuning/SKILL.md) | 同组到达时间、计算/路由偏斜与传输的区分、暴露等待、通信依赖和最小补证 |
-| C：host、内存与重算 | 分析职责、profiling、按证据读取 [显存](../../train-memory-tuning/SKILL.md) 或 [图编译](../../train-graph-optimization/SKILL.md) | launch/同步与空隙、数据/H2D、保存与重放、峰值和重编译；分别标明已观测与未知 |
+| C：host、内存与重算 | 分析职责、profiling、按证据读取 [显存与重算调优](../../train-memory-recompute-tuning/SKILL.md) 或 [图编译](../../train-graph-optimization/SKILL.md) | launch/同步与空隙、数据/H2D、保存与重放、峰值和重编译；分别标明已观测与未知 |
 | 后续：热点模块的融合适配 | 分析职责、算子替换 | 若 A 的检索量较大，按互不重叠的模块拆任务，明确 forward/backward、副输出消费者和部署版本限制 |
 | 实施：选定候选 | [实施职责](../../../agents/implementer.md)、对应专项 | 独立副本补丁、加载来源、静态检查、正确性与设备试验请求；修改同一文件/注册入口的候选串行 |
 | 验收：精度与语义 | [验证职责](../../../agents/verifier.md)、[验收](validation-report.md) | 从原始输入和结果复核算子/梯度、未截断标量与参数更新；每层 PASS/FAIL/UNVERIFIED |

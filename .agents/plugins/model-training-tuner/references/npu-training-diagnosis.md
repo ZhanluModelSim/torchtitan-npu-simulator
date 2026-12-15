@@ -23,7 +23,7 @@
 | Free 多、短 kernel 间有空隙 | 是否是采集膨胀、launch 迟到、已排队依赖、同步还是输入未就绪 | [完整性与扰动校验](../skills/train-profile-analysis/references/profile-validation.md)，再做 [Host 归因](../skills/train-profile-analysis/references/host-data-io.md)；不以 Free 百分比判根因 |
 | 设备持续忙但计算慢 | 精确 shape/stride/dtype、Cube/Vector/AI CPU、转换与搬运、真实反向和重算 | [NPU 算子与布局诊断](../skills/train-operator-replacement/references/npu-device-analysis.md)，再检索融合或改数据流 |
 | 通信长或慢 rank | 同次运行、同组、同 step 和 collective 的到达、等待、传输；通信前的计算/拷贝/重算与 token skew | [并行分析](../skills/train-parallel-tuning/references/parallel-analysis.md)；先消除上游迟到，再判断链路或 overlap |
-| OOM 或为省显存付出重算 | 峰值时刻存活 tensor、allocator 与设备总量差、通信 buffer、预取和 offload 生命周期 | [显存预算](../skills/train-memory-tuning/references/memory-budget.md)；比较保存/重算/传输的完整成本 |
+| OOM 或为省显存付出重算 | 峰值时刻存活 tensor、allocator 与设备总量差、通信 buffer、预取和 offload 生命周期 | [显存预算](../skills/train-memory-recompute-tuning/references/memory-budget.md)；比较保存/重算/传输的完整成本 |
 | eager 下发开销或重编译 | 具体 backend 的训练能力、break/guard、动态路由和外部 JIT | [图诊断](../skills/train-graph-optimization/references/compiler-diagnosis.md)；选择最小训练可用 region |
 | 低精度 GEMM 潜在收益 | 硬件支持、实际 fwd/dgrad/wgrad dtype、scale/layout/通信开销和数值近似阈值 | [精度策略](../skills/train-low-precision-training/references/recipe-selection.md)；先确认完整训练链路 |
 

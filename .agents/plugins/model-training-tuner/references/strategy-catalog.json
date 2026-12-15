@@ -12,8 +12,8 @@
       ]
     },
     "memory": {
-      "skill": "train-memory-tuning",
-      "title": "激活、状态与显存",
+      "skill": "train-memory-recompute-tuning",
+      "title": "显存与重算调优",
       "inputs": [
         "阶段峰值和 allocation stack",
         "AC 保存集合",
@@ -198,7 +198,7 @@
         "rg -n 'FullAC|SelectiveAC|MemoryBudgetAC|activation_checkpoint' torchtitan_npu"
       ],
       "steps": [
-        "按 train-memory-tuning 的 memory-budget.md 建立同一时刻存活对象预算与阶段峰值，区分显存余量和吞吐目标",
+        "按 train-memory-recompute-tuning 的 memory-budget.md 建立同一时刻存活对象预算与阶段峰值，区分显存余量和吞吐目标",
         "从目标 TorchTitan 查实际 AC 类型、保存集合和 wrap 顺序",
         "按真实 bytes、重算次数、GEMM/通信成本选保存项",
         "先单一策略再与编译/MBS 组合",

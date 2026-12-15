@@ -14,7 +14,7 @@ flowchart TD
     C1 --> D[合并证据、去重区间并选择方案]
     C2 --> D
     C3 --> D
-    D --> E[先验证瓶颈方案，再依次做融合、低精度、图编译和显存优化，按需做并行优化]
+    D --> E[先验证瓶颈方案，再依次做融合、低精度、图编译和显存与重算调优，按需做并行优化]
     E --> F[验证精度与单次整网性能]
     F --> G{判断是否保留}
     G -->|通过| H[更新最佳组合并复查瓶颈]
@@ -41,7 +41,7 @@ flowchart TD
 | 端到端优化流程编排 | [train-performance-tuning-workflow](skills/train-performance-tuning-workflow/SKILL.md) | 训练任务 → 基线、优化方案、逐轮验收与报告 |
 | profiling 分析 | [train-profile-analysis](skills/train-profile-analysis/SKILL.md) | 代表性窗口 → 关键路径与瓶颈证据 |
 | 融合算子分析与替换 | [train-operator-replacement](skills/train-operator-replacement/SKILL.md) | 模型调用 → 已有融合算子分析、替换方案与验证结果 |
-| 显存优化 | [train-memory-tuning](skills/train-memory-tuning/SKILL.md) | 显存与重算开销 → SAC、MBS/GA、状态驻留方案 |
+| 显存与重算调优 | [train-memory-recompute-tuning](skills/train-memory-recompute-tuning/SKILL.md) | 显存预算与重算开销 → SAC、MBS/GA、状态驻留方案 |
 | 并行与通信 | [train-parallel-tuning](skills/train-parallel-tuning/SKILL.md) | 模型、mesh、拓扑 → 切分与通信方案、实施及验证 |
 | 图编译 | [train-graph-optimization](skills/train-graph-optimization/SKILL.md) | 下发/编译证据 → 图执行方案及动态输入验证 |
 | 低精度训练 | [train-low-precision-training](skills/train-low-precision-training/SKILL.md) | 硬件与精度要求 → 计算/通信量化及数值验证 |

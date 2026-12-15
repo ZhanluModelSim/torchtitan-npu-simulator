@@ -11,7 +11,7 @@
 | batch 生成晚、设备等输入 | dataloader/packing scope、CPU 栈、队列 | worker、prefetch、persistent worker、packing |
 | H2D 阻塞设备计算 | 传输 stream、CPU pinned、event 依赖 | staging、异步传输、双缓冲 |
 | 短 kernel 下发间隙 | Python 栈、D2H/item/sync、launch timeline | 同步消除或 [图编译](../../train-graph-optimization/SKILL.md) |
-| optimizer 状态搬运 | moment/momentum 与 buffer 生命周期 | [显存优化](../../train-memory-tuning/SKILL.md)，保持原更新 |
+| optimizer 状态搬运 | moment/momentum 与 buffer 生命周期 | [显存与重算调优](../../train-memory-recompute-tuning/SKILL.md)，保持原更新 |
 | CPU 饱和/跨 NUMA | topology、线程/进程、火焰图 | rank/worker 亲和与线程数 |
 | save/加载周期暂停 | staging、保存完成、I/O 与 restore | 现有异步 checkpoint 或加载优化 |
 | 初始化、加载或编译占总时长较大 | 启动各阶段耗时、缓存键与命中情况 | 缓存复用、加载并行度，分别测量冷启动与缓存复用 |

@@ -64,7 +64,7 @@ description: 编排模型训练性能调优，管理基线、优化实验与验�
 | 1 | [融合算子分析与替换](../train-operator-replacement/SKILL.md) | 检查可融合的算子序列，逐项验证已有融合算子的适配条件、前反向正确性和整网收益。 |
 | 2 | [低精度训练](../train-low-precision-training/SKILL.md) | 核对设备和算子的低精度支持、实际计算精度及精度验收要求。 |
 | 3 | [图编译](../train-graph-optimization/SKILL.md) | 使用 `torch.compile` 时先用 `aot_eager` 验证训练，再用 `inductor` 实测收益。 |
-| 4 | [显存优化](../train-memory-tuning/SKILL.md) | 根据当前组合的显存峰值，验证调整重计算、MBS 或状态驻留的收益。 |
+| 4 | [显存与重算调优](../train-memory-recompute-tuning/SKILL.md) | 根据当前组合的显存峰值与余量，验证调整重计算、MBS 或状态驻留的收益。 |
 | 5（可选） | [并行优化](../train-parallel-tuning/SKILL.md) | 任务要求调整并行布局，或存在可优化的通信、负载不均问题时执行。 |
 
 每项按下述步骤实施、验证并决定保留或回退。处理主瓶颈时已经验证过的方案可复用同一配置下的实验结果，继续检查该专项的其余机会。必做专项确无适用方案时记录依据；因预算不足尚未执行的标为暂缓。并行优化未选做时在进度表注明原因。
