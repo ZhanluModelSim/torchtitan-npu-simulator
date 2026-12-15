@@ -102,7 +102,10 @@ class RuntimeSession:
             self.capabilities["glm5_next_swiglu_meta_autograd"] = install_npu_swiglu_autograd(self.patches)
             self.capabilities["glm5_next_flash_attention_bridge"] = install_meta_flash_attention(self.patches)
         if prepared.trainer.model_spec.name == "motvla":
-            from torchtitan_simulator.compat.motvla import install_motvla_meta_routing
+            from torchtitan_simulator.compat.motvla import (
+                install_motvla_fusions,
+                install_motvla_meta_routing,
+            )
 
             cfg = prepared.trainer.model_spec.model
             image_tokens = cfg.views * cfg.geometry.image_tokens
@@ -110,6 +113,12 @@ class RuntimeSession:
                 self.patches,
                 image_tokens=image_tokens,
                 prefix_tokens=image_tokens + prepared.simulation.seq_len,
+            )
+            install_motvla_fusions(self.patches)
+            self.capabilities["motvla_fusions"] = (
+                "fused::rms_norm and fused::gqa_sink_attention boundaries; kernels keep the "
+                "reference math verbatim; RMSNorm priced by the RMSNorm family, attention by "
+                "FlashAttention with causal-bound mask ratio and one sink softmax slot"
             )
             if cfg.grouped_experts:
                 from torchtitan_simulator.compat.motvla import install_motvla_grouped_offsets

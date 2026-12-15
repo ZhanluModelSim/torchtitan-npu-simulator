@@ -137,8 +137,13 @@ class RMSNorm(nn.Module):
         self.weight, self.eps = nn.Parameter(torch.ones(dim)), eps
 
     def forward(self, x):
-        y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
-        return (y * self.weight.float()).to(x.dtype)
+        return run_rms_norm(x, self.weight, self.eps)
+
+
+def run_rms_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
+    """Fused RMSNorm seam; the default keeps the fp32-stabilized reference math."""
+    y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
+    return (y * weight.float()).to(x.dtype)
 
 
 def rotary(x: Tensor, pos: Tensor, dim: int, theta=10000.0, inverse=False):
@@ -285,6 +290,11 @@ def grouped_attention(q, k, v, allowed, sink, query_chunk):
     controls intermediate memory, and NEVER removes any allowed key position.
     The original learned per-head sink is retained (implicit zero value).
     """
+    return run_grouped_attention(q, k, v, allowed, sink, query_chunk)
+
+
+def run_grouped_attention(q, k, v, allowed, sink, query_chunk):
+    """Fused sink-GQA attention seam; the default keeps the reference math verbatim."""
     b, n, h, d = q.shape
     kh = k.shape[2]
     groups = h // kh
