@@ -7,8 +7,8 @@
 
 Registers CPU kernels for the two native ``(Tensor(a!)) -> ()`` CANN mutator
 schemas (the conftest fake defines the schemas when no real CANN package is
-present) so the *real* functional autograd.Function wrapper — clone, forward
-mutator, backward mutator — can run on CPU.  The emulations mutate in place
+present) so the real functional wrapper can run on CPU. The underlying
+forward and backward emulations mutate in place
 and return ``None`` exactly like the native contracts; the device smoke
 (A3, CANN w0902) showed the forward kernel is bitwise equal to this fp32
 interleave formula and the backward to the per-element transpose below.

@@ -123,15 +123,34 @@ flowchart TD
 
 ### 4.5 前向变异算子的重算保真
 
-原生 SAR 按数据流回放重算节点，无数据输出的前向变异算子（如 partial-RoPE 对
-clone 的原地旋转）不会进入回放链，反向会读到未旋转的值（上游 issue
+原生 SAR 按数据依赖回放重算节点。若自定义前向算子原地写回输入且没有数据输出，
+写入可能不在回放链中，反向会读到变异前的值（上游 issue
 [#4688](https://github.com/pytorch/torchtitan/issues/4688)）。DSV4 GraphTrainer 默认
 启用上游 PR [#4708](https://github.com/pytorch/torchtitan/pull/4708) 的
-`functionalize_recompute_mutations_pass`（见 2.1）：在 memory-policy 打标之后、
-CPU offload 与 SAR 之前把变异写入显式化为数据流，原生 SAR 随之自然重算；对无可
-重算变异的图是 no-op。已验证 A3（CANN w0902，backward 走临时 shim）2p/8p 精度
-对齐；A5 原生反向未验证。固定 TorchTitan 依赖自带等价 pass 后，删除本 backport
-与 `pass_pipeline` 设置即可。
+`functionalize_recompute_mutations_pass`（见 2.1）。该 pass 在 memory-policy 打标之后、
+CPU offload 和 SAR 之前，将需要重算的前向写入转换为显式数据依赖，供 SAR 回放。
+该补丁已在 A3（CANN w0902，反向使用临时 shim）的 2p/8p 配置上验证精度对齐。
+
+启用 `torchtitan_npu.override.deepseek_v4.common.rope_partial` 后，partial RoPE 通过
+`torchtitan_npu::ascendc_partial_rotary_mul` 返回独立的旋转结果。`full` 策略将该函数式节点
+标记为 `MUST_RECOMPUTE`，SAR 在反向时重放它。
+
+函数式实现先复制输入，再在副本上执行 CANN 原地旋转。这个 `clone` 封装在自定义算子内部，
+Inductor 无法直接消除它。节点进入 Inductor post-grad 并通过输入存活性、别名和布局检查时，
+reinplace 将它替换为原地变体并复用输入缓冲。保留函数式节点的调用仍会复制输入。
+
+在只含一个 partial RoPE 调用的 [CPU 测试](../../tests/unit_tests/patches/torchtitan/experiments/graph_trainer/test_rope_recompute_integration.py) 中，
+SAR 前后的 `ascendc_partial_rotary_mul.default` 节点数为 **1 → 2**。新增的 1 个节点在反向阶段
+重放前向旋转，RoPE 的梯度内核仍执行 1 次。测试覆盖正向旋转和逆向旋转。
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pytest -q \
+  tests/unit_tests/patches/torchtitan/experiments/graph_trainer/test_rope_recompute_integration.py \
+  -k partial_rope_recomputes_under_full_memory_policy
+```
+
+前向变异补丁继续处理需要重算的原地写入。固定 TorchTitan 依赖自带等价 pass 后，
+可移除本补丁及对应的 `pass_pipeline` 设置。
 
 ## 5. 支持边界与风险
 - `dsv4-mhc` 依赖 FQN、FX target 和 occurrence，模型或编译器升级后必须检查规则命中数。

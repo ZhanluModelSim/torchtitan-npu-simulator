@@ -20,14 +20,14 @@ def test_asc_partial_matches_split_workaround_forward_and_backward(inverse, monk
     register_cpu_kernels()
     from torchtitan_npu.ops.ascendc import inplace_partial_rotary_mul as partial_op
 
-    kernel_apply = partial_op._PartialRotaryMulFn.apply
+    kernel_apply = partial_op._partial_rotary_mul_op
 
     def check_kernel_shapes(x, cos, sin, *args):
         assert x.shape == (1, 5, 3, 20)
         assert cos.shape == sin.shape == (1, 5, 1, 8)
         return kernel_apply(x, cos, sin, *args)
 
-    monkeypatch.setattr(partial_op._PartialRotaryMulFn, "apply", check_kernel_shapes)
+    monkeypatch.setattr(partial_op, "_partial_rotary_mul_op", check_kernel_shapes)
     split, rotary_dim = 12, 8
     fused = AscPartialComplexRoPE(AscPartialComplexRoPE.Config(dim=rotary_dim, max_context_length=16, split=split))
     positions = torch.tensor([1, 4, 0, 3, 2])

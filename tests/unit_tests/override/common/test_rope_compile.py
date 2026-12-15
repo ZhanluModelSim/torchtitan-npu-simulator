@@ -3,21 +3,20 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Fused partial-RoPE under ``torch.compile``: CPU fullgraph AOT contract.
+"""CPU full-graph compilation of fused partial RoPE.
 
-The real wrapper (functional autograd.Function over the two native mutator
-schemas, emulated on CPU by ``rope_test_utils``; its lazy CANN import
-is pre-resolved by ``register_cpu_kernels`` before compiling, so the
-first-call-in-a-fresh-process import is covered by device runs) is compiled with
-``backend="aot_eager", fullgraph=True`` and must survive the AOT joint trace
-of *both* the forward clone+mutator and the backward mutator, matching the
-independent workaround reference.  These are CPU contract tests only: they
-prove the wrapper's compile behavior, not NPU kernel execution (the A5
-native path is validated on device separately).
+The wrapper exposes a functional custom op to AOTAutograd and keeps the
+forward clone and native write inside that op. ``register_cpu_kernels``
+provides CPU implementations of the native forward and backward schemas.
+AOTAutograd tests compare forward results and input gradients with the
+split-workaround reference. The Inductor post-grad tests cover when the
+compiler can reuse the input buffer.
 """
 
 import pytest
 import torch
+from torch._inductor.fx_passes.post_grad import post_grad_passes
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from tests.unit_tests.rope_test_utils import (
     register_cpu_kernels,
@@ -98,3 +97,47 @@ def test_partial_rope_compile_preserves_saved_activation(inverse):
 
     torch.testing.assert_close(loss, loss_ref, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(grad, grad_ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("input_kind", "reinplaced"),
+    [
+        ("dead", True),
+        ("live", False),
+        ("live_alias", False),
+        ("noncontiguous", False),
+        ("graph_input", False),
+    ],
+)
+def test_partial_rope_inductor_reuses_only_dead_contiguous_buffers(input_kind, reinplaced):
+    register_cpu_kernels()
+    fused = AscPartialComplexRoPE(AscPartialComplexRoPE.Config(dim=ROTARY_DIM, max_context_length=16, split=SPLIT))
+    original, _ = _fresh_pair()
+    original = original.detach()
+    input_tensor = original.transpose(1, 2).contiguous() if input_kind == "noncontiguous" else original
+    snapshot = input_tensor.clone()
+
+    def rotate(x):
+        source = x if input_kind == "graph_input" else x + 1
+        if input_kind == "noncontiguous":
+            source = source.transpose(1, 2)
+        result = fused(source, positions=POSITIONS, inverse=False)
+        if input_kind == "live":
+            return result, source
+        if input_kind == "live_alias":
+            return result, source.view(-1)
+        return result
+
+    gm = make_fx(rotate, tracing_mode="fake", _allow_non_fake_inputs=True)(input_tensor)
+    post_grad_passes(gm, is_inference=False)
+    functional = torch.ops.torchtitan_npu.ascendc_partial_rotary_mul.default
+    inplace = torch.ops.torchtitan_npu.ascendc_partial_rotary_mul_.default
+    assert [node.target for node in gm.graph.nodes if node.target in (functional, inplace)] == [
+        inplace if reinplaced else functional
+    ]
+
+    source = original if input_kind == "graph_input" else original + 1
+    result = split_workaround_reference(source, SPLIT, ROTARY_DIM, POSITIONS)
+    expected = {"live": (result, source), "live_alias": (result, source.view(-1))}.get(input_kind, result)
+    torch.testing.assert_close(gm(input_tensor), expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(input_tensor, snapshot, rtol=0, atol=0)
