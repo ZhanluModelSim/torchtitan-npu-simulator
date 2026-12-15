@@ -7,6 +7,7 @@ from .components import checkpoint  # noqa: F401, I001
 from . import trainer  # noqa: F401
 from .components import metrics, optimizer, validate  # noqa: F401
 from .distributed import context_parallel, full_dtensor  # noqa: F401
+from .distributed import fsdp_prefetch  # noqa: F401
 from .distributed.flex_shard import dist_muon  # noqa: F401
 from .experiments.graph_trainer import (  # noqa: F401
     chunked_loss,
