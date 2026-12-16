@@ -29,7 +29,7 @@ def forward_only_async_unshard(self, async_op: bool = False):
     # all-gather at 91-100% through its synchronous unshard event structure;
     # turning the backward asynchronous pins its collectives behind the
     # copy-out/reshard event frontiers instead (measured +1.93s backward span
-    # at 300B), so the backward keeps synchronous unshards.
+    # at 10T scale), so the backward keeps synchronous unshards.
     if async_op and self._training_state is not TrainingState.FORWARD:
         async_op = False
     return self._unshard_impl(async_op)

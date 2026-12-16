@@ -267,7 +267,7 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             # copy is allocator-mediated (record_stream), not a stream-level
             # wait, and the DES has no allocator model; a forward barrier here
             # serialized every layer copy between compute regions (measured
-            # 127/128 exposed D2H and +2.7s F span at 300B). H2D keeps its
+            # 127/128 exposed D2H and +2.7s F span at 10T scale). H2D keeps its
             # barrier: the backward block consumes the reloaded data.
             if direction == "h2d" and plan.backward is not None:
                 wait_id = add_node(plan, direction, {copy_id}, plan.backward, wait=True)
