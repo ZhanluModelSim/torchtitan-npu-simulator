@@ -240,7 +240,9 @@ def _production_model_config() -> MultiHeadMoEModel.Config:
 
 
 def _production_head_parallel_model_config() -> MultiHeadMoEModel.Config:
-    return _model_config_from_geometry(_Production2P5TGeometry(), head_parallel=True)
+    config = _production_model_config()
+    config.head_parallel = True
+    return config
 
 
 def _make_model_config(
