@@ -2,10 +2,11 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 # Upstream-PR: https://github.com/pytorch/torchtitan/pull/5468
+# Upstream-PR: https://github.com/pytorch/torchtitan/pull/5677
 
-"""Backport balanced compute placement from 8e24d842 to TorchTitan 0.4.0.
+"""Backport balanced compute placement and NS scratch release to TorchTitan 0.4.0.
 
-Remove this module and its import when the pinned dependency includes #5468.
+Remove the corresponding replacements as the dependency absorbs #5468 and #5677.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torchtitan.distributed.flex_shard._optimizer_reshard_runtime
 import torchtitan.distributed.flex_shard.dist_muon
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor._utils import _compute_local_shape_and_global_offset
@@ -343,11 +345,54 @@ def _initialize_plan(
     self._direction_row_scale_by_fqn = direction_row_scale_by_fqn
 
 
+def _zeropower_via_newtonschulz(
+    update: torch.Tensor,
+    *,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+) -> torch.Tensor:
+    """TorchTitan 0.4.0 NS with #5677's shorter intermediate lifetimes."""
+    a, b, c = ns_coefficients
+    result = update.to(dtype=torch.bfloat16, copy=True)
+    transposed = result.shape[-2] > result.shape[-1]
+    if transposed:
+        result = result.transpose(-2, -1)
+    result.div_(result.norm(dim=(-2, -1), keepdim=True).clamp_min(eps))
+
+    if result.ndim == 2:
+        for _ in range(ns_steps):
+            gram = result @ result.T
+            gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+            del gram
+            result = torch.addmm(result, gram_update, result, beta=a)
+            del gram_update
+    else:
+        original_shape = result.shape
+        matrices = result.reshape(-1, *original_shape[-2:])
+        del result
+        for _ in range(ns_steps):
+            gram = matrices @ matrices.transpose(-2, -1)
+            gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            del gram
+            matrices = torch.baddbmm(matrices, gram_update, matrices, beta=a)
+            del gram_update
+        result = matrices.reshape(original_shape)
+
+    return result.transpose(-2, -1) if transposed else result
+
+
 def apply() -> None:
-    if hasattr(torchtitan.distributed.flex_shard.dist_muon, "_assign_balanced_compute_regions"):
-        return
-    torchtitan.distributed.flex_shard.dist_muon._resolve_muon_redistribution_plans = _resolve_muon_redistribution_plans
-    torchtitan.distributed.flex_shard.dist_muon.DistMuon._initialize_plan = _initialize_plan
+    if not hasattr(torchtitan.distributed.flex_shard.dist_muon, "_assign_balanced_compute_regions"):
+        torchtitan.distributed.flex_shard.dist_muon._resolve_muon_redistribution_plans = (
+            _resolve_muon_redistribution_plans
+        )
+        torchtitan.distributed.flex_shard.dist_muon.DistMuon._initialize_plan = _initialize_plan
+    if not hasattr(
+        torchtitan.distributed.flex_shard._optimizer_reshard_runtime._BucketedRedistributionRuntime,
+        "release_buffers",
+    ):
+        torchtitan.distributed.flex_shard.dist_muon._zeropower_via_newtonschulz = _zeropower_via_newtonschulz
 
 
 apply()

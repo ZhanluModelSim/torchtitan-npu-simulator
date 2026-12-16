@@ -3,6 +3,7 @@
 - https://github.com/pytorch/torchtitan/pull/3634
 - https://github.com/pytorch/torchtitan/pull/4411
 - https://github.com/pytorch/torchtitan/pull/5468
+- https://github.com/pytorch/torchtitan/pull/5677
 - https://github.com/pytorch/torchtitan/pull/4474
 - https://github.com/pytorch/torchtitan/pull/4734
 - https://github.com/pytorch/torchtitan/pull/4708
@@ -20,23 +21,30 @@
 
 本目录仅保存已向 TorchTitan 上游提交、但尚未合入当前依赖版本的临时补丁。
 
-固定格式（每个补丁文件必须遵守）：
+补丁格式要求如下。
 
-- 文件**第一行**必须是 PR 链接注释：
+- 保留许可证头，在其后的注释区域记录上游 PR 链接：
 
   ```python
-  # Pending upstream PR: https://github.com/pytorch/torchtitan/pull/NNNN
-  # Pending upstream PR: https://github.com/pytorch/pytorch/pull/NNNN
+  # Upstream-PR: https://github.com/pytorch/torchtitan/pull/NNNN
   ```
 
-- 模块 docstring 需说明补丁内容，并以 "Remove this module after the TorchTitan dependency includes the PR."（涉及多个 PR 时可用 "PRs."）结尾。
-- 对原模块/类做属性替换的 monkey patch 必须封装在 `def apply() -> None:` 中并在文件末尾调用（`apply()`），补丁逻辑内使用完整模块路径（`import torchtitan.models.common.moe` 后以 `torchtitan.models.common.moe.X = ...` 赋值），不使用短导入别名。纯定义被模型目录引用的 backport 类（如 `BatchedLinear`、`BaseMaskHandler`、`SingleComplexRoPE`）不需要 `apply()`。
+  历史文件的 `Pending upstream PR:` 和 `Upstream PR:` 标记继续兼容。
 
-校验（除 `__init__.py` 等包胶水文件外，每个补丁文件都应命中）：
+- 模块 docstring 说明补丁用途及依赖升级后的移除条件。
+- 对原模块或类做属性替换的 monkey patch 封装在 `apply() -> None` 中，并在文件末尾调用。替换使用完整模块路径。纯定义的 backport 类无需 `apply()`。
+
+运行架构检查可检查新增补丁的文件头，存量缺失项使用已有基线豁免。
 
 ```bash
-grep -L -E "Pending upstream PR: https://github.com/pytorch/(torchtitan|pytorch)/pull/" \
-  torchtitan_npu/patches/torchtitan -r --include="*.py"
+python scripts/check_architecture_boundaries.py
+```
+
+以下命令可盘点全部缺失项，排除包入口文件。
+
+```bash
+grep -L -E "(Upstream-PR:|Pending upstream PR:|Upstream PR:) https://github.com/pytorch/(torchtitan|pytorch)/pull/" \
+  torchtitan_npu/patches/torchtitan -r --include="*.py" --exclude="__init__.py"
 ```
 
 | PR | 说明 |
@@ -44,7 +52,8 @@ grep -L -E "Pending upstream PR: https://github.com/pytorch/(torchtitan|pytorch)
 | [#3634](https://github.com/pytorch/torchtitan/pull/3634) | 补充 DeepSeek-V4 所需的公共组件及训练接入 |
 | [#4474](https://github.com/pytorch/torchtitan/pull/4474) | 补齐部分初始化的 optimizer state，支持完整 checkpoint 恢复 |
 | [#4411](https://github.com/pytorch/torchtitan/pull/4411) | 为 DistMuon 补充 HSDP replica compute 去重 |
-| [#5468](https://github.com/pytorch/torchtitan/pull/5468) | 在固定 Local 负载基础上均衡 Owned、Shard、BlockShard 的计算块，保留原 NS 矩阵边界。依赖包含该功能后删除 `distributed/flex_shard/` 下的 `dist_muon.py`、`_optimizer_reshard_schedule.py` 及其启用入口 |
+| [#5468](https://github.com/pytorch/torchtitan/pull/5468) | 在固定 Local 负载基础上均衡 Owned、Shard、BlockShard 的计算块，保留原 NS 矩阵边界。依赖包含该功能后移除对应的规划补丁 |
+| [#5677](https://github.com/pytorch/torchtitan/pull/5677) | 标准 DistMuon 在调用流上逐块准备并释放缓冲，每次 eager 更新时恢复和释放设备缓冲，并缩短 NS 中间张量的生命周期。依赖包含该功能后移除对应的缓冲和 NS 补丁 |
 | [#4734](https://github.com/pytorch/torchtitan/pull/4734) | 在支持的一维 SimpleFSDP 场景下，将 GraphTrainer 每个 microbatch 的 chunk-loss head 梯度 ReduceScatter 合并为一次，对应 `experiments/graph_trainer/chunked_loss` |
 | [#4708](https://github.com/pytorch/torchtitan/pull/4708) | 修复 functionalize_recompute_mutations_pass 和 EpOverlap 的冲突 |
 | [#4763](https://github.com/pytorch/torchtitan/pull/4763) | 向 GraphTrainer graph pass 提供运行时上下文，用于 auto-overlap 调度时整图 profiling |
