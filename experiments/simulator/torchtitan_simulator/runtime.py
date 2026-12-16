@@ -168,7 +168,14 @@ class RuntimeSession:
             install_meta_norm_buffers(self.patches, owner.AscRMSNorm)
             self.capabilities["rms_norm_buffer_device"] = "meta"
             self.capabilities["rms_norm_meta_autograd"] = install_meta_norm_autograd(self.patches)
-        if "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn" in import_targets:
+        if "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre" in import_targets:
+            from torchtitan_simulator.compat.mhc import install_meta_mhc_pre_autograd
+
+            self.capabilities["mhc_pre_meta_autograd"] = install_meta_mhc_pre_autograd(self.patches)
+        if (
+            "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn" in import_targets
+            or "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre" in import_targets
+        ):
             from torchtitan_simulator.compat.mhc import install_meta_sinkhorn_autograd
 
             self.capabilities["mhc_sinkhorn_meta_autograd"] = install_meta_sinkhorn_autograd(self.patches)

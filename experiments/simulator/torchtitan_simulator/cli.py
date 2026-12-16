@@ -23,7 +23,7 @@ def main(argv=None):
     parser.add_argument("--simulation.world-size", dest="world_size", type=int, default=1)
     parser.add_argument("--simulation.logical-rank", dest="logical_rank", type=int, default=0)
     parser.add_argument(
-        "--simulation.target-npu-device-type", dest="target_npu_device_type", choices=["non_a5", "a5"], default="non_a5"
+        "--simulation.target-npu-device-type", dest="target_npu_device_type", choices=["non_a5", "a5"], default="a5"
     )
     for option, destination, choices, default in (
         ("dtype", "training_dtype", ["float32", "bfloat16"], None),

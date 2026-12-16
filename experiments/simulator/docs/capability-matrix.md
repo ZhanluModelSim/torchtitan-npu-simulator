@@ -55,7 +55,7 @@
 
 ## 未支持或不由本仓证明的范围
 
-- 标准训练入口拒绝 PP、FP8 FSDP AG／EP dispatch 与非 DeepSeek-V4.1 模型的 A5 目标；底层结构或主包存在相关实现不改变该边界。
+- 标准训练入口默认 `target_npu_device_type="a5"`（支持 `a5` 与 `non_a5`；DeepSeek-V4 A5 split mHC `npu_mhc_pre`／`npu_mhc_sinkhorn` 与 V4.1 `npu_mhc_sinkhorn` 均已桥接 Meta autograd），拒绝 PP 与 FP8 FSDP AG／EP dispatch；底层结构或主包存在相关实现不改变该边界。
 - 不支持宿主已有 process group、嵌套或同进程并发仿真；后续多任务应隔离 worker 生命周期。
 - 当前静态显存不是完整 GA／PP 回放，也不包含 allocator cache/reserved、碎片或未建模 workspace。
 - 不提供硬件算子成本、通信带宽、DES 或端到端性能；新算子捕获成功不表示已有 costmodel。

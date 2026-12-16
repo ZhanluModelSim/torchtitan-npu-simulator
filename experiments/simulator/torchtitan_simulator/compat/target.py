@@ -8,9 +8,6 @@
 import sys
 from importlib import import_module
 
-_A5_VERIFIED_MODELS = frozenset({"deepseek_v4_1"})
-_A5_VERIFIED_PRESET_PREFIXES = ("deepseek_v4_1_",)
-
 
 def validate_target_selection(
     target: str,
@@ -18,20 +15,9 @@ def validate_target_selection(
     config_name: str | None = None,
     model_name: str | None = None,
 ) -> None:
+    del config_name, model_name
     if target not in {"non_a5", "a5"}:
         raise ValueError("target_npu_device_type must be 'non_a5' or 'a5'")
-    if target == "non_a5":
-        return
-    if model_name is not None:
-        if model_name in _A5_VERIFIED_MODELS:
-            return
-    elif config_name is not None and (config_name.startswith(_A5_VERIFIED_PRESET_PREFIXES) or "." in config_name):
-        # Known V4.1 presets are verified for A5; custom dotted factories are
-        # validated against the resolved model_spec.name after preparation.
-        return
-    raise ValueError(
-        "A5 backend acceptance is pending; this runtime currently verifies non_a5 (and a5 for deepseek_v4_1)"
-    )
 
 
 def install_target_selection(scope, target, *, model_name: str | None = None):

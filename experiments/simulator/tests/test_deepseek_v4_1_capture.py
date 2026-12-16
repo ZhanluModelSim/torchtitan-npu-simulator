@@ -13,7 +13,7 @@ from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
 from torchtitan_simulator.capture.saved_tensors import AutogradSavedTensorCapture
 from torchtitan_simulator.cli import main
 from torchtitan_simulator.compat.deepseek_v4_1 import install_deepseek_v4_1_meta_support
-from torchtitan_simulator.compat.mhc import install_meta_sinkhorn_autograd
+from torchtitan_simulator.compat.mhc import install_meta_mhc_pre_autograd, install_meta_sinkhorn_autograd
 from torchtitan_simulator.compat.patches import PatchScope
 from torchtitan_simulator.config import (
     ConfigurationCheckError,
@@ -245,6 +245,42 @@ def test_mhc_sinkhorn_meta_autograd_bridge_and_restoration():
     assert torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_sinkhorn_backward", "Meta") == had_meta_bwd
 
 
+def test_mhc_pre_meta_autograd_bridge_and_restoration():
+    import torch_npu
+
+    original = torch_npu.npu_mhc_pre
+    had_meta_bwd = torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta")
+    x = torch.empty((1, 8, 4, 32), dtype=torch.bfloat16, device="meta", requires_grad=True)
+    phi = torch.empty((24, 128), dtype=torch.float32, device="meta", requires_grad=True)
+    alpha = torch.empty((3,), dtype=torch.float32, device="meta", requires_grad=True)
+    bias = torch.empty((24,), dtype=torch.float32, device="meta", requires_grad=True)
+    capture = OpDispatchCapture()
+    with PatchScope() as scope:
+        status = install_meta_mhc_pre_autograd(scope)
+        assert status in {"bridge", "native"}
+        with capture, AutogradSavedTensorCapture():
+            h_in, h_post, h_res, _, _, _ = torch_npu.npu_mhc_pre(
+                x, phi, alpha, bias, norm_eps=1e-6, hc_eps=1e-6, out_flag=1, inner_precise=1
+            )
+            (h_in.float().sum() + h_post.sum() + h_res.sum()).backward()
+        capture.finalize_autograd_saved_tensors()
+        for tensor in (x, phi, alpha, bias):
+            assert tensor.grad is not None and tensor.grad.shape == tensor.shape and tensor.grad.dtype == tensor.dtype
+    assert torch_npu.npu_mhc_pre is original
+    assert torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta") == had_meta_bwd
+
+    nodes = capture.build_nodes()
+    raw_ops = {n.annotations["raw_op_type"] for n in nodes.values()}
+    assert {"npu.npu_mhc_pre.default", "npu.npu_mhc_pre_backward.default"} <= raw_ops
+    assert capture.autograd_saved_tensor_events()
+
+    with pytest.raises(RuntimeError, match="boom"), PatchScope() as scope:
+        install_meta_mhc_pre_autograd(scope)
+        raise RuntimeError("boom")
+    assert torch_npu.npu_mhc_pre is original
+    assert torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta") == had_meta_bwd
+
+
 def test_deepseek_v4_1_a5_target_selection_and_catalog(monkeypatch):
     from importlib import import_module
 
@@ -257,16 +293,7 @@ def test_deepseek_v4_1_a5_target_selection_and_catalog(monkeypatch):
     v4_target = describe_configuration_field(
         SimulationConfig(config="deepseek_v4_smoketest"), ["target_npu_device_type"]
     )
-    assert [(i["value"], i["available"]) for i in v4_target["field"]["choices"]] == [("non_a5", True), ("a5", False)]
-
-    # Custom dotted non-V4.1 factories still fail A5 validation once resolved.
-    with pytest.raises(ConfigurationCheckError, match="A5 backend acceptance is pending"):
-        prepare_capture_config(
-            SimulationConfig(
-                config="torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_debugmodel",
-                target_npu_device_type="a5",
-            )
-        )
+    assert [(i["value"], i["available"]) for i in v4_target["field"]["choices"]] == [("non_a5", True), ("a5", True)]
 
     prepared = prepare_capture_config(
         SimulationConfig(config="deepseek_v4_1_debugmodel_text", target_npu_device_type="a5")

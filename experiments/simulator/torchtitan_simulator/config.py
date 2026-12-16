@@ -52,7 +52,7 @@ class SimulationConfig:
     output_formats: list[str] = field(default_factory=list)
     enable_fsdp_allgather_fp8: bool = False
     enable_ep_dispatch_fp8: bool = False
-    target_npu_device_type: str = "non_a5"
+    target_npu_device_type: str = "a5"
     override_imports: list[str | tuple[str, dict[str, Any]]] | None = None
     data_parallel_replicate_degree: int = 1
     data_parallel_shard_degree: int = -1
