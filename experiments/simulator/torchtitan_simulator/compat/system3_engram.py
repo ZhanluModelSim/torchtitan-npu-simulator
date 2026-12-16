@@ -43,6 +43,7 @@ from torchtitan_simulator.capture.dispatch_capture import (
     host_only_work,
     record_host_boundary,
 )
+from torchtitan_simulator.compat.virt_engram_transfer import engram_h2d
 from torchtitan_simulator.compat.virt_sparse_adam import sparse_adam_update
 
 
@@ -252,7 +253,9 @@ def _meta_host_sparse_container_step(self, closure=None):
         pending = table.pending_sparse_grad()
         if pending is not None:
             with record_function("engram::refresh_lookup_storage"):
-                table.refresh_lookup_storage(pending.indices()[0])
+                with host_only_work():
+                    refresh_row_ids = pending.indices()[0]
+                table.refresh_lookup_storage(refresh_row_ids)
         table.mark_sparse_step_complete()
     return None
 
@@ -359,6 +362,13 @@ def _meta_container_clip_grad_norm(self, parameters, max_norm, **kwargs):
 # ---------------------------------------------------------------------------
 
 
+def _table_layer_name(table) -> str:
+    layer = getattr(table, "layer_id", None)
+    if layer is None:
+        layer = getattr(table, "layer_idx", None)
+    return f"layers.{layer}" if layer is not None else "engram"
+
+
 def _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
     """Meta body shared by the system3/sys2mot host lookup faces.
 
@@ -366,8 +376,9 @@ def _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_
     (host-offload is a memory fact), so the capture face is keyed on the
     lookup request, which is always a meta tensor in capture.
     """
+    layer = _table_layer_name(table)
     if table._ep_size > 1:
-        rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh)
+        rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh, layer=layer)
         ctx.distributed = True
     else:
         # Official local path: host gather, then one rows H2D transfer.
@@ -376,7 +387,7 @@ def _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_
         # rows transfer visible with its real byte count.
         head_dim = weight.shape[1]
         rows_host = torch.empty((flat_ids.numel(), head_dim), dtype=weight.dtype, device="cpu")
-        rows = rows_host.to(device=flat_ids.device).view(*flat_ids.shape, head_dim)
+        rows = engram_h2d(rows_host, str(flat_ids.device), layer=layer).view(*flat_ids.shape, head_dim)
         ctx.save_for_backward(flat_ids)
         ctx.distributed = False
     ctx.table = table
@@ -435,7 +446,7 @@ def _exchange_engram_rows(
     return result
 
 
-def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
+def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh, *, layer: str):
     """Meta decomposition of the routed lookup with balanced split geometry.
 
     Production deduplicates row requests (``torch.unique``/``bincount``) and
@@ -467,7 +478,7 @@ def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
         dtype=weight.dtype,
         device="cpu",
     )
-    rows_owner = rows_owner_host.to(device=device)
+    rows_owner = engram_h2d(rows_owner_host, str(device), layer=layer)
     rows = _exchange_engram_rows(rows_owner, mesh, replies, requests)
 
     # Every request position has its own row in the pre-deduplication model.

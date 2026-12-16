@@ -34,6 +34,7 @@ from torchtitan_simulator.compat.system3_engram import (
     _balanced_ep_lookup_grad_rows,
     _balanced_ep_lookup_rows,
 )
+from torchtitan_simulator.compat.virt_engram_transfer import engram_h2d
 from torchtitan_simulator.compat.virt_sparse_adam import sparse_adam_update
 
 
@@ -227,7 +228,7 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         # system3 host-Engram capture face uses.
         group = lookup_mesh.get_group() if lookup_mesh is not None else None
         if group not in group_squares:
-            group_squares[group] = torch.zeros((), dtype=torch.float32)
+            group_squares[group] = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
         pending = table.pending_sparse_grad()
         assert pending is not None
         # The sparse square is host-computed in production; only its scalar
@@ -298,7 +299,9 @@ def _meta_host_sparse_container_step(self, closure=None):
         pending = table.pending_sparse_grad()
         if pending is not None:
             with record_function("engram::refresh_lookup_storage"):
-                table.refresh_lookup_storage(pending.indices()[0])
+                with host_only_work():
+                    refresh_row_ids = pending.indices()[0]
+                table.refresh_lookup_storage(refresh_row_ids)
         table.mark_sparse_step_complete()
     return None
 
@@ -412,10 +415,12 @@ def install_deepseek_v4_1_meta_support(scope):
         mesh = table.lookup_mesh
         ctx.distributed = mesh is not None and mesh.size() > 1
         if ctx.distributed:
-            return _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh)
+            return _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh, layer=f"layers.{table.layer_id}")
         row_dim = weight.shape[1]
         rows_host = torch.empty((row_ids.numel(), row_dim), dtype=weight.dtype, device="cpu")
-        rows = rows_host.to(device=row_ids.device).view(*row_ids.shape, row_dim)
+        rows = engram_h2d(rows_host, str(row_ids.device), layer=f"layers.{table.layer_id}").view(
+            *row_ids.shape, row_dim
+        )
         ctx.save_for_backward(row_ids)
         return rows
 
