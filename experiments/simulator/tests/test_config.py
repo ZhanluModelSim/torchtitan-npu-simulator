@@ -58,21 +58,19 @@ assert not any(name.startswith("torchtitan_simulator.compat.") for name in sys.m
     subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True)
 
 
-def test_unverified_target_is_explicitly_rejected_by_cli():
-    with pytest.raises(ValueError, match="A5 backend acceptance is pending"):
-        main(["--build-only", "--simulation.target-npu-device-type", "a5"])
+def test_cli_build_only_defaults_to_a5_and_accepts_non_a5():
+    report_default = main(["--build-only"])
+    assert report_default["capabilities"]["target_npu_device_type"] == "a5"
+    report_non_a5 = main(["--build-only", "--simulation.target-npu-device-type", "non_a5"])
+    assert report_non_a5["capabilities"]["target_npu_device_type"] == "non_a5"
 
 
-@pytest.mark.parametrize(
-    ("target", "message"),
-    [("a5", "A5 backend acceptance is pending"), ("unknown", "target_npu_device_type must be")],
-)
-def test_invalid_capture_target_is_rejected_before_native_preparation(monkeypatch, target, message):
+def test_invalid_capture_target_is_rejected_before_native_preparation(monkeypatch):
     from torchtitan_simulator import config
 
     monkeypatch.setattr(config, "prepare_config", lambda _: pytest.fail("native config was prepared"))
-    with pytest.raises(ValueError, match=message):
-        config.prepare_capture_config(SimulationConfig(target_npu_device_type=target))
+    with pytest.raises(ValueError, match="target_npu_device_type must be"):
+        config.prepare_capture_config(SimulationConfig(target_npu_device_type="unknown"))
 
 
 def test_logical_device_selection_does_not_inherit_host_a5_flags(monkeypatch):
@@ -81,25 +79,40 @@ def test_logical_device_selection_does_not_inherit_host_a5_flags(monkeypatch):
     from torchtitan_simulator.config import build_meta_model, prepare_config
     from torchtitan_simulator.runtime import meta_runtime
 
-    prepared = prepare_config(SimulationConfig(num_mtp_modules=1))
+    prepared_non_a5 = prepare_config(SimulationConfig(num_mtp_modules=1, target_npu_device_type="non_a5"))
+    prepared_a5 = prepare_config(SimulationConfig(num_mtp_modules=1, target_npu_device_type="a5"))
     owners = [
         import_module(name)
         for name in (
             "torchtitan_npu.override",
             "torchtitan_npu.override.deepseek_v4.mhc.ascendc",
             "torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc",
+            "torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc",
         )
     ]
     for owner in owners:
         monkeypatch.setattr(owner, "_IS_A5", True)
     with meta_runtime() as runtime:
-        runtime.configure_model(prepared)
+        runtime.configure_model(prepared_non_a5)
         assert all(owner._IS_A5 is False for owner in owners)
-        model = build_meta_model(prepared)
+        model = build_meta_model(prepared_non_a5)
         fused_pre = [module for module in model.modules() if hasattr(module, "_use_split_backend")]
         assert fused_pre and all(not module._use_split_backend for module in fused_pre)
         assert runtime.capabilities["target_npu_device_type"] == "non_a5"
     assert all(owner._IS_A5 is True for owner in owners)
+
+    for owner in owners:
+        monkeypatch.setattr(owner, "_IS_A5", False)
+    with meta_runtime() as runtime:
+        runtime.configure_model(prepared_a5)
+        assert all(owner._IS_A5 is True for owner in owners)
+        model = build_meta_model(prepared_a5)
+        fused_pre = [module for module in model.modules() if hasattr(module, "_use_split_backend")]
+        assert fused_pre and all(module._use_split_backend for module in fused_pre)
+        assert runtime.capabilities["target_npu_device_type"] == "a5"
+        assert runtime.capabilities["mhc_pre_meta_autograd"] in {"bridge", "native"}
+        assert runtime.capabilities["mhc_sinkhorn_meta_autograd"] in {"bridge", "native"}
+    assert all(owner._IS_A5 is False for owner in owners)
 
 
 @pytest.mark.parametrize("preset", ["flash", "pro", "pro_20t"])
@@ -162,3 +175,45 @@ def test_invalid_gbs_rejected_by_prepare_and_execution_before_runtime(monkeypatc
     for entry in (prepare_config, runner.simulate):
         with pytest.raises(ValueError, match=r"global_batch_size=3.*local_batch_size=1.*data_parallel_degree=4"):
             entry(config)
+
+
+@pytest.mark.parametrize(
+    ("preset", "overrides", "expected_heads", "expected_index_heads"),
+    [
+        ("deepseek_v4_smoketest", None, 16, 8),
+        ("deepseek_v4_flash", None, 64, 64),
+        ("deepseek_v4_pro", None, 128, 64),
+        ("deepseek_v4_pro_20t", None, 192, 64),
+        ("deepseek_v4_smoketest", {"n_heads": 32, "index_n_heads": 16}, 32, 16),
+    ],
+    ids=["smoketest", "flash", "pro", "pro-20t", "custom-overrides"],
+)
+def test_dsv4_default_overrides_apply_registered_fused_geometry(
+    preset, overrides, expected_heads, expected_index_heads
+):
+    from torchtitan_simulator.config import prepare_config
+    from torchtitan_simulator.model_overrides import ModelOverrides
+
+    from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import AscLightningIndexer
+    from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import AscCompressedSparseInnerAttention
+
+    simulation = SimulationConfig(
+        config=preset,
+        num_mtp_modules=1,
+        model_overrides=ModelOverrides(**overrides) if overrides is not None else None,
+    )
+    prepared = prepare_config(simulation)
+    model = prepared.trainer.model_spec.model
+    all_layers = [*model.layers, *model.mtp_layers]
+    assert all(
+        isinstance(layer.attention.inner_attention, AscCompressedSparseInnerAttention.Config) for layer in all_layers
+    )
+    for layer in all_layers:
+        inner = layer.attention.inner_attention
+        assert inner.num_heads == expected_heads
+        assert inner.head_dim == 512
+        assert inner.index_num_heads == expected_index_heads
+        assert inner.index_head_dim == 128
+    ratio4_layers = [layer for layer in all_layers if layer.attention.compress_ratio == 4]
+    assert ratio4_layers
+    assert all(isinstance(layer.attention.lightning_indexer, AscLightningIndexer.Config) for layer in ratio4_layers)

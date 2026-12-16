@@ -45,7 +45,7 @@ def test_debugmodel_uses_cann_profiler_extension():
 def test_every_layer_pins_the_core_config_the_overrides_target():
     """The sparse core's config type is the anchor the fused overrides replace.
 
-    ``asc``/``pypto``/``golden`` are registered against exactly this type, so a model that
+    ``asc``/``pypto`` are registered against exactly this type, so a model that
     moved to another Config class would quietly run the reference core instead of the fused
     one.  The core's implementation may change; this anchor may not.
     """
@@ -53,7 +53,7 @@ def test_every_layer_pins_the_core_config_the_overrides_target():
     from torchtitan_npu.models.deepseek_v4.attention import CompressedSparseInnerAttention
 
     model_config = model_registry("debugmodel").model
-    cores = [layer.attention.compressed_sparse_attention.inner_attention for layer in model_config.layers]
+    cores = [layer.attention.inner_attention for layer in model_config.layers]
 
     assert len(cores) == len(model_config.compress_ratios) == 4
     for core in cores:
@@ -83,3 +83,55 @@ def test_flash_rope_configs_pin_split_per_site():
             assert indexer.rope.split == indexer.index_head_dim - rd
             return
     raise AssertionError("flash spec must contain compress_ratio == 4 layers")
+
+
+def test_dataloader_pads_documents_to_the_compression_alignment():
+    """Every pooled document must be a whole number of blocks at every ratio.
+
+    The loader pads each document to ``lcm(compress_ratios)``, so a compressed
+    block never straddles a document edge -- the property the compressor's
+    "complete blocks only" contract and the kernels' ``cmp_residual_k`` rely on.
+    """
+    from torchtitan_npu.models.deepseek_v4.config_registry import deepseek_v4_debugmodel
+
+    config = deepseek_v4_debugmodel()
+    assert config.dataloader.per_doc_alignment == 128
+    assert config.training.seq_len % config.dataloader.per_doc_alignment == 0
+
+
+def test_aligned_dataloader_only_inserts_pads():
+    """Alignment must not drop, reorder or rewrite real tokens.
+
+    The aligned loader is the plain loader plus per-document padding: stripping
+    the pads (their labels are ``IGNORE_INDEX``) must give the plain loader's
+    stream, token for token.  That makes the ST loss shift a packing-density
+    (and row-cut placement) effect rather than a data rewrite.
+    """
+    import torch
+    from torchtitan.components.loss import IGNORE_INDEX
+    from torchtitan.components.tokenizer import HuggingFaceTokenizer
+    from torchtitan_npu.patches.torchtitan.hf_datasets.text_datasets import AlignedTextDataset
+
+    tokenizer = HuggingFaceTokenizer(tokenizer_path="tests/assets/deepseek_v3")
+
+    def rows(alignment):
+        dataset = AlignedTextDataset(
+            dataset_name="c4_test",
+            dataset_path="tests/assets/c4_test",
+            tokenizer=tokenizer,
+            seq_len=1024,
+            per_doc_alignment=alignment,
+            infinite=True,
+        )
+        rows_out = []
+        for index, (sample, labels) in enumerate(dataset):
+            if index == 2:
+                break
+            rows_out.append((sample["input"], labels))
+        return torch.cat([row[0] for row in rows_out]), torch.cat([row[1] for row in rows_out])
+
+    plain_ids, _ = rows(1)
+    aligned_ids, aligned_labels = rows(128)
+    real_ids = aligned_ids[aligned_labels != IGNORE_INDEX]
+    assert (aligned_labels == IGNORE_INDEX).sum() > 0
+    assert torch.equal(real_ids, plain_ids[: real_ids.numel()])

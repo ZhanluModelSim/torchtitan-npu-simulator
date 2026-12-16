@@ -621,6 +621,9 @@ def estimate_static_memory(
         if death < max([lifetime.birth_seq, *lifetime.consumer_seqs]):
             raise ValueError("Observed storage release precedes a captured producer/consumer")
         lifetime.death_seq = death
+    # A backward add can combine independent branches as well as shared
+    # parameter gradients. Only the captured reads and releases establish
+    # residency. Equal shapes do not establish a reduction boundary.
     for lifetime in (*param_lifetimes, *buffer_lifetimes):
         lifetime.death_seq = capture_end
     if observed_storages:

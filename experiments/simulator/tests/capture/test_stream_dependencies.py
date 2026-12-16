@@ -124,3 +124,31 @@ def test_metadata_alias_does_not_serialize_an_unwaited_stream(monkeypatch):
     source_op = next(node for node in nodes.values() if node.annotations["raw_op_type"] == "aten.sin.default")
     independent = next(node for node in nodes.values() if node.annotations["raw_op_type"] == "aten.cos.default")
     assert _start_times(nodes, source_op.op_id)[independent.op_id] == _start_times(nodes)[independent.op_id]
+
+
+def test_backward_stream_preserves_only_the_marked_subgraph(monkeypatch):
+    device = MetaDeviceModule()
+    monkeypatch.setattr(torch, "meta", device, raising=False)
+    main, aux, explicit = device.current_stream(), device.Stream(), device.Stream()
+    other_device = MetaDeviceModule()
+    observed = []
+
+    def record_stream(grad):
+        observed.append(device.current_stream())
+        assert other_device.current_stream() is not aux
+        with device.stream(explicit):
+            assert device.current_stream() is explicit
+        assert device.current_stream() is observed[-1]
+        return grad
+
+    x = torch.empty(4, device="meta", requires_grad=True)
+    boundary = x.sin()
+    with device.stream(aux):
+        intermediate = boundary.cos()
+        result = intermediate.exp()
+        device.retain_backward_stream(result, boundary)
+    for tensor in (result, intermediate, boundary, x):
+        tensor.register_hook(record_stream)
+    result.sum().backward()
+    assert observed == [aux, aux, main, main]
+    assert device.current_stream() is main

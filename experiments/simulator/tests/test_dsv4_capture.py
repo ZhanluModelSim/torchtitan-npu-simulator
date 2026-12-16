@@ -20,16 +20,17 @@ from torchtitan_simulator.runner import simulate
         {"world_size": 4, "data_parallel_replicate_degree": 2},
         {"world_size": 4, "expert_parallel_degree": 2},
         {"world_size": 4, "tensor_parallel_degree": 2},
-        {"world_size": 4, "context_parallel_degree": 2},
+        {"world_size": 4, "context_parallel_degree": 2, "seq_len": 256},
         {"world_size": 8, "data_parallel_replicate_degree": 2, "expert_parallel_degree": 2},
         {"world_size": 8, "tensor_parallel_degree": 2, "expert_parallel_degree": 2},
-        {"world_size": 8, "context_parallel_degree": 2, "expert_parallel_degree": 2},
+        {"world_size": 8, "context_parallel_degree": 2, "expert_parallel_degree": 2, "seq_len": 256},
         {
             "world_size": 16,
             "data_parallel_replicate_degree": 2,
             "tensor_parallel_degree": 2,
             "context_parallel_degree": 2,
             "expert_parallel_degree": 2,
+            "seq_len": 256,
         },
     ],
     ids=["single", "ddp", "fsdp", "hsdp", "ep-efsdp", "tp-sp", "cp", "hsdp-ep", "ep-tp", "ep-cp", "hsdp-ep-tp-cp"],
@@ -204,7 +205,7 @@ def test_nonzero_rank_keeps_logical_coordinates_separate_from_pipeline_stage(log
         action.rank == logical_rank and action.annotations["capture_process_rank"] == 0
         for action in workload.schedule_plan.action_map.values()
     )
-    assert annotations["capture_coordinates"]["target_device_type"] == "non_a5"
+    assert annotations["capture_coordinates"]["target_device_type"] == "a5"
     assert set(workload.step_templates) == {"s0_F", "s0_B", "s0_OPTIMIZER"}
     assert annotations["gradient_validation"]
     layouts = annotations["parameter_layouts"]

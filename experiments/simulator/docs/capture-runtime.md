@@ -74,7 +74,7 @@ Meta 运行时在 `torch.distributed.reduce_scatter_single` 调用边界读取�
 
 EP 适配在所有 router 的 force-load-balance 已核验、且入口明确交付同 geometry 的 synthetic SPMD 来源时，生成版本化 `torchtitan_balanced_ep_v1` 证明，区分 dispatch／combine；count exchange 交付完整 equal 行矩阵。不从本 rank 的一行 split 或均匀 shape 推断全组矩阵。原生 A2A autograd 节点 metadata 保存对应证明，反向捕获读取实际节点，转置矩阵并交换全组 input／output shape，不替换原生求梯度函数。
 
-System3 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
+System3／Sys2Mot／DeepSeek-V4.1 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
 
 Multi-Head-MoE 头并行在 token 与头之间转置归属。dispatch 按每个 peer 的本地头数分块，combine 按每个 peer 的本地 token 数分块。固定形状的原生 A2A 在前向和对应反向均交付等分矩阵，来源为 `multi_head_moe_static_head_exchange_v1`，分块独立于 router 的 top-k。
 
@@ -85,6 +85,14 @@ Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域�
 DeepSeek V4 的 CP 窗口和压缩块交换从模型的全局路由计划保留每个参与者的发送、接收行数，来源标识为 `deepseek_v4_cp_routing_geometry_v1`。Meta 转换保留路由计划生成的收发列表及其别名。捕获把这些列表与实际进程组绑定，保留按 peer 排列的每个输入和输出缓冲区，包括零行分块。仅有本 rank 张量列表的其他调用保留原始张量和组，省略全组事实。
 
 反向使用实际 autograd 节点保存的对应计划，交换收发方向。如果可微的 CP 交换已有前向路由证据，但捕获器找不到对应的反向节点，本次模拟首次遇到该情况时会记录警告，列出观察到的节点和安装的软件包版本。该交换的反向全组路由保持缺失。非对称收发和反向节点变更的回归见 [test_cp_exchange_facts.py](../tests/capture/test_cp_exchange_facts.py)。
+
+### Omni100T 主机记忆表
+
+`omni100t_dsa_host` 和 `omni100t_dsa_tiny_host` 复用 System3 的主机梯度累加、联合裁剪和 SparseAdam 边界。Omni 已按阶数和头计算行偏移。全局行号 `i` 对应 `owner = i % world_size` 和 `local_row = i // world_size`。当总行数不能整除组大小时，排在前面的余数个 rank 各多一行。主机表及其两份 FP32 状态计入 `host_param_bytes` 和 `host_optimizer_state_bytes`，不进入普通 FSDP 或普通优化器搬运量。
+
+分布式 Meta 使用 `[efsdp, ep]` 的 rank 顺序。每个非平凡维度各有一次计数、一次行号、一次查询结果、一次反向梯度交换。先按行号的低位分派到 EP，再按高位分派到专家 FSDP。查询结果沿相反顺序返回，逐跳恢复索引顺序。反向复用前向排列和分组。每跳请求数在各目的之间均分，余数从每个源的本地 rank 起轮转，保证各行各列总数相同。全组事实来源为 `omni_engram_balanced_lookup_v1`。该近似保留掩码前、去重前的所有位置，不模拟热点。
+
+主机边界提供 `simulator.engram_d2h` 和 `simulator.engram_h2d`。前向先传出 int64 本地行号，再传入 FP32 查询行。反向传出 FP32 梯度行。每笔传输的 `engram_transfer` 包含方向、字节数和表路径，并保留输入输出及生产依赖。CPU 查表和合并重复行在主机执行。稀疏更新由 `virt.sparse_adam_update` 表示。捕获这些事实不代表下游已对 CPU 工作计时。参见[回归样例](../tests/test_omni_host_engram.py)。
 
 ## 4. 阶段与图引用
 

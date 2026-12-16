@@ -13,13 +13,14 @@ from weakref import WeakValueDictionary
 import torch
 
 from torchtitan_simulator import meta_env
-from torchtitan_simulator.compat.amp import install_meta_autocast
-from torchtitan_simulator.compat.cann_metadata import install_metadata_dispatch
+from torchtitan_simulator.compat.amp import install_meta_autocast, install_meta_checkpoint_recompute_cast
+from torchtitan_simulator.compat.cann_metadata import install_metadata_dispatch, install_v4_1_metadata_dispatch
 from torchtitan_simulator.compat.fsdp import validate_fsdp_capture
 from torchtitan_simulator.compat.loss import install_chunked_loss_policy_restore
 from torchtitan_simulator.compat.optimizer import install_meta_optimizer
 from torchtitan_simulator.compat.patches import PatchScope
 from torchtitan_simulator.compat.rotary import install_rotary_bridge
+from torchtitan_simulator.config import override_target
 
 
 @dataclass
@@ -30,19 +31,31 @@ class RuntimeSession:
     def configure_model(self, prepared):
         from torchtitan_simulator.compat.target import install_target_selection
 
-        self.capabilities.update(install_target_selection(self.patches, prepared.simulation.target_npu_device_type))
+        self.capabilities.update(
+            install_target_selection(
+                self.patches,
+                prepared.simulation.target_npu_device_type,
+                model_name=prepared.trainer.model_spec.name,
+            )
+        )
         if any(group.optimizer_name == "DistMuon" for group in prepared.trainer.optimizer.param_groups):
             from torchtitan_simulator.compat.muon import install_meta_muon
 
             self.capabilities.update(
                 install_meta_muon(self.patches, bucket_count=prepared.simulation.muon_bucket_count)
             )
-        if prepared.simulation.enable_quantized_training:
+        imports = prepared.trainer.override.imports
+        import_targets = [override_target(entry) for entry in imports]
+        if prepared.simulation.enable_quantized_training or any(
+            target.startswith("torchtitan_npu.override.common.swiglu_group.") for target in import_targets
+        ):
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
-        if prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"} or (
-            "torchtitan_npu.override.common.varlen_attention.asc" in prepared.trainer.override.imports
+        if (
+            prepared.simulation.enable_omni_fusion
+            or prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"}
+            or "torchtitan_npu.override.common.varlen_attention.asc" in import_targets
         ):
             import spmd_types
 
@@ -59,13 +72,35 @@ class RuntimeSession:
 
             install_kimi_dsa_native_capture(self.patches, short_sparse=prepared.simulation.kimi_k31_short_sparse)
             self.capabilities["kimi_dsa_native_capture"] = "absorbed SFA with shared latent KV and native gradients"
+        if prepared.trainer.model_spec.name == "omni100t" and prepared.trainer.activation_checkpoint is not None:
+            from torchtitan.distributed import activation_checkpoint
+
+            # Eager-only Omni needs no compile/PP workaround. Do not change
+            # process-global Dynamo cache policy for subsequent simulations.
+            self.patches.replace(activation_checkpoint, "_disable_dynamo_lru_cache", lambda: None)
+        if prepared.simulation.enable_omni_fusion:
+            from torchtitan_simulator.compat.omni100t import install_omni_fusions
+
+            self.capabilities.update(install_omni_fusions(self.patches))
+        if getattr(prepared.trainer.model_spec.model, "fsdp_capture_layout", False):
+            from torchtitan_simulator.compat.omni100t import install_vocab_routing
+
+            install_vocab_routing(self.patches)
+        if prepared.trainer.model_spec.name == "omni100t" and getattr(
+            prepared.trainer.model_spec.model.geometry, "host_engram", False
+        ):
+            from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+            self.capabilities["omni_engram_host_table"] = install_system3_engram_meta_support(self.patches)
         if prepared.trainer.model_spec.name == "system3":
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
             from torchtitan_simulator.compat.system3_fusions import install_system3_virtual_fusions
 
             install_system3_virtual_fusions(self.patches)
             self.capabilities["system3_virtual_fusions"] = (
-                "swiglu_clamp, gdn2_chunked, isa_indexer and isa_sparse_attention dispatcher Meta/autograd boundaries"
+                "swiglu_clamp, gdn2_chunked, isa_indexer, isa_sparse_attention, mhc_sinkhorn, "
+                "engram_hash and engram_gate dispatcher Meta/autograd boundaries; "
+                "native npu_rotary_mul half-mode rope"
             )
             self.capabilities["system3_engram_host_table"] = install_system3_engram_meta_support(self.patches)
         if prepared.trainer.model_spec.name == "qwen3_5":
@@ -86,6 +121,23 @@ class RuntimeSession:
             self.capabilities["multi_head_moe_bsa_virtual_fusions"] = (
                 "dispatcher Meta/autograd; opt-in BSA block-sparse attention fusion boundary"
             )
+        if prepared.trainer.model_spec.name == "sys2mot":
+            # The host Engram table's capture faces are the family's storage
+            # semantics, not a fusion knob: they install with or without the
+            # fused boundaries.
+            from torchtitan_simulator.compat.sys2mot_engram import install_sys2mot_host_engram_meta_support
+
+            self.capabilities["sys2mot_engram_host_table"] = install_sys2mot_host_engram_meta_support(self.patches)
+        if prepared.trainer.model_spec.name == "sys2mot" and prepared.simulation.enable_sys2mot_fusion:
+            from torchtitan_simulator.compat.sys2mot import install_sys2mot_meta_support
+
+            bridges = install_sys2mot_meta_support(self.patches)
+            self.capabilities["sys2mot_flash_attention_meta_bridge"] = (
+                "dispatcher Meta/autograd; NPU FlashAttention fusion boundary for the ViT SDPA"
+            )
+            self.capabilities["sys2mot_norm_rotary_capture_boundaries"] = (
+                f"vendor fused npu.npu_rms_norm / npu.npu_rotary_mul[half] with Meta autograd bridges ({bridges})"
+            )
         if prepared.trainer.model_spec.name == "glm5_next":
             from torchtitan_simulator.compat.flash_attention import install_meta_flash_attention
             from torchtitan_simulator.compat.glm5_next import (
@@ -101,6 +153,20 @@ class RuntimeSession:
             )
             self.capabilities["glm5_next_swiglu_meta_autograd"] = install_npu_swiglu_autograd(self.patches)
             self.capabilities["glm5_next_flash_attention_bridge"] = install_meta_flash_attention(self.patches)
+        if prepared.trainer.model_spec.name == "deepseek_v4":
+            from torchtitan_simulator.compat.deepseek_v4 import (
+                install_deepseek_v4_input_adapter,
+                install_deepseek_v4_meta_support,
+            )
+
+            install_deepseek_v4_input_adapter(self.patches)
+            install_deepseek_v4_meta_support(self.patches)
+            self.capabilities["deepseek_v4_metadata_map"] = (
+                "build_attention_masks adapter delegating to native preprocess_inputs"
+            )
+            self.capabilities["deepseek_v4_carry_bounds_meta"] = (
+                "host-backed CarryExchange._bounds shape derivation on Meta"
+            )
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (
                 install_deepseek_v4_1_input_adapter,
@@ -110,58 +176,65 @@ class RuntimeSession:
             install_deepseek_v4_1_meta_support(self.patches)
             install_deepseek_v4_1_input_adapter(self.patches)
             self.capabilities["deepseek_v4_1_engram_meta_bridge"] = (
-                "Meta init for the host-offload Engram table; real residency stays CPU"
+                "Meta parameter and buffer init for the host-offload Engram table (real residency stays CPU); "
+                "HostEngramLookup exposes visible H2D transfers (EP=1) and balanced functional all-to-all "
+                "exchanges (EP>1) with SparseAdam updates through virt.sparse_adam_update"
             )
             self.capabilities["deepseek_v4_1_metadata_map"] = (
                 "build_attention_masks adapter producing the per-backend AttentionMetadataMap"
             )
-        imports = prepared.trainer.override.imports
-        if "torchtitan_npu.override.common.rms_norm.asc" in imports:
+        if "torchtitan_npu.override.common.rms_norm.asc" in import_targets:
             from torchtitan_simulator.compat.norm import install_meta_norm_autograd, install_meta_norm_buffers
 
             owner = import_module("torchtitan_npu.override.common.rms_norm")
             install_meta_norm_buffers(self.patches, owner.AscRMSNorm)
             self.capabilities["rms_norm_buffer_device"] = "meta"
             self.capabilities["rms_norm_meta_autograd"] = install_meta_norm_autograd(self.patches)
-        if any(
-            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.common.swiglu_group.")
-            for entry in imports
-        ):
-            from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
+        if "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre" in import_targets:
+            from torchtitan_simulator.compat.mhc import install_meta_mhc_pre_autograd
 
-            self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
-        if "torchtitan_npu.override.common.token_dispatcher.asc" in imports:
+            self.capabilities["mhc_pre_meta_autograd"] = install_meta_mhc_pre_autograd(self.patches)
+        if (
+            "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn" in import_targets
+            or "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre" in import_targets
+        ):
+            from torchtitan_simulator.compat.mhc import install_meta_sinkhorn_autograd
+
+            self.capabilities["mhc_sinkhorn_meta_autograd"] = install_meta_sinkhorn_autograd(self.patches)
+        if "torchtitan_npu.override.common.token_dispatcher.asc" in import_targets:
             from torchtitan_simulator.compat.permute import install_meta_permute_autograd
 
             self.capabilities["token_permute_meta_autograd"] = install_meta_permute_autograd(self.patches)
-        if "torchtitan_npu.override.common.fusion_attention.asc" in imports:
+        if "torchtitan_npu.override.common.fusion_attention.asc" in import_targets:
             from torchtitan_simulator.compat.attention import install_npu_fusion_attention_autograd
 
             self.capabilities["npu_fusion_attention_meta_autograd"] = install_npu_fusion_attention_autograd(
                 self.patches
             )
-        if "torchtitan_npu.override.common.varlen_attention.asc" in imports:
+        if "torchtitan_npu.override.common.varlen_attention.asc" in import_targets:
             from torchtitan_simulator.compat.attention import install_meta_fusion_attention_autograd
 
             self.capabilities["fusion_attention_meta_autograd"] = install_meta_fusion_attention_autograd(self.patches)
-        if any(
-            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.common.rope.") for entry in imports
-        ):
+        if any(target.startswith("torchtitan_npu.override.common.rope.") for target in import_targets):
             owner = import_module("torchtitan_npu.override.common.rope")
             if hasattr(owner, "_INTERLEAVED_CACHE_POOL"):
                 # Buffers receive mesh-specific SPMD annotations. Sharing them
                 # across captures with different logical worlds is invalid.
                 self.patches.replace(owner, "_INTERLEAVED_CACHE_POOL", WeakValueDictionary())
                 self.capabilities["rope_cache_scope"] = "capture"
-        if any(
-            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc")
-            for entry in imports
-        ):
-            from torchtitan_simulator.compat.smla import install_deepseek_v4_smla_geometry
-
+        if any(target.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc") for target in import_targets):
             owner = import_module("torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc")
             self.capabilities["cann_metadata"] = install_metadata_dispatch(self.patches, owner)
-            install_deepseek_v4_smla_geometry(self.patches, owner)
+        if any(
+            target.startswith(
+                (
+                    "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
+                    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
+                )
+            )
+            for target in import_targets
+        ):
+            self.capabilities["cann_metadata"] = install_v4_1_metadata_dispatch(self.patches)
 
 
 @contextmanager
@@ -179,6 +252,7 @@ def meta_runtime():
         capabilities = install_rotary_bridge(scope)
         capabilities["fsdp_capture_compatibility"] = fsdp_compatibility
         install_meta_autocast(scope)
+        install_meta_checkpoint_recompute_cast(scope)
         install_meta_optimizer(scope)
         install_chunked_loss_policy_restore(scope)
         previous_multithreading = torch.autograd.is_multithreading_enabled()

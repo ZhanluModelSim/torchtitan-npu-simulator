@@ -48,8 +48,8 @@ def test_kda_backward_retains_parameter_axes_and_flattened_bias_axis():
         output.backward(torch.empty_like(output))
 
     nodes = {node.annotations["raw_op_type"]: node for node in capture.build_nodes().values()}
-    forward = nodes["kimi_sim.chunk_kda.default"].attrs["tensor_semantics"]
-    backward = nodes["kimi_sim.chunk_kda_grad.default"].attrs["tensor_semantics"]
+    forward = nodes["virt.chunk_kda.default"].attrs["tensor_semantics"]
+    backward = nodes["virt.chunk_kda_grad.default"].attrs["tensor_semantics"]
     assert [(item["role"], item["axes"]) for item in forward["inputs"]] == [
         ("query", ("batch", "sequence", "head", "key_head_dim")),
         ("key", ("batch", "sequence", "head", "key_head_dim")),
@@ -88,8 +88,8 @@ def test_situ_keeps_leading_axes_unknown_for_dense_and_routed_inputs(shape):
         output.backward(torch.empty_like(output))
 
     nodes = {node.annotations["raw_op_type"]: node for node in capture.build_nodes().values()}
-    forward = nodes["kimi_sim.situ_glu.default"].attrs["tensor_semantics"]
-    backward = nodes["kimi_sim.situ_glu_backward.default"].attrs["tensor_semantics"]
+    forward = nodes["virt.situ_glu.default"].attrs["tensor_semantics"]
+    backward = nodes["virt.situ_glu_backward.default"].attrs["tensor_semantics"]
     assert [item["role"] for item in forward["inputs"]] == ["gate", "up"]
     assert [item["role"] for item in backward["outputs"]] == ["gate_gradient", "up_gradient"]
     for semantics in (forward, backward):
@@ -102,7 +102,7 @@ def test_roles_follow_keyword_occurrences_even_when_the_same_tensor_is_reused():
     capture = OpDispatchCapture(record_memory=False)
 
     capture.__torch_dispatch__(
-        torch.ops.kimi_sim.situ_glu.default, (), (), {"up": tensor, "gate": tensor, "beta": 4.0, "linear_beta": None}
+        torch.ops.virt.situ_glu.default, (), (), {"up": tensor, "gate": tensor, "beta": 4.0, "linear_beta": None}
     )
 
     (node,) = capture.build_nodes().values()

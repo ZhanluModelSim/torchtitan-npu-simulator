@@ -100,6 +100,26 @@ def multi_head_moe_magi_extend_1t_head_parallel(*, num_mtp_layers: int = 0):
     return _factory()
 
 
+def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
+    """BSA + Multi-Head-MoE trainer at the published 2.5T preview geometry."""
+    if num_mtp_layers:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import multi_head_moe_2p5t as _factory
+
+    return _factory()
+
+
+def multi_head_moe_2p5t_head_parallel(*, num_mtp_layers: int = 0):
+    """Head-parallel variant of the 2.5T-geometry BSA + Multi-Head-MoE trainer."""
+    if num_mtp_layers:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_2p5t_head_parallel as _factory,
+    )
+
+    return _factory()
+
+
 def _deepseek_v4_1_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     """Build a native DeepSeek-V4.1 TrainerEx.Config through the main package.
 
@@ -116,6 +136,10 @@ def _deepseek_v4_1_trainer_config(factory_name: str, *, num_mtp_layers: int = 0)
 
 def deepseek_v4_1_debugmodel_text(*, num_mtp_layers: int = 0):
     return _deepseek_v4_1_trainer_config("deepseek_v4_1_debugmodel_text", num_mtp_layers=num_mtp_layers)
+
+
+def deepseek_v4_1_flash_text(*, num_mtp_layers: int = 0):
+    return _deepseek_v4_1_trainer_config("deepseek_v4_1_flash_text", num_mtp_layers=num_mtp_layers)
 
 
 def deepseek_v4_pro_20t(*, num_mtp_layers=0):
@@ -217,3 +241,37 @@ def glm5_next(*, num_mtp_layers: int = 0):
 
 def glm5_next_910b_test(*, num_mtp_layers: int = 0):
     return _glm5_next_trainer_config("glm5_next_910b_test", num_mtp_layers=num_mtp_layers)
+
+
+def _omni_host_trainer(trainer):
+    from torchtitan.components.optimizer import ParamGroupConfig
+
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+
+    model = trainer.model_spec.model
+    model.geometry = replace(model.geometry, host_engram=True)
+    adamw = trainer.optimizer
+    tables = ParamGroupConfig(
+        pattern=r".*\.mem\.table\.weight$",
+        optimizer_name="SparseAdam",
+        optimizer_kwargs={"lr": 8e-4},
+    )
+    trainer.optimizer = HostSparseOptimizersContainer.Config(
+        name="AdamW",
+        param_groups=[tables, *adamw.param_groups],
+        implementation=adamw.implementation,
+        optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
+    )
+    return trainer
+
+
+def omni100t_dsa_tiny_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa_tiny
+
+    return _omni_host_trainer(omni100t_dsa_tiny(num_mtp_layers=num_mtp_layers))
+
+
+def omni100t_dsa_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa
+
+    return _omni_host_trainer(omni100t_dsa(num_mtp_layers=num_mtp_layers))

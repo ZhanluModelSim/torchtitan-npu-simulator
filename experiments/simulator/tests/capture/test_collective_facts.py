@@ -19,6 +19,7 @@ from torchtitan_simulator.capture.collective_facts import (
     native_collective_facts,
     reduction_name,
     retain_backward_facts,
+    uniform_split_rows,
 )
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
 from torchtitan_simulator.capture.native_transport import transport_operands
@@ -460,3 +461,13 @@ def test_engram_lookup_return_and_gradient_keep_pairwise_splits(sparse_group, po
         assert node.outputs[0].shape == (sum(receive[1]), *tail)
     assert result.shape == (1, positions, 4)
     assert table._pending_sparse_grad.values().shape == (2 * per_owner[1], 4)
+
+
+def test_ep2048_split_rows_keep_peer_geometry_and_reuse_immutable_plans():
+    counts = uniform_split_rows(2048, 1)
+    assert isinstance(counts, tuple)
+    assert counts is uniform_split_rows(2048, 1)
+    assert len(counts) == 2048
+    assert counts[0] == (1,) * 2048
+    assert all(row is counts[0] for row in counts)
+    assert uniform_split_rows(2048, 2)[0] == (2,) * 2048

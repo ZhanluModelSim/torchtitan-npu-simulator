@@ -17,8 +17,10 @@ from torchtitan_simulator.validation import validate_workload
 # n_heads=4, head_dim=64, block=64, inter_dim=512,
 # MoE heads S=4, head hidden hs=64, Es=16, Ks=4, expert mult 2 (inter=128),
 # shared inter 128, FP32 parameters.
-_BSA_FWD = "multi_head_moe_sim.bsa_attention.default"
-_BSA_BWD = "multi_head_moe_sim.bsa_attention_grad.default"
+_BSA_FWD = "virt.bsa_attention.default"
+_BSA_BWD = "virt.bsa_attention_grad.default"
+_SWIGLU_FWD = "virt.swiglu_clamp.default"
+_SWIGLU_BWD = "virt.swiglu_clamp_backward.default"
 
 _D, _V, _HID = 256, 102400, 512
 _H, _HD = 4, 64
@@ -91,7 +93,7 @@ def test_multi_head_moe_capture_reaches_iteration_with_bsa_eager_operators(world
     assert counts["aten.masked_fill.Scalar"] == 8 * recompute + 8
     assert counts["aten.view_as_complex.default"] == 16 * recompute + 16
     assert counts["aten.topk.default"] == 8 * (2 if ac == "full" else 1)
-    assert not any(raw.startswith("multi_head_moe_sim.") for raw in counts)
+    assert not any(raw.startswith(("virt.", "sys2mot_sim.", "system3_sim.", "dsv41_sim.")) for raw in counts)
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     assert len(gradients) == _TOTAL_PARAM_TENSORS
     degree = world // replicate
@@ -335,7 +337,10 @@ def _head_parallel_two_rank_worker(rank: int, rendezvous: str, queue) -> None:
         torch.set_num_threads(1)
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
         base_cfg = _moe_layer_module_config(bias=False)
-        with torch.random.fork_rng():
+        # Devices=[] keeps the fork CPU-only: this worker runs meta/cpu math
+        # and a default fork_rng() would touch the NPU rng state, which
+        # cannot re-initialize in a forked subprocess.
+        with torch.random.fork_rng(devices=[]):
             torch.manual_seed(313)
             module = HeadParallelMultiHeadMoE.Config(
                 **{field.name: getattr(base_cfg, field.name) for field in dataclasses.fields(base_cfg) if field.init}
@@ -475,20 +480,26 @@ def test_multi_head_moe_opt_in_fusion_replaces_only_the_bsa_seam():
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    # The fusion scope is exactly the BSA seam: 8 BSA layers ->
-    # 8 forward + 8 backward virtual ops. Everything around it
-    # stays native (topk, RoPE complex views still captured).
+    # The fusion scope covers the BSA attention seam (8 forward + 8 backward),
+    # fused RoPE (npu_rotary_mul), and MoE/FFN SwiGLU activation seam (12 fwd +
+    # 12 bwd). Top-k block selection stays native dispatch.
     assert counts[_BSA_FWD] == 8
     assert counts[_BSA_BWD] == 8
+    assert counts[_SWIGLU_FWD] == 12
+    assert counts[_SWIGLU_BWD] == 12
     assert counts["aten.topk.default"] == 8
-    assert counts["aten.view_as_complex.default"] == 32
     assert not any(
         raw.startswith("aten.") and "masked_fill" in raw for raw in counts
     )  # the score masking now lives inside the fused boundary
 
     # The fused ops carry declared tensor semantics; no eager node does.
     custom = [n for n in nodes if "tensor_semantics" in n.attrs]
-    assert {n.annotations["raw_op_type"] for n in custom} == {_BSA_FWD, _BSA_BWD}
+    assert {n.annotations["raw_op_type"] for n in custom} == {
+        _BSA_FWD,
+        _BSA_BWD,
+        _SWIGLU_FWD,
+        _SWIGLU_BWD,
+    }
 
 
 def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
@@ -508,3 +519,36 @@ def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
     assert sig["aten.div.Tensor"] == 16
     assert sig["aten.masked_fill.Scalar"] == 16
     assert sig["aten._softmax.default"] == 8
+
+
+def test_multi_head_moe_get_nparams_and_flops_and_1t_presets():
+    import torch
+    from torchtitan_simulator.presets import (
+        multi_head_moe_debugmodel,
+        multi_head_moe_magi_extend_1t,
+        multi_head_moe_magi_extend_1t_head_parallel,
+    )
+
+    debug_cfg = multi_head_moe_debugmodel()
+    with torch.device("meta"):
+        debug_model = debug_cfg.model_spec.model.build()
+    nparams, flops = debug_cfg.model_spec.model.get_nparams_and_flops(debug_model, seq_len=128)
+    assert nparams == _TOTAL_PARAMS
+    assert flops > 0
+
+    for factory, expected_hp in (
+        (multi_head_moe_magi_extend_1t, False),
+        (multi_head_moe_magi_extend_1t_head_parallel, True),
+    ):
+        cfg = factory()
+        m = cfg.model_spec.model
+        assert m.head_parallel is expected_hp
+        assert m.dim == 4096 and len(m.layers) == 80
+        assert m.layers[0].attention.n_heads == 64 and m.layers[0].attention.head_dim == 128
+        assert m.layers[0].attention.inner.block_size == 256
+        assert m.layers[0].attention.bsa_topk_blocks == 100
+        with torch.device("meta"):
+            model_1t = m.build()
+        nparams_1t, flops_1t = m.get_nparams_and_flops(model_1t, seq_len=131072)
+        assert nparams_1t > 1_000_000_000_000
+        assert flops_1t > 0

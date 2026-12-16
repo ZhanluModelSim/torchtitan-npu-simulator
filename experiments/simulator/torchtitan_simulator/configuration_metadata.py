@@ -52,6 +52,7 @@ _GROUPS = {
         "muon_ns_steps",
         "muon_bucket_count",
         "enable_bsa_fusion",
+        "enable_omni_fusion",
         "target_npu_device_type",
     ),
     "capture": ("selective_ac_save_ops", "enable_fsdp_allgather_fp8", "enable_ep_dispatch_fp8"),
@@ -125,7 +126,10 @@ def _describe_presets(presets: Sequence[str]) -> dict:
         module, factory = target.rsplit(".", 1)
         trainer = getattr(import_module(module), factory)(num_mtp_layers=simulation.num_mtp_modules)
         identity = [{"path": ["config"], "value": name}]
-        model_fields = [_field(["num_mtp_modules"], "int", simulation.num_mtp_modules, "model")]
+        mtp_count = simulation.num_mtp_modules
+        if trainer.model_spec.name == "omni100t" and trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+            mtp_count = len(trainer.model_spec.model.mtp_layers)
+        model_fields = [_field(["num_mtp_modules"], "int", mtp_count, "model")]
         for group, names in _GROUPS.items():
             for key in names:
                 if getattr(simulation, key) is not None:
@@ -140,6 +144,8 @@ def _describe_presets(presets: Sequence[str]) -> dict:
                     native_default = _optimizer_selection(simulation, trainer)
                 model_fields.append(_field([key], str(declarations[key].type), native_default, group))
         limitations = []
+        if mtp_count != simulation.num_mtp_modules:
+            limitations.append("Omni100T DSA has two fixed MTP heads. A legacy value of 0 selects the same two heads.")
         if trainer.model_spec.name == "deepseek_v4":
             geometry = asdict(describe_geometry(trainer, num_mtp_modules=simulation.num_mtp_modules))
             aliases = {"o_groups": "n_groups", "hc_sinkhorn_iters": "sinkhorn_iters"}
@@ -160,7 +166,7 @@ def _describe_presets(presets: Sequence[str]) -> dict:
                 "id": name,
                 "label": name,
                 "identity": identity,
-                "assignments": [*identity, {"path": ["num_mtp_modules"], "value": simulation.num_mtp_modules}],
+                "assignments": [*identity, {"path": ["num_mtp_modules"], "value": mtp_count}],
                 "fields": model_fields,
                 "limitations": limitations,
             }

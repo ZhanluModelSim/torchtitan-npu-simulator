@@ -524,8 +524,6 @@ class MultiHeadMoEModel(Decoder):
                 attn = layer.attention
                 d = attn.to_q.in_features
                 active += 4 * attn.to_q.out_features * d
-                proj_dim = attn.inner.router.proj_q.out_features
-                active += 2 * attn.head_dim * proj_dim
                 if layer.moe is not None:
                     moe = layer.moe
                     gate = moe.router

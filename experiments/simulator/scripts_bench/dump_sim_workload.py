@@ -42,9 +42,7 @@ result = {
     name: {
         "count": v["count"],
         "phases": dict(v["phases"]),
-        "signatures": [
-            {"shapes": str(s), "dtypes": str(d), "n": n} for (s, d), n in v["sig"].most_common(6)
-        ],
+        "signatures": [{"shapes": str(s), "dtypes": str(d), "n": n} for (s, d), n in v["sig"].most_common(6)],
     }
     for name, v in summary.items()
 }

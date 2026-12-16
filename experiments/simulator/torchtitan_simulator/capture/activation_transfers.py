@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from torchtitan_simulator.capture.fsdp_communication_view import _frontiers, is_fsdp_bookkeeping
-from torchtitan_simulator.capture.op_mapping import communication_primitive
+from torchtitan_simulator.capture.op_mapping import communication_primitive, is_metadata_view_op
 from torchtitan_simulator.ir.op_node import OpNode
 from torchtitan_simulator.memory.layer_scope import activation_layer_scope
 
@@ -45,6 +45,13 @@ class ActivationTransferPlan:
     backward_start_seq: int
 
 
+def _is_host_metadata(node: OpNode) -> bool:
+    raw = node.annotations.get("raw_op_type", "")
+    return node.annotations.get("stream_id") is None and (
+        is_metadata_view_op(raw) or raw.startswith("profiler._record_function_")
+    )
+
+
 def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
     groups: list[tuple[str, list[OpNode]]] = []
     for node in sorted(nodes.values(), key=lambda item: item.seq_idx):
@@ -62,9 +69,13 @@ def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
         if not groups or groups[-1][0] != layer:
             groups.append((layer, []))
         groups[-1][1].append(node)
+    # Root-scoped views and profiler markers between FSDP layers do not
+    # provide a compute window for D2H. Keep their original DAG edges and
+    # retain real non-layer work (e.g. the head before MTP) as a window.
     return [
         ExecutionBlock(layer, tuple(n.op_id for n in members), members[0].seq_idx, members[-1].seq_idx)
         for layer, members in groups
+        if phase != "forward" or layer or not all(_is_host_metadata(node) for node in members)
     ]
 
 
@@ -94,6 +105,14 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
             raise ValueError(f"Activation payload producer is absent from the captured graph: {lifetime.producer_op}")
         if lifetime.producer_op in nodes:
             producers.setdefault(layer, set()).add(lifetime.producer_op)
+    # The last forward write suffices for the copy-after-write check. Do
+    # not rescan every memory event and graph node for every payload.
+    last_write: dict[str, int] = {}
+    for event in memory.raw_events:
+        if event.comp_type == "F":
+            for storage in event.mutated_storage_keys:
+                last_write[storage] = max(event.seq_idx, last_write.get(storage, -1))
+    phase_end = max((node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "F"), default=0)
     plans = []
     for layer, sizes in payloads.items():
         if not sum(sizes.values()):
@@ -107,14 +126,12 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
             raise ValueError(f"Repeated layer invocation is not supported for activation offload: {layer}")
         fblock, bblock = forward[fi], backward[bi]
         ready_seq = max([fblock.end_seq, *(nodes[key].seq_idx for key in producers.get(layer, ()))])
-        for event in memory.raw_events:
-            if event.comp_type == "F" and event.seq_idx > ready_seq and sizes.keys() & set(event.mutated_storage_keys):
-                raise ValueError(f"Activation offload storage is mutated after its layer copy: {layer}")
+        if any(last_write.get(storage, -1) > ready_seq for storage in sizes):
+            raise ValueError(f"Activation offload storage is mutated after its layer copy: {layer}")
         fend = fmatches[-1]
         window_index = next((i for i in range(fend + 1, len(forward)) if forward[i].end_seq >= ready_seq), None)
         window = forward[window_index] if window_index is not None else None
         wait = forward[window_index + 1] if window_index is not None and window_index + 1 < len(forward) else None
-        phase_end = max(node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "F")
         if ready_seq > fblock.end_seq:
             # Late unscoped head producers cannot meet the original neighbor
             # window. Drain at the F barrier and retain their buffers to F end.
@@ -137,6 +154,38 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
             )
         )
     return sorted(plans, key=lambda plan: plan.forward.start_seq)
+
+
+def _block_frontiers(
+    raw: dict[int, OpNode],
+    blocks: set[ExecutionBlock],
+    order: dict[int, set[int]],
+    anchors: dict[int, set[int]],
+    *,
+    entry: bool,
+) -> dict[ExecutionBlock, set[int]]:
+    """Find every disjoint block's entry or exit in one topological traversal.
+
+    Each bit marks a block reachable through any number of intervening
+    nodes, including collectives and hidden FSDP bookkeeping. A node is a
+    frontier exactly when its own block is absent from its strict ancestors
+    (or descendants for exits). Project only those frontiers to visible anchors.
+    """
+    members = {key: (block, 1 << i) for i, block in enumerate(blocks) for key in block.node_ids}
+    result: dict[ExecutionBlock, set[int]] = {block: set() for block in blocks}
+    reachable: dict[int, int] = {}
+    for key in order:
+        node = raw[key]
+        mask = 0
+        for parent in node.predecessors if entry else node.successors:
+            mask |= reachable[parent]
+        if key in members:
+            block, own = members[key]
+            if not mask & own:
+                result[block].update(anchors[key])
+            mask |= own
+        reachable[key] = mask
+    return result
 
 
 def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
@@ -169,20 +218,14 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     next_id = max(raw) + 1
     previous_copy: dict[str, int] = {}
     modeled_ids: list[int] = []
-    boundaries: dict[tuple[tuple[int, ...], bool], set[int]] = {}
-
-    def boundary(block: ExecutionBlock, *, entry: bool) -> set[int]:
-        cache_key = (block.node_ids, entry)
-        if cache_key not in boundaries:
-            selected = set(block.node_ids)
-            links = "predecessors" if entry else "successors"
-            # A -> collective/wait -> B still makes A an ancestor of B.
-            # Contract all nonselected nodes before identifying block frontiers.
-            contracted = _frontiers(raw, raw.keys() - selected, reverse=not entry)
-            frontier = {key for key in selected if not any(contracted[parent] for parent in getattr(raw[key], links))}
-            mapping = after if entry else before
-            boundaries[cache_key] = set().union(*(mapping[key] for key in frontier))
-        return boundaries[cache_key]
+    blocks = {
+        block
+        for plan in plans
+        for block in (plan.forward, plan.backward, plan.forward_wait, plan.backward_window)
+        if block is not None
+    }
+    entries_by_block = _block_frontiers(raw, blocks, before, after, entry=True)
+    exits_by_block = _block_frontiers(raw, {plan.forward for plan in plans}, after, before, entry=False)
 
     def add_node(
         plan: ActivationTransferPlan, direction: str, parents: set[int], block: ExecutionBlock, *, wait: bool = False
@@ -192,7 +235,7 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         next_id += 1
         name = "stream_wait" if wait else f"activation_{direction}"
         phase = "forward" if direction == "d2h" else "backward"
-        anchor = next(iter(boundary(block, entry=True)))
+        anchor = next(iter(entries_by_block[block]))
         key = owner[anchor]
         node = OpNode(
             op_id,
@@ -233,13 +276,13 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             block = plan.forward if direction == "d2h" else plan.backward
             window = plan.backward_window
             if direction == "d2h":
-                parents = boundary(block, entry=False).copy()
+                parents = exits_by_block[block].copy()
                 for producer in plan.producer_ids:
                     parents.update(before[producer])
             elif window is None:
                 parents = set()
             else:
-                entries = boundary(window, entry=True)
+                entries = entries_by_block[window]
                 parents = {
                     parent
                     for entry in entries
@@ -253,7 +296,7 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             target = plan.forward_wait if direction == "d2h" else plan.backward
             if target is not None:
                 wait_id = add_node(plan, direction, {copy_id}, target, wait=True)
-                for entry in boundary(target, entry=True):
+                for entry in entries_by_block[target]:
                     nodes[entry].predecessors = sorted(set(nodes[entry].predecessors) | {wait_id})
     for node in nodes.values():
         for parent in node.predecessors:

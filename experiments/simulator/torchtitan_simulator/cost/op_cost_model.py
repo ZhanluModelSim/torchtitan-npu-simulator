@@ -195,10 +195,30 @@ def _bmm_cost(inputs: list[TensorMeta], outputs: list[TensorMeta], hardware=None
     return estimate
 
 
-def _grouped_mm_cost(inputs: list[TensorMeta], outputs: list[TensorMeta], hardware=None) -> CostEstimate:
+def _grouped_mm_cost(
+    inputs: list[TensorMeta],
+    outputs: list[TensorMeta],
+    hardware=None,
+    attrs: dict | None = None,
+) -> CostEstimate:
     """``aten._grouped_mm``: 2D packed, per-expert 3D and backward weight
-    gradients, routed through the package's grouped-matmul family."""
-    estimate = _routed_cost("GroupedMm", "aten._grouped_mm.default", inputs, outputs, hardware)
+    gradients, routed through the package's grouped-matmul family.
+
+    The package prices uneven expert splits only from captured group facts,
+    so the capture's ``offs`` value fact (``group_offsets``, cumulative ends)
+    is forwarded verbatim; every other captured attribute stays out of the
+    grouped-matmul attribute contract.
+    """
+    facts: dict = {}
+    offsets = (attrs or {}).get("group_offsets")
+    if offsets:
+        try:
+            captured = tuple(int(value) for value in offsets)
+        except (TypeError, ValueError):
+            captured = ()
+        if captured and all(type(value) is int for value in captured):
+            facts["group_offsets"] = captured
+    estimate = _routed_cost("GroupedMm", "aten._grouped_mm.default", inputs, outputs, hardware, facts)
     if estimate is None:
         return CostEstimate.unknown_cost()
     return estimate
@@ -256,13 +276,13 @@ def _bsa_families() -> dict:
     return {
         "bsa_attention": (
             "BsaAttention",
-            "multi_head_moe_sim.bsa_attention.default",
+            "virt.bsa_attention.default",
             BsaAttentionAdaptor(),
             BsaAttentionRoofline,
         ),
         "bsa_attention_gradient": (
             "BsaAttentionGrad",
-            "multi_head_moe_sim.bsa_attention_grad.default",
+            "virt.bsa_attention_grad.default",
             BsaAttentionGradientAdaptor(),
             BsaAttentionGradientRoofline,
         ),
@@ -328,7 +348,7 @@ def _bsa_attention_cost(
     hardware=None,
     attrs: dict | None = None,
 ) -> CostEstimate:
-    """``multi_head_moe_sim.bsa_attention`` (+ grad) via the library model."""
+    """``virt.bsa_attention`` (+ grad) via the library model."""
     return _bsa_library_cost(
         "bsa_attention" if len(outputs) == 1 else "bsa_attention_gradient",
         inputs,

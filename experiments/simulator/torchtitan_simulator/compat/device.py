@@ -31,6 +31,7 @@ class MetaDeviceModule:
 
     def __init__(self):
         self._default_stream = self.Stream()
+        self._backward_stream_key: object | None = None
         self._stream_context: ContextVar[MetaDeviceModule.Stream | None] = ContextVar(
             "simulator_device_stream", default=None
         )
@@ -94,7 +95,37 @@ class MetaDeviceModule:
 
     def current_stream(self, *_args: Any, **_kwargs: Any) -> MetaDeviceModule.Stream:
         stream = self._stream_context.get()
-        return stream if stream is not None else self._default_stream
+        if stream is not None:
+            return stream
+        if self._backward_stream_key is not None:
+            node = torch._C._current_autograd_node()
+            if node is not None:
+                return node.metadata.get(self._backward_stream_key, self._default_stream)
+        return self._default_stream
+
+    def retain_backward_stream(self, output: torch.Tensor, *inputs: torch.Tensor) -> None:
+        """Bind native backward nodes inside a forward stream region to that stream.
+
+        Meta autograd has no device stream guard. Stop at the actual input
+        edges so that producers and shared parameter accumulators keep their
+        own stream. The per-device key cannot leak across simulator sessions.
+        """
+        if output.grad_fn is None:
+            return
+        if self._backward_stream_key is None:
+            self._backward_stream_key = object()
+        key = self._backward_stream_key
+        stream = self.current_stream()
+        seen = {value.grad_fn for value in inputs}
+        pending = [output.grad_fn]
+        while pending:
+            node = pending.pop()
+            if node is None or node in seen or not node.next_functions:
+                continue
+            seen.add(node)
+            if node.metadata.setdefault(key, stream) is not stream:
+                raise RuntimeError("Overlapping backward stream regions")
+            pending.extend(parent for parent, _ in node.next_functions)
 
     @contextmanager
     def stream(self, stream=None):

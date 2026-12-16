@@ -175,7 +175,7 @@ class _Geometry:
     head_dim: int = 64
     inter_dim: int = 512
     block_size: int = 64
-    bsa_topk_blocks: int = 2
+    bsa_topk_blocks: int = 1
     norm_eps: float = 1e-6
     rope_theta: float = 10000.0
     moe_heads: int = 4
@@ -210,6 +210,37 @@ class _MagiExtend1TGeometry(_Geometry):
     expert_inter_dim: int = 1536
     shared_inter_dim: int = 4096
     max_seq_len: int = 131072
+
+
+@dataclass(frozen=True)
+class _Production2P5TGeometry(_Geometry):
+    """Published 2.5T preview geometry adapted to BSA attention."""
+
+    dim: int = 8192
+    vocab_size: int = 102400
+    n_layers: int = 80
+    n_heads: int = 64
+    head_dim: int = 128
+    inter_dim: int = 16384
+    block_size: int = 64
+    bsa_topk_blocks: int = 1
+    norm_eps: float = 1e-6
+    rope_theta: float = 10000.0
+    moe_heads: int = 32
+    head_hidden: int = 384
+    experts_per_head: int = 896
+    k_per_head: int = 16
+    expert_inter_dim: int = 1536
+    shared_inter_dim: int = 4096
+    max_seq_len: int = 5_000_000
+
+
+def _production_model_config() -> MultiHeadMoEModel.Config:
+    return _model_config_from_geometry(_Production2P5TGeometry())
+
+
+def _production_head_parallel_model_config() -> MultiHeadMoEModel.Config:
+    return _model_config_from_geometry(_Production2P5TGeometry(), head_parallel=True)
 
 
 def _make_model_config(
@@ -302,6 +333,8 @@ multi_head_moe_configs = {
     "debugmodel-head-parallel": _debugmodel_head_parallel_model_config,
     "magi-extend-1t": _magi_extend_1t_model_config,
     "magi-extend-1t-head-parallel": _magi_extend_1t_head_parallel_model_config,
+    "2p5t": _production_model_config,
+    "2p5t-head-parallel": _production_head_parallel_model_config,
 }
 
 
@@ -426,4 +459,44 @@ def multi_head_moe_magi_extend_1t() -> Trainer.Config:
 def multi_head_moe_magi_extend_1t_head_parallel() -> Trainer.Config:
     cfg = multi_head_moe_magi_extend_1t()
     cfg.model_spec = model_registry("magi-extend-1t-head-parallel")
+    return cfg
+
+
+def multi_head_moe_2p5t() -> Trainer.Config:
+    model_spec = model_registry("2p5t")
+    return Trainer.Config(
+        loss=ChunkedLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(model_spec),
+            ),
+        ),
+        hf_assets_path="./tests/assets/tokenizer",
+        model_spec=model_spec,
+        optimizer=default_adamw(lr=8e-4),
+        lr_scheduler=LRSchedulersContainer.Config(
+            warmup_steps=2,
+            decay_ratio=0.8,
+            decay_type="linear",
+            min_lr_factor=0.0,
+        ),
+        training=TrainingConfig(
+            local_batch_size=1,
+            seq_len=4096,
+            steps=10,
+        ),
+        dataloader=HuggingFaceTextDataLoader.Config(
+            dataset="c4_test",
+        ),
+        metrics=MetricsProcessor.Config(log_freq=1),
+        checkpoint=CheckpointManager.Config(
+            interval=10,
+            last_save_model_only=False,
+        ),
+        activation_checkpoint=FullAC.Config(),
+    )
+
+
+def multi_head_moe_2p5t_head_parallel() -> Trainer.Config:
+    cfg = multi_head_moe_2p5t()
+    cfg.model_spec = model_registry("2p5t-head-parallel")
     return cfg
