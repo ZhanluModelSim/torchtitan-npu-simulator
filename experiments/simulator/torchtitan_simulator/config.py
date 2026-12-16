@@ -64,9 +64,9 @@ class SimulationConfig:
     memory_parameter_storage_dtype: str = ""
     memory_offload_ac_saved_tensors: bool = False
     memory_offload_optimizer_states: bool = False
-    # Opt-in virtual SLA2 branch fusions for multi_head_moe capture. Default
+    # Opt-in virtual BSA attention fusion for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
-    enable_sla2_fusion: bool = False
+    enable_bsa_fusion: bool = False
     # Opt-in virtual fusion families for sys2mot capture (flash attention,
     # rms_norm / rotary_mul boundaries, CSA2, engram, mHC, MoE helpers).
     # Default off per the fusion switch policy; delivered tomls opt in.
@@ -95,8 +95,8 @@ class SimulationConfig:
             raise ValueError("memory_offload_optimizer_states must be boolean")
         if type(self.kimi_k31_short_sparse) is not bool:
             raise ValueError("kimi_k31_short_sparse must be boolean")
-        if type(self.enable_sla2_fusion) is not bool:
-            raise ValueError("enable_sla2_fusion must be boolean")
+        if type(self.enable_bsa_fusion) is not bool:
+            raise ValueError("enable_bsa_fusion must be boolean")
         if type(self.enable_omni_fusion) is not bool:
             raise ValueError("enable_omni_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
@@ -290,8 +290,8 @@ _QWEN3_5_OVERRIDES = [
     "torchtitan_npu.override.qwen3_5.gated_delta.npu",
 ]
 
-# SLA2 uses the fused interleave RoPE like the DSV4 families; the ASC MoE
-# dispatcher entries reuse the shared common overrides. The SLA2 branch
+# BSA uses the fused interleave RoPE like the DSV4 families; the ASC MoE
+# dispatcher entries reuse the shared common overrides. The BSA attention
 # fusions are installed by runtime.configure_model, not through override.imports.
 # multi_head_moe ships its own local RMSNorm class (reference fp32 math), so
 # common.rms_norm.asc cannot reach it; the model-local override mirrors the
@@ -413,6 +413,10 @@ PRESET_FACTORIES = {
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "deepseek_v4_1_flash_text": "torchtitan_simulator.presets.deepseek_v4_1_flash_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",
+    "multi_head_moe_magi_extend_1t": "torchtitan_simulator.presets.multi_head_moe_magi_extend_1t",
+    "multi_head_moe_magi_extend_1t_head_parallel": (
+        "torchtitan_simulator.presets.multi_head_moe_magi_extend_1t_head_parallel"
+    ),
     "multi_head_moe_debugmodel_head_parallel": "torchtitan_simulator.presets.multi_head_moe_debugmodel_head_parallel",
     "multi_head_moe_2p5t": "torchtitan_simulator.presets.multi_head_moe_2p5t",
     "multi_head_moe_2p5t_head_parallel": "torchtitan_simulator.presets.multi_head_moe_2p5t_head_parallel",

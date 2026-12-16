@@ -51,7 +51,7 @@ def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
-    """Build the SLA2 + Multi-Head-MoE debug trainer through the main package.
+    """Build the BSA + Multi-Head-MoE debug trainer through the main package.
 
     The family has no MTP modules, so the shared factory argument is rejected
     explicitly.
@@ -64,7 +64,7 @@ def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
-    """Head-parallel variant of the SLA2 + Multi-Head-MoE debug trainer.
+    """Head-parallel variant of the BSA + Multi-Head-MoE debug trainer.
 
     Same debug geometry; the MoE layers swap to ``HeadParallelMultiHeadMoE``
     (static head-ownership all-to-alls instead of token-choice dispatch).
@@ -78,13 +78,30 @@ def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
     return _factory()
 
 
-def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
-    """SLA2 + Multi-Head-MoE trainer at the published 2.5T preview geometry.
+def multi_head_moe_magi_extend_1t(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t as _factory,
+    )
 
-    Field-for-field from the pristine reference ``ModelArgs``: dim=8192,
-    80 layers, 64 heads x 128 hd, MoE 32 heads x 896 experts-per-head with
-    K=16, 1536-wide routed experts, 4096-wide shared expert, vocab 102400.
-    """
+    return _factory()
+
+
+def multi_head_moe_magi_extend_1t_head_parallel(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Head-Parallel Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t_head_parallel as _factory,
+    )
+
+    return _factory()
+
+
+def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
+    """BSA + Multi-Head-MoE trainer at the published 2.5T preview geometry."""
     if num_mtp_layers:
         raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
     from torchtitan_npu.models.multi_head_moe.config_registry import multi_head_moe_2p5t as _factory
@@ -93,12 +110,7 @@ def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_2p5t_head_parallel(*, num_mtp_layers: int = 0):
-    """Head-parallel variant of the 2.5T-geometry SLA2 + Multi-Head-MoE trainer.
-
-    Same 2.5T geometry; the MoE layers swap to ``HeadParallelMultiHeadMoE``
-    (static head-ownership all-to-alls instead of token-choice dispatch).
-    ``moe_heads`` 32 accepts expert parallel degrees up to 32.
-    """
+    """Head-parallel variant of the 2.5T-geometry BSA + Multi-Head-MoE trainer."""
     if num_mtp_layers:
         raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
     from torchtitan_npu.models.multi_head_moe.config_registry import (

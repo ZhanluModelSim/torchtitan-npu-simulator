@@ -58,10 +58,10 @@ def main(argv=None):
         help="Capture Omni100T DSA norm, rotary, causal attention, MoE reordering, SwiGLU and stream fusions",
     )
     parser.add_argument(
-        "--simulation.enable-sla2-fusion",
-        dest="enable_sla2_fusion",
+        "--simulation.enable-bsa-fusion",
+        dest="enable_bsa_fusion",
         action="store_true",
-        help="Opt-in the multi_head_moe SLA2 virtual fusions; the default runs the reference eager operators",
+        help="Opt-in the multi_head_moe BSA virtual fusion; the default runs the reference eager operators",
     )
     parser.add_argument(
         "--simulation.kimi-k31-short-sparse",

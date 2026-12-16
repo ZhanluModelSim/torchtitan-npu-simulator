@@ -51,7 +51,7 @@ _GROUPS = {
         "optimizer_name",
         "muon_ns_steps",
         "muon_bucket_count",
-        "enable_sla2_fusion",
+        "enable_bsa_fusion",
         "enable_omni_fusion",
         "target_npu_device_type",
     ),

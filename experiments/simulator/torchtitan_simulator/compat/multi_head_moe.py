@@ -3,34 +3,28 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Dispatcher-visible Meta contracts for the multi_head_moe SLA2 branch cores.
+"""Dispatcher-visible Meta contracts for the multi_head_moe BSA attention core.
 
-The model's SLA2 attention has two branch seams
-(``run_sla2_sparse_attention`` / ``run_sla2_linear_attention`` in
+The model's BSA attention has a single seam (``run_bsa_attention`` in
 ``torchtitan_npu.models.multi_head_moe.model``). A production NPU build binds
-fused kernels there: the sparse branch is a block-sparse attention kernel
-(the CANN ``aclnnBlockSparseAttention`` family computes only selected
-blocks), the linear branch is a chunked linear-attention kernel (约定生产名,
-no public CANN anchor). The eager fallbacks materialize the full score
-matrix and per-block states, which misrepresents the architecture's
-execution, so the simulator exposes the two fused boundaries as virtual
-custom ops with fake Meta kernels and explicit backward ops — the same
+a fused block-sparse attention kernel there (the CANN
+``aclnnBlockSparseAttention`` family computes only selected blocks). The eager
+fallback materializes the full score matrix, which misrepresents the
+architecture's execution, so the simulator exposes the fused boundary as a
+virtual custom op with a fake Meta kernel and explicit backward op — the same
 pattern as the Kimi and Qwen3.5 fused-boundary fusions.
 Real-device calls fail explicitly. Installation is opt-in: the simulator
-replaces the seams only when ``SimulationConfig.enable_sla2_fusion`` is set
+replaces the seam only when ``SimulationConfig.enable_bsa_fusion`` is set
 (default off, eager reference operators).
 
-Everything around the fusion stays native dispatch: block pooling, the block
-router projections, ``M_not = 1 - M_c`` and the alpha branch mix. The mask
-differentiability matches the eager reference per branch: the sparse branch
-consumes its mask through the boolean gate ``masked_fill(mask < 1e-6)`` so its
-backward routes None to the router, while the linear branch consumes the
-complement mask as a real differentiable einsum operand and its backward
-returns the mask gradient. Two training-path elementwise chains also collapse
-into virtual fused boundaries under the same gate: the block router's gumbel
-soft top-k mask (``_soft_topk_mask``) and the silu-gated activation shared by
-the common FeedForward (shared experts) and GroupedExperts (routed experts) —
-the gate/up projections and grouped GEMMs stay native dispatch.
+Everything around the fusion stays native dispatch: block pooling, block score
+dot product, hard top-k block selection, and padding/crop. The mask is consumed
+through the boolean gate ``masked_fill(mask < 1e-6)`` so its backward routes
+None to ``block_mask_BHqq``. Under the same gate, the local ``apply_rotary_emb``
+bridges to ``torch_npu.npu_rotary_mul`` and the silu-gated activation shared by
+the common FeedForward (shared experts) and GroupedExperts (routed experts)
+collapses into ``virt.swiglu_clamp`` — the gate/up projections and grouped
+GEMMs stay native dispatch.
 """
 
 import torch
@@ -45,22 +39,13 @@ from torchtitan_simulator.compat.virt_swiglu import swiglu_clamp
 _QKV_AXES = ("batch", "head", "sequence", "head_dim")
 _MASK_AXES = ("batch", "head", "q_blocks", "kv_blocks")
 
-_SPARSE_INPUTS = (
+_BSA_INPUTS = (
     ("q_BHTD", TensorMeaning("query", _QKV_AXES)),
     ("k_BHTD", TensorMeaning("key", _QKV_AXES)),
     ("v_BHTD", TensorMeaning("value", _QKV_AXES)),
     ("block_mask_BHqq", TensorMeaning("block_mask", _MASK_AXES)),
 )
-_SPARSE_OUTPUT = TensorMeaning("attention_output", _QKV_AXES)
-# The linear branch consumes the complement mask M_not = 1 - M_c; it is
-# materialized by native dispatch between the two fusions.
-_LINEAR_INPUTS = (
-    ("q_BHTD", TensorMeaning("query", _QKV_AXES)),
-    ("k_BHTD", TensorMeaning("key", _QKV_AXES)),
-    ("v_BHTD", TensorMeaning("value", _QKV_AXES)),
-    ("complement_mask_BHqq", TensorMeaning("complement_block_mask", _MASK_AXES)),
-)
-_LINEAR_OUTPUT = TensorMeaning("attention_output", _QKV_AXES)
+_BSA_OUTPUT = TensorMeaning("attention_output", _QKV_AXES)
 
 
 def _register_fusion_semantics(
@@ -71,12 +56,7 @@ def _register_fusion_semantics(
     dy_name: str,
     differentiable_roles: tuple[str, ...],
 ) -> None:
-    """Declare roles for one forward/backward op pair.
-
-    ``differentiable_roles`` lists the forward argument names that receive a
-    gradient at this boundary; scalar hyperparameters keep their declared
-    input meaning without a gradient output.
-    """
+    """Declare roles for one forward/backward op pair."""
     register_tensor_semantics(str(forward._opoverload), OperatorTensorSemantics(inputs, (output,)))
     output_gradient = TensorMeaning("output_gradient", output.axes, output.unknown_leading_axes)
     meaning_by_name = dict(inputs)
@@ -95,30 +75,30 @@ def _register_fusion_semantics(
     )
 
 
-@torch.library.custom_op("virt::sla2_sparse_attention", mutates_args=())
-def sla2_sparse_attention(
+@torch.library.custom_op("virt::bsa_attention", mutates_args=())
+def bsa_attention(
     q_BHTD: torch.Tensor,
     k_BHTD: torch.Tensor,
     v_BHTD: torch.Tensor,
     block_mask_BHqq: torch.Tensor,
     selected_blocks: int,
 ) -> torch.Tensor:
-    """Virtual boundary of the fused SLA2 block-sparse attention kernel.
+    """Virtual boundary of the fused BSA block-sparse attention kernel.
 
     ``selected_blocks`` (per query row) records how many key blocks the
     production kernel computes; the cost model reads it from the captured
     node attributes.
     """
-    raise RuntimeError("multi_head_moe virtual SLA2 sparse attention is available only for Meta simulation")
+    raise RuntimeError("multi_head_moe virtual BSA attention is available only for Meta simulation")
 
 
-@sla2_sparse_attention.register_fake
-def _sla2_sparse_meta(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks):
+@bsa_attention.register_fake
+def _bsa_meta(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks):
     return torch.empty_like(q_BHTD)
 
 
-@torch.library.custom_op("virt::sla2_sparse_attention_grad", mutates_args=())
-def sla2_sparse_attention_grad(
+@torch.library.custom_op("virt::bsa_attention_grad", mutates_args=())
+def bsa_attention_grad(
     q_BHTD: torch.Tensor,
     k_BHTD: torch.Tensor,
     v_BHTD: torch.Tensor,
@@ -126,12 +106,12 @@ def sla2_sparse_attention_grad(
     selected_blocks: int,
     dy_BHTD: torch.Tensor,
 ) -> list[torch.Tensor]:
-    """Virtual backward of the fused SLA2 block-sparse attention kernel."""
-    raise RuntimeError("multi_head_moe virtual SLA2 sparse attention backward is available only for Meta simulation")
+    """Virtual backward of the fused BSA block-sparse attention kernel."""
+    raise RuntimeError("multi_head_moe virtual BSA attention backward is available only for Meta simulation")
 
 
-@sla2_sparse_attention_grad.register_fake
-def _sla2_sparse_grad_meta(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks, dy_BHTD):
+@bsa_attention_grad.register_fake
+def _bsa_grad_meta(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks, dy_BHTD):
     return [
         torch.empty_like(q_BHTD),
         torch.empty_like(k_BHTD),
@@ -140,230 +120,48 @@ def _sla2_sparse_grad_meta(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blo
     ]
 
 
-def _sparse_setup(ctx, inputs, output):
+def _bsa_setup(ctx, inputs, output):
     ctx.save_for_backward(*inputs[:4])
-    ctx.selected_blocks = inputs[4]
+    ctx.selected_blocks = int(inputs[4])
 
 
-def _sparse_backward(ctx, dy):
+def _bsa_backward(ctx, dy):
     q, k, v, mask = ctx.saved_tensors
-    grads = sla2_sparse_attention_grad(q, k, v, mask, ctx.selected_blocks, dy)
+    grads = bsa_attention_grad(q, k, v, mask, ctx.selected_blocks, dy)
     # Eager consumes the block mask through the boolean gate
-    # (``masked_fill(mask < 1e-6)``), so no gradient flows back to the
-    # router; the virtual op keeps the fourth output slot for the cost
-    # adaptor contract but autograd routes None for the mask, matching the
-    # eager reference. None also marks the non-differentiable
-    # selected_blocks scalar.
+    # (``masked_fill(mask < 1e-6)``), so no gradient flows back through the
+    # mask; the virtual op keeps the fourth output slot for the cost adaptor
+    # contract while autograd routes None for the mask and selected_blocks.
     _dq, _dk, _dv, _dmask = grads
     return (_dq, _dk, _dv, None, None)
 
 
-sla2_sparse_attention.register_autograd(_sparse_backward, setup_context=_sparse_setup)
-
-
-@torch.library.custom_op("virt::sla2_linear_attention", mutates_args=())
-def sla2_linear_attention(
-    q_BHTD: torch.Tensor,
-    k_BHTD: torch.Tensor,
-    v_BHTD: torch.Tensor,
-    complement_mask_BHqq: torch.Tensor,
-    selected_blocks: int,
-) -> torch.Tensor:
-    """Virtual boundary of the fused SLA2 chunked linear-attention kernel.
-
-    ``selected_blocks`` records the per-row complement key-block count the
-    production kernel accumulates over; the cost model reads it from the
-    captured node attributes.
-    """
-    raise RuntimeError("multi_head_moe virtual SLA2 linear attention is available only for Meta simulation")
-
-
-@sla2_linear_attention.register_fake
-def _sla2_linear_meta(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blocks):
-    return torch.empty_like(q_BHTD)
-
-
-@torch.library.custom_op("virt::sla2_linear_attention_grad", mutates_args=())
-def sla2_linear_attention_grad(
-    q_BHTD: torch.Tensor,
-    k_BHTD: torch.Tensor,
-    v_BHTD: torch.Tensor,
-    complement_mask_BHqq: torch.Tensor,
-    selected_blocks: int,
-    dy_BHTD: torch.Tensor,
-) -> list[torch.Tensor]:
-    """Virtual backward of the fused SLA2 chunked linear-attention kernel."""
-    raise RuntimeError("multi_head_moe virtual SLA2 linear attention backward is available only for Meta simulation")
-
-
-@sla2_linear_attention_grad.register_fake
-def _sla2_linear_grad_meta(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blocks, dy_BHTD):
-    return [
-        torch.empty_like(q_BHTD),
-        torch.empty_like(k_BHTD),
-        torch.empty_like(v_BHTD),
-        torch.empty_like(complement_mask_BHqq),
-    ]
-
-
-def _linear_setup(ctx, inputs, output):
-    ctx.save_for_backward(*inputs[:4])
-    ctx.selected_blocks = inputs[4]
-
-
-def _linear_backward(ctx, dy):
-    q, k, v, mask = ctx.saved_tensors
-    grads = sla2_linear_attention_grad(q, k, v, mask, ctx.selected_blocks, dy)
-    # None marks the non-differentiable selected_blocks scalar.
-    return (*grads, None)
-
-
-sla2_linear_attention.register_autograd(_linear_backward, setup_context=_linear_setup)
-
+bsa_attention.register_autograd(_bsa_backward, setup_context=_bsa_setup)
 
 _register_fusion_semantics(
-    sla2_sparse_attention,
-    sla2_sparse_attention_grad,
-    _SPARSE_INPUTS,
-    _SPARSE_OUTPUT,
+    bsa_attention,
+    bsa_attention_grad,
+    _BSA_INPUTS,
+    _BSA_OUTPUT,
     "dy_BHTD",
     ("q_BHTD", "k_BHTD", "v_BHTD", "block_mask_BHqq"),
 )
-_register_fusion_semantics(
-    sla2_linear_attention,
-    sla2_linear_attention_grad,
-    _LINEAR_INPUTS,
-    _LINEAR_OUTPUT,
-    "dy_BHTD",
-    ("q_BHTD", "k_BHTD", "v_BHTD", "complement_mask_BHqq"),
-)
 
 
-def _sparse_bridge(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks):
-    return sla2_sparse_attention(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks)
-
-
-def _linear_bridge(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blocks):
-    return sla2_linear_attention(q_BHTD, k_BHTD, v_BHTD, complement_mask_BHqq, selected_blocks)
-
-
-# The training-path activation folds into the shared clamped-SwiGLU
-# boundary (``virt.swiglu_clamp``, see ``compat/virt_swiglu.py``): the
-# shared-expert FeedForward and the routed GroupedExperts both compute the
-# silu-gated multiply between their gate and up projections and never carry
-# a clamp, so the boundary is called with ``clamp_val=None``. The
-# projections and grouped GEMMs stay native dispatch.
-
-
-@torch.library.custom_op("virt::router_soft_topk", mutates_args=())
-def router_soft_topk(score_BHqq: torch.Tensor, temp: float, topk_blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Virtual boundary of the fused gumbel soft top-k block-mask kernel.
-
-    Training-path fusion of the reference ``_soft_topk_mask`` chain
-    (``sigmoid((softmax(score/temp + gumbel) - topk_threshold)/temp)``): the
-    gumbel noise draw, softmax reduction, top-k threshold selection and
-    sigmoid smoothing run inside one kernel. It returns the block mask plus
-    the softmax probabilities the backward consumes (the threshold subgradient
-    is zero, matching a straight-through read of the k-th value). Real-device
-    calls fail explicitly.
-    """
-    raise RuntimeError("multi_head_moe virtual router soft top-k is available only for Meta simulation")
-
-
-@router_soft_topk.register_fake
-def _router_soft_topk_meta(score_BHqq, temp, topk_blocks):
-    return torch.empty_like(score_BHqq), torch.empty_like(score_BHqq)
-
-
-@torch.library.custom_op("virt::router_soft_topk_backward", mutates_args=())
-def router_soft_topk_backward(
-    mask_BHqq: torch.Tensor,
-    s_BHqq: torch.Tensor,
-    dy_BHqq: torch.Tensor,
-    temp: float,
-) -> list[torch.Tensor]:
-    """Virtual backward of the fused gumbel soft top-k block-mask kernel."""
-    raise RuntimeError("multi_head_moe virtual router soft top-k backward is available only for Meta simulation")
-
-
-@router_soft_topk_backward.register_fake
-def _router_soft_topk_backward_meta(mask_BHqq, s_BHqq, dy_BHqq, temp):
-    return [torch.empty_like(mask_BHqq)]
-
-
-def _router_setup(ctx, inputs, output):
-    ctx.save_for_backward(output[0], output[1])
-    ctx.temp = inputs[1]
-
-
-def _router_backward(ctx, dy_mask, _dy_s):
-    mask, s = ctx.saved_tensors
-    return (*router_soft_topk_backward(mask, s, dy_mask, ctx.temp), None, None)
-
-
-router_soft_topk.register_autograd(_router_backward, setup_context=_router_setup)
-
-register_tensor_semantics(
-    str(router_soft_topk._opoverload),
-    OperatorTensorSemantics(
-        (("score_BHqq", TensorMeaning("score", _MASK_AXES)),),
-        (
-            TensorMeaning("block_mask", _MASK_AXES),
-            TensorMeaning("softmax_output", _MASK_AXES),
-        ),
-    ),
-)
-register_tensor_semantics(
-    str(router_soft_topk_backward._opoverload),
-    OperatorTensorSemantics(
-        (
-            ("mask_BHqq", TensorMeaning("block_mask", _MASK_AXES)),
-            ("s_BHqq", TensorMeaning("softmax_output", _MASK_AXES)),
-            ("dy_BHqq", TensorMeaning("output_gradient", _MASK_AXES)),
-        ),
-        (TensorMeaning("score_gradient", _MASK_AXES),),
-    ),
-)
+def _bsa_bridge(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks):
+    return bsa_attention(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks)
 
 
 def _rotary_bridge(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    """Fused interleave RoPE via ``torch_npu.npu_rotary_mul``.
-
-    The model's local ``apply_rotary_emb`` is a plain function (not a
-    Configurable), so the shared ``override.common.rope.asc_complex`` —
-    installed for multi_head_moe — cannot reach it and the capture ran the
-    decomposed complex-mul math (``view_as_complex``/``view_as_real`` are
-    unmodelled and silently zero-cost). Production binds the same AscendC
-    interleave kernel the DSV4 families use; ``install_rotary_bridge`` (runtime
-    setup) already wraps ``torch_npu.npu_rotary_mul`` with the Meta autograd
-    bridge, so the fake device dispatches the fused op directly. Numerics match
-    the eager reference: fp32-internal rotation (``x.float()`` upcast), cast
-    back to the input dtype; ``freqs_cis`` is the polar (cos + i*sin) cache.
-    """
+    """Fused interleave RoPE via ``torch_npu.npu_rotary_mul``."""
     import torch_npu
 
-    # The AscendC interleave kernel takes full-width cos/sin factors: each
-    # pair's value (cos_p + i*sin_p from the polar cache) occupies both
-    # elements 2p and 2p+1, so duplicate the half-width cache and broadcast
-    # over (batch, seq, head) against the activation — OPM's rotary semantics
-    # require factors that broadcast to the full activation shape.
     cos = torch.repeat_interleave(freqs_cis.real, 2, dim=-1)
     sin = torch.repeat_interleave(freqs_cis.imag, 2, dim=-1)
     cos = cos.reshape(1, cos.shape[0], 1, -1).to(x.dtype)
     sin = sin.reshape(1, sin.shape[0], 1, -1).to(x.dtype)
     out = torch_npu.npu_rotary_mul(x.float(), cos, sin, rotary_mode="interleave")
     return out.type_as(x)
-
-
-def _soft_topk_bridge(self, score_BHqq, topk_blocks):
-    """Fused training-path gumbel soft top-k mask; the eval hard top-k stays native."""
-    if self.training:
-        mask_BHqq, _s_BHqq = router_soft_topk(score_BHqq, self.temp, topk_blocks)
-        return mask_BHqq
-    _, top_idx = torch.topk(score_BHqq, k=topk_blocks, dim=-1)
-    mask = torch.zeros_like(score_BHqq)
-    mask.scatter_(-1, top_idx, 1.0)
-    return mask
 
 
 def _feed_forward_bridge(self, x):
@@ -398,28 +196,21 @@ def _grouped_experts_bridge(self, x_RD, num_tokens_per_expert_E, *, routed_score
     return self._grouped_mm(A=hidden, B_t=w2.bfloat16().transpose(-2, -1), offs=offsets).type_as(x_RD)
 
 
-def install_multi_head_moe_meta_support(scope):
-    """Replace the eager SLA2 branch fallbacks and the eager activations with the virtual fused ops."""
+def install_multi_head_moe_meta_support(scope) -> None:
+    """Replace the eager BSA attention fallback and eager activations with virtual fused ops."""
     from torchtitan.models.common.feed_forward import FeedForward
     from torchtitan.models.common.moe import GroupedExperts
 
-    from torchtitan_npu.models.multi_head_moe import model as owner
-    from torchtitan_npu.models.multi_head_moe.model import InnerBlockSLA2
+    import torchtitan_npu.models.multi_head_moe.model as owner
 
-    scope.replace(owner, "run_sla2_sparse_attention", _sparse_bridge)
-    scope.replace(owner, "run_sla2_linear_attention", _linear_bridge)
+    scope.replace(owner, "run_bsa_attention", _bsa_bridge)
     scope.replace(owner, "apply_rotary_emb", _rotary_bridge)
-    scope.replace(InnerBlockSLA2, "_soft_topk_mask", _soft_topk_bridge)
     scope.replace(FeedForward, "forward", _feed_forward_bridge)
     scope.replace(GroupedExperts, "forward", _grouped_experts_bridge)
 
 
 __all__ = [
+    "bsa_attention",
+    "bsa_attention_grad",
     "install_multi_head_moe_meta_support",
-    "router_soft_topk",
-    "router_soft_topk_backward",
-    "sla2_linear_attention",
-    "sla2_linear_attention_grad",
-    "sla2_sparse_attention",
-    "sla2_sparse_attention_grad",
 ]

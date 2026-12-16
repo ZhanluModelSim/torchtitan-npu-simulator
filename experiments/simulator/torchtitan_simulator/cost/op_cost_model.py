@@ -18,7 +18,7 @@ models it and stamps the resulting facts onto the workload graph.
 Two routing layers exist:
 
 - dispatch nodes with a dedicated library family (matmul/bmm, grouped GEMM,
-  SLA2 fusions, simulator virtual fusions such as ``rms_norm`` / ``rope`` /
+  BSA fusions, simulator virtual fusions such as ``rms_norm`` / ``rope`` /
   ``mhc_post``), routed by their declared ``(family, raw spelling)`` pair, and
 - everything else through the library's :func:`builtin_raw_index`, which
   resolves the raw operator spelling to the precise structural family where
@@ -262,99 +262,73 @@ _DECLARED_DISPATCH: dict[str, tuple[str, str]] = {
 }
 
 
-def _sla2_families() -> dict:
-    """Import-guarded adaptor/model table for the four SLA2 library families.
-
-    The structural formulas (cube GEMM populations, declared softmax/normalize
-    vector units) live in ``operator-performance-models`` (see its
-    ``docs/sla2-roofline-models.md``); this adapter only translates captured
-    tensor facts and the ``selected_blocks`` schema scalar.
-    """
-    from operator_performance_models.adaptors.mix.sla2 import (
-        Sla2LinearAttentionAdaptor,
-        Sla2LinearAttentionGradientAdaptor,
-        Sla2SparseAttentionAdaptor,
-        Sla2SparseAttentionGradientAdaptor,
+def _bsa_families() -> dict:
+    """Import-guarded adaptor/model table for the BSA library families."""
+    from operator_performance_models.adaptors.mix.bsa import (
+        BsaAttentionAdaptor,
+        BsaAttentionGradientAdaptor,
     )
-    from operator_performance_models.models.roofline.mix.sla2_linear_attention import (
-        Sla2LinearAttentionGradientRoofline,
-        Sla2LinearAttentionRoofline,
-    )
-    from operator_performance_models.models.roofline.mix.sla2_sparse_attention import (
-        Sla2SparseAttentionGradientRoofline,
-        Sla2SparseAttentionRoofline,
+    from operator_performance_models.models.roofline.mix.bsa_attention import (
+        BsaAttentionGradientRoofline,
+        BsaAttentionRoofline,
     )
 
     return {
-        "sla2_sparse_attention": (
-            "Sla2SparseAttention",
-            "virt.sla2_sparse_attention.default",
-            Sla2SparseAttentionAdaptor(),
-            Sla2SparseAttentionRoofline,
+        "bsa_attention": (
+            "BsaAttention",
+            "virt.bsa_attention.default",
+            BsaAttentionAdaptor(),
+            BsaAttentionRoofline,
         ),
-        "sla2_sparse_attention_gradient": (
-            "Sla2SparseAttentionGradient",
-            "virt.sla2_sparse_attention_grad.default",
-            Sla2SparseAttentionGradientAdaptor(),
-            Sla2SparseAttentionGradientRoofline,
-        ),
-        "sla2_linear_attention": (
-            "Sla2LinearAttention",
-            "virt.sla2_linear_attention.default",
-            Sla2LinearAttentionAdaptor(),
-            Sla2LinearAttentionRoofline,
-        ),
-        "sla2_linear_attention_gradient": (
-            "Sla2LinearAttentionGradient",
-            "virt.sla2_linear_attention_grad.default",
-            Sla2LinearAttentionGradientAdaptor(),
-            Sla2LinearAttentionGradientRoofline,
+        "bsa_attention_gradient": (
+            "BsaAttentionGrad",
+            "virt.bsa_attention_grad.default",
+            BsaAttentionGradientAdaptor(),
+            BsaAttentionGradientRoofline,
         ),
     }
 
 
-# Declared vector configuration for the SLA2 fusions: equivalent_ops 1.0 means
-# the library's structural unit counts are taken literally, and FP32 compute
-# matches the debug model's FP32 parameters. Explicitly declared, not
-# calibrated; a consumer may override by extending the cost layer.
-_SLA2_VEC_CONFIG_KWARGS = {"compute_bits": 32, "equivalent_ops": 1.0, "compute_dtype": "float32"}
+# Declared vector configuration for the BSA fusion: equivalent_ops 1.0 means
+# the roofline vector cost uses the family's analytical scalar op count.
+_BSA_VEC_CONFIG_KWARGS = {"compute_bits": 32, "equivalent_ops": 1.0, "compute_dtype": "float32"}
 
 
-def _sla2_library_cost(
+def _bsa_library_cost(
     op_type: str,
     inputs: list[TensorMeta],
     outputs: list[TensorMeta],
-    hardware,
-    attrs: dict | None,
+    hardware=None,
+    attrs: dict | None = None,
 ) -> CostEstimate:
-    """Route an SLA2 fusion to its ``operator-performance-models`` roofline model.
-
-    The library roofline requires chip capabilities, so without a hardware
-    profile the nodes stay ``cost_unknown`` rather than partially annotated;
-    with one, the estimate carries cube+vec work, logical traffic and a
-    duration from the declared coarse policy.
-    """
-    if hardware is None or hardware.chip is None:
+    """Route a BSA fusion to its ``operator-performance-models`` roofline model."""
+    if hardware is None or attrs is None:
         return CostEstimate.unknown_cost()
-    selected = (attrs or {}).get("selected_blocks")
-    if type(selected) is not int:
+    selected = attrs.get("selected_blocks")
+    if selected is None:
         return CostEstimate.unknown_cost()
     try:
         from operator_performance_models.core import OpFeatures, TensorFeatures
         from operator_performance_models.roofline_config import VecOpConfig
 
-        canonical, raw_name, adaptor, model = _sla2_families()[op_type]
+        canonical, raw_name, adaptor, model = _bsa_families()[op_type]
         features = OpFeatures(
             raw_name=raw_name,
             name=canonical,
-            inputs=tuple(TensorFeatures(shape=t.shape, dtype=t.dtype, device=t.device) for t in inputs),
-            outputs=tuple(TensorFeatures(shape=t.shape, dtype=t.dtype, device=t.device) for t in outputs),
+            inputs=tuple(
+                TensorFeatures(shape=t.shape, dtype=t.dtype, device="npu:0" if t.device == "meta" else t.device)
+                for t in inputs
+            ),
+            outputs=tuple(
+                TensorFeatures(shape=t.shape, dtype=t.dtype, device="npu:0" if t.device == "meta" else t.device)
+                for t in outputs
+            ),
             attributes=(("selected_blocks", selected),),
         )
         parsed = adaptor.parse(features)
         estimate = model(
             _OVERHEAD_US,
-            VecOpConfig(**_SLA2_VEC_CONFIG_KWARGS),
+            VecOpConfig(**_BSA_VEC_CONFIG_KWARGS),
             semantics=parsed,
             hardware=hardware,
         ).predict()
@@ -368,31 +342,15 @@ def _sla2_library_cost(
         return CostEstimate.unknown_cost()
 
 
-def _sla2_sparse_attention_cost(
+def _bsa_attention_cost(
     inputs: list[TensorMeta],
     outputs: list[TensorMeta],
     hardware=None,
     attrs: dict | None = None,
 ) -> CostEstimate:
-    """``virt.sla2_sparse_attention`` (+ grad) via the library model."""
-    return _sla2_library_cost(
-        "sla2_sparse_attention" if len(outputs) == 1 else "sla2_sparse_attention_gradient",
-        inputs,
-        outputs,
-        hardware,
-        attrs,
-    )
-
-
-def _sla2_linear_attention_cost(
-    inputs: list[TensorMeta],
-    outputs: list[TensorMeta],
-    hardware=None,
-    attrs: dict | None = None,
-) -> CostEstimate:
-    """``virt.sla2_linear_attention`` (+ grad) via the library model."""
-    return _sla2_library_cost(
-        "sla2_linear_attention" if len(outputs) == 1 else "sla2_linear_attention_gradient",
+    """``virt.bsa_attention`` (+ grad) via the library model."""
+    return _bsa_library_cost(
+        "bsa_attention" if len(outputs) == 1 else "bsa_attention_gradient",
         inputs,
         outputs,
         hardware,
@@ -411,11 +369,10 @@ _HANDLERS: dict[str, Callable[..., CostEstimate]] = {
     # Declared-family dispatch spellings: routing only, the per-op weights
     # live in the package's declared tables.
     **{key: _declared_cost(canonical, raw) for key, (canonical, raw) in _DECLARED_DISPATCH.items()},
-    # SLA2 branch fusions (multi_head_moe): modeled entirely by the
+    # BSA attention fusion (multi_head_moe): modeled entirely by the
     # operator-performance-models package (fwd/grad families); needs chip
     # capabilities, so nodes stay cost_unknown without a hardware profile.
-    "sla2_sparse_attention": _sla2_sparse_attention_cost,
-    "sla2_linear_attention": _sla2_linear_attention_cost,
+    "bsa_attention": _bsa_attention_cost,
 }
 
 
@@ -479,7 +436,7 @@ def _raw_cost(
 
 
 def _accepts_attrs(handler: Callable) -> bool:
-    """SLA2-style handlers take the captured node attributes as a 4th argument."""
+    """BSA-style handlers take the captured node attributes as a 4th argument."""
     try:
         return len(signature(handler).parameters) == 4
     except (TypeError, ValueError):  # pragma: no cover - builtins
