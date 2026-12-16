@@ -344,6 +344,10 @@ PRESET_FACTORIES = {
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",
+    "multi_head_moe_magi_extend_1t": "torchtitan_simulator.presets.multi_head_moe_magi_extend_1t",
+    "multi_head_moe_magi_extend_1t_head_parallel": (
+        "torchtitan_simulator.presets.multi_head_moe_magi_extend_1t_head_parallel"
+    ),
     "multi_head_moe_debugmodel_head_parallel": "torchtitan_simulator.presets.multi_head_moe_debugmodel_head_parallel",
     "glm5_next_debugmodel_text": "torchtitan_simulator.presets.glm5_next_debugmodel_text",
     "glm5_next_debugmodel_multimodal": "torchtitan_simulator.presets.glm5_next_debugmodel_multimodal",

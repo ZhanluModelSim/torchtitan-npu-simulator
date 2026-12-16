@@ -63,8 +63,6 @@ def set_multi_head_moe_sharding_config(config: "MultiHeadMoEModel.Config", *, en
             linear.sharding_config = _replicated_param_sharding("weight")
         attention.norm_q.sharding_config = _replicated_param_sharding("weight")
         attention.norm_k.sharding_config = _replicated_param_sharding("weight")
-        attention.inner.router.proj_q.sharding_config = _replicated_param_sharding("weight")
-        attention.inner.router.proj_k.sharding_config = _replicated_param_sharding("weight")
         # InnerBlockSLA2.alpha and MultiHeadGate.router carry default
         # replicated sharding configs on their own Config classes.
 

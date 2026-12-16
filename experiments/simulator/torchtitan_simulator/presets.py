@@ -78,6 +78,28 @@ def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
     return _factory()
 
 
+def multi_head_moe_magi_extend_1t(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t as _factory,
+    )
+
+    return _factory()
+
+
+def multi_head_moe_magi_extend_1t_head_parallel(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Head-Parallel Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t_head_parallel as _factory,
+    )
+
+    return _factory()
+
+
 def _deepseek_v4_1_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     """Build a native DeepSeek-V4.1 TrainerEx.Config through the main package.
 

@@ -62,7 +62,9 @@ from torchtitan.protocols.module import Module
 from torchtitan.protocols.sharding import ShardingConfig
 
 __all__ = [
+    "BSAAttention",
     "BlockRouter",
+    "InnerBlockBSA",
     "InnerBlockSLA2",
     "MultiHeadGate",
     "MultiHeadMoE",
@@ -228,16 +230,14 @@ class BlockRouter(Module):
         return torch.matmul(self.proj_q(q_pool_BHbD), self.proj_k(k_pool_BHbD).transpose(-1, -2))
 
 
-class InnerBlockSLA2(Module):
-    """The SLA2 core: block-sparse softmax branch + masked linear branch.
+class InnerBlockBSA(Module):
+    """Pure BSA (Block Sparse Attention) core: mean-pooled block scoring + top-k KV blocks.
 
     Inputs and outputs are ``[B, H, T, Dh]``; padding to a block multiple and
-    the final crop happen here exactly like the reference. There is no causal
-    mask (reference docstring: "无因果mask"). The alpha branch mix stays
-    inside the core on the ``[B, H, T, D]`` head axis, like the reference.
-    The two branch computations live in the module-level seam functions
-    (the fusion boundary); this forward owns pooling, routing, masking and
-    the mix.
+    the final crop happen here. There is no causal mask and no complementary
+    linear branch. The sparse attention computation goes through
+    ``run_sla2_sparse_attention`` so the simulator's ``enable_sla2_fusion``
+    seam continues to bind the virtual block-sparse kernel for Meta capture.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -245,49 +245,18 @@ class InnerBlockSLA2(Module):
         d_head: int
         n_heads: int
         block_size: int
-        router: BlockRouter.Config
-        temp: float = 0.1
 
         def __post_init__(self) -> None:
             if self.block_size <= 0:
-                raise ValueError(f"SLA2 block_size must be positive, got {self.block_size}")
-            if self.router.proj_q.in_features != self.d_head:
-                raise ValueError("the block router must score the head width")
-            if self.sharding_config is None:
-                # alpha is a plain model-owned parameter; declare it replicated
-                # so the spmd_types path distributes it as a DTensor before
-                # FSDP wraps it.
-                self.sharding_config = _replicated_sharding("alpha")
+                raise ValueError(f"BSA block_size must be positive, got {self.block_size}")
 
     def __init__(self, config: Config):
         super().__init__()
+        self.d_head = config.d_head
         self.block_size = config.block_size
-        self.temp = config.temp
-        self.router = config.router.build()
-        self.alpha = torch.nn.Parameter(torch.full((config.n_heads, 1), 0.5))
 
     def reset_parameters(self) -> None:
-        # The reference leaves alpha at 0.5 (sigmoid ~= 0.62 branch mix) and
-        # never initializes the router weights (``torch.empty``); this port
-        # gives the router a standard small-std normal init so training starts
-        # from a defined state.
-        torch.nn.init.normal_(self.router.proj_q.weight, std=0.02)
-        torch.nn.init.normal_(self.router.proj_k.weight, std=0.02)
-
-    def _soft_topk_mask(self, score_BHqq: torch.Tensor, topk_blocks: int) -> torch.Tensor:
-        """Training: gumbel-softmax soft mask; eval: hard top-k scatter."""
-        if self.training:
-            logits = score_BHqq / self.temp
-            gumbel = -torch.log(-torch.log(torch.rand_like(logits) + 1e-10) + 1e-10)
-            logits = logits + gumbel
-            soft_mask = F.softmax(logits, dim=-1)
-            vals, _ = torch.topk(soft_mask, k=topk_blocks, dim=-1)
-            thresh = vals[..., [-1]]
-            return torch.sigmoid((soft_mask - thresh) / self.temp)
-        _, top_idx = torch.topk(score_BHqq, k=topk_blocks, dim=-1)
-        mask = torch.zeros_like(score_BHqq)
-        mask.scatter_(-1, top_idx, 1.0)
-        return mask
+        pass
 
     def forward(
         self,
@@ -306,71 +275,57 @@ class InnerBlockSLA2(Module):
             v_BHTD = F.pad(v_BHTD, (0, 0, 0, pad_len), value=0.0)
         T_pad = q_BHTD.size(2)
         nb = T_pad // bs
-        if not 1 <= topk_blocks <= nb:
-            raise ValueError(f"topk_blocks must be in [1, {nb}], got {topk_blocks}")
+        k_sel = min(nb, topk_blocks)
+        if k_sel < 1:
+            raise ValueError(f"topk_blocks must be positive, got {topk_blocks}")
 
         q_pool = q_BHTD.view(B, H, nb, bs, Dh).mean(dim=-2)
         k_pool = k_BHTD.view(B, H, nb, bs, Dh).mean(dim=-2)
-        score_BHqq = self.router(q_pool, k_pool)
-        mask_c = self._soft_topk_mask(score_BHqq, topk_blocks)
-        mask_not = 1.0 - mask_c
+        score_BHqq = torch.matmul(q_pool, k_pool.transpose(-1, -2)) / (Dh**0.5)
+        _, top_idx = torch.topk(score_BHqq, k=k_sel, dim=-1)
+        mask_c = torch.zeros_like(score_BHqq).scatter_(-1, top_idx, 1.0)
 
-        # The two branch seams are the fusion boundary: eager small operators
-        # by default; the simulator's opt-in ``enable_sla2_fusion`` replaces
-        # exactly these two functions with virtual fused ops for capture.
-        out_sparse = run_sla2_sparse_attention(q_BHTD, k_BHTD, v_BHTD, mask_c, topk_blocks)
-        out_linear = run_sla2_linear_attention(q_BHTD, k_BHTD, v_BHTD, mask_not, nb - topk_blocks)
-
-        # fusion: per-head branch mix on the [B, H, T, D] head axis
-        alpha = torch.sigmoid(self.alpha)
-        out = alpha.unsqueeze(0).unsqueeze(-1) * out_sparse + (1.0 - alpha.unsqueeze(0).unsqueeze(-1)) * out_linear
-
+        out = run_sla2_sparse_attention(q_BHTD, k_BHTD, v_BHTD, mask_c, k_sel)
         if pad_len > 0:
             out = out[:, :, :T_orig, :]
         return out
 
 
-class SLA2Attention(Module):
-    """SLA2 attention: QKV projections, per-head QK-norm, RoPE, SLA2 core.
+InnerBlockSLA2 = InnerBlockBSA
 
-    The reference feeds ``InnerBlockSLA2`` a ``[B, S, H, Dh]`` tensor while
-    the core (and its own docstring) expects ``[B, H, T, Dh]``; this port
-    transposes at the boundary (documented fix). RoPE is the reference's own
-    complex-multiply ``apply_rotary_emb``.
-    """
+
+class BSAAttention(Module):
+    """BSA attention: QKV projections (dim -> n_heads*head_dim), per-head QK-norm, RoPE, BSA core."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         n_heads: int
         head_dim: int
         block_size: int
+        bsa_topk_blocks: int = 100
         rope_theta: float = 10000.0
-        # Framework-contract metadata only (see RopeGeometry); never built.
         rope: RopeGeometry = dataclasses.field(default_factory=RopeGeometry)
-        sla2_topk_ratio_1m: float = 0.005
-        sla2_topk_ratio_5m: float = 0.001
         to_q: Linear.Config
         to_k: Linear.Config
         to_v: Linear.Config
         to_out: Linear.Config
         norm_q: RMSNorm.Config
         norm_k: RMSNorm.Config
-        inner: InnerBlockSLA2.Config
+        inner: InnerBlockBSA.Config
 
         def __post_init__(self) -> None:
-            if self.to_q.out_features != self.n_heads * self.head_dim:
-                raise ValueError("to_q must project to n_heads * head_dim")
-            if self.inner.d_head != self.head_dim or self.inner.n_heads != self.n_heads:
-                raise ValueError("the inner SLA2 core geometry must match the attention geometry")
+            if self.head_dim % 2 != 0:
+                raise ValueError(f"head_dim must be even for RoPE, got {self.head_dim}")
+            if self.bsa_topk_blocks < 1:
+                raise ValueError(f"bsa_topk_blocks must be positive, got {self.bsa_topk_blocks}")
 
     def __init__(self, config: Config):
         super().__init__()
         self.n_heads = config.n_heads
         self.head_dim = config.head_dim
         self.block_size = config.block_size
+        self.bsa_topk_blocks = config.bsa_topk_blocks
         self.rope_theta = config.rope_theta
-        self.sla2_topk_ratio_1m = config.sla2_topk_ratio_1m
-        self.sla2_topk_ratio_5m = config.sla2_topk_ratio_5m
 
         self.to_q = config.to_q.build()
         self.to_k = config.to_k.build()
@@ -381,9 +336,8 @@ class SLA2Attention(Module):
         self.inner = config.inner.build()
 
     def _get_topk_blocks(self, seq_len: int) -> int:
-        ratio = self.sla2_topk_ratio_1m if seq_len <= 1_000_000 else self.sla2_topk_ratio_5m
-        num_blk = seq_len // self.block_size
-        return max(1, int(num_blk * ratio))
+        num_blk = max(1, (seq_len + self.block_size - 1) // self.block_size)
+        return min(num_blk, self.bsa_topk_blocks)
 
     def forward(
         self,
@@ -398,13 +352,15 @@ class SLA2Attention(Module):
         q = apply_rotary_emb(self.norm_q(q), rotary_emb)
         k = apply_rotary_emb(self.norm_k(k), rotary_emb)
 
-        # [B, H, T, Dh] for the SLA2 core (documented layout fix)
         q_BHTD = q.transpose(1, 2)
         k_BHTD = k.transpose(1, 2)
         v_BHTD = v.transpose(1, 2)
 
         out_BHTD = self.inner(q_BHTD, k_BHTD, v_BHTD, topk_blocks=self._get_topk_blocks(S))
         return self.to_out(out_BHTD.transpose(1, 2).flatten(2, 3).type_as(x_BSD))
+
+
+SLA2Attention = BSAAttention
 
 
 class MultiHeadGate(Module):

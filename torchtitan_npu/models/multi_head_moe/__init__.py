@@ -7,6 +7,8 @@
 
 from .model import (
     BlockRouter,
+    BSAAttention,
+    InnerBlockBSA,
     InnerBlockSLA2,
     MultiHeadGate,
     MultiHeadMoE,
@@ -17,7 +19,9 @@ from .model import (
 from .parallelize import parallelize_multi_head_moe
 
 __all__ = [
+    "BSAAttention",
     "BlockRouter",
+    "InnerBlockBSA",
     "InnerBlockSLA2",
     "MultiHeadGate",
     "MultiHeadMoE",
