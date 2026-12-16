@@ -123,7 +123,10 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert counts["virt.csa_indexer.default"] == 4
     assert counts["virt.csa_indexer_backward.default"] == 4
     assert counts["aten.empty.memory_format"] == 2
-    assert len(_table_host_transfers(nodes)) == 2
+    transfers = _table_host_transfers(nodes)
+    assert len(transfers) == 2
+    assert {n.attrs["layer"] for n in transfers} == {"layers.1", "layers.3"}
+    assert {n.attrs["target_device"] for n in transfers} == {"meta"}
     assert "virt.engram_lookup.default" not in counts
     assert "virt.engram_lookup_backward.default" not in counts
     assert counts["virt.window_topk_attention.default"] == 8
@@ -334,6 +337,10 @@ def test_sys2mot_expert_parallel_runs_all_to_all_dispatch():
         and "engram.table" in n.annotations.get("module_path", "")
     ]
     assert len(engram_a2a) == 8
+    transfers = _table_host_transfers(nodes)
+    assert len(transfers) == 2
+    assert {n.attrs["layer"] for n in transfers} == {"layers.1", "layers.3"}
+    assert {n.attrs["target_device"] for n in transfers} == {"meta"}
     # The host-sparse clip reduces the row squares over the EP ownership
     # group once (the dense norm needs no collective at this geometry).
     assert counts["_c10d_functional.all_reduce.default"] == 1
@@ -392,6 +399,10 @@ def test_sys2mot_engram_table_pads_rows_for_non_divisible_ep():
         and "engram.table" in n.annotations.get("module_path", "")
     ]
     assert len(engram_a2a) == 8
+    transfers = _table_host_transfers(nodes)
+    assert len(transfers) == 2
+    assert {n.attrs["layer"] for n in transfers} == {"layers.1", "layers.3"}
+    assert {n.attrs["target_device"] for n in transfers} == {"meta"}
     layouts = workload.iteration.schedule.annotations["parameter_layouts"]
     table_layouts = {name: item for name, item in layouts.items() if "engram.table" in name}
     assert len(table_layouts) == 2

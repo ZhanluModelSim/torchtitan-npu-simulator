@@ -378,11 +378,7 @@ def _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_
     """
     layer = _table_layer_name(table)
     if table._ep_size > 1:
-        rows = (
-            lookup_rows(ctx, weight, flat_ids, table.lookup_mesh, layer=layer)
-            if lookup_rows is _balanced_ep_lookup_rows
-            else lookup_rows(ctx, weight, flat_ids, table.lookup_mesh)
-        )
+        rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh, layer=layer)
         ctx.distributed = True
     else:
         # Official local path: host gather, then one rows H2D transfer.
@@ -450,7 +446,7 @@ def _exchange_engram_rows(
     return result
 
 
-def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh, layer: str = "engram"):
+def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh, *, layer: str):
     """Meta decomposition of the routed lookup with balanced split geometry.
 
     Production deduplicates row requests (``torch.unique``/``bincount``) and

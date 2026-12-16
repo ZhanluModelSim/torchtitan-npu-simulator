@@ -16,7 +16,7 @@ instead of a dense table gradient. Its capture support has two halves:
   family): the formal ``_Sys2MotHostLookup`` autograd boundary is kept and
   its faces become Meta-visible, mirroring ``compat/system3_engram.py``. At
   EP=1 the lookup shows the host-scratch ``empty`` and the rows H2D
-  ``_to_copy``; at EP>1 the three exchanges run as native functional
+  ``simulator::engram_h2d``; at EP>1 the three exchanges run as native functional
   all-to-alls with balanced (uniform) split geometry, mirroring the EP token
   dispatcher bridge in ``compat/routing.py``. The host sparse-gradient side
   effects are bridged explicitly for Meta (PR #19/#24 review protocol): the
