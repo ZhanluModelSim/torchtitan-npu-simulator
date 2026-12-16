@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from functools import wraps
+from functools import lru_cache, wraps
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
@@ -109,10 +109,40 @@ def _schema_argument(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any], n
     return None
 
 
+@lru_cache(maxsize=16)
+def _uniform_rows(size: int, count: int) -> tuple[tuple[int, ...], ...]:
+    return ((count,) * size,) * size
+
+
+def uniform_split_rows(size: int, count: int):
+    """Share large, immutable split plans across layers, keeping per-rank row order."""
+    if size < 32:
+        return [[count] * size for _ in range(size)]
+    return _uniform_rows(size, count)
+
+
+def _uniform_matrix(value) -> bool:
+    return (
+        type(value) is tuple
+        and bool(value)
+        and type(value[0]) is tuple
+        and len(value[0]) == len(value)
+        and type(value[0][0]) is int
+        and all(x is value[0][0] for x in value[0])
+        and all(row is value[0] for row in value)
+    )
+
+
+def _copy_facts(facts):
+    # deepcopy walks every cell of a tuple even if all ranks share one row.
+    memo = {id(rows): rows for rows in (facts.get("send_rows"), facts.get("recv_rows")) if _uniform_matrix(rows)}
+    return deepcopy(facts, memo)
+
+
 @contextmanager
 def collective_fact_scope(facts: dict[str, Any]) -> Iterator[None]:
     """Bind producer-proven full-group geometry for one native exchange."""
-    token = _exchange_facts.set(deepcopy(facts))
+    token = _exchange_facts.set(_copy_facts(facts))
     try:
         yield
     finally:
@@ -187,7 +217,7 @@ def retain_backward_facts(
             and getattr(getattr(node, "_forward_cls", None), "__module__", "") == "spmd_types._collectives"
             and node.name() == "_AllToAllUnevenBackward"
         ):
-            node.metadata[_PROOF_METADATA_KEY] = deepcopy(facts)
+            node.metadata[_PROOF_METADATA_KEY] = _copy_facts(facts)
             return None
         # wait_tensor / wrapping nodes can sit above the real collective node.
         # Stop at the first native collective; do not attach to an older input.
@@ -206,21 +236,18 @@ def retain_backward_facts(
 def _active_exchange_facts() -> dict[str, Any] | None:
     facts = _exchange_facts.get()
     if facts is not None:
-        return deepcopy(facts)
+        return _copy_facts(facts)
     current_node = getattr(torch._C, "_current_autograd_node", None)
     node = current_node() if current_node is not None else None
     if node is None or _PROOF_METADATA_KEY not in node.metadata:
         return None
-    facts = deepcopy(node.metadata[_PROOF_METADATA_KEY])
+    facts = _copy_facts(node.metadata[_PROOF_METADATA_KEY])
     if "a2a_proof" in facts:
         proof = facts["a2a_proof"]
         proof["direction"] = "combine" if proof["direction"] == "dispatch" else "dispatch"
-    if "send_rows" in facts:
-        rows = facts["send_rows"]
-        facts["send_rows"] = [list(column) for column in zip(*rows, strict=True)]
-    if "recv_rows" in facts:
-        rows = facts["recv_rows"]
-        facts["recv_rows"] = [list(column) for column in zip(*rows, strict=True)]
+    for name in ("send_rows", "recv_rows"):
+        if name in facts and not _uniform_matrix(facts[name]):
+            facts[name] = [list(column) for column in zip(*facts[name], strict=True)]
     input_shapes = facts.pop("rank_input_shapes", None)
     output_shapes = facts.pop("rank_output_shapes", None)
     if output_shapes is not None:

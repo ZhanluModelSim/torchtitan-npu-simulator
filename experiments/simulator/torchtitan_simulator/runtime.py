@@ -52,8 +52,10 @@ class RuntimeSession:
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
-        if prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"} or (
-            "torchtitan_npu.override.common.varlen_attention.asc" in import_targets
+        if (
+            prepared.simulation.enable_omni_fusion
+            or prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"}
+            or "torchtitan_npu.override.common.varlen_attention.asc" in import_targets
         ):
             import spmd_types
 
@@ -70,6 +72,26 @@ class RuntimeSession:
 
             install_kimi_dsa_native_capture(self.patches, short_sparse=prepared.simulation.kimi_k31_short_sparse)
             self.capabilities["kimi_dsa_native_capture"] = "absorbed SFA with shared latent KV and native gradients"
+        if prepared.trainer.model_spec.name == "omni100t" and prepared.trainer.activation_checkpoint is not None:
+            from torchtitan.distributed import activation_checkpoint
+
+            # Eager-only Omni needs no compile/PP workaround. Do not change
+            # process-global Dynamo cache policy for subsequent simulations.
+            self.patches.replace(activation_checkpoint, "_disable_dynamo_lru_cache", lambda: None)
+        if prepared.simulation.enable_omni_fusion:
+            from torchtitan_simulator.compat.omni100t import install_omni_fusions
+
+            self.capabilities.update(install_omni_fusions(self.patches))
+        if getattr(prepared.trainer.model_spec.model, "fsdp_capture_layout", False):
+            from torchtitan_simulator.compat.omni100t import install_vocab_routing
+
+            install_vocab_routing(self.patches)
+        if prepared.trainer.model_spec.name == "omni100t" and getattr(
+            prepared.trainer.model_spec.model.geometry, "host_engram", False
+        ):
+            from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+            self.capabilities["omni_engram_host_table"] = install_system3_engram_meta_support(self.patches)
         if prepared.trainer.model_spec.name == "system3":
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
             from torchtitan_simulator.compat.system3_fusions import install_system3_virtual_fusions

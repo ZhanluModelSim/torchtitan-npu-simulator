@@ -272,11 +272,13 @@ def _install_dispatch_class(scope, cls, *, verified_router_source=None, uniform_
             geometry.num_experts = num_local_tokens_per_expert_E.numel()
             # The producer knows all SPMD ranks exchange the same static
             # expert-count geometry. This is not inferred from one split row.
+            from torchtitan_simulator.capture.collective_facts import uniform_split_rows
+
             facts = {
                 "source": "torchtitan_equal_expert_count_exchange_v1",
                 "uniform_across_ranks": True,
-                "send_rows": [[1] * ep_size for _ in range(ep_size)],
-                "recv_rows": [[1] * ep_size for _ in range(ep_size)],
+                "send_rows": uniform_split_rows(ep_size, 1),
+                "recv_rows": uniform_split_rows(ep_size, 1),
                 "rank_input_shapes": [list(tensor.shape)] * ep_size,
                 "rank_output_shapes": [list(tensor.shape)] * ep_size,
                 "uniform_geometry_source": uniform_geometry_source,

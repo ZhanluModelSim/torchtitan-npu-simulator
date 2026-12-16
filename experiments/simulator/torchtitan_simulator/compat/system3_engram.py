@@ -31,9 +31,15 @@ from torch.distributed._functional_collectives import all_reduce, all_to_all_sin
 from torch.distributed.device_mesh import DeviceMesh
 from torch.profiler import record_function
 
-from torchtitan_simulator.capture.collective_facts import collective_fact_scope
+from torchtitan_simulator.capture.collective_facts import (
+    collective_fact_scope,
+    retain_backward_facts,
+    uniform_split_rows,
+)
+from torchtitan_simulator.capture.comm_events import collective_dependencies
 from torchtitan_simulator.capture.dispatch_capture import (
     annotate_active_capture_events,
+    get_active_capture,
     host_only_work,
     record_host_boundary,
 )
@@ -51,9 +57,14 @@ def _meta_accumulate_sparse_gradient(self, local_row_ids: torch.Tensor, grad_row
     flag, and on meta the entries carry shapes only. The coalesce itself is
     host-only work in production and stays outside the device graph.
     """
+    # Keep the actual transfer output as the producer for clipping and update.
+    # Host-only views/conversions below have no dispatch records of their own.
+    source = grad_rows
     with host_only_work():
-        local_row_ids = local_row_ids.reshape(-1).to(dtype=torch.int64)
-        grad_rows = grad_rows.reshape(local_row_ids.numel(), self.weight.shape[1]).to(dtype=torch.float32)
+        local_row_ids = local_row_ids.reshape(-1).to(device="meta", dtype=torch.int64)
+        grad_rows = grad_rows.reshape(local_row_ids.numel(), self.weight.shape[1]).to(
+            device="meta", dtype=torch.float32
+        )
         if self._pending_sparse_grad is None:
             self._pending_sparse_grad = torch.sparse_coo_tensor(
                 local_row_ids.unsqueeze(0),
@@ -80,7 +91,7 @@ def _meta_accumulate_sparse_gradient(self, local_row_ids: torch.Tensor, grad_row
     if sources is None:
         sources = []
         self.weight._pending_grad_sources = sources
-    sources.append(grad_rows)
+    sources.append(source)
 
 
 def _meta_scale_pending_sparse_grad(self, scale) -> None:
@@ -291,8 +302,6 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         # reduction shape-visibly (single-process capture owns one logical
         # rank; the swap is declared, not executed).
         group = lookup_mesh.get_group() if lookup_mesh is not None else None
-        if group not in group_squares:
-            group_squares[group] = torch.zeros((), dtype=torch.float32)
         pending = table.pending_sparse_grad()
         assert pending is not None
         # The sparse square is host-computed in production; only its scalar
@@ -301,7 +310,7 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         with host_only_work():
             squares = pending.values().detach().float().pow(2).sum()
         record_host_boundary(getattr(table.weight, "_pending_grad_sources", ()), squares)
-        group_squares[group] = group_squares[group] + squares
+        group_squares[group] = group_squares[group] + squares if group in group_squares else squares
     sparse_sq = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
     for group, local_sq in group_squares.items():
         # Production all-reduces the row squares over the row-ownership group
@@ -399,7 +408,12 @@ def _meta_host_lookup_backward(ctx, grad_rows):
 
 
 def _exchange_engram_rows(
-    tensor: torch.Tensor, mesh: DeviceMesh, sends: list[list[int]], receives: list[list[int]]
+    tensor: torch.Tensor,
+    mesh: DeviceMesh,
+    sends: list[list[int]],
+    receives: list[list[int]],
+    *,
+    source: str = "system3_engram_balanced_lookup_v1",
 ) -> torch.Tensor:
     """Issue the local exchange and publish the same pre-deduplication plan for every EP rank."""
     rank = mesh.get_local_rank()
@@ -407,7 +421,7 @@ def _exchange_engram_rows(
     input_shapes = [(sum(row), *tail) for row in sends]
     output_shapes = [(sum(row), *tail) for row in receives]
     facts = {
-        "source": "system3_engram_balanced_lookup_v1",
+        "source": source,
         "send_rows": sends,
         "recv_rows": receives,
         "rank_input_shapes": input_shapes,
@@ -415,7 +429,10 @@ def _exchange_engram_rows(
         "uniform_across_ranks": len(set(input_shapes)) == len(set(output_shapes)) == 1,
     }
     with collective_fact_scope(facts):
-        return all_to_all_single(tensor, receives[rank], sends[rank], mesh)
+        result = all_to_all_single(tensor, list(receives[rank]), list(sends[rank]), mesh)
+    if result.requires_grad:
+        retain_backward_facts(result, facts, source=tensor)
+    return result
 
 
 def _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh):
@@ -483,6 +500,80 @@ def _balanced_ep_lookup_grad_rows(ctx, grad_output: torch.Tensor):
     return received_grads, received_ids
 
 
+def _engram_transfer(source: torch.Tensor, direction: str, layer: str) -> torch.Tensor:
+    """Describe a copy across the Meta/CPU boundary without reading Meta storage."""
+    with host_only_work():
+        target = torch.empty_like(source, device="cpu" if direction == "d2h" else "meta")
+    capture = get_active_capture()
+    if capture is not None:
+        capture.record_synthetic_op(
+            f"simulator.engram_{direction}",
+            [source],
+            [target],
+            module_path=layer,
+            attrs={
+                "engram_transfer": {
+                    "layer": layer,
+                    "direction": direction,
+                    "bytes": source.numel() * source.element_size(),
+                }
+            },
+        )
+    return target
+
+
+def _exchange_omni_rows(tensor, mesh, sends, receives):
+    return _exchange_engram_rows(tensor, mesh, sends, receives, source="omni_engram_balanced_lookup_v1")
+
+
+def _balanced_omni_lookup(ctx, weight, row_ids, table):
+    """Route cyclic row owners one mesh axis at a time, preserving token order."""
+    ids = row_ids.reshape(-1)
+    routes = []
+    permutations = []
+    for mesh in table.routing_meshes:
+        size = mesh.size()
+        count, remainder = divmod(ids.numel(), size)
+        # Rotate the remainder among sources. Rows and columns both sum to
+        # the local request count, even on non-divisible Tiny batches.
+        if remainder:
+            requests = [[count + int((dst - src) % size < remainder) for dst in range(size)] for src in range(size)]
+            replies = [list(column) for column in zip(*requests, strict=True)]
+        else:
+            requests = replies = uniform_split_rows(size, count)
+        destinations = ids % size
+        counts = torch.zeros(size, dtype=torch.int64, device=ids.device)
+        counts.scatter_add_(0, destinations, torch.ones_like(destinations))
+        count_rows = uniform_split_rows(size, 1)
+        incoming = _exchange_omni_rows(counts, mesh, count_rows, count_rows)
+        order = torch.argsort(destinations)
+        with collective_dependencies(incoming):
+            ids = _exchange_omni_rows(ids.index_select(0, order), mesh, requests, replies) // size
+        permutations.append(order)
+        routes.append((mesh, requests, replies))
+
+    ctx.layer = f"model.layers.{table.layer_idx}.mem.table"
+    host_ids = _engram_transfer(ids, "d2h", ctx.layer)
+    with host_only_work():
+        rows_host = torch.empty((ids.numel(), weight.shape[1]), dtype=weight.dtype, device="cpu")
+    record_host_boundary((host_ids,), rows_host)
+    rows = _engram_transfer(rows_host, "h2d", ctx.layer)
+    for (mesh, requests, replies), order in zip(reversed(routes), reversed(permutations), strict=True):
+        received = _exchange_omni_rows(rows, mesh, replies, requests)
+        rows = received.index_select(0, torch.argsort(order))
+    ctx.routes = routes
+    ctx.save_for_backward(host_ids, *permutations)
+    return rows.view(*row_ids.shape, weight.shape[1])
+
+
+def _balanced_omni_lookup_grad(ctx, grad_output):
+    ids, *permutations = ctx.saved_tensors
+    rows = grad_output.reshape(-1, grad_output.shape[-1]).float()
+    for (mesh, requests, replies), order in zip(ctx.routes, permutations, strict=True):
+        rows = _exchange_omni_rows(rows.index_select(0, order), mesh, requests, replies)
+    return _engram_transfer(rows, "d2h", ctx.layer), ids
+
+
 def install_system3_engram_meta_support(scope):
     """Give the host hash table a Meta-visible official training path."""
     from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
@@ -508,6 +599,11 @@ def install_system3_engram_meta_support(scope):
     def _meta_lookup_forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
         if flat_ids.device.type != "meta":
             return original_lookup_forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows)
+        if hasattr(table, "routing_meshes"):
+            ctx.distributed = True
+            ctx.table = table
+            ctx.lookup_grad_rows = _balanced_omni_lookup_grad
+            return _balanced_omni_lookup(ctx, weight, flat_ids, table)
         return _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows)
 
     # The shared meta twin is the exact former body of this install's local

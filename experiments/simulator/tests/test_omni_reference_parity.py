@@ -44,10 +44,13 @@ def _reference_key(name):
 
 @pytest.fixture(scope="module", params=tuple(_REFERENCES))
 def reference_model(request):
+    yield from _load_reference(request.param)
+
+
+def _load_reference(preset):
     reference_dir = os.environ.get("OMNI_REFERENCE_DIR")
     if reference_dir is None:
         pytest.skip("set OMNI_REFERENCE_DIR to the directory with the pinned Omni references")
-    preset = request.param
     filename, sha = _REFERENCES[preset]
     path = Path(reference_dir) / filename
     if not path.is_file():
@@ -79,8 +82,13 @@ def test_omni_matches_cpu_reference(reference_model, batch, seq, seed):
     ref_labels = tokens.clone()
     if batch > 1:
         ref_labels[1, 4] = -100
-    labels = torch.full_like(ref_labels, -100)
-    labels[:, :-1] = ref_labels[:, 1:]
+    if preset == "omni100t_dsa_tiny":
+        from torchtitan_simulator.compat.omni100t import document_labels
+
+        labels = document_labels(ref_labels)
+    else:
+        labels = torch.full_like(ref_labels, -100)
+        labels[:, :-1] = ref_labels[:, 1:]
 
     expected = expected_model(tokens, n_loops=2, labels=ref_labels)
     logits = model(tokens)
@@ -130,3 +138,164 @@ def test_omni_loss_normalizes_uneven_ranks_by_each_heads_global_valid_target_cou
     torch.testing.assert_close(actual, expected)
     for observed_grad, expected_head_grad in zip(torch.autograd.grad(actual, logits), expected_grad, strict=True):
         torch.testing.assert_close(observed_grad, expected_head_grad)
+
+
+def test_channel_dispatch_and_grouped_experts_match_individual_projections():
+    from torchtitan_npu.models.omni100t.layers import ChannelDispatcher, MoE, Omni100TDsaGeometry
+
+    cfg = Omni100TDsaGeometry()
+    dispatcher = ChannelDispatcher(ChannelDispatcher.Config(num_experts=8, top_k=2))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        layer = MoE(cfg)
+        x = torch.randn(4, 64, requires_grad=True)
+        upstream = torch.randn_like(x)
+    ids = torch.tensor([[3, 1], [3, 0], [7, 3], [7, 1]])
+    widths = torch.tensor([[1, 4], [2, 1], [4, 3], [1, 2]])
+    scores = torch.tensor([[0.3, 0.7], [0.6, 0.4], [0.1, 0.9], [0.5, 0.5]], requires_grad=True)
+    payload, counts, metadata = dispatcher.dispatch(
+        torch.cat((x, widths), dim=1), scores, ids, torch.tensor([1, 2, 0, 3, 0, 0, 0, 2])
+    )
+    actual = dispatcher.combine(layer._grouped_experts(payload, counts), metadata, x)
+    rows = []
+    for row in range(4):
+        outputs = []
+        for slot in range(2):
+            expert = ids[row, slot]
+            width = widths[row, slot] * 8
+            token = x[row].bfloat16()
+            gate = F.linear(token, layer.w_gate[expert, :width].bfloat16())
+            up = F.linear(token, layer.w_up[expert, :width].bfloat16())
+            value = F.linear(F.silu(gate) * up, layer.w_down[expert, :, :width].bfloat16())
+            outputs.append(value.float() * scores[row, slot])
+        rows.append(outputs[0] + outputs[1])
+    expected = torch.stack(rows)
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=2e-5)
+    inputs = (x, scores, layer.w_gate, layer.w_up, layer.w_down)
+    for got, want in zip(
+        torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, inputs, upstream), strict=True
+    ):
+        torch.testing.assert_close(got, want, rtol=0.03, atol=5e-4)
+
+
+@pytest.fixture(scope="module")
+def dsa_reference():
+    yield from _load_reference("omni100t_dsa_tiny")
+
+
+@pytest.mark.parametrize("preset", ["omni100t_dsa", "omni100t_dsa_host"])
+def test_full_dsa_text_parameters_match_source(dsa_reference, preset):
+    from torchtitan_simulator.config import SimulationConfig, build_meta_model, prepare_capture_config
+
+    _, reference = dsa_reference
+    cfg = reference.Omni100TConfig.reference_100t()
+    assert not cfg.dynamic_depth
+    # The one-pass text loss never enters encoders, draft, latent or loop modules.
+    inactive = ("model.encoders.", "model.loop_inject.", "model.mod_gate.", "model.latent_in.", "drafter.")
+    with torch.device("meta"):
+        expected = reference.Omni100TForCausalLM(cfg)
+    params = {
+        name: (param.shape, param.dtype) for name, param in expected.named_parameters() if not name.startswith(inactive)
+    }
+    prepared = prepare_capture_config(
+        SimulationConfig(config=preset, seq_len=2048, world_size=16384, expert_parallel_degree=128)
+    )
+    actual = build_meta_model(prepared)
+    assert len(actual.layers) == cfg.n_layers == 192
+    assert len(actual.mtp_layers) == cfg.mtp_depth == 2
+    for index in range(cfg.n_layers):
+        assert actual.config.geometry.kv_writer(index) == cfg.kv_writer(index)
+        assert actual.config.geometry.is_global(index) == cfg.is_global(index)
+    mapped = {
+        _reference_key(name).replace("mem.table.weight", "mem.table"): (param.shape, param.dtype)
+        for name, param in actual.named_parameters()
+    }
+    assert len(mapped) == len(list(actual.parameters()))
+    assert mapped == params
+
+
+def test_dsa_preserves_self_even_outside_topk(dsa_reference):
+    _, reference = dsa_reference
+    cfg = reference.Omni100TConfig.tiny()
+    expected = reference.Omni100TForCausalLM(cfg).model.layers[3].attn
+    actual = config_registry.omni100t_dsa_tiny().model_spec.model.build().model.layers[3].attn
+    with torch.no_grad():
+        expected.wq_idx.weight.fill_(1.0)
+        expected.w_ih.weight.zero_()
+        actual.load_state_dict(expected.state_dict())
+        seq = cfg.dsa_top_k + 1
+        x = torch.ones(1, seq, cfg.d_model)
+        keys = torch.ones(1, seq, cfg.dsa_index_dim)
+        keys[:, -1] = -1
+        pos = torch.arange(seq)
+        mask = actual._select(x, keys, pos)
+        assert mask[0, -1].sum() == seq
+        assert torch.equal(mask, expected._select(x, {"ik": keys}, pos))
+
+
+@pytest.mark.parametrize("width", [16, 128])
+def test_dsa_half_rotary_matches_reference_forward_and_gradient(width):
+    from torchtitan_simulator.compat.omni100t import _rotary_factors
+
+    from torchtitan_npu.models.omni100t.layers import rope
+
+    pos = torch.arange(9)
+    x = torch.linspace(-1, 1, 2 * 4 * 9 * width).view(2, 4, 9, width).requires_grad_()
+    cos, sin = _rotary_factors(pos, width // 2, 10_000.0)
+    assert cos.shape == sin.shape == (1, 1, 9, width)
+    x1, x2 = x.chunk(2, dim=-1)
+    result = cos * x + sin * torch.cat((-x2, x1), dim=-1)
+    expected = rope(x, pos, 10_000.0)
+    torch.testing.assert_close(result, expected)
+    grad = x.flip(-1).detach()
+    torch.testing.assert_close(torch.autograd.grad(result, x, grad)[0], torch.autograd.grad(expected, x, grad)[0])
+
+
+@pytest.mark.parametrize("policy", ["full", "selective"])
+def test_dsa_replay_matches_reference_loss_and_gradients(dsa_reference, policy, monkeypatch):
+    from types import SimpleNamespace
+
+    from torchtitan.distributed.activation_checkpoint import FullAC
+    from torchtitan_simulator.compat.checkpoint import logical_named_parameters
+    from torchtitan_simulator.compat.omni100t import document_labels
+    from torchtitan_simulator.selective_ac import SimulatorSelectiveAC
+
+    monkeypatch.setattr("torchtitan.distributed.activation_checkpoint._disable_dynamo_lru_cache", lambda: None)
+    # No accelerator tensors participate in this CPU oracle.
+    monkeypatch.setattr(torch.utils.checkpoint.DefaultDeviceType, "_default_device_type", "cpu")
+    _, reference = dsa_reference
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(83)
+        expected = reference.Omni100TForCausalLM(reference.Omni100TConfig.tiny()).train()
+        config = config_registry.omni100t_dsa_tiny(num_mtp_layers=2)
+        model = config.model_spec.model.build().train()
+        ref_state = expected.state_dict()
+        model.load_state_dict({name: ref_state[_reference_key(name)] for name in model.state_dict()})
+        tokens = torch.randint(0, expected.cfg.vocab_size, (2, 13))
+    config.model_spec.parallelize_fn(
+        model,
+        parallel_dims=SimpleNamespace(world_size=1, cp=1),
+        training=config.training,
+        parallelism=config.parallelism,
+        compile_config=config.compile,
+        ac_config=(FullAC if policy == "full" else SimulatorSelectiveAC).Config(),
+        dump_folder="",
+    )
+    calls = []
+    model.layers[3]._checkpoint_wrapped_module.register_forward_pre_hook(lambda *_: calls.append(1))
+    labels = document_labels(tokens)
+    loss_fn = config.loss.build(compile_config=config.compile)
+    loss, _ = loss_fn(model(tokens), labels, global_valid_tokens=(labels != -100).sum())
+    oracle = expected(tokens, n_loops=2, labels=tokens)["loss"]
+    torch.testing.assert_close(loss, oracle, rtol=2e-6, atol=2e-6)
+    loss.backward()
+    oracle.backward()
+    assert len(calls) == 2
+    for index, layer in enumerate(model.layers):
+        if hasattr(layer.ffn, "route_tau"):
+            ref_ffn = expected.model.layers[index].ffn
+            torch.testing.assert_close(layer.ffn.route_tau, ref_ffn.route_tau)
+            torch.testing.assert_close(layer.ffn.route_bias, ref_ffn.route_bias)
+    params = dict(expected.named_parameters())
+    for name, param in logical_named_parameters(model):
+        torch.testing.assert_close(param.grad, params[_reference_key(name)].grad, rtol=2e-4, atol=2e-6, msg=name)

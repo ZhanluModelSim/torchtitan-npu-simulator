@@ -30,6 +30,12 @@ capture sessions).
 
 import torch
 
+from torchtitan_simulator.capture.tensor_semantics import (
+    OperatorTensorSemantics,
+    TensorMeaning,
+    register_tensor_semantics,
+)
+
 
 @torch.library.custom_op("virt::mhc_mix", mutates_args=())
 def mhc_mix(
@@ -207,6 +213,34 @@ def _expand_backward(ctx, grad):
 
 
 mhc_expand.register_autograd(_expand_backward, setup_context=_expand_setup)
+
+
+def _declare_stream_boundary(forward, backward, inputs, output):
+    register_tensor_semantics(str(forward._opoverload), OperatorTensorSemantics(inputs, (output,)))
+    gradients = tuple(TensorMeaning(f"{entry.role}_gradient", entry.axes) for _, entry in inputs)
+    upstream = ("upstream", TensorMeaning("output_gradient", output.axes))
+    register_tensor_semantics(str(backward._opoverload), OperatorTensorSemantics((*inputs, upstream), gradients))
+
+
+_TOKEN = ("batch", "sequence")
+_STREAM = ("stream", TensorMeaning("stream", (*_TOKEN, "source_stream", "feature")))
+_declare_stream_boundary(
+    mhc_collapse,
+    mhc_collapse_backward,
+    (_STREAM, ("pre", TensorMeaning("pre_gate", (*_TOKEN, "source_stream")))),
+    TensorMeaning("collapsed", (*_TOKEN, "feature")),
+)
+_declare_stream_boundary(
+    mhc_expand,
+    mhc_expand_backward,
+    (
+        _STREAM,
+        ("matrix", TensorMeaning("mix_matrix", (*_TOKEN, "source_stream", "target_stream"))),
+        ("post", TensorMeaning("post_gate", (*_TOKEN, "target_stream"))),
+        ("y", TensorMeaning("residual", (*_TOKEN, "feature"))),
+    ),
+    TensorMeaning("expanded", (*_TOKEN, "target_stream", "feature")),
+)
 
 
 def install_sys2mot_mhc_meta_support(scope) -> dict[str, str]:

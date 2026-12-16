@@ -71,6 +71,7 @@ class SimulationConfig:
     # rms_norm / rotary_mul boundaries, CSA2, engram, mHC, MoE helpers).
     # Default off per the fusion switch policy; delivered tomls opt in.
     enable_sys2mot_fusion: bool = False
+    enable_omni_fusion: bool = False
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
@@ -96,6 +97,8 @@ class SimulationConfig:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.enable_sla2_fusion) is not bool:
             raise ValueError("enable_sla2_fusion must be boolean")
+        if type(self.enable_omni_fusion) is not bool:
+            raise ValueError("enable_omni_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
             raise ValueError("enable_sys2mot_fusion must be boolean")
         preset, separator, precision = self.config.rpartition("_baseline_")
@@ -391,6 +394,8 @@ PRESET_FACTORIES = {
     "omni20t_tiny": "torchtitan_npu.models.omni100t.config_registry.omni20t_tiny",
     "omni100t_dsa_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa_tiny",
     "omni100t_dsa": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa",
+    "omni100t_dsa_tiny_host": "torchtitan_simulator.presets.omni100t_dsa_tiny_host",
+    "omni100t_dsa_host": "torchtitan_simulator.presets.omni100t_dsa_host",
     "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",
@@ -515,26 +520,68 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.activation_checkpoint_mode == "selective":
         trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
+    if simulation.enable_omni_fusion:
+        if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
+            raise ValueError("enable_omni_fusion requires Omni100T DSA")
+        adaptations.append(
+            "Omni100T Meta: fused RMSNorm, rotary and causal attention; masked paths use SDPA."
+            " Virtual unclamped SwiGLU, Sinkhorn and stream mixing."
+        )
     trainer.debug.moe_force_load_balance = trainer.model_spec.name != "omni100t"
     if trainer.debug.moe_force_load_balance:
         adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
     else:
-        if simulation.activation_checkpoint_mode != "none":
+        dsa = trainer.model_spec.flavor in {"dsa", "dsa_tiny"}
+        if dsa and trainer.training.mixed_precision_param == "bfloat16":
+            adaptations.append("Omni BF16 matrix products including output loss and gradients, FP32 master weights")
+        if not dsa and simulation.activation_checkpoint_mode != "none":
             raise ValueError("Omni Tiny does not support activation checkpointing")
-        if simulation.world_size != 1 and (
-            trainer.model_spec.flavor != "20t_tiny"
-            or simulation.data_parallel_replicate_degree != 1
-            or simulation.tensor_parallel_degree != 1
-            or simulation.context_parallel_degree != 1
-            or simulation.expert_parallel_degree != 1
-        ):
-            raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP")
+        if simulation.world_size != 1:
+            cp = simulation.context_parallel_degree
+            if simulation.tensor_parallel_degree != 1:
+                raise ValueError("Omni distributed capture requires TP=1")
+            if cp > 1:
+                if not dsa or cp != 2 or simulation.seq_len % cp:
+                    raise ValueError("Omni CP requires DSA, CP=2 and an even sequence length")
+                adaptations.append(
+                    "Omni CP: contiguous shards, full K/V and index keys, full-sequence fast weights on each "
+                    "rank, document-level n-gram history and padded MTP targets"
+                )
+            if simulation.data_parallel_replicate_degree > 1:
+                if not dsa:
+                    raise ValueError("Omni DP replication requires DSA")
+                adaptations.append("Omni HSDP: replica gradient sums for dense, expert and vocabulary shards")
+            ep = simulation.expert_parallel_degree
+            if trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                model.fsdp_capture_layout = True
+                adaptations.append(
+                    "Omni FSDP: balanced request routing to nonempty vocabulary shards, streamed full-vocabulary "
+                    "loss shared with MTP, and flat shards for uneven linear weights"
+                )
+                if ep <= 1 or trainer.model_spec.model.geometry.n_experts % ep:
+                    raise ValueError("Omni100T DSA requires EP > 1 dividing the expert count")
+                if simulation.enable_omni_fusion:
+                    slots = trainer.training.local_batch_size * (simulation.seq_len // cp) * round(model.geometry.k_avg)
+                    if slots >= 16_777_215:
+                        raise ValueError(
+                            "Omni100T fused token permute requires fewer than 16777215 local route indices"
+                        )
+                adaptations.append(
+                    "Omni100T Meta: round-robin mean fanout, mean-width BF16 grouped MM, full parameter storage"
+                )
+            elif trainer.model_spec.flavor != "20t_tiny" or ep != 1:
+                raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP or DSA with EP")
         if simulation.enable_quantized_training:
             raise ValueError("Omni Tiny supports unquantized training only")
         if trainer.model_spec.flavor == "20t_tiny":
             adaptations.append("Omni20T Meta uses two passes with balanced expert and channel-group assignments")
         elif trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
             adaptations.append("Omni100T DSA uses static depth with balanced Meta expert rows and channel widths")
+            if model.geometry.host_engram:
+                adaptations.append(
+                    "Omni Engram: host SparseAdam, unique row ownership across EP, expert FSDP and DP replicas, "
+                    "balanced pre-deduplication requests on each routing axis"
+                )
         else:
             adaptations.append(
                 "Omni100T Meta uses a two-pass loop budget and balanced expert rows with configured mean channel width"

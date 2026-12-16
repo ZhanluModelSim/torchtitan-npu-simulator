@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 
 import torch
 from torch.distributed.tensor import DTensor, distribute_tensor
+from torch.nn import functional as F
+from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.protocols.model import BaseModel
 from torchtitan.protocols.module import Module, ModuleList
 
@@ -16,6 +18,7 @@ from .layers import (
     DecoderLayer,
     Embed,
     GlobalAttention,
+    LayerReplay,
     Linear,
     MTPModule,
     Omni20TTinyGeometry,
@@ -33,6 +36,8 @@ class TextBackbone(Module):
         self.cfg = geometry
         self.core_loops = core_loops
         self.run_all_core_loops = False
+        self.checkpoint_layers = False
+        self.cp_mesh = None
         d = geometry.d_model
         self.embed = Embed(geometry, geometry.vocab_size, d)
         self.ple = Embed(geometry, geometry.vocab_size, geometry.n_layers * geometry.ple_dim)
@@ -43,17 +48,32 @@ class TextBackbone(Module):
         self.final_mix = torch.nn.Parameter(torch.zeros(geometry.n_streams))
         self.norm = RMSNorm(geometry, d)
 
-    def forward(self, tokens: torch.Tensor, embeddings: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, embeddings: torch.Tensor, pos: torch.Tensor, history=None) -> torch.Tensor:
         c = self.cfg
         batch, seq_len = tokens.shape
-        pad = tokens.new_full((batch, c.max_order - 1), -1)
+        pad = tokens.new_full((batch, c.max_order - 1), -1) if history is None else history
         ple = self.ple(tokens.clamp(min=0)).view(batch, seq_len, c.n_layers, c.ple_dim)
         ple = ple * (tokens >= 0)[..., None, None].to(ple.dtype)
-        ctx = StepCtx(pos, SequenceState(), torch.cat((pad, tokens), dim=1), ple)
+        ctx = StepCtx(pos, SequenceState(), torch.cat((pad, tokens), dim=1), ple, self.cp_mesh)
         x = embeddings[:, :, None].expand(batch, seq_len, c.n_streams, c.d_model).contiguous()
         if isinstance(c, Omni100TDsaGeometry):
-            for layer in self.layers:
-                x = layer(x, ctx, True)
+            shared = {}
+            # Unbind once so backward assembles the PLE gradient in a single stack.
+            ple_by_layer = ple.unbind(dim=2) if self.checkpoint_layers else ()
+            for index, layer in enumerate(self.layers):
+                if not self.checkpoint_layers:
+                    x = layer(x, ctx, True)
+                    continue
+                # Checkpoint must see the actual tensor inputs. A shared mutable
+                # cache here would retain the writer's own autograd graph.
+                writer = c.kv_writer(index)
+                args = shared[writer] if writer != index else ()
+                # Each checkpoint owns only its slice, even for a single token
+                # where a contiguous view would still alias the full lookup.
+                layer_ple = ple_by_layer[index].clone(memory_format=torch.contiguous_format)
+                x, *outputs = layer(x, LayerReplay(self.cp_mesh), True, True, pos, ctx.ids_ctx, layer_ple, *args)
+                if outputs:
+                    shared[index] = outputs
             return self._mix_streams(x)
         for layer in self.layers[: c.core_start]:
             x = layer(x, ctx, True)
@@ -86,6 +106,7 @@ class Omni100TTrainingModel(BaseModel):
     class Config(BaseModel.Config):
         geometry: TinyGeometry = field(default_factory=TinyGeometry)
         core_loops: int = 2
+        fsdp_capture_layout: bool = False
         mtp_layers: tuple[int, ...] = (1, 2)
 
         @property
@@ -105,6 +126,11 @@ class Omni100TTrainingModel(BaseModel):
                 raise ValueError("Omni100T Tiny requires at least two tokens")
             if isinstance(self.geometry, Omni100TDsaGeometry) and config.training.seq_len > self.geometry.max_ctx:
                 raise ValueError("Sequence length exceeds Omni100T DSA max_ctx")
+            if isinstance(self.geometry, Omni100TDsaGeometry) and config.training.mixed_precision_param not in {
+                "float32",
+                "bfloat16",
+            }:
+                raise ValueError("Omni100T DSA supports FP32 or BF16 matrix compute")
             if config.training.dtype != "float32":
                 raise ValueError("Omni100T Tiny currently uses FP32 parameters")
 
@@ -162,16 +188,47 @@ class Omni100TTrainingModel(BaseModel):
             target.copy_(source)
 
     def build_attention_masks(self, tokens, labels, extra_kwargs, *, cp_mesh=None, load_balancer_type=None):
-        if cp_mesh is not None or load_balancer_type is not None:
+        if load_balancer_type is not None:
             raise ValueError("Omni100T Tiny supports unpacked text batches")
-        return tokens, labels, extra_kwargs
+        self.model.cp_mesh = cp_mesh
+        if cp_mesh is None:
+            return tokens, labels, extra_kwargs
+        cfg = self.config.geometry
+        if not isinstance(cfg, Omni100TDsaGeometry) or cp_mesh.size() != 2 or tokens.size(1) % 2:
+            raise ValueError("Omni CP requires DSA, CP=2 and an even sequence length")
+        # The input planner owns a full document. Slice with the n-gram
+        # prefix and the next MTP input IDs before moving tensors to the device.
+        width = tokens.size(1) // 2
+        start = cp_mesh.get_local_rank() * width
+        end = start + width
+        depth = min(len(self.mtp_layers), tokens.size(1) - 2)
+        targets = F.pad(labels, (0, depth), value=IGNORE_INDEX)
+        targets = torch.stack([targets[:, start + i : end + i] for i in range(depth + 1)], dim=-1)
+        history = F.pad(tokens, (cfg.max_order - 1, 0), value=-1)[:, start : start + cfg.max_order - 1]
+        future = F.pad(tokens, (0, depth))[:, end : end + depth]
+        local = dict(extra_kwargs, history=history.contiguous(), future=future.contiguous())
+        local["positions"] = extra_kwargs["positions"][:, start:end].contiguous()
+        return tokens[:, start:end].contiguous(), targets, local
 
-    def forward(self, tokens: torch.Tensor, *, positions: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:
+    def forward(
+        self, tokens: torch.Tensor, *, positions: torch.Tensor | None = None, history=None, future=None
+    ) -> tuple[torch.Tensor, ...]:
         seq_len = tokens.shape[1]
         # The Tiny workload uses one continuous document and shared positions within a batch.
         pos = torch.arange(seq_len, device=tokens.device) if positions is None else positions[0]
-        hidden = self.model(tokens, self.tok_embeddings(tokens), pos)
-        heads = [self.lm_head(hidden)]
+        hidden = self.model(tokens, self.tok_embeddings(tokens), pos, history)
+        # Sharded heads evaluate the projection together with the loss.
+        sharded = self.config.fsdp_capture_layout
+        heads = [hidden if sharded else self.lm_head(hidden)]
+        if future is not None:
+            # Keep a uniform local shape for collectives. Right padding cannot
+            # affect earlier causal queries and its loss targets are ignored.
+            if future.size(1):
+                shifted = self.tok_embeddings(torch.cat((tokens[:, 1:], future), dim=1))
+                for i, mtp in enumerate(self.mtp_layers[: future.size(1)]):
+                    hidden = mtp(hidden, shifted[:, i : i + seq_len], cp_mesh=self.model.cp_mesh)
+                    heads.append(hidden if sharded else self.lm_head(hidden))
+            return tuple(heads)
         if seq_len <= 2 or not self.mtp_layers:
             return tuple(heads)
         # Match the reference's separate embedding lookup for MTP inputs.
@@ -184,5 +241,6 @@ class Omni100TTrainingModel(BaseModel):
                 self.tok_embeddings(tokens[:, offset:]) if mtp_embeddings is None else mtp_embeddings[:, offset:]
             )
             hidden = mtp(hidden[:, : seq_len - offset], next_tokens)
-            heads.append(self.lm_head(hidden[:, :-1]))
+            states = hidden[:, :-1]
+            heads.append(states if sharded else self.lm_head(states))
         return tuple(heads)

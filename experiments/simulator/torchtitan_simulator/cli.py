@@ -52,6 +52,12 @@ def main(argv=None):
         "--simulation.memory-offload-optimizer-states", dest="memory_offload_optimizer_states", action="store_true"
     )
     parser.add_argument(
+        "--simulation.enable-omni-fusion",
+        dest="enable_omni_fusion",
+        action="store_true",
+        help="Capture Omni100T DSA norm, rotary, causal attention, MoE reordering, SwiGLU and stream fusions",
+    )
+    parser.add_argument(
         "--simulation.enable-sla2-fusion",
         dest="enable_sla2_fusion",
         action="store_true",

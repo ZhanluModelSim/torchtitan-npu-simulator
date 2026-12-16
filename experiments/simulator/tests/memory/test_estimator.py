@@ -22,6 +22,7 @@ from torchtitan_simulator.memory.records import (
     CheckpointBoundaryEvent,
     FSDPResidencyEvent,
     RawMemoryEvent,
+    StorageLifetimeRecord,
     TensorRef,
 )
 
@@ -87,6 +88,51 @@ def test_simple_chain_frees_output_after_last_consumer():
     assert b_lifetime.birth_seq == 0
     assert b_lifetime.death_seq == 1
     assert b_lifetime.kind == "temporary"
+
+
+@pytest.mark.parametrize(
+    "producer",
+    ["aten._grouped_mm.default", "aten.mm.default", "aten.embedding_dense_backward.default"],
+    ids=["expert-input", "head-weight", "embedding-weight"],
+)
+def test_backward_add_keeps_both_branches_until_consumed(producer):
+    left = replace(tref(1), storage_key="a:1")
+    right = replace(tref(2), storage_key="b:1")
+    events = [
+        event(1, 10, producer, outputs=[left], phase="backward"),
+        event(2, 11, producer, outputs=[right], phase="backward"),
+        event(4, 12, "aten.add.Tensor", inputs=[left, right], outputs=[tref(3)], phase="backward"),
+    ]
+
+    plan = estimate_static_memory(events, storage_lifetimes=[StorageLifetimeRecord("a:1", 6)])
+
+    first = next(item for item in plan.tensor_lifetimes if item.storage_key == "a:1")
+    assert first.consumer_ops == [12]
+    assert first.consumer_seqs == [4]
+    assert first.death_seq == 6
+    assert plan.backward_peak_active_bytes == 3 * 16
+
+
+def test_shared_gradients_follow_their_own_accumulations_across_two_cycles():
+    # The second layer's accumulation happens before the first layer's.
+    # A different layer's first gradient cannot release this layer's storage.
+    first, second, later_second, later_first = map(tref, range(1, 5))
+    plan = estimate_static_memory(
+        [
+            event(1, 11, "aten.mm.default", outputs=[second], phase="backward", module_path="layers.1"),
+            event(2, 12, "aten.mm.default", outputs=[first], phase="backward", module_path="layers.0"),
+            event(3, 13, "aten.mm.default", outputs=[later_second], phase="backward", module_path="layers.1"),
+            event(4, 14, "aten.add.Tensor", inputs=[second, later_second], outputs=[tref(5)], phase="backward"),
+            event(5, 15, "aten.mm.default", outputs=[later_first], phase="backward", module_path="layers.0"),
+            event(6, 16, "aten.add.Tensor", inputs=[first, later_first], outputs=[tref(6)], phase="backward"),
+        ]
+    )
+
+    lifetimes = {item.tensor_id: item for item in plan.tensor_lifetimes}
+    for index, consumed in ((1, 6), (2, 4), (3, 4), (4, 6)):
+        gradient = lifetimes[f"tensor:{index}"]
+        assert gradient.consumer_seqs == [consumed]
+        assert gradient.death_seq == consumed
 
 
 def test_forward_tensor_consumed_in_backward_is_activation():
