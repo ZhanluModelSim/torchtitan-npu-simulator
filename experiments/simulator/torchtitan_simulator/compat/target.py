@@ -8,6 +8,9 @@
 import sys
 from importlib import import_module
 
+_A5_ONLY_MODELS = frozenset({"deepseek_v4_1"})
+_A5_ONLY_CONFIG_PREFIXES = ("deepseek_v4_1_",)
+
 
 def validate_target_selection(
     target: str,
@@ -15,9 +18,15 @@ def validate_target_selection(
     config_name: str | None = None,
     model_name: str | None = None,
 ) -> None:
-    del config_name, model_name
     if target not in {"non_a5", "a5"}:
         raise ValueError("target_npu_device_type must be 'non_a5' or 'a5'")
+    if target != "a5" and (
+        model_name in _A5_ONLY_MODELS or (config_name is not None and config_name.startswith(_A5_ONLY_CONFIG_PREFIXES))
+    ):
+        raise ValueError(
+            "DeepSeek-V4.1 simulator capture requires target_npu_device_type='a5'; "
+            "its A5 override recipe is not verified on Meta under 'non_a5'."
+        )
 
 
 def install_target_selection(scope, target, *, model_name: str | None = None):

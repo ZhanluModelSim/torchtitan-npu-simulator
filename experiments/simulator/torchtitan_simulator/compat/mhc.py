@@ -20,6 +20,10 @@ _MHC_PRE_BWD_REQUIRED_ARGS = [
     "h_mix",
     "h_pre",
     "h_post",
+    "gamma",
+    "hc_eps",
+    "grad_x_post",
+    "inner_precise",
 ]
 
 
@@ -189,8 +193,9 @@ def install_meta_mhc_pre_autograd(scope) -> str:
         return "native"
 
     schema = torch.ops.npu.npu_mhc_pre_backward.default._schema
-    actual_args = [argument.name for argument in schema.arguments[: len(_MHC_PRE_BWD_REQUIRED_ARGS)]]
-    if actual_args != _MHC_PRE_BWD_REQUIRED_ARGS:
+    if [argument.name for argument in schema.arguments] != _MHC_PRE_BWD_REQUIRED_ARGS or any(
+        argument.kwarg_only for argument in schema.arguments
+    ):
         raise RuntimeError(f"mHC Pre backward contract requires review: {schema}")
 
     if not torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta"):

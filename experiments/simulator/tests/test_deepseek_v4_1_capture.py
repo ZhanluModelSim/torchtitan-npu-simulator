@@ -289,7 +289,12 @@ def test_deepseek_v4_1_a5_target_selection_and_catalog(monkeypatch):
     v41_target = describe_configuration_field(
         SimulationConfig(config="deepseek_v4_1_flash_text"), ["target_npu_device_type"]
     )
-    assert [(i["value"], i["available"]) for i in v41_target["field"]["choices"]] == [("non_a5", True), ("a5", True)]
+    assert [(i["value"], i["available"]) for i in v41_target["field"]["choices"]] == [("non_a5", False), ("a5", True)]
+    with pytest.raises(ConfigurationCheckError, match="target_npu_device_type='a5'") as exc_info:
+        prepare_capture_config(
+            SimulationConfig(config="deepseek_v4_1_debugmodel_text", target_npu_device_type="non_a5")
+        )
+    assert exc_info.value.check == "capture_target"
     v4_target = describe_configuration_field(
         SimulationConfig(config="deepseek_v4_smoketest"), ["target_npu_device_type"]
     )
