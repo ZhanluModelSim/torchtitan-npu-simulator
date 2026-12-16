@@ -74,7 +74,7 @@ Meta 运行时在 `torch.distributed.reduce_scatter_single` 调用边界读取�
 
 EP 适配在所有 router 的 force-load-balance 已核验、且入口明确交付同 geometry 的 synthetic SPMD 来源时，生成版本化 `torchtitan_balanced_ep_v1` 证明，区分 dispatch／combine；count exchange 交付完整 equal 行矩阵。不从本 rank 的一行 split 或均匀 shape 推断全组矩阵。原生 A2A autograd 节点 metadata 保存对应证明，反向捕获读取实际节点，转置矩阵并交换全组 input／output shape，不替换原生求梯度函数。
 
-System3 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
+System3／Sys2Mot／DeepSeek-V4.1 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
 
 Multi-Head-MoE 头并行在 token 与头之间转置归属。dispatch 按每个 peer 的本地头数分块，combine 按每个 peer 的本地 token 数分块。固定形状的原生 A2A 在前向和对应反向均交付等分矩阵，来源为 `multi_head_moe_static_head_exchange_v1`，分块独立于 router 的 top-k。
 

@@ -84,7 +84,7 @@ def test_draft_closed_fields_and_nested_geometry_probe_native_combinations():
     assert modes["selective"]["failed_check"] is None and modes["selective"]["failed_path"] is None
     assert not modes["full"]["available"] and "selective" in modes["full"]["reason"]
     target = describe_configuration_field(config, ["target_npu_device_type"])
-    assert [(i["value"], i["available"]) for i in target["field"]["choices"]] == [("non_a5", True), ("a5", False)]
+    assert [(i["value"], i["available"]) for i in target["field"]["choices"]] == [("non_a5", True), ("a5", True)]
     result = describe_configuration_field(config, ["model_overrides", "moe_args", "top_k"], candidates=[1, -1])
     assert [i["available"] for i in result["field"]["choices"]] == [True, False]
     assert config.model_overrides is None

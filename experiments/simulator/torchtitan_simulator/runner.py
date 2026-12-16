@@ -408,6 +408,18 @@ def _simulate(simulation, timings: HostTimings):
                 )
 
             global_valid_tokens = float(valid_tokens * batch_degree * gradient_accumulation)
+            extra_initial_tensors: list[torch.Tensor] = []
+            if config.model_spec.name == "deepseek_v4_1":
+                from torchtitan_simulator.compat.deepseek_v4_1 import (
+                    configure_deepseek_v4_1_indexer_denominator,
+                )
+
+                fused_selectors, indexer_denominator = configure_deepseek_v4_1_indexer_denominator(model)
+                if fused_selectors and indexer_denominator is not None:
+                    extra_initial_tensors.append(indexer_denominator)
+                    runtime.capabilities["deepseek_v4_1_indexer_denominator"] = (
+                        f"attached float32 Meta step query denominator to {fused_selectors} fused selectors"
+                    )
             tp_mesh = dims.get_optional_mesh("tp")
 
             def warmup_microbatch():
@@ -457,6 +469,7 @@ def _simulate(simulation, timings: HostTimings):
                     input_dict=inputs,
                     labels=labels,
                     extra_loss_inputs=teacher_loss_inputs or None,
+                    extra_initial_tensors=extra_initial_tensors or None,
                     optimizer_step=optimizers.step,
                     optimizer_zero_grad=optimizers.zero_grad,
                     lr_scheduler_step=scheduler.step,
