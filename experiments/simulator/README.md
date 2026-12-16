@@ -95,13 +95,13 @@ DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和�
 
 运行时会在安装临时 patch 前检查所用 FSDP 私有调用边界；独立诊断及软件栈记录方法见[开发导航](docs/developer-guide.md#先核对环境)。该检查不替代真实负载捕获验证。
 
-模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`，Engram 表 Meta 桥）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
+模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`／`deepseek_v4_1_flash_text`，默认 A5 融合算子栈、Host Engram EP 查表分解与 Muon 混合优化器）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
 
 ## 主要边界
 
 - 单进程承载一个 logical rank，使用逻辑 world；PP 必须为 1，不用 torchrun worker 数替代逻辑设备数。
 - 默认同模型／optimizer 执行一次实际 GA 的无捕获结构预热，再捕获一个 microbatch 的 F/B 与一次 O。平台负责按 GA 组织阶段，见[稳态捕获](docs/steady-state-capture.md)。
-- DSV4 可用 `--optimizer.name Muon` 选择原生 DistMuon＋AdamW；保留内部计算、all-to-all 和预取依赖；支持常驻缓冲统计和整段聚合状态卸载，范围与限制见 [Muon 捕获](docs/muon.md)。
+- DeepSeek-V4 与 DeepSeek-V4.1 均可用 `--optimizer.name Muon` 选择原生 DistMuon＋AdamW（V4.1 保留 host Engram 的 SparseAdam 分组）；保留内部计算、all-to-all 和预取依赖；支持常驻缓冲统计和整段聚合状态卸载，范围与限制见 [Muon 捕获](docs/muon.md)。
 - Qwen3-32B（dense）attention 走真实 `npu_fusion_attention_v3` 融合算子并经 Meta 桥接 autograd；并行（FSDP/HSDP/DDP/TP×AC）、双卸载与 CPU 数值参考已验证，量化与真机数值边界见 [Qwen3 接入说明](docs/qwen3-integration.md)。
 - 返回图保持 FSDP 通信视图，完整源图在 `captured_workload`；显存依据完整原始事件，不依据裁剪图。数据、alias/mutation、stream/event 依赖均保留，零耗时等待也不能删除。
 - 默认通过 Python 对象交付；仅显式 `mem` 导出显存汇总和诊断文件。无图折叠或强制图文件中转。

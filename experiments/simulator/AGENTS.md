@@ -37,7 +37,7 @@
 
 运行前加载实际 CANN 环境，并在导入 torch 前设置 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`。核对 Python、依赖版本及主包／sidecar 实际导入路径。容器与宿主 checkout 不一定相同，不把旧挂载路径写成安装契约。
 
-当前单进程只承载选定 logical rank；已有 process group、嵌套或并发模拟不支持，正常及异常退出都须恢复会话状态。PP>1、FP8 通信和 A5 当前拒绝。模型限定、精度与量化范围以能力矩阵和实际校验为准。
+当前单进程只承载选定 logical rank；已有 process group、嵌套或并发模拟不支持，正常及异常退出都须恢复会话状态。默认目标为 A5（支持 `a5` 与 `non_a5`），PP>1 与 FP8 通信当前拒绝。模型限定、精度与量化范围以能力矩阵和实际校验为准。
 
 默认 `output_formats=[]`，仅返回 WorkloadGraph 和静态内存，不创建目录或打印导出预算；显式 `["mem"]` 才导出 summary／明细。`export_result` 空格式无操作，不恢复强制文件交付。旧输出目录不自动清理。
 

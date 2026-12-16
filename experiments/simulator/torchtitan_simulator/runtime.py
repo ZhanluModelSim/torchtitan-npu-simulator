@@ -14,7 +14,7 @@ import torch
 
 from torchtitan_simulator import meta_env
 from torchtitan_simulator.compat.amp import install_meta_autocast, install_meta_checkpoint_recompute_cast
-from torchtitan_simulator.compat.cann_metadata import install_metadata_dispatch
+from torchtitan_simulator.compat.cann_metadata import install_metadata_dispatch, install_v4_1_metadata_dispatch
 from torchtitan_simulator.compat.fsdp import validate_fsdp_capture
 from torchtitan_simulator.compat.loss import install_chunked_loss_policy_restore
 from torchtitan_simulator.compat.optimizer import install_meta_optimizer
@@ -31,19 +31,27 @@ class RuntimeSession:
     def configure_model(self, prepared):
         from torchtitan_simulator.compat.target import install_target_selection
 
-        self.capabilities.update(install_target_selection(self.patches, prepared.simulation.target_npu_device_type))
+        self.capabilities.update(
+            install_target_selection(
+                self.patches,
+                prepared.simulation.target_npu_device_type,
+                model_name=prepared.trainer.model_spec.name,
+            )
+        )
         if any(group.optimizer_name == "DistMuon" for group in prepared.trainer.optimizer.param_groups):
             from torchtitan_simulator.compat.muon import install_meta_muon
 
             self.capabilities.update(
                 install_meta_muon(self.patches, bucket_count=prepared.simulation.muon_bucket_count)
             )
-        if prepared.simulation.enable_quantized_training:
+        imports = prepared.trainer.override.imports
+        import_targets = [override_target(entry) for entry in imports]
+        if prepared.simulation.enable_quantized_training or any(
+            target.startswith("torchtitan_npu.override.common.swiglu_group.") for target in import_targets
+        ):
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
-        imports = prepared.trainer.override.imports
-        import_targets = [override_target(entry) for entry in imports]
         if (
             prepared.simulation.enable_omni_fusion
             or prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"}
@@ -168,7 +176,9 @@ class RuntimeSession:
             install_deepseek_v4_1_meta_support(self.patches)
             install_deepseek_v4_1_input_adapter(self.patches)
             self.capabilities["deepseek_v4_1_engram_meta_bridge"] = (
-                "Meta init for the host-offload Engram table; real residency stays CPU"
+                "Meta parameter and buffer init for the host-offload Engram table (real residency stays CPU); "
+                "HostEngramLookup exposes visible H2D transfers (EP=1) and balanced functional all-to-all "
+                "exchanges (EP>1) with SparseAdam updates through virt.sparse_adam_update"
             )
             self.capabilities["deepseek_v4_1_metadata_map"] = (
                 "build_attention_masks adapter producing the per-backend AttentionMetadataMap"
@@ -180,10 +190,17 @@ class RuntimeSession:
             install_meta_norm_buffers(self.patches, owner.AscRMSNorm)
             self.capabilities["rms_norm_buffer_device"] = "meta"
             self.capabilities["rms_norm_meta_autograd"] = install_meta_norm_autograd(self.patches)
-        if any(target.startswith("torchtitan_npu.override.common.swiglu_group.") for target in import_targets):
-            from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
+        if "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre" in import_targets:
+            from torchtitan_simulator.compat.mhc import install_meta_mhc_pre_autograd
 
-            self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
+            self.capabilities["mhc_pre_meta_autograd"] = install_meta_mhc_pre_autograd(self.patches)
+        if (
+            "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn" in import_targets
+            or "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre" in import_targets
+        ):
+            from torchtitan_simulator.compat.mhc import install_meta_sinkhorn_autograd
+
+            self.capabilities["mhc_sinkhorn_meta_autograd"] = install_meta_sinkhorn_autograd(self.patches)
         if "torchtitan_npu.override.common.token_dispatcher.asc" in import_targets:
             from torchtitan_simulator.compat.permute import install_meta_permute_autograd
 
@@ -208,6 +225,16 @@ class RuntimeSession:
         if any(target.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc") for target in import_targets):
             owner = import_module("torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc")
             self.capabilities["cann_metadata"] = install_metadata_dispatch(self.patches, owner)
+        if any(
+            target.startswith(
+                (
+                    "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
+                    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
+                )
+            )
+            for target in import_targets
+        ):
+            self.capabilities["cann_metadata"] = install_v4_1_metadata_dispatch(self.patches)
 
 
 @contextmanager

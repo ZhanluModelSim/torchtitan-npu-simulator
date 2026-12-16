@@ -52,7 +52,7 @@ class SimulationConfig:
     output_formats: list[str] = field(default_factory=list)
     enable_fsdp_allgather_fp8: bool = False
     enable_ep_dispatch_fp8: bool = False
-    target_npu_device_type: str = "non_a5"
+    target_npu_device_type: str = "a5"
     override_imports: list[str | tuple[str, dict[str, Any]]] | None = None
     data_parallel_replicate_degree: int = 1
     data_parallel_shard_degree: int = -1
@@ -302,16 +302,38 @@ _MULTI_HEAD_MOE_OVERRIDES = [
     "torchtitan_npu.override.multi_head_moe.rms_norm.asc",
 ]
 
-# The production A3 text recipe (examples/deepseek_v4_1) enables rms_norm, the
-# ASC MoE dispatcher and the V4.1 MHC post-processing override; the CLI rope
-# default (asc_complex) applies after the ops list and wins over
-# rope.asc_half_rotation, so the capture uses what production actually runs.
-# The optimizer swap wrapper is trainer-level and stays out.
+# Match the production A5 text recipe (examples/deepseek_v4_1/*_a5.sh):
+# fused RMSNorm, MoE token dispatcher, partial RoPE, SwiGLU-Group for routed
+# and shared experts, mHC Sinkhorn + HcPost, and the fused SMLA +
+# LightningIndexer/SLIKG teacher pair. The optimizer swap wrapper is
+# trainer-level and stays out.
 _DSV4_1_OVERRIDES = [
     *_COMMON_OVERRIDES,
-    "torchtitan_npu.override.common.rope.asc_complex",
+    "torchtitan_npu.override.common.rope.asc_partial",
+    "torchtitan_npu.override.common.swiglu_group.asc",
+    "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
+    "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn",
     "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post",
+    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
 ]
+
+
+def _dsv4_1_overrides(model: Any) -> list[str | tuple[str, dict[str, Any]]]:
+    layers = getattr(model, "layers", ())
+    attention = layers[0].attention
+    sparse_kwargs: dict[str, int] = {
+        "num_heads": attention.n_heads,
+        "head_dim": attention.head_dim,
+    }
+    indexer = next((layer.attention.indexer for layer in layers if layer.attention.indexer is not None), None)
+    if indexer is not None:
+        sparse_kwargs["index_topk"] = indexer.index_topk
+        sparse_kwargs["index_num_heads"] = indexer.num_index_heads
+        sparse_kwargs["index_head_dim"] = indexer.index_head_dim
+    return [
+        *_DSV4_1_OVERRIDES,
+        ("torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc", sparse_kwargs),
+    ]
 
 
 def _optimizer_selection(simulation: SimulationConfig, trainer: Any) -> str:
@@ -333,8 +355,11 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
         if materialize and simulation.optimizer_name is not None and hasattr(optimizer, "name"):
             optimizer.name = simulation.optimizer_name
         return
-    if trainer.model_spec.name != "deepseek_v4" or getattr(optimizer, "_muon_profile", None) is None:
-        raise ValueError("Muon simulation requires a DeepSeek-V4 recipe with a native Muon profile")
+    if (
+        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1"}
+        or getattr(optimizer, "_muon_profile", None) is None
+    ):
+        raise ValueError("Muon simulation requires a DeepSeek-V4 or DeepSeek-V4.1 recipe with a native Muon profile")
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:
@@ -567,8 +592,9 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         (
             _dsv4_overrides(model)
             if trainer.model_spec.name == "deepseek_v4"
+            else _dsv4_1_overrides(model)
+            if trainer.model_spec.name == "deepseek_v4_1"
             else {
-                "deepseek_v4_1": _DSV4_1_OVERRIDES,
                 "kimi_k3": _COMMON_OVERRIDES,
                 "kimi_k3_1": _COMMON_OVERRIDES,
                 "multi_head_moe": _MULTI_HEAD_MOE_OVERRIDES,
@@ -625,15 +651,31 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
     from torchtitan_simulator.compat.target import validate_target_selection
 
     try:
-        validate_target_selection(simulation.target_npu_device_type)
+        validate_target_selection(simulation.target_npu_device_type, config_name=simulation.config)
     except ValueError as exc:
         raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     prepared = prepare_config(simulation)
+    try:
+        validate_target_selection(
+            simulation.target_npu_device_type,
+            model_name=prepared.trainer.model_spec.name,
+        )
+    except ValueError as exc:
+        raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     if prepared.trainer.model_spec.name == "deepseek_v4" and prepared.trainer.training.dtype != "float32":
         raise ConfigurationCheckError(
             "capture_dtype",
             "DeepSeek V4 capture requires training.dtype=float32: native FSDP expects uniform original "
             "parameter dtype, but base bfloat16 mixes with explicit float32 attn_sink/ape parameters. "
+            "Use mixed_precision_param=bfloat16 for native BF16 compute, or memory_parameter_storage_dtype "
+            "for a storage-only estimate. Build-only can still inspect the native bfloat16 model.",
+            "training_dtype",
+        )
+    if prepared.trainer.model_spec.name == "deepseek_v4_1" and prepared.trainer.training.dtype != "float32":
+        raise ConfigurationCheckError(
+            "capture_dtype",
+            "DeepSeek V4.1 capture requires training.dtype=float32: native FSDP expects uniform original "
+            "parameter dtype, but base bfloat16 mixes with explicit float32 attn_sink/mHC parameters. "
             "Use mixed_precision_param=bfloat16 for native BF16 compute, or memory_parameter_storage_dtype "
             "for a storage-only estimate. Build-only can still inspect the native bfloat16 model.",
             "training_dtype",
