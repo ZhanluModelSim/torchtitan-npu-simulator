@@ -6,12 +6,19 @@
 """Capture MotVLA's full-patch prefix, paired action stream, and AdamW step."""
 
 from collections import Counter
+from copy import deepcopy
 from typing import Any
 
 import pytest
+import torch
+from torch.utils.checkpoint import DefaultDeviceType
+from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan_simulator.config import SimulationConfig, prepare_config
 from torchtitan_simulator.runner import simulate
 from torchtitan_simulator.validation import validate_workload
+
+from torchtitan_npu.models.motvla.model import VLA, get_config
+from torchtitan_npu.models.motvla.training import apply_motvla_full_activation_checkpoint
 
 
 @pytest.mark.parametrize(("world", "rank"), [(1, 0), (2, 0), (2, 1)])
@@ -58,11 +65,66 @@ def test_motvla_captures_reference_objective_and_gradients(world, rank):
     assert bool(counts["c10d._reduce_scatter_base_.default"]) == (world > 1)
 
 
+def test_full_checkpoint_replay_preserves_router_state_and_gradients(monkeypatch):
+    monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        student = VLA(get_config("tiny"))
+        eager = student.backbone.layers[0]
+        with torch.no_grad():
+            eager.ffn.router.weight.zero_()
+        eager = deepcopy(eager)
+        apply_motvla_full_activation_checkpoint(student, FullAC.Config())
+        checkpointed = student.backbone.layers[0]
+        features = torch.randn(1, 8, 64)
+        valid = torch.tensor([[True, True, True, False, True, True, True, True]])
+        image = torch.tensor([[True, True, True, True, False, False, False, False]])
+        for step in range(2):
+            eager.zero_grad(set_to_none=True)
+            checkpointed.zero_grad(set_to_none=True)
+            eager_x = features.clone().requires_grad_()
+            replay_x = features.clone().requires_grad_()
+            expected = eager(eager_x, valid, image, capture_kv=True)
+            actual = checkpointed(replay_x, valid, image, capture_kv=True)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for output, kv in (expected, actual):
+                (output.square().mean() + kv[0].mean() + kv[1].mean()).backward()
+            torch.testing.assert_close(replay_x.grad, eager_x.grad, rtol=0, atol=0)
+            for reference, observed in zip(eager.parameters(), checkpointed.parameters(), strict=True):
+                torch.testing.assert_close(observed.grad, reference.grad, rtol=0, atol=0)
+            for reference, observed in zip(eager.buffers(), checkpointed.buffers(), strict=True):
+                torch.testing.assert_close(observed, reference, rtol=0, atol=0)
+            if step == 0:
+                assert checkpointed.ffn.bias_image.count_nonzero() > 0
+                assert checkpointed.ffn.bias_text.count_nonzero() > 0
+
+
+def test_full_checkpoint_captures_student_recompute_and_activation_transfers():
+    workload = simulate(
+        SimulationConfig(
+            config="motvla_tiny",
+            seq_len=100,
+            world_size=2,
+            data_parallel_shard_degree=2,
+            activation_checkpoint_mode="full",
+            memory_offload_ac_saved_tensors=True,
+        )
+    )
+    annotations = workload.iteration.schedule.annotations
+    assert len(annotations["gradient_validation"]) == 404
+    assert annotations["activation_transfer_plan"]
+    events = annotations["memory_plan"].raw_events
+    recomputed = [event for event in events if event.execution_kind == "recompute"]
+    assert sum(event.raw_op_type == "aten.nonzero_static.default" for event in recomputed) == 8 * (4 + 2)
+    assert sum(event.raw_op_type == "routing.bincount_with_size.default" for event in recomputed) == 8 * 2
+    assert validate_workload(workload)["graph_acyclic"]
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
         ({"seq_len": 99}, "text length"),
-        ({"activation_checkpoint_mode": "full"}, "activation checkpointing"),
+        ({"activation_checkpoint_mode": "selective"}, "full activation checkpointing only"),
         ({"world_size": 2, "expert_parallel_degree": 2}, "requires a grouped-experts preset"),
         ({"enable_quantized_training": True}, "quantization"),
         ({"num_mtp_modules": 1}, "no MTP"),

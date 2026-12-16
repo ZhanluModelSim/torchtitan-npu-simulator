@@ -3,13 +3,17 @@
 # LICENSE file in the root directory of this source tree.
 """MotVLA input, objective, parallelism, and simulator preset configuration."""
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 
 import torch
 import torch.nn.functional as F
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torchtitan.components.optimizer import LRSchedulersContainer, default_adamw
 from torchtitan.config import TORCH_DTYPE_MAP, ParallelismConfig, TrainingConfig
+from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.protocols.model import BaseModel
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
@@ -53,8 +57,10 @@ class MotVLATraining(BaseModel):
                     raise ValueError("MotVLA EP requires the partial_dtensor backend")
             if p.data_parallel_replicate_degree > 1 and p.data_parallel_shard_degree == 1:
                 raise ValueError("MotVLA supports replication only alongside FSDP sharding")
-            if config.activation_checkpoint is not None:
-                raise ValueError("MotVLA capture does not support activation checkpointing")
+            if config.activation_checkpoint is not None and not isinstance(config.activation_checkpoint, FullAC.Config):
+                raise ValueError("MotVLA supports full activation checkpointing only")
+            if isinstance(config.activation_checkpoint, FullAC.Config) and config.activation_checkpoint.debug:
+                raise ValueError("MotVLA full activation checkpointing uses a replay context and cannot enable debug")
             if not 100 <= config.training.seq_len <= self.geometry.max_text:
                 raise ValueError("MotVLA seq_len is the text length and must be in [100, 200]")
             if not 3 <= self.views <= self.geometry.max_views:
@@ -168,8 +174,50 @@ class MotVLATraining(BaseModel):
         return flow + 0.1 * ce
 
 
+class _RoutingBiasReplay(AbstractContextManager):
+    """Keep live forward updates separate from non-reentrant recomputation."""
+
+    def __init__(self, moe: MoE) -> None:
+        self.moe = moe
+        self.image = moe.bias_image.clone()
+        self.text = moe.bias_text.clone()
+        self.live: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def __enter__(self) -> None:
+        assert self.live is None, "A routing-bias replay cannot be re-entered while active"
+        image, text = self.image.clone(), self.text.clone()
+        self.live = self.moe.bias_image, self.moe.bias_text
+        self.moe.bias_image, self.moe.bias_text = image, text
+
+    def __exit__(self, *exc_info) -> None:
+        assert self.live is not None
+        self.moe.bias_image, self.moe.bias_text = self.live
+        self.live = None
+
+
+def _routing_checkpoint_context(moe: MoE):
+    return nullcontext(), _RoutingBiasReplay(moe)
+
+
+def apply_motvla_full_activation_checkpoint(student: VLA, config: FullAC.Config) -> None:
+    wrap = partial(
+        checkpoint_wrapper,
+        preserve_rng_state=config.preserve_rng_state,
+        determinism_check=config.determinism_check,
+        early_stop=False,
+        debug=config.debug,
+    )
+    for i, block in enumerate(student.backbone.layers):
+        student.backbone.layers[i] = wrap(block, context_fn=partial(_routing_checkpoint_context, block.ffn))
+    for blocks in (student.action.blocks, student.backbone.vision.blocks):
+        for i, block in enumerate(blocks):
+            blocks[i] = wrap(block)
+
+
 def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_config, ac_config, dump_folder):
     """Shard independently invoked Transformer blocks, then their owning training module."""
+    if ac_config is not None:
+        apply_motvla_full_activation_checkpoint(model.student, ac_config)
     if not parallel_dims.dp_enabled:
         return model
     ep_mesh = parallel_dims.get_optional_mesh("ep")

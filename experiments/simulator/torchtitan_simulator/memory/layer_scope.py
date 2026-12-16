@@ -7,7 +7,9 @@
 
 import re
 
-_LAYER_PATH_PATTERN = re.compile(r"(?:^|\.)((?:mtp_)?layers\.\d+)(?:\.|$)")
+_LAYER_PATH_PATTERN = re.compile(
+    r"(?:^|\.)((?:(?:mtp_)?layers|student\.(?:backbone\.vision|action)\.blocks)\.\d+)(?:\.|$)"
+)
 
 
 def activation_layer_scope(module_path: str) -> str:
