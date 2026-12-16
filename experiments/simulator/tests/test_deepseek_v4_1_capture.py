@@ -55,10 +55,12 @@ def _engram_h2d_transfers(nodes):
     return [
         n
         for n in nodes
-        if n.annotations["raw_op_type"] == "aten._to_copy.default"
+        if n.annotations["raw_op_type"] == "simulator.engram_h2d.default"
         and "engram.table" in n.annotations.get("module_path", "")
         and n.inputs
         and n.inputs[0].device == "cpu"
+        and n.outputs
+        and n.outputs[0].device == "meta"
     ]
 
 
@@ -144,7 +146,11 @@ def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replic
     sparse_update = "virt.sparse_adam_update.default"
     assert counts[sparse_update] == 2
     # At EP=1 HostEngramLookup exposes the host-scratch rows H2D copy per table execution.
-    assert len(_engram_h2d_transfers(nodes)) == (4 if ac == "full" else 2)
+    h2d_transfers = _engram_h2d_transfers(nodes)
+    assert len(h2d_transfers) == (4 if ac == "full" else 2)
+    assert {n.attrs["target_device"] for n in h2d_transfers} == {"meta"}
+    assert {n.attrs["layer"] for n in h2d_transfers} == {"layers.1", "layers.14"}
+    assert counts["aten.indices.default"] == 0
 
     # The sparse boundary keeps explicit cross-boundary dependencies (PR #19
     # review): the host-only accumulation/scale/extraction work is suppressed

@@ -43,7 +43,7 @@ def _table_host_transfers(nodes):
     return [
         n
         for n in nodes
-        if n.annotations["raw_op_type"] == "aten._to_copy.default"
+        if n.annotations["raw_op_type"] == "simulator.engram_h2d.default"
         and n.annotations.get("module_path", "").endswith("engram.hash_tables.0")
     ]
 
