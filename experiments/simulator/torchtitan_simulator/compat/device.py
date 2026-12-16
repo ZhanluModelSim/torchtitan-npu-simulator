@@ -173,11 +173,19 @@ class MetaDeviceModule:
             capture = get_active_capture()
             if capture is not None:
                 same_capture = event._capture_ref is not None and event._capture_ref() is capture
+                if not same_capture:
+                    # The event was recorded before this capture step (e.g. an
+                    # FSDP reshard event carried over from warmup). It has
+                    # already fired, so recording a join here would anchor the
+                    # waiting stream to the current compute frontier and
+                    # serialize prefetched AllGathers behind the previous
+                    # unit's compute in the DES.
+                    return
                 capture.record_stream_wait(
                     self,
-                    event._frontier if same_capture else (),
+                    event._frontier,
                     kind="wait_event",
-                    source_stream_id=event._source_stream_id if same_capture else None,
+                    source_stream_id=event._source_stream_id,
                 )
 
         def wait_stream(self, stream: MetaDeviceModule.Stream) -> None:

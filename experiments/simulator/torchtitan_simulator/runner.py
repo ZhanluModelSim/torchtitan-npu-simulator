@@ -344,7 +344,7 @@ def _simulate(simulation, timings: HostTimings):
             gradient_manifest.clear()
             # Install observers only after native lazy state has been initialized.
             # torch_npu may install its final FSDP layer on first fully_shard.
-            install_fsdp_residency_hooks(runtime.patches)
+            install_fsdp_residency_hooks(runtime.patches, model)
             buffers_before = _buffer_signature(model)
             execution = "capture"
             with timings.measure("capture_step"):
