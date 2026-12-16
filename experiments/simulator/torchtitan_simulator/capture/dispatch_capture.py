@@ -107,14 +107,18 @@ def capture_attention_geometry(primitive: str, **facts: Any) -> Iterator[None]:
         _attention_geometry.reset(token)
 
 
-def _smla_host_geometry(kwargs: dict[str, Any]) -> dict[str, tuple[int, ...]]:
+def _smla_host_geometry(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, tuple[int, ...]]:
     """Read document lengths carried from the host metadata builder."""
+    bound = dict(kwargs)
+    for index, argument in enumerate(func._schema.arguments):
+        if index < len(args):
+            bound[argument.name] = args[index]
 
     def lengths(bank: str) -> tuple[int, ...] | None:
-        used = getattr(kwargs.get(f"seqused_{bank}"), "_sim_host_attention_values", None)
+        used = getattr(bound.get(f"seqused_{bank}"), "_sim_host_attention_values", None)
         if used is not None:
             return used
-        offsets = getattr(kwargs.get(f"cu_seqlens_{bank}"), "_sim_host_attention_values", None)
+        offsets = getattr(bound.get(f"cu_seqlens_{bank}"), "_sim_host_attention_values", None)
         if offsets is None:
             return None
         return tuple(right - left for left, right in itertools.pairwise(offsets))
@@ -570,7 +574,7 @@ class OpDispatchCapture(TorchDispatchMode):
             "cann_ops_transformer.sparse_flash_mla.default",
             "cann_ops_transformer.sparse_flash_mla_grad.default",
         ):
-            host_geometry = _smla_host_geometry(kwargs)
+            host_geometry = _smla_host_geometry(func, args, kwargs)
             if host_geometry:
                 attrs["attention_geometry"] = tuple(sorted(host_geometry.items()))
         if str(func) == "aten._fused_adamw_.default":

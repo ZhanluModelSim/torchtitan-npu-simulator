@@ -20,6 +20,7 @@ from torchtitan_simulator.compat.loss import install_chunked_loss_policy_restore
 from torchtitan_simulator.compat.optimizer import install_meta_optimizer
 from torchtitan_simulator.compat.patches import PatchScope
 from torchtitan_simulator.compat.rotary import install_rotary_bridge
+from torchtitan_simulator.config import override_target
 
 
 @dataclass
@@ -41,10 +42,12 @@ class RuntimeSession:
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
+        imports = prepared.trainer.override.imports
+        import_targets = [override_target(entry) for entry in imports]
         if (
             prepared.simulation.enable_omni_fusion
             or prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"}
-            or ("torchtitan_npu.override.common.varlen_attention.asc" in prepared.trainer.override.imports)
+            or "torchtitan_npu.override.common.varlen_attention.asc" in import_targets
         ):
             import spmd_types
 
@@ -142,6 +145,20 @@ class RuntimeSession:
             )
             self.capabilities["glm5_next_swiglu_meta_autograd"] = install_npu_swiglu_autograd(self.patches)
             self.capabilities["glm5_next_flash_attention_bridge"] = install_meta_flash_attention(self.patches)
+        if prepared.trainer.model_spec.name == "deepseek_v4":
+            from torchtitan_simulator.compat.deepseek_v4 import (
+                install_deepseek_v4_input_adapter,
+                install_deepseek_v4_meta_support,
+            )
+
+            install_deepseek_v4_input_adapter(self.patches)
+            install_deepseek_v4_meta_support(self.patches)
+            self.capabilities["deepseek_v4_metadata_map"] = (
+                "build_attention_masks adapter delegating to native preprocess_inputs"
+            )
+            self.capabilities["deepseek_v4_carry_bounds_meta"] = (
+                "host-backed CarryExchange._bounds shape derivation on Meta"
+            )
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (
                 install_deepseek_v4_1_input_adapter,
@@ -156,53 +173,41 @@ class RuntimeSession:
             self.capabilities["deepseek_v4_1_metadata_map"] = (
                 "build_attention_masks adapter producing the per-backend AttentionMetadataMap"
             )
-        imports = prepared.trainer.override.imports
-        if "torchtitan_npu.override.common.rms_norm.asc" in imports:
+        if "torchtitan_npu.override.common.rms_norm.asc" in import_targets:
             from torchtitan_simulator.compat.norm import install_meta_norm_autograd, install_meta_norm_buffers
 
             owner = import_module("torchtitan_npu.override.common.rms_norm")
             install_meta_norm_buffers(self.patches, owner.AscRMSNorm)
             self.capabilities["rms_norm_buffer_device"] = "meta"
             self.capabilities["rms_norm_meta_autograd"] = install_meta_norm_autograd(self.patches)
-        if any(
-            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.common.swiglu_group.")
-            for entry in imports
-        ):
+        if any(target.startswith("torchtitan_npu.override.common.swiglu_group.") for target in import_targets):
             from torchtitan_simulator.compat.swiglu import install_meta_swiglu_autograd
 
             self.capabilities["swiglu_meta_autograd"] = install_meta_swiglu_autograd(self.patches)
-        if "torchtitan_npu.override.common.token_dispatcher.asc" in imports:
+        if "torchtitan_npu.override.common.token_dispatcher.asc" in import_targets:
             from torchtitan_simulator.compat.permute import install_meta_permute_autograd
 
             self.capabilities["token_permute_meta_autograd"] = install_meta_permute_autograd(self.patches)
-        if "torchtitan_npu.override.common.fusion_attention.asc" in imports:
+        if "torchtitan_npu.override.common.fusion_attention.asc" in import_targets:
             from torchtitan_simulator.compat.attention import install_npu_fusion_attention_autograd
 
             self.capabilities["npu_fusion_attention_meta_autograd"] = install_npu_fusion_attention_autograd(
                 self.patches
             )
-        if "torchtitan_npu.override.common.varlen_attention.asc" in imports:
+        if "torchtitan_npu.override.common.varlen_attention.asc" in import_targets:
             from torchtitan_simulator.compat.attention import install_meta_fusion_attention_autograd
 
             self.capabilities["fusion_attention_meta_autograd"] = install_meta_fusion_attention_autograd(self.patches)
-        if any(
-            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.common.rope.") for entry in imports
-        ):
+        if any(target.startswith("torchtitan_npu.override.common.rope.") for target in import_targets):
             owner = import_module("torchtitan_npu.override.common.rope")
             if hasattr(owner, "_INTERLEAVED_CACHE_POOL"):
                 # Buffers receive mesh-specific SPMD annotations. Sharing them
                 # across captures with different logical worlds is invalid.
                 self.patches.replace(owner, "_INTERLEAVED_CACHE_POOL", WeakValueDictionary())
                 self.capabilities["rope_cache_scope"] = "capture"
-        if any(
-            isinstance(entry, str) and entry.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc")
-            for entry in imports
-        ):
-            from torchtitan_simulator.compat.smla import install_deepseek_v4_smla_geometry
-
+        if any(target.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc") for target in import_targets):
             owner = import_module("torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc")
             self.capabilities["cann_metadata"] = install_metadata_dispatch(self.patches, owner)
-            install_deepseek_v4_smla_geometry(self.patches, owner)
 
 
 @contextmanager

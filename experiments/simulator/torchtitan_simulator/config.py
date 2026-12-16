@@ -53,7 +53,7 @@ class SimulationConfig:
     enable_fsdp_allgather_fp8: bool = False
     enable_ep_dispatch_fp8: bool = False
     target_npu_device_type: str = "non_a5"
-    override_imports: list[str] | None = None
+    override_imports: list[str | tuple[str, dict[str, Any]]] | None = None
     data_parallel_replicate_degree: int = 1
     data_parallel_shard_degree: int = -1
     tensor_parallel_degree: int = 1
@@ -257,13 +257,33 @@ _QWEN3_OVERRIDES = [
 _DSV4_OVERRIDES = [
     *_COMMON_OVERRIDES,
     "torchtitan_npu.override.common.rope.asc_complex",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li_metadata",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
+    "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
     "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
     "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
 ]
+
+
+def override_target(entry: Any) -> str:
+    """Return the dotted override target string for a bare or parameterized import."""
+    return entry[0] if isinstance(entry, tuple) else entry
+
+
+def _dsv4_overrides(model: Any) -> list[str | tuple[str, dict[str, Any]]]:
+    layers = [*getattr(model, "layers", ()), *(getattr(model, "mtp_layers", None) or ())]
+    attention = layers[0].attention
+    sparse_kwargs: dict[str, int] = {
+        "num_heads": attention.n_heads,
+        "head_dim": attention.head_dim,
+    }
+    indexer = next((layer.attention.indexer for layer in layers if layer.attention.indexer is not None), None)
+    if indexer is not None:
+        sparse_kwargs["index_num_heads"] = indexer.num_index_heads
+        sparse_kwargs["index_head_dim"] = indexer.index_head_dim
+    return [
+        *_DSV4_OVERRIDES,
+        ("torchtitan_npu.override.deepseek_v4.sparse_attn.asc", sparse_kwargs),
+    ]
+
 
 _QWEN3_5_OVERRIDES = [
     *_COMMON_OVERRIDES,
@@ -321,7 +341,10 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
         raise ValueError("Muon simulation with quantized training is not supported")
     if getattr(optimizer, "muon_enable_hsdp_replica_dedup", False):
         raise ValueError("Muon simulation does not yet support HSDP replica dedup")
-    if any(entry.startswith("torchtitan_npu.override.common.optimizer.") for entry in trainer.override.imports):
+    if any(
+        override_target(entry).startswith("torchtitan_npu.override.common.optimizer.")
+        for entry in trainer.override.imports
+    ):
         raise ValueError("Muon simulation does not support native swap or virtual optimizer overrides")
     if not materialize:
         return
@@ -542,8 +565,9 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         trainer.debug.seed = 42
     trainer.override.imports = list(
         (
-            {
-                "deepseek_v4": _DSV4_OVERRIDES,
+            _dsv4_overrides(model)
+            if trainer.model_spec.name == "deepseek_v4"
+            else {
                 "deepseek_v4_1": _DSV4_1_OVERRIDES,
                 "kimi_k3": _COMMON_OVERRIDES,
                 "kimi_k3_1": _COMMON_OVERRIDES,
