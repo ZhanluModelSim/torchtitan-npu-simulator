@@ -19,6 +19,13 @@ RuntimeError: Metadata Python/dispatcher contract differs: lightning_indexer_met
 
 覆盖四个现有入口：`lightning_indexer_metadata`、`sparse_flash_mla_metadata`、`sparse_flash_mla_grad_metadata`、`sparse_lightning_indexer_kl_loss_grad_metadata`。没有新增 CLI 参数，既有 smoke 命令不变。
 
+## A5 上的 metadata 形状
+
+在 950DT 的 DeepSeek-V4.1 Flash 训练仿真中，CANN 9.2.0-beta.2 的
+`lightning_indexer_metadata` 返回 `int32[1024]`，9.3.0-beta.2（组件时间戳
+`20261124_173419121`）返回 `int32[2048]`。捕获时保留厂商 Meta 返回的实际形状、
+dtype 和消费者绑定，不按版本号填充或截断。该长度与 top-k 独立，也不决定其他梯度算子的形状。
+
 ## 验证与边界
 
 [tests/test_metadata.py](../tests/test_metadata.py) 覆盖四算子的位置／关键字调用、opaque wrapper、严格参数校验、原生节点与消费者依赖，以及退出后 binding 恢复。环境更新后应重新运行组件探针和真实小模型；包装签名形式相同不证明整套 CANN 软件栈兼容。

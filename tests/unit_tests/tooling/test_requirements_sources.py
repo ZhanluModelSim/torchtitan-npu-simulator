@@ -25,8 +25,11 @@ def test_requirements_scopes_external_wheel_sources_via_find_links() -> None:
     assert "https://download.pytorch.org/whl/cpu/torch/" in find_links
     assert "https://download.pytorch.org/whl/cpu/torchvision/" in find_links
     assert "https://download.pytorch.org/whl/cpu/torchao/" in find_links
-    assert any(url.startswith("https://cann-ai.obs.cn-north-4.myhuaweicloud.com/") for url in find_links)
+    assert "https://ascend.devcloud.huaweicloud.com/artifactory/ascend-pypi/simple/torch-npu/" in find_links
     assert "https://repo.huaweicloud.com/ascend/repos/pypi/triton-ascend/" in find_links
+    assert "torch==2.14.0" in lines
+    assert "torch_npu==2.14.0" in lines
+    assert "pyarrow<26" in lines
 
 
 def test_gitcode_dockerfile_filters_torch_npu_find_links() -> None:
