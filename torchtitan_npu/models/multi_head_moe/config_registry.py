@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Native training configurations for the SLA2 + Multi-Head-MoE decoder.
+"""Native training configurations for the BSA + Multi-Head-MoE decoder.
 
 The reference geometry (``external_models/multi_head_moe``) is a 2.5T preview:
 dim=8192, 80 layers, 32 MoE heads x 896 experts. The debug flavor shrinks the

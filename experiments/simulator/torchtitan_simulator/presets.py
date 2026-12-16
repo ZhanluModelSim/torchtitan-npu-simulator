@@ -51,7 +51,7 @@ def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
-    """Build the SLA2 + Multi-Head-MoE debug trainer through the main package.
+    """Build the BSA + Multi-Head-MoE debug trainer through the main package.
 
     The family has no MTP modules, so the shared factory argument is rejected
     explicitly.
@@ -64,7 +64,7 @@ def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
-    """Head-parallel variant of the SLA2 + Multi-Head-MoE debug trainer.
+    """Head-parallel variant of the BSA + Multi-Head-MoE debug trainer.
 
     Same debug geometry; the MoE layers swap to ``HeadParallelMultiHeadMoE``
     (static head-ownership all-to-alls instead of token-choice dispatch).

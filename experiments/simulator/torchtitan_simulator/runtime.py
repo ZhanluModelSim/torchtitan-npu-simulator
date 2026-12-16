@@ -79,12 +79,12 @@ class RuntimeSession:
             from torchtitan_simulator.compat.routing import observe_head_parallel_exchange
 
             observe_head_parallel_exchange(self.patches)
-        if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.simulation.enable_sla2_fusion:
+        if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.simulation.enable_bsa_fusion:
             from torchtitan_simulator.compat.multi_head_moe import install_multi_head_moe_meta_support
 
             install_multi_head_moe_meta_support(self.patches)
-            self.capabilities["multi_head_moe_sla2_virtual_fusions"] = (
-                "dispatcher Meta/autograd; opt-in sparse and linear SLA2 branch fusion boundaries"
+            self.capabilities["multi_head_moe_bsa_virtual_fusions"] = (
+                "dispatcher Meta/autograd; opt-in BSA block-sparse attention fusion boundary"
             )
         if prepared.trainer.model_spec.name == "glm5_next":
             from torchtitan_simulator.compat.flash_attention import install_meta_flash_attention

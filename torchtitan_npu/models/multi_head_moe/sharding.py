@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Config-level sharding wiring for the SLA2 + Multi-Head-MoE decoder.
+"""Config-level sharding wiring for the BSA + Multi-Head-MoE decoder.
 
 Tensor parallelism is rejected for this family, so every placement is the
 dense replicated form: parameters are ``Replicate`` on TP and activations
@@ -63,7 +63,7 @@ def set_multi_head_moe_sharding_config(config: "MultiHeadMoEModel.Config", *, en
             linear.sharding_config = _replicated_param_sharding("weight")
         attention.norm_q.sharding_config = _replicated_param_sharding("weight")
         attention.norm_k.sharding_config = _replicated_param_sharding("weight")
-        # InnerBlockSLA2.alpha and MultiHeadGate.router carry default
+        # MultiHeadGate.router carries default
         # replicated sharding configs on their own Config classes.
 
         layer_cfg.attention_norm.sharding_config = _replicated_param_sharding("weight")

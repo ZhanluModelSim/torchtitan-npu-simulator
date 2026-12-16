@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Multi-head-MoE capture contracts: faithful SLA2 eager operators and memory plans."""
+"""Multi-head-MoE capture contracts: faithful BSA eager operators and memory plans."""
 
 from collections import Counter
 
@@ -14,23 +14,19 @@ from torchtitan_simulator.validation import validate_workload
 
 # Debug-model geometry (torchtitan_npu.models.multi_head_moe.config_registry):
 # dim=256, vocab=102400, 8 layers (front-2/back-2 dense FFN, MoE in between),
-# n_heads=4, head_dim=64, block=64, router proj 64, inter_dim=512,
+# n_heads=4, head_dim=64, block=64, inter_dim=512,
 # MoE heads S=4, head hidden hs=64, Es=16, Ks=4, expert mult 2 (inter=128),
 # shared inter 128, FP32 parameters.
-_SPARSE_FWD = "multi_head_moe_sim.sla2_sparse_attention.default"
-_SPARSE_BWD = "multi_head_moe_sim.sla2_sparse_attention_grad.default"
-_LINEAR_FWD = "multi_head_moe_sim.sla2_linear_attention.default"
-_LINEAR_BWD = "multi_head_moe_sim.sla2_linear_attention_grad.default"
+_BSA_FWD = "multi_head_moe_sim.bsa_attention.default"
+_BSA_BWD = "multi_head_moe_sim.bsa_attention_grad.default"
 
 _D, _V, _HID = 256, 102400, 512
-_H, _HD, _PROJ = 4, 64, 64
+_H, _HD = 4, 64
 _HS, _ES, _MULT = 64, 16, 2
 _SHARED = 128
 _DENSE_LAYER = (
     4 * (_H * _HD * _D)  # to_q/k/v/out
     + 2 * _HD  # norm_q + norm_k
-    + 2 * (_PROJ * _HD)  # block router proj_q/proj_k
-    + _H  # alpha [H, 1]
     + 2 * _D  # attention_norm + ffn_norm
     + 3 * (_HID * _D)  # dense w1/w2/w3
 )
@@ -44,16 +40,15 @@ _MOE_LAYER = (
     + 3 * (_SHARED * _D)  # shared w1/w2/w3
 )
 _TOTAL_PARAMS = 2 * _V * _D + _D + 4 * _DENSE_LAYER + 4 * _MOE_LAYER
-# Dense layer: qkv/out + 2 head norms + 2 router projs + alpha + 2 block norms
-# + w1/w2/w3 = 14; MoE layer: 14 attention/norm entries + proj_in + gate
-# router + 3 experts + proj_out + 3 shared = 20; plus embeddings, head and
-# final norm.
-_TOTAL_PARAM_TENSORS = 3 + 4 * 14 + 4 * 20
+# Dense layer: qkv/out + 2 head norms + 2 block norms + w1/w2/w3 = 11;
+# MoE layer: 8 attention/norm entries + proj_in + gate router + 3 experts
+# + proj_out + 3 shared = 17; plus embeddings, head and final norm.
+_TOTAL_PARAM_TENSORS = 3 + 4 * 11 + 4 * 17
 
 
 def test_multi_head_moe_param_formula_matches_debug_geometry():
-    assert _TOTAL_PARAMS == 63_395_104
-    assert _TOTAL_PARAM_TENSORS == 139
+    assert _TOTAL_PARAMS == 63_329_536
+    assert _TOTAL_PARAM_TENSORS == 115
 
 
 @pytest.mark.parametrize(
@@ -68,7 +63,7 @@ def test_multi_head_moe_param_formula_matches_debug_geometry():
     ],
     ids=["single", "fsdp-first", "fsdp-last", "hsdp", "full-ac", "selective-ac"],
 )
-def test_multi_head_moe_capture_reaches_iteration_with_sla2_eager_operators(world, replicate, rank, ac):
+def test_multi_head_moe_capture_reaches_iteration_with_bsa_eager_operators(world, replicate, rank, ac):
     workload = simulate(
         SimulationConfig(
             config="multi_head_moe_debugmodel",
@@ -83,14 +78,14 @@ def test_multi_head_moe_capture_reaches_iteration_with_sla2_eager_operators(worl
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    # The SLA2 path is the reference's own eager operators; nothing is
-    # substituted by virtual fused ops. 8 SLA2 layers. Full AC recomputes the
+    # The BSA path is the reference's own eager operators; nothing is
+    # substituted by virtual fused ops. 8 BSA layers. Full AC recomputes the
     # forward inside backward; the default selective policy saves only
     # upstream compute-intensive ops, so those are recomputed there as well.
-    # Full AC and the default selective policy both recompute the SLA2 math
+    # Full AC and the default selective policy both recompute the BSA math
     # (only the topk mask output is saved by the selective policy). (The
     # linear branch einsums decompose into permute/bmm under capture;
-    # masked_fill, topk and the RoPE complex views are the SLA2-only
+    # masked_fill, topk and the RoPE complex views are the BSA-only
     # signatures. Counts span the forward and backward graphs.)
     recompute = 2 if ac in ("full", "selective") else 1
     assert counts["aten.masked_fill.Scalar"] == 8 * recompute + 8
@@ -474,21 +469,18 @@ def test_multi_head_moe_preset_rejects_mtp_modules():
         multi_head_moe_debugmodel(num_mtp_layers=1)
 
 
-def test_multi_head_moe_opt_in_fusion_replaces_only_the_two_branch_seams():
-    workload = simulate(SimulationConfig(config="multi_head_moe_debugmodel", seq_len=16, enable_sla2_fusion=True))
+def test_multi_head_moe_opt_in_fusion_replaces_only_the_bsa_seam():
+    workload = simulate(SimulationConfig(config="multi_head_moe_debugmodel", seq_len=16, enable_bsa_fusion=True))
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    # The fusion scope is exactly the two branch seams: 8 SLA2 layers ->
-    # 8 forward + 8 backward virtual ops per branch. Everything around them
-    # stays native (topk, sigmoid, RoPE complex views still captured).
-    assert counts[_SPARSE_FWD] == 8
-    assert counts[_LINEAR_FWD] == 8
-    assert counts[_SPARSE_BWD] == 8
-    assert counts[_LINEAR_BWD] == 8
+    # The fusion scope is exactly the BSA seam: 8 BSA layers ->
+    # 8 forward + 8 backward virtual ops. Everything around it
+    # stays native (topk, RoPE complex views still captured).
+    assert counts[_BSA_FWD] == 8
+    assert counts[_BSA_BWD] == 8
     assert counts["aten.topk.default"] == 8
-    assert counts["aten.sigmoid.default"] == 16
     assert counts["aten.view_as_complex.default"] == 32
     assert not any(
         raw.startswith("aten.") and "masked_fill" in raw for raw in counts
@@ -496,19 +488,7 @@ def test_multi_head_moe_opt_in_fusion_replaces_only_the_two_branch_seams():
 
     # The fused ops carry declared tensor semantics; no eager node does.
     custom = [n for n in nodes if "tensor_semantics" in n.attrs]
-    assert {n.annotations["raw_op_type"] for n in custom} == {_SPARSE_FWD, _SPARSE_BWD, _LINEAR_FWD, _LINEAR_BWD}
-
-    # Mask gradient routing matches the eager reference per branch (PR #19
-    # review): the sparse mask enters the eager branch through the boolean
-    # gate ``masked_fill(mask < 1e-6)``, so the fused sparse backward feeds
-    # only the output mix, while the linear complement mask is a differentiable
-    # einsum operand and its backward joins the ``M_not = 1 - M_c`` chain.
-    sparse_bwd_ids = {n.op_id for n in nodes if n.annotations["raw_op_type"] == _SPARSE_BWD}
-    sparse_consumers = {c.annotations["raw_op_type"] for c in nodes if sparse_bwd_ids & set(c.predecessors)}
-    assert sparse_consumers == {"aten.add.Tensor"}
-    linear_bwd_ids = {n.op_id for n in nodes if n.annotations["raw_op_type"] == _LINEAR_BWD}
-    linear_consumers = {c.annotations["raw_op_type"] for c in nodes if linear_bwd_ids & set(c.predecessors)}
-    assert {"aten.neg.default"} <= linear_consumers
+    assert {n.annotations["raw_op_type"] for n in custom} == {_BSA_FWD, _BSA_BWD}
 
 
 def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
@@ -516,7 +496,7 @@ def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
     # Two 64-token key blocks per head at seq 128; one topk block-selection
-    # per layer forward (8 SLA2 layers), and the sparse branch materializes
+    # per layer forward (8 BSA layers), and the eager BSA path materializes
     # the full [B, H, T, T] score matrix (forward + gradient fill).
     assert counts["aten.topk.default"] == 8
     score_nodes = [n for n in nodes if n.outputs and tuple(n.outputs[0].shape) == (1, 4, 128, 128)]
@@ -528,9 +508,3 @@ def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
     assert sig["aten.div.Tensor"] == 16
     assert sig["aten.masked_fill.Scalar"] == 16
     assert sig["aten._softmax.default"] == 8
-    soft_mask = [
-        n
-        for n in nodes
-        if n.annotations["raw_op_type"] == "aten.sigmoid.default" and tuple(n.outputs[0].shape) == (1, 4, 2, 2)
-    ]
-    assert len(soft_mask) == 8
