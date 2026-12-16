@@ -256,12 +256,32 @@ def _set_stage_fsdp_state(meta_env: Any, state: str) -> None:
         meta_env._fsdp_state[stage] = state
 
 
-def install_fsdp_residency_hooks(scope) -> None:
+def _forward_prefetch_sources(model: torch.nn.Module) -> dict[int, str]:
+    """Resolve unambiguous forward targets from the native FSDP configuration.
+
+    By the time lazy initialization finishes, single-module FSDP has already
+    registered its bound forward pre-hook. Patching the state method later
+    cannot recover its caller. Never infer sources from layer numbering.
+    """
+    from torch.distributed.fsdp import FSDPModule
+
+    owners: dict[int, set[str]] = {}
+    for name, module in model.named_modules():
+        if isinstance(module, FSDPModule):
+            state = module._get_fsdp_state()
+            for target in getattr(state, "_states_to_forward_prefetch", ()):
+                for group in target._fsdp_param_groups:
+                    owners.setdefault(id(group), set()).add(name)
+    return {key: next(iter(names)) for key, names in owners.items() if len(names) == 1}
+
+
+def install_fsdp_residency_hooks(scope, model: torch.nn.Module | None = None) -> None:
     from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPCommContext, FSDPParamGroup
     from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 
     import torchtitan_simulator.meta_env as meta_env
 
+    forward_sources = _forward_prefetch_sources(model) if model is not None else {}
     original_unshard = FSDPParamGroup.unshard
     original_wait_for_unshard = FSDPParamGroup.wait_for_unshard
     original_reshard = FSDPParamGroup.reshard
@@ -635,6 +655,8 @@ def install_fsdp_residency_hooks(scope) -> None:
         pass_type,
     ):
         source_fqn = _active_fsdp_state_source.get()
+        if not source_fqn and pass_type == "forward":
+            source_fqn = forward_sources.get(id(target_param_group), "")
         token = _active_fsdp_prefetch_source.set((source_fqn, str(pass_type)))
         try:
             return orig_prefetch_unshard(target_param_group, pass_type)
