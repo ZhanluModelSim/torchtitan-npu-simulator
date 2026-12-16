@@ -18,7 +18,7 @@
 
 ## 安装与最小运行
 
-先准备配套的 Python >=3.12、PyTorch、torch-npu、CANN、torchtitan 和本仓主包；依赖基线见仓库根 `requirements.txt` 与 `.ci/setup_torchtitan.sh`。独立 sidecar 的依赖声明不能代替完整训练软件栈。加载实际环境的 CANN 设置文件，并在导入 torch 前关闭设备自动加载：
+先按[软件安装](../../docs/user-guides/installation.md)准备 A5 训练依赖和本仓主包。使用 MXFP8 时还需安装仓内 `experiments/torchao-npu`。独立 sidecar 的依赖声明不能代替完整训练软件栈。加载实际环境的 CANN 设置文件，并在导入 torch 前关闭设备自动加载：
 
 ```bash
 # 工作目录：experiments/simulator；CANN_ENV_FILE 指向实际存在的文件。

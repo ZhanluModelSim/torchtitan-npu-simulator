@@ -2,12 +2,15 @@
 
 ## 版本配套表
 
-torchtitan-npu 支持 Atlas 800T A3 等昇腾训练硬件。软件版本配套表如下：
+本仓 A5（Ascend 950DT）训练仿真使用下列 CPU Meta 环境。该组合用于捕获图和内存事实，未验证真机训练精度。
 
-| torchtitan-npu 版本 | torchtitan 分支 | PyTorch 版本 | torch_npu 版本 | CANN 版本 | Python 版本 | Triton Ascend |
-|---------------------|-----------------|--------------|----------------|-----------|-------------|---------------|
-| master | main | 2.14.0(daily) | 2.14.0(daily) | 9.2.0 | Python 3.12.x | 3.2.1 |
-| v0.2.2-dev | v0.2.2 | 2.10.0 | 2.10.0 | 9.0.0 | Python 3.11.x | 3.2.1 |
+| TorchTitan | PyTorch | torch_npu | CANN 950 | Python | Triton Ascend |
+| --- | --- | --- | --- | --- | --- |
+| 0.3.0 | 2.14.0+cpu | 2.14.0 | 9.3.0-beta.2 | 3.12.x | 3.2.1 |
+
+TorchTitan 0.3.0 是 Python 依赖版本，本仓提供 `torchtitan_npu` 源码。
+官方 950 镜像的组件时间戳为 `20261124_173419121`，与上游 A5 测试的 1209 构建有别。
+使用仿真器时参阅[训练仿真入口](../../experiments/simulator/README.md)，无需连接物理 NPU。
 
 > [!NOTE]
 > 安装所需的 Python 包依赖及版本见 [requirements.txt](../../requirements.txt)
@@ -16,7 +19,7 @@ torchtitan-npu 支持 Atlas 800T A3 等昇腾训练硬件。软件版本配套�
 
 ### 1. 安装依赖的软件
 
-在安装 torchtitan-npu 之前，请参考版本配套表，安装配套的昇腾软件栈，软件列表如下：
+在真机训练环境中，请按设备和官方配套关系准备以下软件。
 
 <table>
   <thead>
@@ -55,17 +58,22 @@ torchtitan-npu 支持 Atlas 800T A3 等昇腾训练硬件。软件版本配套�
 
 > 注：安装 NNAL（Ascend Transformer Boost 加速库）前，请先执行 `source /usr/local/Ascend/cann/set_env.sh` 配置 CANN 环境变量。
 
-### 2. 下载 torchtitan-npu 源码
+### 2. 检查编译环境
 
+在已加载 CANN 环境的 Python 3.12 虚拟环境中检查 Python 开发头文件和 C++20 支持。
+Triton-Ascend 3.2.1 优先使用 `CC`，需要指定时将它设为 C++ 编译器路径。
 
- ```shell
-git clone https://gitcode.com/cann/torchtitan-npu.git
- ```
+```bash
+test -f "$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')/Python.h"
+cxx="${CC-$(command -v clang++ || command -v g++)}"
+printf '#include <span>\nint main(){int a[]={0};return std::span{a}[0];}\n' | "$cxx" -std=c++20 -x c++ -fsyntax-only -
+```
 
 ### 3. 安装 torchtitan-npu
 
+从当前仓库根目录安装。依赖清单包含 Triton-Ascend 和正式版 torch_npu。
+
 ```shell
-cd torchtitan-npu
 python3 -m pip install -r requirements.txt
 python3 -m pip install -e .
 ```
@@ -82,22 +90,10 @@ python3 -m pip install -e ./experiments/torchao-npu
 该命令以 editable 模式安装仓内 `torchao_npu` 包，并安装其声明的
 `torchao==0.17.0` 依赖。
 
-不安装适配包时，也可以将源码的父目录加入 `PYTHONPATH`：
-
-```shell
-python3 -m pip install torchao==0.17.0
-export PYTHONPATH="/path/to/custom/parent${PYTHONPATH:+:${PYTHONPATH}}"
-```
-
-`/path/to/custom/parent` 必须直接包含 `torchao_npu/__init__.py`。使用仓内源码时，可将其
-替换为 `<torchtitan-npu>/experiments/torchao-npu`。通用训练脚本只透传量化 CLI，
+通用训练脚本只透传量化 CLI，
 不会自动修改可选依赖路径。具体命令见快速上手中的
 [DeepSeek-V4](./quickstart.md#deepseek-v4-torchao-npu-低精度训练) 与
 [DeepSeek-V4.1](./quickstart.md#deepseek-v41-torchao-npu-低精度训练) 入口。
-
-## PyPI 安装
-
-> 主线暂未提供此安装方式，待 torchtitan 发布稳定版本后提供
 
 ## 卸载
 
