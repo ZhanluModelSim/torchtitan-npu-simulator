@@ -30,6 +30,10 @@ from torchtitan_simulator.capture.dispatch_capture import (
     host_only_work,
     record_host_boundary,
 )
+from torchtitan_simulator.compat.system3_engram import (
+    _balanced_ep_lookup_grad_rows,
+    _balanced_ep_lookup_rows,
+)
 from torchtitan_simulator.compat.virt_sparse_adam import sparse_adam_update
 
 
@@ -312,6 +316,7 @@ def install_deepseek_v4_1_meta_support(scope):
     )
     from torchtitan_npu.models.deepseek_v4_1.engram.core import EngramTable
     from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
+    from torchtitan_npu.models.deepseek_v4_1.engram.lookup import HostEngramLookup
 
     def _meta_init_self_parameters(self):
         # Mirror the production seed derivation exactly; only the device
@@ -383,23 +388,52 @@ def install_deepseek_v4_1_meta_support(scope):
     scope.replace(
         HostEngramTable, "reduce_sparse_gradient_across_replicas", _meta_reduce_sparse_gradient_across_replicas
     )
-    # The fake backward of the opaque host lookup never calls the accumulator,
-    # so Meta capture bridges the side effect explicitly: a gradient hook on
-    # the lookup rows accumulates the same owner-local rows the production
-    # backward op would, in warmup and capture alike.
+    # Production wraps HostEngramLookup behind an opaque custom op for
+    # torch.compile fullgraph; on Meta its fake kernel hides both the H2D row
+    # transfer and the EP>1 all-to-all exchanges. Route Meta lookups through
+    # the formal HostEngramLookup autograd boundary instead so EP=1 exposes
+    # the host-scratch H2D copy, EP>1 exposes the 3 forward + 1 backward
+    # balanced functional all-to-alls with full collective_facts, and backward
+    # accumulates owner-local sparse gradients in warmup and capture alike.
     _production_lookup = HostEngramTable._distributed_lookup
+    _production_lookup_forward = HostEngramLookup.forward
+    _production_lookup_backward = HostEngramLookup.backward
 
     def _meta_distributed_lookup(self, row_ids_N: torch.Tensor) -> torch.Tensor:
-        rows = _production_lookup(self, row_ids_N)
+        if row_ids_N.device.type != "meta":
+            return _production_lookup(self, row_ids_N)
+        return HostEngramLookup.apply(self.weight, row_ids_N, self, self._grad_keepalive)
 
-        def _accumulate_meta_sparse_grad(grad_rows: torch.Tensor) -> torch.Tensor:
-            self.accumulate_sparse_gradient(row_ids_N, grad_rows)
-            return grad_rows
-
-        rows.register_hook(_accumulate_meta_sparse_grad)
+    def _meta_lookup_forward(ctx, weight, row_ids, table, keepalive):
+        if row_ids.device.type != "meta":
+            return _production_lookup_forward(ctx, weight, row_ids, table, keepalive)
+        ctx.table = table
+        ctx.meta_lookup = True
+        mesh = table.lookup_mesh
+        ctx.distributed = mesh is not None and mesh.size() > 1
+        if ctx.distributed:
+            return _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh)
+        row_dim = weight.shape[1]
+        rows_host = torch.empty((row_ids.numel(), row_dim), dtype=weight.dtype, device="cpu")
+        rows = rows_host.to(device=row_ids.device).view(*row_ids.shape, row_dim)
+        ctx.save_for_backward(row_ids)
         return rows
 
+    def _meta_lookup_backward(ctx, grad_output):
+        if not getattr(ctx, "meta_lookup", False):
+            return _production_lookup_backward(ctx, grad_output)
+        if ctx.distributed:
+            grad_rows, local_ids = _balanced_ep_lookup_grad_rows(ctx, grad_output)
+        else:
+            (row_ids,) = ctx.saved_tensors
+            local_ids = row_ids.reshape(-1)
+            grad_rows = grad_output.reshape(-1, grad_output.shape[-1])
+        ctx.table.accumulate_sparse_gradient(local_ids, grad_rows)
+        return None, None, None, None
+
     scope.replace(HostEngramTable, "_distributed_lookup", _meta_distributed_lookup)
+    scope.replace(HostEngramLookup, "forward", _meta_lookup_forward)
+    scope.replace(HostEngramLookup, "backward", _meta_lookup_backward)
     # The production wrapper reads norms by value; the meta twin keeps the
     # op structure with symbolic scalars instead.
     scope.replace(HostSparseOptimizersContainer, "clip_grad_norm", _meta_container_clip_grad_norm)
@@ -434,4 +468,30 @@ def install_deepseek_v4_1_input_adapter(scope):
     scope.replace(DeepSeekV41Model, "build_attention_masks", _build_attention_masks)
 
 
-__all__ = ["install_deepseek_v4_1_input_adapter", "install_deepseek_v4_1_meta_support"]
+def configure_deepseek_v4_1_indexer_denominator(model) -> tuple[int, torch.Tensor | None]:
+    """Attach the step query denominator required by fused V4.1 selectors.
+
+    Production ``DeepSeekV41Trainer.forward_backward_step`` sets
+    ``selector.num_global_queries`` to a float32 device scalar equal to the
+    global step query count before running forward/backward. Meta capture
+    computes no values, so attaching one shared float32 Meta scalar per fused
+    ``Selector`` subclass mirrors that contract without introducing a host
+    reduction. Returns ``(selector_count, denominator)`` so the caller can
+    register the pre-step scalar with the capture's initial memory inputs.
+    """
+    from torchtitan_npu.models.deepseek_v4_1.indexer import Selector
+
+    selectors = [module for module in model.modules() if isinstance(module, Selector) and type(module) is not Selector]
+    if not selectors:
+        return 0, None
+    denominator = torch.empty((), device="meta", dtype=torch.float32)
+    for selector in selectors:
+        selector.num_global_queries = denominator
+    return len(selectors), denominator
+
+
+__all__ = [
+    "configure_deepseek_v4_1_indexer_denominator",
+    "install_deepseek_v4_1_input_adapter",
+    "install_deepseek_v4_1_meta_support",
+]
