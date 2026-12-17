@@ -98,12 +98,7 @@ class AscV41HcPost(HcPost):
     def forward(self, y_BLD, residual_BLHcD, post_BLHc, comb_BLHcHc):
         if y_BLD.ndim == 2:
             y_BLD = y_BLD.reshape(residual_BLHcD.shape[0], residual_BLHcD.shape[1], -1)
-        # The AscendC plugin exists only on NPU hosts; capture containers fall
-        # back to the reference eager math (identical semantics, unfused).
-        op = getattr(torch.ops.cann_ops_transformer, "mhc_post", None)
-        if op is None:
-            return super().forward(y_BLD, residual_BLHcD, post_BLHc, comb_BLHcHc)
-        return op(residual_BLHcD, comb_BLHcHc, y_BLD, post_BLHc)
+        return torch.ops.cann_ops_transformer.mhc_post(residual_BLHcD, comb_BLHcHc, y_BLD, post_BLHc)
 
 
 @override(target=HcPre.Config, exact=True, description="V4.1 single-pass mHC with native Sinkhorn")

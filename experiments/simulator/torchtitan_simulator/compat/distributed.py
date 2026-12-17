@@ -5,11 +5,9 @@
 
 """Fake collectives and native mesh construction for a logical Meta world."""
 
-import inspect
 from contextlib import contextmanager
 from datetime import timedelta
 from importlib import import_module
-from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -76,7 +74,7 @@ def install_meta_fsdp(scope):
 
 @contextmanager
 def logical_world(prepared, runtime, *, rank=0):
-    from torchtitan.distributed import ParallelDims, utils
+    from torchtitan.distributed import ParallelDims, parallel_dims, utils
     from torchtitan.distributed import spmd_types as spmd_runtime
 
     if dist.is_initialized():
@@ -113,15 +111,10 @@ def logical_world(prepared, runtime, *, rank=0):
             type(cached)(propagator.propagate_op_sharding_non_cached),
         )
         dims = ParallelDims.from_config(prepared.trainer.parallelism, prepared.simulation.world_size)
-        signature = inspect.signature(dims.build_mesh)
-        if "device_type" in signature.parameters:
-            cast("Any", dims.build_mesh)(device_type="meta")
-        else:
-            owner = import_module(dims.build_mesh.__module__)
-            if not hasattr(owner, "device_type"):
-                raise RuntimeError("Native mesh construction no longer exposes a device selection seam")
-            runtime.patches.replace(owner, "device_type", "meta")
-            dims.build_mesh()
+        # The NPU CP wrapper delegates to TorchTitan's builder, which reads
+        # the device type from its defining module.
+        runtime.patches.replace(parallel_dims, "device_type", "meta")
+        dims.build_mesh()
         yield dims
     finally:
         utils.set_spmd_backend(previous_backend)
