@@ -21,7 +21,7 @@ def test_kv_fake_quantize_decodes_packed_cache_and_preserves_ste(monkeypatch, sh
         assert cache.dtype == torch.uint8
         assert cache.shape == (6, 32)
         assert torch.equal(slots, torch.arange(6, dtype=torch.int32))
-        assert (quant_group_size, quant_mode, round_scale) == (16, "mxfp4_bf16", False)
+        assert (quant_group_size, quant_mode, round_scale) == (16, "mxfp4_bf16", True)
         # E2M1 low-first pair [0.5, 1.0], with two distinct BF16 group scales.
         cache[:, :16] = 0x21
         cache[:, 16:20] = torch.tensor([[0.5, 2.0]], dtype=torch.bfloat16).view(torch.uint8)

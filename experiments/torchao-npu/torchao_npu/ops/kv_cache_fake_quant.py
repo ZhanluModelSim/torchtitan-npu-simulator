@@ -28,7 +28,7 @@ class _MXBF16FakeQuantize(torch.autograd.Function):
             slots,
             quant_group_size=quant_group_size,
             quant_mode=quant_mode,
-            round_scale=False,
+            round_scale=True,
         )
         return dequantize_mx_bf16(
             cache,
