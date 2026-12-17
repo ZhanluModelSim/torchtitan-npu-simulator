@@ -621,7 +621,11 @@ def _simulate(simulation, timings: HostTimings):
             annotations["quantization_configuration"] = {
                 "enabled": simulation.enable_quantized_training,
                 "recipe": simulation.quantization_recipe if simulation.enable_quantized_training else None,
-                "selection_source": "native TorchAO-NPU recipe; simulator FQN overrides unavailable",
+                "selection_source": (
+                    "simulator Kimi K3 expert selection using native TorchAO-NPU converter"
+                    if config.model_spec.name == "kimi_k3" and simulation.enable_quantized_training
+                    else "native TorchAO-NPU recipe; simulator FQN overrides unavailable"
+                ),
                 "quantized_parameters": quantized_parameters,
             }
             annotations["gradient_validation"] = gradient_manifest

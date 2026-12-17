@@ -634,8 +634,16 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
         assert quantization is not None
-        trainer.model_spec = apply_quantization_converter(trainer.model_spec, quantization, model_compile_enabled=False)
-        adaptations.append("native TorchAO-NPU all_mxfp8 recipe; native FQN selection without simulator overrides")
+        if trainer.model_spec.name == "kimi_k3":
+            from torchtitan_simulator.compat.kimi_quantization import apply_kimi_mxfp8
+
+            trainer.model_spec = apply_kimi_mxfp8(trainer.model_spec)
+            adaptations.append("Kimi K3 expert MXFP8 using TorchAO-NPU")
+        else:
+            trainer.model_spec = apply_quantization_converter(
+                trainer.model_spec, quantization, model_compile_enabled=False
+            )
+            adaptations.append("native TorchAO-NPU all_mxfp8 recipe; native FQN selection without simulator overrides")
     from torchtitan.config.override import apply_overrides
 
     adaptations.extend(apply_overrides(trainer.override, trainer))
