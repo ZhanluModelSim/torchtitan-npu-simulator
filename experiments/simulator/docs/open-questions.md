@@ -4,7 +4,7 @@
 
 ## attention metadata 的准备阶段
 
-当前 `runner.simulate()` 在结构预热和正式观测器安装之前调用模型的 `build_attention_masks()`，生成 mask、CP plan 等 metadata。CANN metadata helper 已有普通 dispatcher 入口；必要的 Meta 分配兼容仍复用原厂 shape inference，并随作用域恢复。
+当前 `runner.simulate()` 在结构预热和正式观测器安装之前运行模型的输入准备，生成 mask、CP plan 等 metadata。新版 V4 与 V4.1 通过 `preprocess_inputs()` 调用原生后端 builder。CANN 调度缓冲区的 shape 由厂商 Meta 实现提供。
 
 因此这些 helper 可以在独立探针中被 dispatch 捕获，但标准 F/B/O 负载不包含这次输入准备。它们的输出和后续实际 consumer 仍按真实输入参与捕获。是否增加独立准备阶段图、是否每次迭代重建以及如何由平台计费，尚需先定义场景，不能直接把准备操作加到每个 F 模板。
 

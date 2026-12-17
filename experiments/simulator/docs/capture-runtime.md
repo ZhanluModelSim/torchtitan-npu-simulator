@@ -12,7 +12,7 @@
 - 恢复内容包括 autograd 多线程状态、SPMD TLS、mesh／RoPE cache 和 target flags。局部 patch 恢复不等于厂商模块从未导入，不能把原始地址当跨进程稳定 ID。
 - 先探测实际 schema、Meta 分配和梯度；健康原生实现不覆盖。Python wrapper 只显示 `*args/**kwargs` 时，从 dispatcher schema 取得参数，不按版本字符串猜签名。
 - `meta_runtime()` 在安装临时 patch 前检查 FSDP 观察器及 Meta 适配实际使用的方法、调用形状和静态方法描述符。缺符号或调用不兼容时，错误包含具体接口与软件栈；通过后将检查记录保存在 `runtime_capabilities.fsdp_capture_compatibility`。检查不执行 collective、不创建模型或 process group，也不按版本号选择 patch；新增可选参数不会因签名文本不同而被拒绝。
-- CANN Meta 显式申请 NPU buffer 时，仅在确认的 metadata shape-inference 范围修正，继续复用原厂推导；禁止全局重定向 tensor factory。
+- V4 与 V4.1 的原生 CPU 输入准备通过 [CANN metadata 兼容层](cann-metadata-signature-compat.md) 调用厂商 Meta 推导。Meta 实现显式申请 NPU buffer 时，重定向仅限该算子的形状推导。
 
 实现：[runtime.py](../torchtitan_simulator/runtime.py)、[compat/patches.py](../torchtitan_simulator/compat/patches.py)、[compat/distributed.py](../torchtitan_simulator/compat/distributed.py)。回归：`tests/test_runtime.py`、`test_patch_scope.py`、`test_metadata.py`、`test_chunked_loss_policy.py`。
 
@@ -64,7 +64,7 @@ FSDP wrapper 可能延迟安装或刷新。正式观察器在结构预热后安�
 
 ### 通信语义事实 v2
 
-`attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_reduce.default`、`_c10d_functional.all_gather_into_tensor.default`、`_c10d_functional.reduce_scatter_tensor.default`、`_c10d_functional.all_to_all_single.default`、`c10d.alltoall_base_.default` 和 DeepSeek V4 CP 下的 `c10d.alltoall_.default`。
+`attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_reduce.default`、`_c10d_functional.all_gather_into_tensor.default`、`_c10d_functional.reduce_scatter_tensor.default`、`_c10d_functional.all_to_all_single.default`、`c10d.alltoall_base_.default` 和 `c10d.alltoall_.default`。
 
 事实包含 `schema_version=2`、精确 primitive、实际 global capture rank、有序组、实际 dense／contiguous 检查、原语的跨 rank 等形保证和逻辑缓冲关系。c10d 归约从仍可解释的原生枚举或 TorchBind `op()` 读取，按安装版本的具名枚举映射到 `reduction.operation`，与通用参数绑定并存；不能从 opaque 文本或 FSDP 场景推断 SUM。多 rank 的 AG 本地 alias 不能证明全组 alias，缺全组保证时保守交付 `distinct`；只有单 rank 可凭完整本地 storage／offset 证据交付 `same_region`。c10d 原地 AR 交付 `inplace`。functional AR、AG、RS 返回独立张量，交付 `distinct`。functional AR 与 RS 从 schema 的 `reduce_op` 字符串记录原生归约（如 `sum`、`max` 对应 SUM、MAX）和单位缩放，来源为 `native_functional_reduce_op_v1`。缺少归约语义的取值标记 `reduction.operation` 未解析。
 
@@ -82,9 +82,7 @@ Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域�
 
 缺实际组、归约或完整 split 通过 `unresolved_fields` 表示，下游据此保留预测缺口。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)。这些测试验证捕获契约，设备数值与通信性能需在真实硬件上独立验证。
 
-DeepSeek V4 的 CP 窗口和压缩块交换从模型的全局路由计划保留每个参与者的发送、接收行数，来源标识为 `deepseek_v4_cp_routing_geometry_v1`。Meta 转换保留路由计划生成的收发列表及其别名。捕获把这些列表与实际进程组绑定，保留按 peer 排列的每个输入和输出缓冲区，包括零行分块。仅有本 rank 张量列表的其他调用保留原始张量和组，省略全组事实。
-
-反向使用实际 autograd 节点保存的对应计划，交换收发方向。如果可微的 CP 交换已有前向路由证据，但捕获器找不到对应的反向节点，本次模拟首次遇到该情况时会记录警告，列出观察到的节点和安装的软件包版本。该交换的反向全组路由保持缺失。非对称收发和反向节点变更的回归见 [test_cp_exchange_facts.py](../tests/capture/test_cp_exchange_facts.py)。
+DeepSeek V4 和 V4.1 的 CP>1 当前显式拒绝。新版按文档分片的交换尚未接入捕获，历史 CP 路由回归保留，待迁移完成后恢复。
 
 ### Omni100T 主机记忆表
 
