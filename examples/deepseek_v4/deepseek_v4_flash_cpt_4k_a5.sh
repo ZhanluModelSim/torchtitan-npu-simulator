@@ -11,6 +11,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# A5 dispatches MoE through DeepEP by default; USE_GOLDEN=1 keeps the reference
+# recipe on the standard dispatcher (the base A3 script's own default config).
+if [[ "${USE_GOLDEN:-0}" == "1" ]]; then
+    export CONFIG="${CONFIG:-deepseek_v4_flash}"
+else
+    export CONFIG="${CONFIG:-deepseek_v4_flash_deepep}"
+fi
 
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-7200}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-17330}"
@@ -18,15 +25,14 @@ export ACL_DEVICE_SYNC_TIMEOUT="${ACL_DEVICE_SYNC_TIMEOUT:-2147480}"
 export HCCL_EVENT_TIMEOUT="${HCCL_EVENT_TIMEOUT:-2147480}"
 # Disable the HCCL watchdog for long checkpoint loading on the A5 setup.
 export HCCL_ASYNC_ERROR_HANDLING="${HCCL_ASYNC_ERROR_HANDLING:-0}"
-# Override this for the host topology reported by `npu-smi info -t topo`.
-export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,npu0:288-311,npu1:312-335,npu2:336-359,npu3:360-383,npu4:96-119,npu5:120-143,npu6:144-167,npu7:168-191}"
 
 # A5-only fused ops; USE_GOLDEN=1 keeps the pure reference list.
 if [[ "${USE_GOLDEN:-0}" != "1" ]]; then
     export CLI_OVERRIDES="${CLI_OVERRIDES:-torchtitan_npu.override.common.rope.asc_partial \
                                            torchtitan_npu.override.deepseek_v4.compressor.asc \
                                            torchtitan_npu.override.common.swiglu_group.asc \
-                                           torchtitan_npu.override.common.swiglu_group.asc_shared_experts}"
+                                           torchtitan_npu.override.common.swiglu_group.asc_shared_experts \
+                                           torchtitan_npu.override.common.token_dispatcher.asc_deepep}"
 fi
 
 NODE_IPS="${NODE_IPS:-xx.xx.xx.xx, xx.xx.xx.xx, xx.xx.xx.xx, xx.xx.xx.xx, xx.xx.xx.xx, xx.xx.xx.xx, xx.xx.xx.xx, xx.xx.xx.xx, \

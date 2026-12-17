@@ -42,9 +42,11 @@ ARGS=(
 )
 
 # To check performance under load-balanced MoE routing, append --debug.moe-force-load-balance.
-PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True} \
-    CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1} \
-    CPU_AFFINITY_CONF=${CPU_AFFINITY_CONF:-1} \
+# turbo:auto enables the in-repo affinity extension with automatic topology detection.
+# Set CPU_AFFINITY_CONF=1 to restore native torch_npu affinity behavior.
+PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}" \
+    CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}" \
+    CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,turbo:auto}" \
     TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-2} \
     HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-3600} \
     STREAMS_PER_DEVICE=${STREAMS_PER_DEVICE:-32} \

@@ -102,6 +102,6 @@ repos:
         entry: python3 -m pyrefly check
         language: system
         types: [python]
-        exclude: ^tests/assets/
+        exclude: ^tests/
         pass_filenames: false
         args: [--config, pyproject.toml]

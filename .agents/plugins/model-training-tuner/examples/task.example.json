@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "session_id": "session-001",
+  "repo": "/REPLACE/absolute/path/to/torchtitan-npu",
+  "target": {
+    "kind": "local",
+    "devices": [
+      0
+    ],
+    "require_npu": true
+  },
+  "budget": {
+    "max_trials": 12,
+    "wall_seconds": 14400,
+    "trial_seconds": 1800
+  },
+  "workload": {
+    "model": "REPLACE_model_and_recipe",
+    "loss": "cross_entropy_with_original_auxiliary_losses",
+    "dataset": "/REPLACE/data",
+    "tokenizer": "/REPLACE/tokenizer",
+    "checkpoint": "/REPLACE/checkpoint",
+    "checkpoint_step": 0,
+    "global_batch_size": 64,
+    "sequence_length": 4096,
+    "optimizer": "AdamW",
+    "scheduler": "REPLACE_original_scheduler_and_hyperparameters",
+    "seed": 42,
+    "sample_order": "REPLACE_sampler_state_or_fingerprint",
+    "checkpoint_initial_load_model_only": true
+  },
+  "baseline": {
+    "argv": [
+      "bash",
+      "scripts/run_train.sh",
+      "--training.steps",
+      "20",
+      "--training.global-batch-size",
+      "64",
+      "--training.local-batch-size",
+      "1",
+      "--training.seq-len",
+      "4096",
+      "--debug.seed",
+      "42",
+      "--debug.deterministic",
+      "--metrics.log-freq",
+      "1",
+      "--dataloader.num-workers",
+      "0",
+      "--hf-assets-path",
+      "/REPLACE/tokenizer",
+      "--dataloader.dataset-path",
+      "/REPLACE/data",
+      "--checkpoint.enable",
+      "--checkpoint.initial-load-path",
+      "/REPLACE/checkpoint",
+      "--checkpoint.initial-load-model-only"
+    ],
+    "env": {
+      "MODULE": "REPLACE_MODEL_MODULE",
+      "CONFIG": "REPLACE_CONFIG_RECIPE",
+      "NGPU": "1",
+      "TRAIN_FILE": "tuner.training_entry",
+      "PYTHONPATH": "/REPLACE/plugin/scripts"
+    },
+    "config": {
+      "training.global_batch_size": 64,
+      "training.seq_len": 4096,
+      "training.steps": 20,
+      "training.local_batch_size": 1,
+      "optimizer.name": "AdamW",
+      "debug.seed": 42,
+      "debug.deterministic": true,
+      "debug.deterministic_warn_only": false,
+      "debug.moe_force_load_balance": false,
+      "metrics.log_freq": 1,
+      "profiler.enable_profiling": false,
+      "compile.enable": false,
+      "dataloader.num_workers": 0,
+      "checkpoint.enable": true,
+      "checkpoint.initial_load_path": "/REPLACE/checkpoint",
+      "checkpoint.initial_load_model_only": true
+    }
+  },
+  "measurement": {
+    "warmup_steps": 10,
+    "measure_steps": 10,
+    "repeats": 3,
+    "max_cv": 0.03,
+    "min_gain": 0.0,
+    "mode": "steady",
+    "trial_repeats": 1,
+    "final_repeats": 3,
+    "metric": "log_tps_mean",
+    "log_tps_rank": 0
+  },
+  "precision": {
+    "mode": "exact",
+    "deterministic": true
+  },
+  "token_accounting": {
+    "ignore_index": -100
+  },
+  "allowed_changes": [
+    "dataloader.num_workers"
+  ],
+  "config_bindings": {
+    "global_batch_size": "training.global_batch_size",
+    "sequence_length": "training.seq_len",
+    "optimizer": "optimizer.name",
+    "seed": "debug.seed",
+    "checkpoint": "checkpoint.initial_load_path",
+    "checkpoint_initial_load_model_only": "checkpoint.initial_load_model_only"
+  },
+  "profile": {
+    "argv": [
+      "bash",
+      "scripts/run_train.sh",
+      "--training.steps",
+      "10",
+      "--training.global-batch-size",
+      "64",
+      "--training.local-batch-size",
+      "1",
+      "--training.seq-len",
+      "4096",
+      "--debug.seed",
+      "42",
+      "--debug.deterministic",
+      "--metrics.log-freq",
+      "1",
+      "--dataloader.num-workers",
+      "0",
+      "--hf-assets-path",
+      "/REPLACE/tokenizer",
+      "--dataloader.dataset-path",
+      "/REPLACE/data",
+      "--checkpoint.enable",
+      "--checkpoint.initial-load-path",
+      "/REPLACE/checkpoint",
+      "--checkpoint.initial-load-model-only",
+      "--profiler.enable-profiling",
+      "--profiler.extension.profiler-start",
+      "6",
+      "--profiler.extension.profiler-end",
+      "7",
+      "--profiler.extension.profile-ranks",
+      "0"
+    ],
+    "config": {
+      "profiler.enable_profiling": true,
+      "profiler.extension.profiler_start": 6,
+      "profiler.extension.profiler_end": 7,
+      "profiler.extension.profile_ranks": [
+        0
+      ],
+      "training.steps": 10
+    },
+    "env": {}
+  }
+}

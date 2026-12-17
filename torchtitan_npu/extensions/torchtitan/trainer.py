@@ -6,11 +6,15 @@
 # ``CheckpointManager`` installs its upstream replacement at import time; keep
 # this import before the remaining extension dependencies.
 # ruff: noqa: I001
+from collections.abc import Callable, Iterator
 from copy import copy
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
+import torch
 from torchtitan.config import derive
+from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
 from torchtitan.tools.logging import logger
 from torchtitan.trainer import Trainer
 
@@ -18,6 +22,7 @@ from torchtitan_npu.config import manager as config_manager
 from torchtitan_npu.config.configs import (
     ExtensionConfig,
     OptimizerConfig,
+    ParallelismConfig,
     TrainingConfig,
 )
 from torchtitan_npu.config.converters import TrainerConfigConverter
@@ -31,6 +36,11 @@ from torchtitan_npu.extensions.experiment.anticipatory_routing.router import con
 from torchtitan_npu.extensions.experiment.anticipatory_routing.schedule import AnticipatorySchedule
 
 from .tools.profiler import CANNProfiler
+from .distributed.cp_exchange import install as install_cp_exchange
+from .distributed.expert_replication import shard_experts_across_replicas
+
+if TYPE_CHECKING:
+    from torchtitan_npu.extensions.cpu_offload.activation_offload import ActivationBoundaryOffload
 
 
 def set_allow_hf32(allow: bool) -> None:
@@ -61,6 +71,9 @@ class TrainerEx(Trainer):
         training: TrainingConfig = field(  # pyrefly: ignore [bad-override]
             default_factory=TrainingConfig,
         )
+        parallelism: ParallelismConfig = field(  # pyrefly: ignore [bad-override]
+            default_factory=ParallelismConfig,
+        )
         sdc: SDC.Config = field(default_factory=SDC.Config)
         anticipatory: AnticipatoryRoutingConfig = field(default_factory=AnticipatoryRoutingConfig)
 
@@ -78,6 +91,19 @@ class TrainerEx(Trainer):
                 self.optimizer._cpu_offload = self.training.enable_cpu_offload
             self._post_init_optimizer()
             validate_anticipatory_config(self)
+            if self.parallelism.extensions.disable_expert_replication:
+                from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+
+                if self.model_spec is None or self.model_spec.name not in ("deepseek_v4", "deepseek_v4_1"):
+                    raise ValueError("disable_expert_replication currently requires DeepSeek-V4 or DeepSeek-V4.1")
+                if (
+                    isinstance(self.optimizer, OptimizerConfig)
+                    and self.optimizer.name == "Muon"
+                    and self.optimizer.muon_enable_hsdp_replica_dedup
+                ):
+                    raise ValueError("disable_expert_replication is incompatible with muon_enable_hsdp_replica_dedup")
+                if isinstance(self.compile, GraphTrainerCompileConfig):
+                    raise ValueError("disable_expert_replication is not supported by GraphTrainer")
 
         def _post_init_optimizer(self) -> None:
             self.optimizer.materialize()
@@ -129,7 +155,32 @@ class TrainerEx(Trainer):
                         )
 
     def __init__(self, config: Config):
+        # CPU affinity early phase: bind main and every existing thread to
+        # this rank's device domain BEFORE the quantization converter, the
+        # pinned pools, and upstream Trainer.__init__ (model, DeepEP-dedicated
+        # HCCL group) allocate memory — first-touch locality, and native
+        # binding stays off so born threads inherit the domain.
+        from torchtitan_npu.extensions.affinity import AffinityExtension
+
+        self.affinity: AffinityExtension | None = AffinityExtension.early_start()
+
+        # Boundary for run-wide switches: a constructed-but-never-built config must not patch
+        # anything, and a later run in this process must not inherit this one's bound -- at the
+        # default degree `install` revokes it and the exchange falls back to the flat collective.
+        install_cp_exchange(config.parallelism.extensions.context_parallel_intra_degree)
+        if config.parallelism.extensions.disable_expert_replication:
+            config = copy(config)
+            assert config.model_spec is not None
+            config.model_spec = replace(
+                config.model_spec,
+                parallelize_fn=partial(config.model_spec.parallelize_fn, decoder_fsdp=shard_experts_across_replicas),
+            )
         quantization_config = config.extension.quantization
+        if (
+            quantization_config.all_to_all_quant_format is not None
+            and not quantization_config.enable_quantized_training
+        ):
+            quantization_config.validate()
         if quantization_config.enable_quantized_training:
             from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
@@ -146,6 +197,12 @@ class TrainerEx(Trainer):
             )
 
         set_allow_hf32(config.training.extension.allow_hf32)
+        pinned_cache_gb = getattr(config.training, "novaswap_pinned_cache_gb", None)
+        if pinned_cache_gb is not None:
+            from torchtitan_npu.extensions.novaswap.storage.pinned_cpu_memory_pool import PinnedCpuStorage
+
+            max_cached_bytes = -1 if pinned_cache_gb < 0 else pinned_cache_gb * (1 << 30)
+            PinnedCpuStorage.configure(max_cached_bytes=max_cached_bytes)
         # Both parent initialization paths apply overrides before building the model.
         configure_router_override(config)
         if getattr(config.training, "enable_cpu_offload", False):
@@ -204,6 +261,10 @@ class TrainerEx(Trainer):
             self._carve_grad_slots(pool)
         else:
             super().__init__(config)
+        self._window_attention_flops = 0
+        self._window_flops_tokens = 0
+        self._flops_window_started_at: float | None = None
+        self._parameter_flops_per_token: int | None = None
         self._sdc = config.sdc.build(
             trainer_config=config,
             model_parts=self.model_parts,
@@ -222,18 +283,59 @@ class TrainerEx(Trainer):
 
         self.anticipatory_schedule = AnticipatorySchedule(self) if config.anticipatory.enable else None
 
-        # CPU affinity runs last: every runtime thread it manages (acl /
+        self.activation_offload: ActivationBoundaryOffload | None = self._build_activation_offload(config)
+
+        # CPU affinity final phase: every runtime thread it manages (acl /
         # release / watchdog / CANN internals) is born by now, so binding
         # here cannot propagate a narrow mask to threads that do not exist
-        # yet. Later arrivals are healed by the daemon.
-        from torchtitan_npu.extensions.affinity import AffinityExtension
+        # yet. Later arrivals are healed by the daemon. When the early phase
+        # ran, this rebinds precisely on top of the domain-wide first-touch
+        # bind; mode 1 keeps the early bind as its final state.
+        if self.affinity is None:
+            from torchtitan_npu.extensions.affinity import AffinityExtension
 
-        self.affinity: AffinityExtension | None = AffinityExtension.start()
+            self.affinity = AffinityExtension.start()
+        else:
+            self.affinity = self.affinity.finalize()
+
+    def _build_activation_offload(self, config: Config) -> "ActivationBoundaryOffload | None":
+        if not getattr(config.training, "enable_activation_offload", False):
+            return None
+        from torchtitan_npu.extensions.cpu_offload import activation_offload
+
+        selective = isinstance(config.activation_checkpoint, SelectiveAC.Config)
+        model_compile_requested = bool(config.compile.enable and "model" in (config.compile.components or ()))
+        compiled = model_compile_requested and activation_offload.ActivationBoundaryOffload.has_compiled_targets(
+            self.model_parts
+        )
+        if model_compile_requested and not compiled:
+            logger.info(
+                "Model blocks are not outer-compiled (e.g. inner-compiled under FullAC or compile disabled "
+                "under CP); falling back to eager activation boundary offload"
+            )
+        if not compiled and not selective and not isinstance(config.activation_checkpoint, FullAC.Config):
+            raise ValueError("--training.enable-activation-offload requires FullAC or SelectiveAC in eager mode")
+        if config.parallelism.pipeline_parallel_degree > 1:
+            raise ValueError("--training.enable-activation-offload does not support pipeline parallelism")
+        scheduler = activation_offload.ActivationBoundaryOffload(
+            min_tensor_bytes=config.training.activation_offload_min_bytes,
+            selective=selective,
+            compiled=compiled,
+            prefetch_depth=getattr(config.training, "activation_offload_prefetch_depth", None),
+            skip_last_layers=getattr(config.training, "activation_offload_skip_last_layers", 2),
+        )
+        scheduler.install(self.model_parts)
+        return scheduler
 
     def forward_backward_step(self, *args: Any, **kwargs: Any) -> Any:
         if self.anticipatory_schedule is not None:
             self.anticipatory_schedule.prepare_microbatch()
-        result = super().forward_backward_step(*args, **kwargs)
+        activation_offload = getattr(self, "activation_offload", None)
+        if activation_offload is None:
+            result = super().forward_backward_step(*args, **kwargs)
+        else:
+            with activation_offload.microbatch():
+                result = super().forward_backward_step(*args, **kwargs)
         if self.anticipatory_schedule is not None:
             self.anticipatory_schedule.accumulate_microbatch_loss(result)
         # Advancing SDC state after a failed or partial step would corrupt its
@@ -241,15 +343,109 @@ class TrainerEx(Trainer):
         self._sdc.finalize_sdc_step()
         return result
 
-    def train_step(self, data_iterator):
+    def _run_upstream_train_step(self, data_iterator):
         if self.anticipatory_schedule is not None:
             with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
                 return super().train_step(self.step_batches(batches))
         return super().train_step(self.step_batches(data_iterator))
 
+    def train_step(self, data_iterator):
+        estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)
+        if estimate_attention is None:
+            return self._run_upstream_train_step(data_iterator)
+
+        window_started_at = self._flops_window_started_at
+        attention_flops = self._window_attention_flops
+        flops_tokens = self._window_flops_tokens
+        flops_per_token = self.metrics_processor.num_flops_per_token
+        try:
+            return self._run_upstream_train_step(data_iterator)
+        except Exception:
+            self._flops_window_started_at = window_started_at
+            self._window_attention_flops = attention_flops
+            self._window_flops_tokens = flops_tokens
+            self.metrics_processor.num_flops_per_token = flops_per_token
+            raise
+
     def step_batches(self, batches):
         """Adapt this step's batches after any anticipatory scheduling."""
-        return batches
+        estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)
+        if estimate_attention is None:
+            return batches
+        return self._count_document_flops(batches, estimate_attention)
+
+    # Temporary adapter for https://github.com/pytorch/torchtitan/pull/6325
+    # and https://github.com/pytorch/torchtitan/pull/6372 on TorchTitan 0.3.
+    # Remove with the DeepSeek-V4 estimator once upstream batch FLOPs are available.
+    def _count_document_flops(
+        self,
+        batches: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]],
+        estimate_attention: Callable[[list[int]], int],
+    ) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
+        # Validation also starts a new throughput window between training logs.
+        if self._flops_window_started_at != self.metrics_processor.time_last_log:
+            self._window_attention_flops = self._window_flops_tokens = 0
+            self._flops_window_started_at = self.metrics_processor.time_last_log
+        num_batches = self.gradient_accumulation_steps * self.num_pipeline_parallel_microbatches
+        should_log = self.metrics_processor.should_log(self.step)
+        for batch_index, (inputs, labels) in enumerate(batches, start=1):
+            self._window_attention_flops += self._batch_attention_flops(inputs, labels, estimate_attention)
+            self._window_flops_tokens += labels.numel()
+            if should_log and batch_index == num_batches:
+                self.metrics_processor.num_flops_per_token = self._document_flops_per_token(
+                    self._window_attention_flops, self._window_flops_tokens, estimate_attention
+                )
+                self._window_attention_flops = 0
+                self._window_flops_tokens = 0
+            yield inputs, labels
+
+    @staticmethod
+    def _batch_attention_flops(
+        inputs: dict[str, torch.Tensor],
+        labels: torch.Tensor,
+        estimate_attention: Callable[[list[int]], int],
+    ) -> int:
+        from itertools import pairwise
+
+        positions = inputs.get("positions")
+        row_length = labels.size(-1)
+        if positions is None:
+            document_lengths = [row_length] * (labels.numel() // row_length)
+        else:
+            starts = positions.reshape(-1, row_length) == 0
+            starts[:, 0] = True
+            offsets = starts.flatten().nonzero().flatten().tolist()
+            offsets.append(labels.numel())
+            document_lengths = [end - start for start, end in pairwise(offsets)]
+
+        # The pinned data pipeline carries aligned positions, without a padding mask.
+        return estimate_attention(document_lengths)
+
+    def _document_flops_per_token(
+        self,
+        attention_flops: int,
+        tokens: int,
+        estimate_attention: Callable[[list[int]], int],
+        *,
+        extra_pg: torch.distributed.ProcessGroup | None = None,
+    ) -> int:
+        if self._parameter_flops_per_token is None:
+            seq_len = self.config.training.seq_len
+            static_attention = estimate_attention([seq_len]) // seq_len
+            self._parameter_flops_per_token = self.metrics_processor.num_flops_per_token - static_attention
+
+        if self.parallel_dims.dp_enabled or extra_pg is not None:
+            from torchtitan.distributed.utils import dist_sum_tensor
+
+            # Raw batches are replicated across CP, TP and PP. Sum only over DP
+            # and, for TorchFT, across the active replicas.
+            batch_mesh = self.parallel_dims.get_mesh("batch") if self.parallel_dims.dp_enabled else None
+            flops_per_mflop = 1_000_000
+            totals = torch.tensor([attention_flops // flops_per_mflop, tokens], dtype=torch.int64, device=self.device)
+            attention_mflops, tokens = dist_sum_tensor(totals, batch_mesh, extra_pg).tolist()
+            attention_flops = attention_mflops * flops_per_mflop
+
+        return self._parameter_flops_per_token + attention_flops // tokens
 
     def batch_generator(self, data_iterable):
         if self.anticipatory_schedule is not None:
@@ -259,6 +455,9 @@ class TrainerEx(Trainer):
         return super().batch_generator(data_iterable)
 
     def close(self) -> None:
+        activation_offload = getattr(self, "activation_offload", None)
+        if activation_offload is not None:
+            activation_offload.close()
         super().close()
         affinity = getattr(self, "affinity", None)
         if affinity is not None:
@@ -280,6 +479,7 @@ config_manager.register_config_converter(
             "checkpoint": CheckpointManager.Config,
             "profiler": CANNProfiler.Config,
             "training": TrainingConfig,
+            "parallelism": ParallelismConfig,
         },
     ),
 )

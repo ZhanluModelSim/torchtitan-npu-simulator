@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any, cast
 import torch.distributed as dist
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
 
@@ -29,6 +31,15 @@ logger = logging.getLogger(__name__)
 _EP_MESHES: dict[str, DeviceMesh] = {}
 _SPARSE_MESHES: dict[tuple[str, ...], DeviceMesh] = {}
 _DEEPEP_GROUPS: dict[str, ProcessGroup] = {}
+_DENSE_MESH_TRANSFORMS: list[Callable[[DeviceMesh], DeviceMesh]] = []
+
+
+def register_dense_mesh_transform(
+    transform: Callable[[DeviceMesh], DeviceMesh],
+) -> None:
+    """Register a transform applied to ``dense_mesh`` in ``set_spmd_meshes()``."""
+    if transform not in _DENSE_MESH_TRANSFORMS:
+        _DENSE_MESH_TRANSFORMS.append(transform)
 
 
 def _is_fake_group(group: Any) -> bool:
@@ -117,7 +128,9 @@ def _patch_sparse_mesh_registration() -> None:
 
     original = spmd_types.set_spmd_meshes
 
-    def patched(*, dense_mesh, sparse_mesh):
+    def patched(*, dense_mesh: DeviceMesh, sparse_mesh: DeviceMesh | None) -> None:
+        for transform in _DENSE_MESH_TRANSFORMS:
+            dense_mesh = transform(dense_mesh)
         original(
             dense_mesh=dense_mesh,
             sparse_mesh=_replace_sparse_ep_mesh(sparse_mesh),

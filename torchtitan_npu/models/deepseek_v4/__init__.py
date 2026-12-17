@@ -25,12 +25,13 @@ from torchtitan.models.utils import validate_converter_order
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
 
-from torchtitan_npu.models.deepseek_v4.cp_compressor import CarryExchange
+from torchtitan_npu.patches.torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from . import cp_layout  # noqa: F401  registers the doc-chunk layout with the CP shard
 from .attention import Attention, CompressedSparseInnerAttention, UnitScaleRMSNorm
-from .compressor import Compressor, Indexer, LightningIndexer
+from .compressor import Compressor, Indexer, InnerIndexer
+from .indexer_loss import IndexerLoss
 from .mhc import HcHead, HcPost, HcPre
 from .model import (
     DeepSeekV4Model,
@@ -74,6 +75,7 @@ def _register_step_pre_hooks(optimizers, model_parts, parallel_dims) -> None:
     if any(getattr(model, "lora_config", None) is not None for model in model_parts):
         return
     register_moe_load_balancing_hook(optimizers, model_parts, parallel_dims)
+    register_aux_loss_zero_hook(optimizers, model_parts, parallel_dims)
 
 
 def _output_linear_init(dim: int) -> dict[str, Callable]:
@@ -115,7 +117,6 @@ def _make_compressor_config(
         head_dim=head_dim,
         rope_head_dim=rope_head_dim,
         compress_ratio=compress_ratio,
-        carry_exchange=CarryExchange.Config(ratio=compress_ratio),
         param_init=_APE_INIT,
         wkv=Linear.Config(
             in_features=dim,
@@ -142,6 +143,7 @@ def _make_indexer_config(
     dim: int,
     num_index_heads: int,
     index_head_dim: int,
+    index_topk: int,
     rope_head_dim: int,
     q_lora_rank: int,
     compress_ratio: int,
@@ -151,6 +153,7 @@ def _make_indexer_config(
     coff = 2  # overlap always True for indexer
     return Indexer.Config(
         rope=dataclasses.replace(rope, split=index_head_dim - rope_head_dim),
+        inner_indexer=InnerIndexer.Config(index_topk=index_topk),
         num_index_heads=num_index_heads,
         index_head_dim=index_head_dim,
         rope_head_dim=rope_head_dim,
@@ -201,7 +204,6 @@ def _make_v4_attn_config(
     softmax_scale = head_dim**-0.5
     compressor_cfg = None
     indexer_cfg = None
-    lightning_indexer_cfg = None
 
     if compress_ratio == 4:
         coff = 2  # 1 + overlap (overlap=True when compress_ratio==4)
@@ -218,13 +220,13 @@ def _make_v4_attn_config(
             dim=dim,
             num_index_heads=index_n_heads,
             index_head_dim=index_head_dim,
+            index_topk=index_topk,
             rope_head_dim=rope_head_dim,
             q_lora_rank=q_lora_rank,
             compress_ratio=compress_ratio,
             norm_eps=norm_eps,
             rope=rope,
         )
-        lightning_indexer_cfg = LightningIndexer.Config(index_topk=index_topk)
     elif compress_ratio > 1:
         coff = 1  # no overlap
         compressor_cfg = _make_compressor_config(
@@ -241,6 +243,8 @@ def _make_v4_attn_config(
         compress_ratio=compress_ratio,
         softmax_scale=softmax_scale,
         index_topk=index_topk,
+        # Only a geometry with an indexer distils one.
+        aux_loss=IndexerLoss.Config(coeff=1.0) if indexer_cfg is not None else None,
     )
     return Attention.Config(
         n_heads=n_heads,
@@ -250,7 +254,6 @@ def _make_v4_attn_config(
         n_groups=n_groups,
         compress_ratio=compress_ratio,
         norm_eps=norm_eps,
-        lightning_indexer=lightning_indexer_cfg,
         inner_attention=inner_attention_cfg,
         # Attention sites are head_dim wide; the base rope may be reused by
         # the indexer (index_head_dim wide), so split is pinned per site.
@@ -496,16 +499,19 @@ def _build_mtp_layers(
         layer_id = n_main_layers + depth
 
         attention = cast("Attention.Config", copy.deepcopy(inner_cfg.attention))
-        attention.compress_ratio = 1
+        attention.compress_ratio = 0
         attention.compressor = None
+        # MTP attention is dense: no compressor and no indexer, so the selection node
+        # inside the indexer goes with it.
         attention.indexer = None
-        # MTP attention is dense; disable the prebuilt selector branch too.
-        attention.lightning_indexer = None
         # Swap the plain rope in (the main layer may carry the compress-theta
         # variant) while keeping the per-site split pin: rope receives the
         # full-width head_dim tensor and rotates only its trailing channels.
         attention.rope = copy.deepcopy(dataclasses.replace(rope, split=attention.head_dim - attention.rope_head_dim))
-        cast("CompressedSparseInnerAttention.Config", attention.inner_attention).compress_ratio = 1
+        inner_attention_cfg = cast("CompressedSparseInnerAttention.Config", attention.inner_attention)
+        inner_attention_cfg.compress_ratio = 0
+        # The depth selects nothing: an objective here would count in the metric's mean only.
+        inner_attention_cfg.aux_loss = None
 
         moe = copy.deepcopy(inner_cfg.moe)
         moe.router.gate.param_init = _depth_init(layer_id)
@@ -608,9 +614,6 @@ def _make_v4_config(
         beta_slow=1.0,
         original_seq_len=original_seq_len,
     )
-
-    # The per-microbatch metadata is one entry per geometry, and the MTP depths'
-    # dense (ratio 1) layers share the ratio-1 entry the main layers read.
 
     layers = _build_v4_layers(
         n_layers=n_layers,

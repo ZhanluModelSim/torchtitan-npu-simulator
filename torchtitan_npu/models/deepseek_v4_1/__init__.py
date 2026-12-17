@@ -24,6 +24,7 @@ from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.utils import validate_converter_order
 from torchtitan.protocols.model_spec import ModelSpec
 
+from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from .attention import Attention, CompressedSparseInnerAttention2
@@ -32,8 +33,8 @@ from .indexer import (
     FULL,
     REINDEX,
     REUSE,
-    HierarchicalIndexer,
-    Selector,
+    Indexer,
+    InnerIndexer,
 )
 from .mhc import HcPost, HcPre
 from .model import DeepSeekV41Model, DeepSeekV41MultimodalModel, DeepSeekV41TransformerBlock
@@ -235,7 +236,7 @@ def _make_indexer_config(
     candidate_topk_blocks: int,
     candidate_block_size: int,
     rope: ComplexRoPE.Config | None,
-) -> HierarchicalIndexer.Config:
+) -> Indexer.Config:
     """The indexer config for one layer, in the mode its role implies.
 
     A layer that owns the compressed KV is Full Mode (it projects its own index keys); an
@@ -256,9 +257,9 @@ def _make_indexer_config(
     # only the source and the Reindex Mode layers after it carry a capacity.
     pool_capacity = candidate_topk_blocks if wants_pool else -1
     pool_block_size = candidate_block_size if wants_pool else -1
-    return HierarchicalIndexer.Config(
+    return Indexer.Config(
         mode=mode,
-        selector=Selector.Config(
+        inner_indexer=InnerIndexer.Config(
             mode=mode,
             compress_ratio=compress_ratio,
             num_index_heads=num_index_heads,
@@ -393,6 +394,9 @@ def _make_v41_attn_config(
         window_size=window_size,
         softmax_scale=softmax_scale,
         compress_ratio=compress_ratio,
+        # Every layer that pools consumes a selection -- its own, or one reused from the layer
+        # group's source -- so every one of them distils the indexer that produced it.
+        aux_loss=IndexerLoss.Config(coeff=1.0) if compress_ratio > 0 else None,
     )
     return Attention.Config(
         n_heads=n_heads,
@@ -1035,12 +1039,17 @@ def model_registry(
 
 
 def _register_step_pre_hooks(optimizers, model_parts, parallel_dims) -> None:
-    """Register the MoE balancing step hook."""
+    """Register the MoE balancing and auxiliary-loss step hooks."""
     from torchtitan.components.optimizer import register_moe_load_balancing_hook
+
+    from torchtitan_npu.patches.torchtitan.models.common.aux_loss import (
+        register_aux_loss_zero_hook,
+    )
 
     if any(getattr(model, "lora_config", None) is not None for model in model_parts):
         return
     register_moe_load_balancing_hook(optimizers, model_parts, parallel_dims)
+    register_aux_loss_zero_hook(optimizers, model_parts, parallel_dims)
 
 
 __all__ = [

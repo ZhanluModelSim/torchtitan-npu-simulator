@@ -93,4 +93,17 @@ def build_qwen3_5_quantized_test_list() -> list[OverrideDefinitions]:
                 "--extension.quantization.recipe=W8A8_MXFP8",
             ),
         ),
+        _build_case(
+            test_name="qwen3_5_w4a8_w8a8_mix_1rank",
+            test_descr="Qwen3.5 debug model W4A8_W8A8_MIX 1rank",
+            ngpu=1,
+            extra_args=(
+                "--training.steps=1",
+                "--training.local-batch-size=1",
+                "--training.global-batch-size=1",
+                "--training.seq-len=512",
+                "--extension.quantization.enable-quantized-training",
+                "--extension.quantization.recipe=W4A8_W8A8_MIX",
+            ),
+        ),
     ]

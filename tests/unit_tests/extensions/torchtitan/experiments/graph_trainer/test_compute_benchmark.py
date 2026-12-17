@@ -35,6 +35,16 @@ def _mark_shared_expert_compute(node):
     return node
 
 
+@pytest.fixture
+def benchmark_timing_cache(monkeypatch):
+    from torch._inductor.fx_passes import overlap_scheduling
+
+    # The on-disk Inductor cache probes the accelerator architecture.
+    cache = {}
+    monkeypatch.setattr(overlap_scheduling, "get_cached_node_time", cache.get)
+    monkeypatch.setattr(overlap_scheduling, "set_cached_node_time", cache.__setitem__)
+
+
 def test_compute_benchmarker_dispatches_supported_node_types(monkeypatch):
     do_bench = object()
     make_calls = []
@@ -163,6 +173,7 @@ def test_grouped_mm_spec_uses_assumed_tokens_for_dynamic_routing_dimension():
     assert forward.counts == wgrad.counts == (3, 3, 3, 3)
 
 
+@pytest.mark.usefixtures("benchmark_timing_cache")
 def test_grouped_mm_is_selected_for_benchmark_and_uses_distribution_cache_key():
     graph = torch.fx.Graph()
     lhs = graph.placeholder("lhs")
@@ -187,6 +198,7 @@ def test_grouped_mm_is_selected_for_benchmark_and_uses_distribution_cache_key():
     assert "distribution=(2, 2, 2, 1)" in key
 
 
+@pytest.mark.usefixtures("benchmark_timing_cache")
 def test_empty_grouped_mm_returns_zero_without_backend_launch():
     graph = torch.fx.Graph()
     lhs = graph.placeholder("lhs")
@@ -208,6 +220,7 @@ def test_empty_grouped_mm_returns_zero_without_backend_launch():
     assert result is not None and result[0] == 0.0
 
 
+@pytest.mark.usefixtures("benchmark_timing_cache")
 def test_grouped_mm_benchmark_accepts_offsets_keyword_argument():
     graph = torch.fx.Graph()
     lhs = graph.placeholder("lhs")
@@ -237,6 +250,7 @@ def test_balanced_routing_preserves_topk_and_balances_experts():
     assert all(row.unique().numel() == 3 for row in indices)
 
 
+@pytest.mark.usefixtures("benchmark_timing_cache")
 @pytest.mark.parametrize(
     ("mode", "dynamic"),
     [
@@ -250,8 +264,6 @@ def test_balanced_routing_preserves_topk_and_balances_experts():
     ],
 )
 def test_permutation_benchmark_inputs_and_cache(monkeypatch, mode, dynamic):
-    from torch._inductor.fx_passes import overlap_scheduling
-
     permute = mode == "permute"
     weighted = mode in {"weighted_unpermute", "wrapper_unpermute"}
     namespace = "torchtitan_npu" if mode == "wrapper_unpermute" else "npu"
@@ -327,13 +339,6 @@ def test_permutation_benchmark_inputs_and_cache(monkeypatch, mode, dynamic):
         torch._inductor.fx_utils,
         "get_fake_args_kwargs",
         lambda node: (True, args, {}),
-    )
-    cache = {}
-    monkeypatch.setattr(overlap_scheduling, "get_cached_node_time", cache.get)
-    monkeypatch.setattr(
-        overlap_scheduling,
-        "set_cached_node_time",
-        lambda key, value: cache.__setitem__(key, value),
     )
     node = SimpleNamespace(op="call_function", target=Target())
 

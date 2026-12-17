@@ -213,7 +213,14 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             dtype = mp_policy.param_dtype or self._data.dtype
             return (torch.empty(0, dtype=dtype, device=self._data.device),), ()
 
-        return super().fsdp_pre_all_gather(mesh, outer_size, outer_stride, module, mp_policy)
+        all_gather_inputs, all_gather_metadata = super().fsdp_pre_all_gather(
+            mesh, outer_size, outer_stride, module, mp_policy
+        )
+        # FSDP does not trim the uneven dim-0 pad for a subclass post hook;
+        # stash the logical (EP-local) dim-0 so post can trim to it.
+        if outer_size[0] % mesh.size() != 0:
+            all_gather_metadata = {"_uneven_logical_dim0": outer_size[0]}
+        return all_gather_inputs, all_gather_metadata
 
     def fsdp_post_all_gather(
         self,
@@ -248,8 +255,13 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                 )
 
             if self.weight_config.fsdp_prequantize is not True:
-                inner_tensor = data
-
+                # Trim to the stashed EP-local dim-0; ``out.size(0)`` is the
+                # global count when ``out`` is an outer DTensor, which underflows.
+                logical_dim0 = metadata.get("_uneven_logical_dim0") if isinstance(metadata, dict) else None
+                if logical_dim0 is not None and data.size(0) > logical_dim0:
+                    inner_tensor = data.narrow(0, 0, logical_dim0)
+                else:
+                    inner_tensor = data
             else:
                 if self.weight_config.fsdp_prequantize_dtype == "fp8":
                     inner_tensor = BlockMXTensor.from_hp(

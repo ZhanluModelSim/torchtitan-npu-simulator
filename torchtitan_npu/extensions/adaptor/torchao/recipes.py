@@ -26,6 +26,7 @@ from torchtitan.config import derive
 from torchtitan.tools.logging import logger
 
 from .filters import ConfigFilterFn, _match_fqn_suffix, _replace_config
+from .logging_utils import GroupedConverterLogger
 from .param_swaps import _is_prequantizing_block_mx, _param_swap_without_prequantize
 
 if TYPE_CHECKING:
@@ -47,10 +48,14 @@ class RecipeContext:
     enable_mxfp4_qat: bool = False
     dst_type_max: float = 0.0
     enable_fsdp_prequantize: bool = False
-    enable_hif8_save_quant_codes: bool = False
+    enable_save_quant_codes: bool = False
+    hif8_scale_interval: int = 1
+    hif8_amax_history_len: int = 16
     enable_sparse_attention_quantization: bool = False
     li_quantization: LIQuantization | None = None
     kv_norm_quantization: object | None = None
+    w4a8_fqns: tuple[str, ...] | None = None
+    w8a8_fqns: tuple[str, ...] | None = None
     unified_npu_quant_modules: Annotated[tuple[type, ...] | None, tyro.conf.Suppress] = None
     specific_npu_quant_modules: dict[type, type] | None = None
     model_config: object | None = None
@@ -59,27 +64,26 @@ class RecipeContext:
 
 @dataclass(frozen=True)
 class ParamSwapSpec:
-    """One param-swap specification: concrete swap config + filter (+ optional scope)."""
+    """One param-swap specification: swap config + filter + prequantize whitelist.
+
+    The prequantize whitelist is resolved per spec, in this order:
+
+    1. an explicit ``--extension.quantization.fsdp-prequantize-fqns`` override;
+    2. ``prequantize_fqns`` -- for recipes whose quantize set is resolved at
+       recipe-build time (e.g. the Qwen3.5 MIX buckets);
+    3. ``scope`` looked up in the model family's default whitelist table.
+    """
 
     swap_config: ParamSwapConfig
     filter: ConfigFilterFn
     scope: str | None = None
+    prequantize_fqns: tuple[str, ...] | None = None
 
 
 class FilterSpec(TypedDict):
     """How one config-tree scope's filter is described declaratively."""
 
     suffixes: tuple[str, ...]
-
-
-_SUPPORTED_RECIPES = (
-    "all_mxfp8",
-    "all_hif8",
-    "mix",
-    "all_block_fp8",
-    "W4A8_MXFP",
-    "W8A8_MXFP8",
-)
 
 
 _npu_quantized_module_cache: dict[type[Module], type[Module]] = {}
@@ -146,23 +150,27 @@ def _quantization_converter(
     )
 
 
-def _resolve_prequantize_fqns(
+def _resolve_prequantize_whitelist(
     user_fqns: list[str] | None,
     *,
     enabled: bool,
     prequantize_default_fqns: dict[str, tuple[str, ...]],
-) -> dict[str, tuple[str, ...]] | None:
+) -> tuple[tuple[str, ...] | None, dict[str, tuple[str, ...]] | None]:
+    """Return ``(explicit_user_whitelist, per_scope_defaults)``.
+
+    The two are mutually exclusive: an explicit CLI whitelist replaces every
+    recipe default, so callers use it directly and ignore the scope table.
+    """
     if not enabled:
-        return None
-    if user_fqns is None:
-        logger.info(
-            "fsdp_prequantize whitelist = recipe default (%s)",
-            {scope: list(fqns) for scope, fqns in prequantize_default_fqns.items()},
-        )
-        return dict(prequantize_default_fqns)
-    logger.info("fsdp_prequantize whitelist = user (%d patterns)", len(user_fqns))
-    resolved = tuple(user_fqns)
-    return dict.fromkeys(prequantize_default_fqns, resolved)
+        return None, None
+    if user_fqns is not None:
+        logger.info("fsdp_prequantize whitelist = user (%d patterns)", len(user_fqns))
+        return tuple(user_fqns), None
+    logger.info(
+        "fsdp_prequantize whitelist = recipe default (%s)",
+        {scope: list(fqns) for scope, fqns in prequantize_default_fqns.items()},
+    )
+    return None, dict(prequantize_default_fqns)
 
 
 class NpuQuantizeConverter(QuantizationConverter):
@@ -203,8 +211,18 @@ class NpuQuantizeConverter(QuantizationConverter):
     def __init__(self, config: Config) -> None:
         self.config = config
         self.matched_prequantize_fqns: set[str] = set()
+        # Every config-tree FQN this converter claimed, regardless of the
+        # fsdp-prequantize policy. ``apply_quantization_converter`` uses it to
+        # fail fast when a user-supplied w4a8_fqns/w8a8_fqns pattern is stale.
+        self.matched_quantized_fqns: set[str] = set()
 
-    def _apply_prequantize_policy(self, base_config: AOBaseConfig, fqn: str) -> AOBaseConfig:
+    def _apply_prequantize_policy(
+        self,
+        base_config: AOBaseConfig,
+        fqn: str,
+        *,
+        policy_logger: GroupedConverterLogger | None = None,
+    ) -> AOBaseConfig:
         if self.config.prequantize_fqns is None:
             return base_config
         weight_config = getattr(base_config, "weight_config", None)
@@ -213,13 +231,21 @@ class NpuQuantizeConverter(QuantizationConverter):
 
         patterns = self.config.prequantize_fqns
         matched = [pattern for pattern in patterns if _match_fqn_suffix(fqn, pattern)]
-        if not matched:
-            logger.info("[Converter] %s: fsdp_prequantize=disabled (not in whitelist)", fqn)
-            return _param_swap_without_prequantize(base_config)
+        if matched:
+            detail = "fsdp_prequantize=enabled"
+            debug_detail = f"fsdp_prequantize=enabled (whitelist {matched[0]})"
+            self.matched_prequantize_fqns.update(matched)
+            result = base_config
+        else:
+            detail = "fsdp_prequantize=disabled (not in whitelist)"
+            debug_detail = detail
+            result = _param_swap_without_prequantize(base_config)
 
-        logger.info("[Converter] %s: fsdp_prequantize=enabled (whitelist %s)", fqn, matched[0])
-        self.matched_prequantize_fqns.update(matched)
-        return base_config
+        if policy_logger is not None:
+            policy_logger.record(detail, fqn, debug_detail=debug_detail)
+        else:
+            logger.debug("[Converter] %s: %s", fqn, debug_detail)
+        return result
 
     def convert(self, model_config):
         converted = 0
@@ -243,6 +269,8 @@ class NpuQuantizeConverter(QuantizationConverter):
                     seen_fqns.add(match[0])
         filtered = 0
         idempotent_skipped = 0
+        replacement_logger = GroupedConverterLogger(self)
+        prequantize_logger = GroupedConverterLogger(self)
         for fqn, config, parent, attr in matches:
             if self.config.filter_fn is not None and not self.config.filter_fn(config, fqn):
                 filtered += 1
@@ -270,7 +298,9 @@ class NpuQuantizeConverter(QuantizationConverter):
                 if quantized_cls is None:
                     quantized_cls = _get_npu_quantized_module_cls(parent_cls)
                 assert hasattr(quantized_cls, "Config"), f"{quantized_cls} missing Config attribute"
-                node_base_config = self._apply_prequantize_policy(self.config.base_config, fqn)
+                node_base_config = self._apply_prequantize_policy(
+                    self.config.base_config, fqn, policy_logger=prequantize_logger
+                )
                 replacement = derive(
                     config,
                     quantized_cls.Config,
@@ -279,17 +309,13 @@ class NpuQuantizeConverter(QuantizationConverter):
                 replacement_name = f"{quantized_cls.__qualname__}.Config"
             model_config = _replace_config(model_config, parent, attr, replacement)
             converted += 1
-            logger.info(
-                "[Converter] %s.%s: model_spec.model.%s %s -> %s",
-                type(self).__module__,
-                type(self).__qualname__,
-                fqn,
-                type(config).__qualname__,
-                replacement_name,
-            )
+            self.matched_quantized_fqns.add(fqn)
+            replacement_logger.record(f"{type(config).__qualname__} -> {replacement_name}", f"model_spec.model.{fqn}")
 
         if converted == 0 and self.config.require_match:
             raise ValueError("NpuQuantizeConverter did not match any config nodes")
+        replacement_logger.flush()
+        prequantize_logger.flush()
         logger.info(
             "Converted %d config node(s) for torchao-npu%s",
             converted,
@@ -298,6 +324,96 @@ class NpuQuantizeConverter(QuantizationConverter):
             else "",
         )
         return model_config
+
+
+class NpuAllToAllQuantizeConverter(QuantizationConverter):
+    """Replace only the EP dispatcher; experts consume its quantized tensor."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(QuantizationConverter.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+
+    def convert(self, model_config):
+        from torchao_npu.quantized_modules.token_dispatcher import mxfp8_quant_params_from_experts
+        from torchtitan.models.common.moe import RoutedExperts
+
+        routed_configs = list(model_config.traverse(RoutedExperts.Config))
+        if not routed_configs:
+            raise ValueError(
+                "all_to_all_quant_format requires a standard AllToAllTokenDispatcher or DeepEPTokenDispatcher"
+            )
+
+        # ``moe_comm_backend`` is selected when the model config is created, so
+        # every routed-expert node normally has the same dispatcher family.
+        # Resolve the MXFP8 factory once from the first source config and reuse
+        # it for all nodes below.
+        first_fqn, first_routed_config, _, _ = routed_configs[0]
+        dispatcher_factory, dispatcher_config_type = self._resolve_dispatcher_factory(
+            first_fqn, first_routed_config.token_dispatcher
+        )
+        replacements = []
+        for fqn, routed_config, _, _ in routed_configs:
+            dispatcher_config = routed_config.token_dispatcher
+            if not isinstance(dispatcher_config, dispatcher_config_type):
+                raise ValueError(
+                    "all_to_all_quant_format requires one dispatcher backend per model; "
+                    f"model_spec.model.{fqn}.token_dispatcher has "
+                    f"{type(dispatcher_config).__qualname__}, expected a "
+                    f"{dispatcher_config_type.__qualname__}"
+                )
+            try:
+                quant_params = mxfp8_quant_params_from_experts(routed_config.inner_experts)
+            except ValueError as error:
+                raise ValueError(f"model_spec.model.{fqn}.inner_experts: {error}") from error
+            dispatcher_owner = type(dispatcher_config)._owner
+            if dispatcher_owner is None:
+                raise TypeError(f"Dispatcher config at {fqn + '.token_dispatcher'!r} has no owning module class")
+            quantized_dispatcher = dispatcher_factory(dispatcher_owner)
+            replacements.append((fqn, routed_config, dispatcher_config, quantized_dispatcher, quant_params))
+
+        replacement_logger = GroupedConverterLogger(self)
+        for fqn, routed_config, dispatcher_config, quantized_dispatcher, quant_params in replacements:
+            routed_config.token_dispatcher = derive(
+                dispatcher_config, quantized_dispatcher.Config, mxfp8_quant_params=quant_params
+            )
+            replacement_logger.record(
+                f"{type(dispatcher_config).__qualname__} -> {quantized_dispatcher.Config.__qualname__}",
+                f"model_spec.model.{fqn}.token_dispatcher",
+            )
+
+        replacement_logger.flush()
+        logger.info("Installed torchao-npu MXFP8 communication on %d all-to-all dispatcher node(s)", len(replacements))
+        return model_config
+
+    def _resolve_dispatcher_factory(self, fqn, dispatcher_config):
+        """Resolve the MXFP8 factory and config family selected by the model."""
+        from torchao_npu.quantized_modules.token_dispatcher import get_mxfp8_alltoall_dispatcher_cls
+
+        from torchtitan_npu.extensions.adaptor.torchao.deepep_token_dispatcher import get_mxfp8_deepep_dispatcher_cls
+        from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import (
+            AllToAllTokenDispatcher,
+            DeepEPTokenDispatcher,
+        )
+
+        if not isinstance(dispatcher_config, (AllToAllTokenDispatcher.Config, DeepEPTokenDispatcher.Config)):
+            raise ValueError(
+                "all_to_all_quant_format supports only AllToAllTokenDispatcher or DeepEPTokenDispatcher; "
+                f"{type(dispatcher_config).__qualname__} at model_spec.model.{fqn}.token_dispatcher is unsupported"
+            )
+        dispatcher_factory = (
+            get_mxfp8_deepep_dispatcher_cls
+            if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config)
+            else get_mxfp8_alltoall_dispatcher_cls
+        )
+        dispatcher_config_type = (
+            DeepEPTokenDispatcher.Config
+            if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config)
+            else AllToAllTokenDispatcher.Config
+        )
+        return dispatcher_factory, dispatcher_config_type
 
 
 def _get_configs(modules_dict):
@@ -324,8 +440,13 @@ def _recipe_converters(
     kv_norm_quantization: KVNormQuantizationConfig | None = None,
     fsdp_prequantize_fqns: list[str] | None = None,
     fsdp_prequantize_dtype: Literal["fp8", "mxfp4"] = "fp8",
-    enable_hif8_save_quant_codes: bool = False,
+    enable_save_quant_codes: bool = False,
+    hif8_scale_interval: int = 1,
+    hif8_amax_history_len: int = 16,
+    w4a8_fqns: list[str] | None = None,
+    w8a8_fqns: list[str] | None = None,
 ) -> list[QuantizationConverter.Config]:
+    """Build converters using MIX fields prepared by QuantizationExtensionConfig.validate()."""
     from .components import component_names_for_model, instantiate_component_for_model_and_name
     from .configs import get_model_config
 
@@ -333,7 +454,7 @@ def _recipe_converters(
     filters = model_quant_config.filters
     if filters is None:
         raise ValueError(f"model type {model_type!r} found, but filters config is missing")
-    prequantize_fqns_by_scope = _resolve_prequantize_fqns(
+    user_prequantize_fqns, prequantize_fqns_by_scope = _resolve_prequantize_whitelist(
         fsdp_prequantize_fqns,
         enabled=enable_fsdp_prequantize,
         prequantize_default_fqns=model_quant_config.prequantize_default_fqns,
@@ -344,11 +465,15 @@ def _recipe_converters(
         enable_mxfp4_qat=enable_mxfp4_qat,
         dst_type_max=dst_type_max,
         enable_fsdp_prequantize=enable_fsdp_prequantize,
-        enable_hif8_save_quant_codes=enable_hif8_save_quant_codes,
+        enable_save_quant_codes=enable_save_quant_codes,
+        hif8_scale_interval=hif8_scale_interval,
+        hif8_amax_history_len=hif8_amax_history_len,
         enable_sparse_attention_quantization=enable_sparse_attention_quantization,
         li_quantization=li_quantization,
         fsdp_prequantize_dtype=fsdp_prequantize_dtype,
         kv_norm_quantization=kv_norm_quantization,
+        w4a8_fqns=tuple(w4a8_fqns) if w4a8_fqns is not None else None,
+        w8a8_fqns=tuple(w8a8_fqns) if w8a8_fqns is not None else None,
         unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
         specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,
         model_config=model_config,
@@ -359,17 +484,27 @@ def _recipe_converters(
     if recipe_spec_func is None:
         supported = tuple(model_quant_config.recipe_matrix)
         raise ValueError(f"recipe for model {model_type.value!r} must be one of {supported}, got {recipe!r}")
-    if recipe in ("W4A8_MXFP", "W8A8_MXFP8") and enable_fsdp_prequantize and fsdp_prequantize_dtype == "mxfp4":
+    if (
+        recipe in ("W4A8_MXFP", "W8A8_MXFP8", "W4A8_W8A8_MIX")
+        and enable_fsdp_prequantize
+        and fsdp_prequantize_dtype == "mxfp4"
+    ):
         raise ValueError(
             f"Qwen3.5 recipe {recipe} supports only FP8 FSDP-prequantized dense weights; "
             "remove --extension.quantization.fsdp-prequantize-dtype mxfp4 or set it to fp8"
         )
     param_swap_specs = recipe_spec_func(filters, ctx)
 
-    def _scope_fqns(param_swap_spec: ParamSwapSpec) -> tuple[str, ...] | None:
-        if param_swap_spec.scope is None or prequantize_fqns_by_scope is None:
-            return None
+    def _prequantize_fqns(param_swap_spec: ParamSwapSpec) -> tuple[str, ...] | None:
         if not _is_prequantizing_block_mx(param_swap_spec.swap_config.weight_config):
+            return None
+        if param_swap_spec.scope is None and param_swap_spec.prequantize_fqns is None:
+            return None
+        if user_prequantize_fqns is not None:
+            return user_prequantize_fqns
+        if param_swap_spec.prequantize_fqns is not None:
+            return param_swap_spec.prequantize_fqns
+        if prequantize_fqns_by_scope is None or param_swap_spec.scope is None:
             return None
         return prequantize_fqns_by_scope.get(param_swap_spec.scope)
 
@@ -380,7 +515,7 @@ def _recipe_converters(
                 param_swap_spec.swap_config,
                 param_swap_spec.filter,
                 model_compile_enabled=model_compile_enabled,
-                prequantize_fqns=_scope_fqns(param_swap_spec),
+                prequantize_fqns=_prequantize_fqns(param_swap_spec),
                 unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
                 specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,
             )

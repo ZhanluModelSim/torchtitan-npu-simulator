@@ -5,45 +5,38 @@
 
 set -e
 
-# set python3.12 and pip3.12 as default
-if ! PYTHON_BIN="$(command -v python3.12)"; then
-    echo "python3.12 not found" >&2
-    exit 1
-fi
-if ! PIP_BIN="$(command -v pip3.12)"; then
-    echo "pip3.12 not found" >&2
-    exit 1
-fi
-readonly PYTHON_BIN PIP_BIN
-readonly PYTHON_SHIM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/torchtitan-npu-python.XXXXXX")"
-ln -s "${PYTHON_BIN}" "${PYTHON_SHIM_DIR}/python"
-ln -s "${PYTHON_BIN}" "${PYTHON_SHIM_DIR}/python3"
-ln -s "${PIP_BIN}" "${PYTHON_SHIM_DIR}/pip"
-export PATH="${PYTHON_SHIM_DIR}:${PATH}"
-
-_cleanup_python_shims() {
-    rm -f -- \
-        "${PYTHON_SHIM_DIR}/python" \
-        "${PYTHON_SHIM_DIR}/python3" \
-        "${PYTHON_SHIM_DIR}/pip"
-    rmdir -- "${PYTHON_SHIM_DIR}"
-}
-trap _cleanup_python_shims EXIT
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TORCHTITAN_REPO="${TORCHTITAN_REPO:-https://gitcode.com/GitHub_Trending/to/torchtitan.git}"
 TORCHTITAN_VERSION="$(grep -E '^torchtitan==' "${PROJECT_ROOT}/requirements.txt" | head -1 | cut -d= -f3 | tr -d '[:space:][:cntrl:]')"
 TORCHTITAN_COMMIT="${TORCHTITAN_COMMIT:-v${TORCHTITAN_VERSION}}"
-TORCHTITAN_DIR="${TORCHTITAN_DIR:-${PROJECT_ROOT}/third_party/torchtitan}"
 
-source /home/jenkins/Ascend/cann-9.2.0/set_env.sh
+if [[ -z "${ASCEND_SET_ENV_PATH:-}" ]]; then
+    ASCEND_SET_ENV_PATH=/usr/local/Ascend/cann/set_env.sh
+    if [[ ! -r "${ASCEND_SET_ENV_PATH}" ]]; then
+        ASCEND_SET_ENV_PATH=/home/jenkins/Ascend/cann-9.2.0/set_env.sh
+    fi
+fi
+source "${ASCEND_SET_ENV_PATH}"
 # Prevent torch from eagerly importing torch_npu while spmd_types is initializing.
-export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONNOUSERSITE=1
+
+# Keep native extensions on the checkout filesystem in case /tmp is mounted noexec.
+UT_VENV_DIR="$(mktemp -d "${PROJECT_ROOT}/.ut-venv.XXXXXX")"
+trap 'rm -rf -- "${UT_VENV_DIR}"' EXIT
+# Some tests also launch executables from their temporary directories.
+mkdir "${UT_VENV_DIR}/tmp"
+export TMPDIR="${UT_VENV_DIR}/tmp"
+# Use the image's paired PyTorch wheels and install branch-specific dependencies in the venv.
+python3.12 -m venv --system-site-packages "${UT_VENV_DIR}"
+export PATH="${UT_VENV_DIR}/bin:${PATH}"
+export PYTHON_BIN="${UT_VENV_DIR}/bin/python"
+export TORCHTITAN_DIR="${TORCHTITAN_DIR:-${PROJECT_ROOT}/third_party/torchtitan}"
+# Match the default package mirror in the CI Dockerfile.
+export PIP_INDEX_URL="${PIP_INDEX_URL:-https://repo.huaweicloud.com/repository/pypi/simple}"
 
 cd "${PROJECT_ROOT}"
-export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
-pip install -r requirements-dev.txt
+export PYTHONPATH="${PROJECT_ROOT}:${TORCHTITAN_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 if [[ ! -d "${TORCHTITAN_DIR}/.git" ]]; then
     mkdir -p "$(dirname "${TORCHTITAN_DIR}")"
@@ -51,21 +44,30 @@ if [[ ! -d "${TORCHTITAN_DIR}/.git" ]]; then
 fi
 git -C "${TORCHTITAN_DIR}" fetch --depth 1 origin "${TORCHTITAN_COMMIT}"
 git -C "${TORCHTITAN_DIR}" checkout --detach --quiet "${TORCHTITAN_COMMIT}"
-pip install --no-deps -e "${TORCHTITAN_DIR}"
-pip install \
+"${PYTHON_BIN}" -c 'from importlib.metadata import version; print("torch==" + version("torch"))' \
+    > "${UT_VENV_DIR}/runtime-constraints.txt"
+"${PYTHON_BIN}" -m pip install \
+    --constraint "${UT_VENV_DIR}/runtime-constraints.txt" \
     --find-links https://cann-ai.obs.cn-north-4.myhuaweicloud.com/torchtitan-npu/simple/torchft/index.html \
-    "torch==$(python -c 'import torch; print(torch.__version__.split("+")[0])')" \
-    'torchft==0.2.0'
-pip install --no-deps -e .
+    -r requirements-dev.txt -e "${TORCHTITAN_DIR}" \
+    'torchft==0.2.0' psutil
+"${PYTHON_BIN}" -m pip install --no-deps -e . attn-gym==0.0.16
 
-# The image predates wheels added to requirements.txt.  Install only those wheels:
-# the image pins a *different* torch/torch_npu build than requirements.txt does, so
-# re-running the whole file would upgrade the CANN stack mid-job (it broke the
-# fused-op smoke tests once).  New pure-Python runtime wheels go here by name.
-pip install --no-deps attn-gym==0.0.16
+# TorchAO 0.17 uses CuTe helpers that moved in the prepared image's CUTLASS 4.8.1.
+if "${PYTHON_BIN}" -m pip show nvidia-cutlass-dsl 2>/dev/null | grep -qx 'Version: 4\.8\.1'; then
+    "${PYTHON_BIN}" -m pip install 'nvidia-cutlass-dsl[cu13]==4.5.2'
+fi
 
-pip install --no-deps torchvision==0.30.0.dev20260918 \
-    --extra-index-url https://download.pytorch.org/whl/nightly/cpu
+"${PYTHON_BIN}" - <<'PY'
+import torchtitan
+import torch
+import torchvision
+from torchtitan.distributed.context_parallel.api import cp_shard
 
-python -c 'from torchtitan.distributed.context_parallel.api import cp_shard; print(cp_shard.__module__)'
-python -m pytest -v --tb=short tests/unit_tests
+print(f"UT runtime: torch={torch.__version__}, torchvision={torchvision.__version__}, torchtitan={torchtitan.__file__}")
+print(cp_shard.__module__)
+PY
+result=0
+"${PYTHON_BIN}" -m pytest -v --tb=short tests/unit_tests || result=1
+bash "${PROJECT_ROOT}/experiments/torchao-npu/scripts/run_tests.sh" cpu || result=1
+exit "${result}"

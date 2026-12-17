@@ -6,7 +6,7 @@
 import sys
 import types
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import pytest
 from torchtitan.config import ConfigManager
@@ -17,8 +17,10 @@ import torchtitan_npu.config as npu_config
 import torchtitan_npu.extensions.torchtitan.trainer as trainer_module
 from torchtitan_npu.config import (
     ExtensionConfig,
+    ParallelismExtensionConfig,
     MuonOptimizerProfile,
     OptimizerConfig,
+    ParallelismConfig,
     QuantizationExtensionConfig,
     TrainingExtensionConfig,
 )
@@ -67,16 +69,21 @@ def test_config_manager_adapts_standard_component_configs_without_changing_value
     assert isinstance(config.extension, ExtensionConfig)
     assert isinstance(config.extension.quantization, QuantizationExtensionConfig)
     assert config.extension.quantization.enable_quantized_training is False
+    assert config.extension.quantization.all_to_all_quant_format is None
     assert isinstance(config.training, NPUTrainingConfig)
     assert isinstance(config.training.extension, TrainingExtensionConfig)
     assert config.training.extension.allow_hf32 is True
     assert isinstance(config.optimizer, OptimizerConfig)
     assert config.optimizer.name == "AdamW"
     for config_field in fields(Trainer.Config):
-        if config_field.name in ("optimizer", "profiler", "training", "checkpoint"):
+        if config_field.name in ("optimizer", "profiler", "training", "checkpoint", "parallelism"):
             continue
         assert getattr(config, config_field.name) == getattr(source, config_field.name)
     assert isinstance(config.profiler, CANNProfiler.Config)
+    assert isinstance(config.parallelism, ParallelismConfig)
+    assert config.parallelism.extensions.disable_expert_replication is False
+    for config_field in fields(source.parallelism):
+        assert getattr(config.parallelism, config_field.name) == getattr(source.parallelism, config_field.name)
     assert isinstance(config.profiler.build(), CANNProfiler)
     for config_field in fields(source.profiler):
         assert getattr(config.profiler, config_field.name) == getattr(
@@ -224,6 +231,8 @@ def test_config_manager_parses_quantization_extension(
             "--extension.quantization.enable-quantized-training",
             "--extension.quantization.recipe",
             "all_block_fp8",
+            "--extension.quantization.all-to-all-quant-format",
+            "mxfp8",
             "--extension.quantization.enable-mxfp4-qat",
             "--extension.quantization.dst-type-max",
             "7.0",
@@ -239,6 +248,7 @@ def test_config_manager_parses_quantization_extension(
     quantization = config.extension.quantization
     assert quantization.enable_quantized_training is True
     assert quantization.recipe == "all_block_fp8"
+    assert quantization.all_to_all_quant_format == "mxfp8"
     assert quantization.enable_mxfp4_qat is True
     assert quantization.dst_type_max == 7.0
     assert quantization.enable_fsdp_prequantize is False
@@ -269,6 +279,26 @@ def test_config_manager_parses_qwen35_dense_recipe(monkeypatch, tmp_path, recipe
     )
 
     assert config.extension.quantization.recipe == recipe
+
+
+def test_config_manager_parses_mixed_precision_fqns(tmp_path):
+    config = ConfigManager().parse_args(
+        [
+            "--module", "torchtitan_npu.models.qwen3_5",
+            "--config", "qwen35_debugmodel",
+            "--hf-assets-path", str(tmp_path),
+            "--extension.quantization.enable-quantized-training",
+            "--extension.quantization.recipe", "W4A8_W8A8_MIX",
+            "--extension.quantization.w4a8-fqns", "",
+            "--extension.quantization.w8a8-fqns", "attention.wq, delta_net.in_proj_q",
+        ]
+    )
+
+    quantization = config.extension.quantization
+    quantization.validate()
+    assert quantization.recipe == "W4A8_W8A8_MIX"
+    assert quantization.w4a8_fqns == []
+    assert quantization.w8a8_fqns == ["attention.wq", "delta_net.in_proj_q"]
 
 
 def test_config_manager_splits_comma_joined_fsdp_prequantize_fqns(monkeypatch, tmp_path):
@@ -333,6 +363,60 @@ def test_kv_norm_quantization_config_validates_its_format():
         KVNormQuantizationConfig(format="fp8")  # pyrefly: ignore [bad-argument-type]
 
 
+def test_hif8_scale_interval_defaults_to_current_scaling():
+    """The default must be the behavior this branch already shipped.
+
+    Interval 1 means every quantize recomputes its scale, so a run that does
+    not ask for delayed scaling cannot accidentally get a stale one.
+    """
+    quantization = QuantizationExtensionConfig()
+    assert quantization.hif8_scale_interval == 1
+    assert quantization.hif8_amax_history_len == 16
+    quantization.validate()
+
+
+def test_hif8_delayed_scaling_config_validates():
+    def quantization(**kwargs):
+        kwargs.setdefault("recipe", "all_hif8")
+        return QuantizationExtensionConfig(**kwargs)
+
+    quantization(hif8_scale_interval=16).validate()
+    quantization(hif8_scale_interval=4, hif8_amax_history_len=1).validate()
+
+    with pytest.raises(ValueError, match="hif8_scale_interval must be >= 1"):
+        quantization(hif8_scale_interval=0).validate()
+
+    # An empty history would leave the scale with nothing to be the max of.
+    with pytest.raises(ValueError, match="hif8_amax_history_len must be >= 1"):
+        quantization(hif8_scale_interval=4, hif8_amax_history_len=0).validate()
+
+
+def test_hif8_scale_interval_is_rejected_for_other_recipes():
+    """An interval is only meaningful for the recipe that carries the scale state.
+
+    Only ``all_hif8`` installs the HiF8 parameter swap holding that state, so
+    asking for an interval anywhere else is a silent no-op worth failing on.
+    """
+    QuantizationExtensionConfig(recipe="all_mxfp8", hif8_scale_interval=1).validate()
+    with pytest.raises(ValueError, match="only applies to the all_hif8 recipe"):
+        QuantizationExtensionConfig(recipe="all_mxfp8", hif8_scale_interval=16).validate()
+
+
+def test_hif8_delayed_scaling_rejects_an_explicit_dst_type_max():
+    """Delayed scaling owns the target, so the knob must stay at its default.
+
+    One quantize config serves several roles whose targets differ (15 for the
+    activation and the weight, 224 for the gradient), so no single value can
+    be right. Failing here keeps that out of the quantize path, where it
+    would only surface on the first backward.
+    """
+    QuantizationExtensionConfig(recipe="all_hif8", dst_type_max=224.0).validate()
+    QuantizationExtensionConfig(recipe="all_hif8", hif8_scale_interval=16).validate()
+
+    with pytest.raises(ValueError, match="dst_type_max must stay 0"):
+        QuantizationExtensionConfig(recipe="all_hif8", hif8_scale_interval=16, dst_type_max=224.0).validate()
+
+
 def test_config_manager_materializes_muon_from_cli(monkeypatch, tmp_path):
     module_name = "_torchtitan_npu_muon_config_registry"
     profile = MuonOptimizerProfile(
@@ -386,6 +470,47 @@ def test_config_manager_materializes_muon_from_cli(monkeypatch, tmp_path):
     assert muon_group.optimizer_kwargs["foreach"] is False
     assert adamw_group.optimizer_name == "AdamW"
     assert adamw_group.optimizer_kwargs["foreach"] is False
+
+
+def test_muon_materialization_requires_a_profile_before_mutating_optimizer_groups():
+    config = OptimizerConfig(name="Muon")
+    groups = list(config.param_groups)
+    factories = dict(config.optimizer_factory_kwargs_by_name)
+
+    with pytest.raises(ValueError, match="Muon profile"):
+        config.materialize()
+
+    assert config.param_groups == groups
+    assert config.optimizer_factory_kwargs_by_name == factories
+
+
+def test_muon_materialization_preserves_the_profile_and_replica_specific_options():
+    profile = MuonOptimizerProfile(
+        muon_pattern=r"^matrix\.weight$",
+        optimizer_factory_kwargs={"DistMuon": {"bucket_configs": ()}},
+    )
+    config = OptimizerConfig(
+        name="Muon",
+        lr=0.002,
+        beta2=0.95,
+        muon_enable_hsdp_replica_dedup=True,
+        _muon_profile=profile,
+    )
+    other = replace(config, muon_enable_hsdp_replica_dedup=False)
+
+    config.materialize()
+    other.materialize()
+
+    matrix, fallback = config.param_groups
+    assert (matrix.optimizer_name, fallback.optimizer_name) == ("DistMuon", "AdamW")
+    assert (matrix.pattern, fallback.pattern) == (profile.muon_pattern, ".*")
+    assert matrix.optimizer_kwargs["lr"] == fallback.optimizer_kwargs["lr"] == pytest.approx(0.002)
+    assert fallback.optimizer_kwargs["betas"] == (0.9, 0.95)
+    first_factory = config.optimizer_factory_kwargs_by_name["DistMuon"]
+    second_factory = other.optimizer_factory_kwargs_by_name["DistMuon"]
+    assert first_factory == {"bucket_configs": (), "enable_hsdp_replica_dedup": True}
+    assert second_factory == {"bucket_configs": (), "enable_hsdp_replica_dedup": False}
+    assert profile.optimizer_factory_kwargs == {"DistMuon": {"bucket_configs": ()}}
 
 
 def test_config_manager_accepts_adamw_from_cli(monkeypatch, tmp_path):
@@ -592,6 +717,15 @@ def test_trainer_ex_skips_disabled_quantization_and_preserves_model_spec(monkeyp
     assert initialized_model_specs == [source_model_spec]
 
 
+def test_trainer_ex_rejects_mxfp8_communication_without_compute_quantization():
+    config = TrainerEx.Config(
+        extension=ExtensionConfig(quantization=QuantizationExtensionConfig(all_to_all_quant_format="mxfp8"))
+    )
+
+    with pytest.raises(ValueError, match="requires enable_quantized_training=True"):
+        config.build()
+
+
 def test_trainer_ex_applies_training_hf32_before_base_initialization(monkeypatch):
     events = []
     config = TrainerEx.Config(
@@ -637,3 +771,23 @@ def test_trainer_ex_config_build_constructs_trainer_ex(monkeypatch):
     assert len(built_configs) == 1
     assert isinstance(built_configs[0], TrainerEx.Config)
     assert built_configs[0].training.extension.allow_hf32 is False
+
+
+def test_the_cp_alltoall_intra_degree_needs_one_tensor_parallel_rank() -> None:
+    """A supernode is a run of NPUs, so the CP axis may only be contiguous while TP is 1."""
+    ParallelismConfig(context_parallel_degree=4, extensions=ParallelismExtensionConfig(context_parallel_intra_degree=2))
+    with pytest.raises(ValueError, match="tensor_parallel_degree == 1"):
+        ParallelismConfig(
+            context_parallel_degree=4,
+            tensor_parallel_degree=2,
+            extensions=ParallelismExtensionConfig(context_parallel_intra_degree=2),
+        )
+
+
+@pytest.mark.parametrize(("degree", "intra"), [(4, 8), (4, 3), (2, 0)])
+def test_the_cp_alltoall_intra_degree_has_to_fit_inside_the_cp_axis(degree: int, intra: int) -> None:
+    with pytest.raises(ValueError, match="context_parallel_intra_degree"):
+        ParallelismConfig(
+            context_parallel_degree=degree,
+            extensions=ParallelismExtensionConfig(context_parallel_intra_degree=intra),
+        )
