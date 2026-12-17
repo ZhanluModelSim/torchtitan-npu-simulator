@@ -25,7 +25,6 @@ export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,npu0:288-311,npu1:312-335,npu2:
 if [[ "${USE_GOLDEN:-0}" != "1" ]]; then
     export CLI_OVERRIDES="${CLI_OVERRIDES:-torchtitan_npu.override.common.rope.asc_partial \
                                            torchtitan_npu.override.deepseek_v4.compressor.asc \
-                                           torchtitan_npu.override.deepseek_v4.compressor.asc_metadata \
                                            torchtitan_npu.override.common.swiglu_group.asc \
                                            torchtitan_npu.override.common.swiglu_group.asc_shared_experts}"
 fi
@@ -54,7 +53,7 @@ QUANTIZATION_ARGS=(
     --extension.quantization.enable-quantized-training
     --extension.quantization.recipe all_block_fp8
     --extension.quantization.enable-fsdp-prequantize
-    --extension.quantization.fsdp-prequantize-fqns .attention.wq_b .attention.wo_a .attention.indexer.wq_b .moe.routed_experts.inner_experts
+    --extension.quantization.fsdp-prequantize-fqns .attention.wq_b,.attention.wo_a,.attention.indexer.wq_b,.moe.routed_experts.inner_experts
     --extension.quantization.li-quantization fp8
     --extension.quantization.kv-norm-quantization.format mxfp8
     --extension.quantization.kv-norm-quantization.fqns .attention.kv_norm,.attention.compressor.norm
@@ -64,6 +63,7 @@ QUANTIZATION_ARGS=(
 # Disable swap optimizer for better performance
 export OPTIMIZER_OVERRIDES=""
 
+# To check performance under load-balanced MoE routing, append --debug.moe-force-load-balance.
 exec bash "${SCRIPT_DIR}/deepseek_v4_flash_cpt_4k_a3.sh" \
     --training.local-batch-size 2 \
     "${QUANTIZATION_ARGS[@]}" \

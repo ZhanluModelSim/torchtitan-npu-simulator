@@ -6,10 +6,13 @@
 """Meta-capture support for DeepSeek-V4.1's host-offload Engram table.
 
 The production Engram table is CPU-resident (``uses_host_offload``) and its
-initialization asserts a CPU weight. Meta capture builds the model on the meta
-device, where the assertion is wrong but nothing else changes: initialization
-performs no allocation and the table's real-device residency stays CPU, which
-is a memory-budget fact rather than a graph fact.
+initialization asserts a CPU weight while loading tokenizer compression maps
+from disk into non-persistent metadata buffers. Meta capture builds the model
+on the meta device, where the CPU assertion does not apply and moving NumPy
+buffers to meta discards their values anyway: initialization performs no
+allocation, materializes the five metadata buffers directly on meta without
+external tokenizer assets, and keeps the table's real-device residency as CPU
+(a memory-budget fact rather than a graph fact).
 
 The host sparse-gradient side effects are bridged explicitly for Meta (PR #19
 review): the pending sparse gradient accumulates on meta tensors instead of
@@ -19,6 +22,7 @@ F/B/O includes the sparse work the dense gradient contract exempts.
 """
 
 import torch
+from torch.distributed._functional_collectives import all_reduce
 from torch.profiler import record_function
 
 from torchtitan_simulator.capture.dispatch_capture import (
@@ -26,59 +30,12 @@ from torchtitan_simulator.capture.dispatch_capture import (
     host_only_work,
     record_host_boundary,
 )
-from torchtitan_simulator.capture.tensor_semantics import (
-    OperatorTensorSemantics,
-    TensorMeaning,
-    register_tensor_semantics,
+from torchtitan_simulator.compat.system3_engram import (
+    _balanced_ep_lookup_grad_rows,
+    _balanced_ep_lookup_rows,
 )
-
-
-@torch.library.custom_op("dsv41_sim::sparse_adam_update", mutates_args=("parameter", "exp_avg", "exp_avg_sq"))
-def sparse_adam_update(
-    parameter: torch.Tensor,
-    grad_indices: torch.Tensor,
-    grad_values: torch.Tensor,
-    exp_avg: torch.Tensor,
-    exp_avg_sq: torch.Tensor,
-    step: int,
-    lr: float,
-    beta1: float,
-    beta2: float,
-    eps: float,
-) -> None:
-    """Virtual boundary of one native SparseAdam table update.
-
-    The native functional coalesces the sparse gradient and masks the moments
-    through SparseMeta kernels that do not exist, so the simulator records the
-    update at this declared boundary instead: the same parameter selection,
-    state materialization and per-table work as production, executed only in
-    Meta capture. The sparse gradient enters as its dense index/value rows.
-    """
-    raise RuntimeError("DeepSeek-V4.1 virtual SparseAdam update is available only for Meta simulation")
-
-
-@sparse_adam_update.register_fake
-def _sparse_adam_update_meta(parameter, grad_indices, grad_values, exp_avg, exp_avg_sq, step, lr, beta1, beta2, eps):
-    return None
-
-
-register_tensor_semantics(
-    "dsv41_sim.sparse_adam_update.default",
-    OperatorTensorSemantics(
-        inputs=(
-            ("parameter", TensorMeaning("host_table_weight", ("table_row", "embedding_dim"))),
-            ("grad_indices", TensorMeaning("host_sparse_gradient_row_ids", ("sparse_dim", "sparse_entry"))),
-            ("grad_values", TensorMeaning("host_sparse_gradient_values", ("sparse_entry", "embedding_dim"))),
-            ("exp_avg", TensorMeaning("first_moment", ("table_row", "embedding_dim"))),
-            ("exp_avg_sq", TensorMeaning("second_moment", ("table_row", "embedding_dim"))),
-        ),
-        outputs=(
-            TensorMeaning("host_table_weight", ("table_row", "embedding_dim")),
-            TensorMeaning("first_moment", ("table_row", "embedding_dim")),
-            TensorMeaning("second_moment", ("table_row", "embedding_dim")),
-        ),
-    ),
-)
+from torchtitan_simulator.compat.virt_engram_transfer import engram_h2d
+from torchtitan_simulator.compat.virt_sparse_adam import sparse_adam_update
 
 
 def _meta_sparse_adam_step(self, closure=None):
@@ -263,16 +220,15 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
     group_squares: dict = {}
     for table in pending_tables:
         lookup_mesh = table.lookup_mesh
-        if lookup_mesh is not None and lookup_mesh.size() > 1:
-            # Single-process capture owns one logical rank: summing row
-            # squares across an EP group needs the multi-rank collective,
-            # which is outside the single-process capture contract.
-            raise RuntimeError("Host Engram row-squared reduction is outside the single-process capture contract")
         # Rows are owner-local at EP degree 1: the production all_reduce over
-        # the trivial row-ownership group is the identity.
+        # the trivial row-ownership group is the identity. At EP degree > 1
+        # the mesh-based functional collective models the production group
+        # reduction shape-visibly (single-process capture owns one logical
+        # rank; the swap is declared, not executed) -- the same convention the
+        # system3 host-Engram capture face uses.
         group = lookup_mesh.get_group() if lookup_mesh is not None else None
         if group not in group_squares:
-            group_squares[group] = torch.zeros((), dtype=torch.float32)
+            group_squares[group] = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
         pending = table.pending_sparse_grad()
         assert pending is not None
         # The sparse square is host-computed in production; only its scalar
@@ -284,9 +240,12 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         group_squares[group] = group_squares[group] + squares
     sparse_sq = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
     for group, local_sq in group_squares.items():
-        # The row-ownership group was verified trivial above; the production
-        # all_reduce is the identity, and the host scalar joins the device
-        # coefficient math like production's transfer to the dense device.
+        # Production all-reduces the row squares over the row-ownership group
+        # and then moves the host scalar next to the dense norm. The capture
+        # face models the group reduction with the same mesh-based functional
+        # collective the routed path uses, and the trivial group skips it.
+        if group is not None and local_sq.device.type == "meta":
+            local_sq = all_reduce(local_sq, "sum", group=group)
         sparse_sq = sparse_sq + local_sq.to(dense_norm.device)
     dense_norm_f32 = dense_norm.detach().float()
     total_norm = torch.sqrt(dense_norm_f32.pow(2) + sparse_sq)
@@ -340,7 +299,9 @@ def _meta_host_sparse_container_step(self, closure=None):
         pending = table.pending_sparse_grad()
         if pending is not None:
             with record_function("engram::refresh_lookup_storage"):
-                table.refresh_lookup_storage(pending.indices()[0])
+                with host_only_work():
+                    refresh_row_ids = pending.indices()[0]
+                table.refresh_lookup_storage(refresh_row_ids)
         table.mark_sparse_step_complete()
     return None
 
@@ -356,20 +317,44 @@ def install_deepseek_v4_1_meta_support(scope):
     from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
         HostSparseOptimizersContainer,
     )
+    from torchtitan_npu.models.deepseek_v4_1.engram.core import EngramTable
     from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
+    from torchtitan_npu.models.deepseek_v4_1.engram.lookup import HostEngramLookup
 
     def _meta_init_self_parameters(self):
         # Mirror the production seed derivation exactly; only the device
         # assertion is relaxed for meta, where init allocates nothing.
         if self.weight.device.type not in {"cpu", "meta"}:
-            raise RuntimeError(
-                f"Host-offload Engram weight must initialize on CPU or meta, got {self.weight.device}."
-            )
+            raise RuntimeError(f"Host-offload Engram weight must initialize on CPU or meta, got {self.weight.device}.")
         shard_rank = self._table_mesh.get_local_rank() if self._table_mesh is not None else self._ep_rank
         seed = (torch.initial_seed() + 1000003 * self.layer_id + 9176 * shard_rank) % (2**63 - 1)
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(seed)
             self._init_param("weight", self.weight)
+
+    _production_init_self_buffers = EngramTable._init_self_buffers
+
+    def _meta_init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
+        device = buffer_device if buffer_device is not None else self.weight.device
+        resolved_device = torch.device(device)
+        if resolved_device.type != "meta":
+            return _production_init_self_buffers(self, buffer_device=buffer_device)
+        if self.vocab_size <= 0:
+            raise ValueError("Engram token compression map is empty.")
+        expected = self.expected_compressed_vocab_size
+        if expected is not None and expected <= 0:
+            raise ValueError(f"Engram expected compressed_vocab_size must be positive, got {expected}.")
+        # Meta buffers carry shape and dtype only: production's
+        # ``torch.from_numpy(...).to(device="meta")`` discards every concrete
+        # value after reading the tokenizer/map file from disk. Materialize the
+        # five non-persistent metadata buffers directly on meta so graph
+        # structure, sharding, and memory accounting stay identical without
+        # requiring external tokenizer or .npy assets.
+        self.token_id_map = torch.empty((self.vocab_size,), dtype=torch.int64, device=resolved_device)
+        self.head_vocab_sizes = torch.empty((len(self._head_vocab_sizes),), dtype=torch.int64, device=resolved_device)
+        self.offsets = torch.empty((len(self._head_vocab_sizes),), dtype=torch.int64, device=resolved_device)
+        self.hash_multipliers = torch.empty((max(self.ngram_orders),), dtype=torch.int64, device=resolved_device)
+        self.compressed_pad_id = torch.empty((), dtype=torch.int64, device=resolved_device)
 
     def _meta_container_clip_grad_norm(self, parameters, max_norm, **kwargs):
         from torchtitan.distributed.utils import clip_grad_norm_
@@ -384,6 +369,7 @@ def install_deepseek_v4_1_meta_support(scope):
         )
 
     scope.replace(HostEngramTable, "_init_self_parameters", _meta_init_self_parameters)
+    scope.replace(EngramTable, "_init_self_buffers", _meta_init_self_buffers)
     # The production accumulator moves rows to CPU and reads ids by value,
     # neither of which exists on meta; the meta twin keeps the FP32 sparse
     # accumulation structure (PR #19 review).
@@ -405,23 +391,54 @@ def install_deepseek_v4_1_meta_support(scope):
     scope.replace(
         HostEngramTable, "reduce_sparse_gradient_across_replicas", _meta_reduce_sparse_gradient_across_replicas
     )
-    # The fake backward of the opaque host lookup never calls the accumulator,
-    # so Meta capture bridges the side effect explicitly: a gradient hook on
-    # the lookup rows accumulates the same owner-local rows the production
-    # backward op would, in warmup and capture alike.
+    # Production wraps HostEngramLookup behind an opaque custom op for
+    # torch.compile fullgraph; on Meta its fake kernel hides both the H2D row
+    # transfer and the EP>1 all-to-all exchanges. Route Meta lookups through
+    # the formal HostEngramLookup autograd boundary instead so EP=1 exposes
+    # the host-scratch H2D copy, EP>1 exposes the 3 forward + 1 backward
+    # balanced functional all-to-alls with full collective_facts, and backward
+    # accumulates owner-local sparse gradients in warmup and capture alike.
     _production_lookup = HostEngramTable._distributed_lookup
+    _production_lookup_forward = HostEngramLookup.forward
+    _production_lookup_backward = HostEngramLookup.backward
 
     def _meta_distributed_lookup(self, row_ids_N: torch.Tensor) -> torch.Tensor:
-        rows = _production_lookup(self, row_ids_N)
+        if row_ids_N.device.type != "meta":
+            return _production_lookup(self, row_ids_N)
+        return HostEngramLookup.apply(self.weight, row_ids_N, self, self._grad_keepalive)
 
-        def _accumulate_meta_sparse_grad(grad_rows: torch.Tensor) -> torch.Tensor:
-            self.accumulate_sparse_gradient(row_ids_N, grad_rows)
-            return grad_rows
-
-        rows.register_hook(_accumulate_meta_sparse_grad)
+    def _meta_lookup_forward(ctx, weight, row_ids, table, keepalive):
+        if row_ids.device.type != "meta":
+            return _production_lookup_forward(ctx, weight, row_ids, table, keepalive)
+        ctx.table = table
+        ctx.meta_lookup = True
+        mesh = table.lookup_mesh
+        ctx.distributed = mesh is not None and mesh.size() > 1
+        if ctx.distributed:
+            return _balanced_ep_lookup_rows(ctx, weight, row_ids, mesh, layer=f"layers.{table.layer_id}")
+        row_dim = weight.shape[1]
+        rows_host = torch.empty((row_ids.numel(), row_dim), dtype=weight.dtype, device="cpu")
+        rows = engram_h2d(rows_host, str(row_ids.device), layer=f"layers.{table.layer_id}").view(
+            *row_ids.shape, row_dim
+        )
+        ctx.save_for_backward(row_ids)
         return rows
 
+    def _meta_lookup_backward(ctx, grad_output):
+        if not getattr(ctx, "meta_lookup", False):
+            return _production_lookup_backward(ctx, grad_output)
+        if ctx.distributed:
+            grad_rows, local_ids = _balanced_ep_lookup_grad_rows(ctx, grad_output)
+        else:
+            (row_ids,) = ctx.saved_tensors
+            local_ids = row_ids.reshape(-1)
+            grad_rows = grad_output.reshape(-1, grad_output.shape[-1])
+        ctx.table.accumulate_sparse_gradient(local_ids, grad_rows)
+        return None, None, None, None
+
     scope.replace(HostEngramTable, "_distributed_lookup", _meta_distributed_lookup)
+    scope.replace(HostEngramLookup, "forward", _meta_lookup_forward)
+    scope.replace(HostEngramLookup, "backward", _meta_lookup_backward)
     # The production wrapper reads norms by value; the meta twin keeps the
     # op structure with symbolic scalars instead.
     scope.replace(HostSparseOptimizersContainer, "clip_grad_norm", _meta_container_clip_grad_norm)
@@ -456,4 +473,30 @@ def install_deepseek_v4_1_input_adapter(scope):
     scope.replace(DeepSeekV41Model, "build_attention_masks", _build_attention_masks)
 
 
-__all__ = ["install_deepseek_v4_1_input_adapter", "install_deepseek_v4_1_meta_support"]
+def configure_deepseek_v4_1_indexer_denominator(model) -> tuple[int, torch.Tensor | None]:
+    """Attach the step query denominator required by fused V4.1 selectors.
+
+    Production ``DeepSeekV41Trainer.forward_backward_step`` sets
+    ``selector.num_global_queries`` to a float32 device scalar equal to the
+    global step query count before running forward/backward. Meta capture
+    computes no values, so attaching one shared float32 Meta scalar per fused
+    ``Selector`` subclass mirrors that contract without introducing a host
+    reduction. Returns ``(selector_count, denominator)`` so the caller can
+    register the pre-step scalar with the capture's initial memory inputs.
+    """
+    from torchtitan_npu.models.deepseek_v4_1.indexer import Selector
+
+    selectors = [module for module in model.modules() if isinstance(module, Selector) and type(module) is not Selector]
+    if not selectors:
+        return 0, None
+    denominator = torch.empty((), device="meta", dtype=torch.float32)
+    for selector in selectors:
+        selector.num_global_queries = denominator
+    return len(selectors), denominator
+
+
+__all__ = [
+    "configure_deepseek_v4_1_indexer_denominator",
+    "install_deepseek_v4_1_input_adapter",
+    "install_deepseek_v4_1_meta_support",
+]

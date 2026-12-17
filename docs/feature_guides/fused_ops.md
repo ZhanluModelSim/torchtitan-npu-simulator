@@ -30,7 +30,6 @@ torchtitan_npu.override.<scope>.<target>.<variant>
 
 | Variant | 用途 |
 | --- | --- |
-| `golden` | 标准 PyTorch 算子实现的数值基线 |
 | `asc` | AscendC 融合算子 |
 | `triton` | Triton 融合算子 |
 | `pypto` | 使用 PyPTO 编程模型实现的算子 |
@@ -39,10 +38,10 @@ torchtitan_npu.override.<scope>.<target>.<variant>
 注意事项：
 
 - 同一 target 有多个同类实现时，在 variant 后增加职责限定，例如
-`rope.asc_complex`、`rope.asc_cossin`、`sparse_attn.asc_metadata`。
+`rope.asc_complex`、`rope.asc_cossin`、`lightning_indexer.asc` / `lightning_indexer.pypto`。
 
 - replacement 类采用「variant + target」命名，并保留标准缩写大小写，例如
-`AscRMSNorm`、`AscCompressedSparseInnerAttention`、`GoldenCompressedSparseInnerAttention`。
+`AscRMSNorm`、`AscCompressedSparseInnerAttention`。
 
 ### 文件组织
 
@@ -52,7 +51,6 @@ torchtitan_npu.override.<scope>.<target>.<variant>
 torchtitan_npu/override/<scope>/<target>/
 ├── __init__.py       # @override 注册入口
 ├── ascendc.py        # AscendC 实现
-├── golden.py         # 可选的数值基线
 └── triton.py         # 可选的 Triton 实现
 ```
 
@@ -99,6 +97,8 @@ torchtitan_npu/override/<scope>/<target>/
   `sparse_lightning_indexer_kl_loss_grad_metadata` 得到的四条 metadata（每 microbatch 一次），
   在 `aicpu_metadata` 下按消费它的 kernel 分组、按方向取值：`sparse_attn.fwd` /
   `sparse_attn.bwd` 与 `lightning_indexer.fwd` / `lightning_indexer.bwd`。就这些——一方向一份。
+  arch22（A3）上少建其中一条：该 SoC 的 `lightning_indexer` 自己算调度、前向按 `metadata=None`
+  调用，所以 `lightning_indexer.fwd` 为 `None`；其余三条（含 SLIKG 反向记录）两个 SoC 都要建。
   `sparse_attn.asc` 逐层按 `(端口类, compress_ratio)` 取自己的 entry，直接读
   `aicpu_metadata.sparse_attn.fwd` 等字段：一条 entry 就是一个几何，没有按 topk 或按几何查表的步骤。
   几何（heads/head dim/indexer 三数）是该 config 自己的必填字段、无默认值，由 override 的五个参数
@@ -112,10 +112,18 @@ torchtitan_npu/override/<scope>/<target>/
   那一组换成量化 selector 的 QLI schedule 并多出 `fwd_sparse`（QSLI）与 `sparse_length`（逐行候选数）；
   候选池的容量与块大小从模型 config 读取，只作为 launch 参数与候选数推导的输入。因此 `asc` 在这条路径上
   不生效，非量化 entry 的 `fwd_sparse`/`sparse_length` 保持为空，等带 candidate 的非量化算子落地后由端口填。
-- DeepSeek-V4 的 `sparse_attn.asc_metadata` 生成 CANN `*_metadata`，
-  `sparse_attn.asc` 桥接 LightningIndexer/SparseFlashMLA 的正反向；`sparse_attn.pypto` 用
-  PyPTO 实现 LI/LIG，并复用 AscendC 的其余 attention kernel。（V4 尚未迁移到 backend-owned
-  接缝，仍由 `metadata_extension` 预计算。）
+- DeepSeek-V4 的 `CompressedSparseInnerAttention.Config.build_attention_metadata` 由模型目录的
+  `build_v4_metadata` 建好这个几何的 entry（一条 entry 一个 ratio）：整行 document 边界、按自身
+  `compress_ratio` 折好的池网格，以及三个 kernel frame（`q`/`swa_k`/`cmp_k`）——frame 属于模型
+  metadata（`models/deepseek_v4/metadata.py`），参考内核和融合端口读同一份，entry 另带 CP 的 `cp` 计划
+  （`CPMetadata(restore)`）。`AscCompressedSparseInnerAttention.Config`
+  在其上只补四个算子的记录；`sparse_attn.asc` 桥接 SparseFlashMLA/SMLAG 的正反向，
+  `lightning_indexer.asc` 桥接 `lightning_indexer`/`sparse_lightning_indexer_kl_loss_grad` 的正反向，
+  几何（heads/head dim）是该 config 自己的必填字段、无默认值，由 override 参数一次写入，默认值即
+  V4-Flash 的发布形状。CP 下由 `AscV4Metadata.prepare_cp_metadata` 调 `doc_chunk_entry` 把 entry
+  换成本 rank 的 frames 与 `cp` 计划（输入已由模型的 `preprocess_inputs` 搬到 doc-chunk），再用
+  `build_aicpu_metadata` 按这些 frames 重建记录；参考契约的 hook 直接拒绝 CP。
+
 - MoE token dispatcher 的 `npu_moe_token_unpermute` 与 `npu_moe_re_routing` 在
   `torchtitan_npu/ops/ascendc/` 中以 `torch.library.custom_op` 做编译兼容封装，并提供 Fake 和
   Autograd；
@@ -171,15 +179,14 @@ python -m torchtitan_npu.train \
   --config deepseek_v4_debugmodel \
   --override.imports \
     torchtitan_npu.override.common.rms_norm.asc \
-    torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata \
-    torchtitan_npu.override.deepseek_v4.sparse_attn.asc
+    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}'
 ```
 
 多个无参数入口可用空格或逗号分隔。带参数的入口必须将 JSON 作为一个 shell 参数，例如：
 
 ```bash
 --override.imports \
-  'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"indexer_loss_coeff":2.0}'
+  'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}'
 ```
 
 同一模块包含多个 override 入口时，只会启用命令中点名的入口函数。`torchtitan` 在配置构造完成、组件
@@ -198,9 +205,9 @@ python -m torchtitan_npu.train \
   （默认值为 V4.1-Flash 形状）。本入口不声明量化：量化 selector 的 metadata 由量化后的 attention
   自己建（另一条 backend，见上文），池的容量与块大小取自模型 config。它与 `lightning_indexer.asc`
   必须同开（教师边只有两侧都在时才存在），见 `torchtitan_npu/override/README.md#deepseek-v41`。
-- DeepSeek-V4 的 `sparse_attn.asc_metadata` 必须与 `sparse_attn.asc` 或 `sparse_attn.pypto` 配套；
-  `sparse_attn.asc`、`sparse_attn.pypto`、`sparse_attn.golden` 声明同一 attention target，
-  三者只能选一。`golden` 是数值参考，不是融合性能路径。
+- DeepSeek-V4 的 `sparse_attn.asc` 只有一个 attention 入口，metadata（每个几何一份 entry）由该
+  config 自己构建；训练 indexer 时还必须同时启用 selector：CANN 路径用 `lightning_indexer.asc`，
+  PyPTO 路径用 `lightning_indexer.pypto`。前者在 SMLAG 反向产出 teacher，后者消费它。
 - DeepSeek-V4 MHC 的 AscendC 入口声明 `HcPre.Config`/`HcPost.Config`，Triton 入口还包含
   `HcHead.Config`；同一节点只能选择一个实现。
 - 两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
@@ -223,7 +230,7 @@ python -m torchtitan_npu.train \
    参数梯度和输入梯度；用 `torch.compile(backend="aot_eager")` 覆盖编译正反向。
 3. **模型层**：执行相关 smoke/integration case，确认 override 日志、kernel 调用、
    `DTensor` sharding、context parallel 和 checkpoint 行为。
-4. **数值层**：需要基线时使用 `golden` 或上游 eager/reference 实现；比较 TensorBoard 中
+4. **数值层**：需要基线时使用上游 eager/reference 实现（如 Attention Gym 的 `gather_attn`）；比较 TensorBoard 中
    未截断的逐 step `loss` 和 `grad_norm`，不要只使用 stdout 的有限精度。未在目标设备、
    runtime 或并行配置上验证的组合标记为「未验证」。
 5. **静态检查**：提交前执行 `git diff --check`，核对入口路径、配置 target、相对链接和
@@ -236,7 +243,7 @@ python -m torchtitan_npu.train \
 | 模块导入失败 | 完整入口路径、PyTorch/`torch_npu`/CANN/PyPTO 依赖 |
 | `target` 未注册 | 是否使用准确的 `module.function`，以及模块是否被导入 |
 | 没有匹配节点 | `target`、`exact`、`fqns`，以及 converter 后的 Config 类型 |
-| 同节点或嵌套节点冲突 | 是否同时启用了 fused、PyPTO、Triton 或 golden 替代实现 |
+| 同节点或嵌套节点冲突 | 是否同时启用了 fused、PyPTO 或 Triton 替代实现 |
 | 训练继续但 replacement 未生效 | 启动日志中的 `[Override]` 和 `Applied N override(s)` |
 | 编译反向失败或 FakeTensor 报错 | custom op 是否注册 `register_fake` 和 `register_autograd` |
 | kernel dtype/shape 报错 | 调用边界的 dtype、layout、stride、TND metadata 和设备限制 |
@@ -245,7 +252,7 @@ python -m torchtitan_npu.train \
 
 - [`override/README.md`](../../torchtitan_npu/override/README.md)：override 机制、入口和当前清单。
 - [`deepseek_v3_2/sparse_attn`](../../torchtitan_npu/override/deepseek_v3_2/sparse_attn)：TND metadata 与 AscendC DSA。
-- [`deepseek_v4/sparse_attn`](../../torchtitan_npu/override/deepseek_v4/sparse_attn)：AscendC、PyPTO 与 golden DSA。
+- [`deepseek_v4/sparse_attn`](../../torchtitan_npu/override/deepseek_v4/sparse_attn)：AscendC 与 PyPTO DSA。
 - [`deepseek_v4/mhc`](../../torchtitan_npu/override/deepseek_v4/mhc)：AscendC 与 Triton 多后端替换。
 - [`torchtitan_npu/override/common/token_dispatcher.py`](../../torchtitan_npu/override/common/token_dispatcher.py)：`token_dispatcher.asc` 在 `AllToAllTokenDispatcher` 中替换局部 dispatch/combine 计算。
 - [`torchtitan_npu/override/common/rope.py`](../../torchtitan_npu/override/common/rope.py)：`rope.asc_partial` 整体替换 partial-RoPE 站点，含可选 CANN 依赖的惰性加载。

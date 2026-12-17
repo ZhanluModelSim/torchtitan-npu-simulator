@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（SLA2）与 system3；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 ## 从哪里开始
 
@@ -18,7 +18,7 @@
 
 ## 安装与最小运行
 
-先准备配套的 Python >=3.12、PyTorch、torch-npu、CANN、torchtitan 和本仓主包；依赖基线见仓库根 `requirements.txt` 与 `.ci/setup_torchtitan.sh`。独立 sidecar 的依赖声明不能代替完整训练软件栈。加载实际环境的 CANN 设置文件，并在导入 torch 前关闭设备自动加载：
+先按[软件安装](../../docs/user-guides/installation.md)准备 A5 训练依赖和本仓主包。使用 MXFP8 时还需安装仓内 `experiments/torchao-npu`。独立 sidecar 的依赖声明不能代替完整训练软件栈。加载实际环境的 CANN 设置文件，并在导入 torch 前关闭设备自动加载：
 
 ```bash
 # 工作目录：experiments/simulator；CANN_ENV_FILE 指向实际存在的文件。
@@ -36,17 +36,72 @@ python -m torchtitan_simulator --config kimi_k3_smoketest \
   --simulation.output-dir ./kimi-memory
 ```
 
+Omni100T v3 Tiny 和 Omni20T Tiny 均支持 FP32、单微批文本训练捕获。序列长度 33 跨过 Tiny 的 24 token 阈值，触发全局注意力的压缩块选择。
+
+```bash
+python -m torchtitan_simulator --config omni100t_v3_tiny --training.seq-len 33
+python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 33
+```
+
+Omni20T Tiny 也支持纯 FSDP。以下命令捕获 8 个逻辑 rank 中的 rank 0，并导出 AdamW 状态卸载的显存预算。卸载不搬移模型权重或激活。这不是 Omni20T 全尺寸配置。
+
+```bash
+python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 8 \
+  --simulation.world-size 8 --parallelism.data-parallel-shard-degree 8 \
+  --simulation.memory-offload-optimizer-states --simulation.output-formats mem \
+  --simulation.output-dir ./omni20t-tiny-fsdp
+```
+
+2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。支持单 rank FP32 文本训练捕获，也可用 FSDP 和 EP 捕获一个逻辑 rank 的训练图。
+
+```bash
+# Tiny 捕获，序列长度超过 Tiny 的 DSA top-k 阈值
+python -m torchtitan_simulator --config omni100t_dsa_tiny --training.seq-len 8
+# 仅构建 192 层参考几何，不执行前反向或优化器
+python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 8 --build-only
+```
+
+### Omni100T DSA 分布式 Meta 捕获
+
+下面两条命令分别捕获 Tiny 和 192 层参考配置的 rank 0。每个 rank 输入一个微批，TP、CP、PP 和 DP replicate 均为 1。EP 必须大于 1，同时整除专家数和 world size。
+
+```bash
+python -m torchtitan_simulator --config omni100t_dsa_tiny --training.seq-len 8 \
+  --simulation.world-size 8 --parallelism.data-parallel-shard-degree 8 \
+  --parallelism.expert-parallel-degree 2
+python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 2048 \
+  --simulation.world-size 12288 --parallelism.data-parallel-shard-degree 12288 \
+  --parallelism.expert-parallel-degree 128
+```
+
+普通参数在完整 DP 组内分片。专家权重按连续专家划分，每个 owner 把专家矩阵按行展开，交给同一 EP 位置的 FSDP 组分片。第二个示例每个 owner 负责 16 个专家，专家分片组有 96 个 rank。FSDP 聚齐后才恢复本地三维矩阵。上面两个配置保留原始稠密记忆表，按层聚齐。即使常驻分片很小，整表和稠密梯度仍可能超过单卡容量。
+
+要模拟主机驻留的记忆表，可选择 `omni100t_dsa_tiny_host` 或 `omni100t_dsa_host`。以下示例同时启用保存激活和普通优化器状态的卸载。两项开关不影响记忆表本身的分片和驻留。
+
+```bash
+python -m torchtitan_simulator --config omni100t_dsa_host --training.seq-len 2048 \
+  --simulation.world-size 16384 --parallelism.data-parallel-shard-degree 16384 \
+  --parallelism.expert-parallel-degree 128 --simulation.memory-offload-ac-saved-tensors \
+  --simulation.memory-offload-optimizer-states
+```
+
+主机方案保留 Omni 的哈希、掩码、门控及 fast weights，查表使用全局行号。普通 FSDP 跳过表权重。每行仅有一个 owner，先在 EP 组内路由，再沿专家 FSDP 维度路由。主机表使用 SparseAdam 更新命中行，其余参数沿用 AdamW。此时表的优化器语义和参数名发生变化，不能按稠密 AdamW 的更新轨迹或检查点直接续训。CPU 单进程支持数值对照。分布式路径仅支持 Meta 捕获，假设请求均衡且不去重，详见[行路由与传输](docs/capture-runtime.md#omni100t-主机记忆表)。下游需支持训练 Engram 的双向传输并配置主机链路。
+
+动态阈值控制器保留原计算。分布式 Meta 按平均激活数轮转分配专家，沿用[EP 交换](docs/ep-single-transport.md)的全组 split 规则。每条派发行携带一个通道组数，返回时只传专家输出。普通参数和专家存储均为 FP32，专家 gate、up、down 使用 BF16 全宽 GMM，激活按每条路由的通道前缀掩码处理。该方案包含未激活通道的矩阵计算。均衡路由仅供模拟，无法反映数据相关的专家倾斜。序列很短时各 rank 从相同的首个专家开始分配，可能造成空收包。捕获成功仅表示生成了训练负载，实际性能和可部署性还需要下游验证。
+
+DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和单卡主要张量峰值。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
+
 推荐 shell 入口为 `python -m torchtitan_simulator`。`--build-only` 仅构建模型，不能替代 F/B/O、梯度、通信或内存验收。Python 调用示例见[同进程接入](docs/upstream-integration.md)。
 
 运行时会在安装临时 patch 前检查所用 FSDP 私有调用边界；独立诊断及软件栈记录方法见[开发导航](docs/developer-guide.md#先核对环境)。该检查不替代真实负载捕获验证。
 
-模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`，Engram 表 Meta 桥）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
+模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`／`deepseek_v4_1_flash_text`，默认 A5 融合算子栈、Host Engram EP 查表分解与 Muon 混合优化器）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
 
 ## 主要边界
 
 - 单进程承载一个 logical rank，使用逻辑 world；PP 必须为 1，不用 torchrun worker 数替代逻辑设备数。
 - 默认同模型／optimizer 执行一次实际 GA 的无捕获结构预热，再捕获一个 microbatch 的 F/B 与一次 O。平台负责按 GA 组织阶段，见[稳态捕获](docs/steady-state-capture.md)。
-- DSV4 可用 `--optimizer.name Muon` 选择原生 DistMuon＋AdamW；保留内部计算、all-to-all 和预取依赖；支持常驻缓冲统计和整段聚合状态卸载，范围与限制见 [Muon 捕获](docs/muon.md)。
+- DeepSeek-V4 与 DeepSeek-V4.1 均可用 `--optimizer.name Muon` 选择原生 DistMuon＋AdamW（V4.1 保留 host Engram 的 SparseAdam 分组）；保留内部计算、all-to-all 和预取依赖；支持常驻缓冲统计和整段聚合状态卸载，范围与限制见 [Muon 捕获](docs/muon.md)。
 - Qwen3-32B（dense）attention 走真实 `npu_fusion_attention_v3` 融合算子并经 Meta 桥接 autograd；并行（FSDP/HSDP/DDP/TP×AC）、双卸载与 CPU 数值参考已验证，量化与真机数值边界见 [Qwen3 接入说明](docs/qwen3-integration.md)。
 - 返回图保持 FSDP 通信视图，完整源图在 `captured_workload`；显存依据完整原始事件，不依据裁剪图。数据、alias/mutation、stream/event 依赖均保留，零耗时等待也不能删除。
 - 默认通过 Python 对象交付；仅显式 `mem` 导出显存汇总和诊断文件。无图折叠或强制图文件中转。

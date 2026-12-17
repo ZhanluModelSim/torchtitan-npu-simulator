@@ -79,13 +79,12 @@ def _metadata_dispatch(original, operator):
     return metadata
 
 
-def install_metadata_dispatch(scope, owner):
-    """Replace declared call-site bindings, retaining vendor schemas and shapes."""
-    installed = {}
+def _install_meta_device_redirects(scope) -> dict[str, tuple[object, str]]:
+    """Keep defective vendor Meta metadata kernels off hardware NPU allocations."""
+    operators: dict[str, tuple[object, str]] = {}
     library = torch.library.Library("cann_ops_transformer", "IMPL", "Meta")
     scope.defer(library._destroy)
     for name in METADATA_OPERATORS:
-        original = getattr(owner, name)
         operator = getattr(torch.ops.cann_ops_transformer, name).default
         qualified = f"cann_ops_transformer::{name}"
         if not torch._C._dispatch_has_kernel_for_dispatch_key(qualified, "Meta"):
@@ -110,6 +109,67 @@ def install_metadata_dispatch(scope, owner):
 
         if probe.redirected:
             library.impl(name, corrected_meta)
+        operators[name] = (operator, str(operator._schema))
+    return operators
+
+
+def install_metadata_dispatch(scope, owner):
+    """Replace declared call-site bindings, retaining vendor schemas and shapes."""
+    operators = _install_meta_device_redirects(scope)
+    installed = {}
+    for name, (operator, schema) in operators.items():
+        original = getattr(owner, name)
         scope.replace(owner, name, _metadata_dispatch(original, operator))
-        installed[name] = str(operator._schema)
+        installed[name] = schema
     return installed
+
+
+def _lift_kernel_frame_to_meta(frame):
+    """Lift CPU KernelFrame tensors to Meta for shape-only metadata inference."""
+    from dataclasses import replace
+
+    if frame is None:
+        return None
+    if frame.cu_seqlens.device.type != "cpu":
+        return frame
+    return replace(
+        frame,
+        cu_seqlens=frame.cu_seqlens.to("meta"),
+        seqused=frame.seqused.to("meta"),
+        residual=None if frame.residual is None else frame.residual.to("meta"),
+    )
+
+
+def install_v4_1_metadata_dispatch(scope):
+    """Route V4.1 AI_CPU metadata builders through vendor Meta shape inference."""
+    from importlib import import_module
+
+    operators = _install_meta_device_redirects(scope)
+    sparse_owner = import_module("torchtitan_npu.override.deepseek_v4_1.sparse_attn.ascendc")
+    indexer_owner = import_module("torchtitan_npu.override.deepseek_v4_1.lightning_indexer.ascendc")
+
+    original_aicpu = sparse_owner.build_aicpu_metadata
+    original_indexer = indexer_owner.build_indexer_metadata
+
+    @wraps(original_aicpu)
+    def meta_aicpu_metadata(*, ratio, q, swa_k, cmp_k, geometry):
+        return original_aicpu(
+            ratio=ratio,
+            q=_lift_kernel_frame_to_meta(q),
+            swa_k=_lift_kernel_frame_to_meta(swa_k),
+            cmp_k=_lift_kernel_frame_to_meta(cmp_k),
+            geometry=geometry,
+        )
+
+    @wraps(original_indexer)
+    def meta_indexer_metadata(*, ratio, q, cmp_k, geometry):
+        return original_indexer(
+            ratio=ratio,
+            q=_lift_kernel_frame_to_meta(q),
+            cmp_k=_lift_kernel_frame_to_meta(cmp_k),
+            geometry=geometry,
+        )
+
+    scope.replace(sparse_owner, "build_aicpu_metadata", meta_aicpu_metadata)
+    scope.replace(indexer_owner, "build_indexer_metadata", meta_indexer_metadata)
+    return {name: schema for name, (_, schema) in operators.items()}

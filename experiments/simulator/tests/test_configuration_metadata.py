@@ -18,6 +18,9 @@ def test_configuration_metadata_keeps_runtime_outside_model_reset():
     debug = models["deepseek_v4_smoketest"]
     assert debug["identity"] == [{"path": ["config"], "value": "deepseek_v4_smoketest"}]
     assert debug["assignments"][-1] == {"path": ["num_mtp_modules"], "value": 0}
+    for name in ("omni100t_dsa", "omni100t_dsa_host", "omni100t_dsa_tiny", "omni100t_dsa_tiny_host"):
+        assert models[name]["assignments"][-1] == {"path": ["num_mtp_modules"], "value": 2}
+        assert next(field["default"] for field in models[name]["fields"] if field["path"] == ["num_mtp_modules"]) == 2
     fields = {tuple(field["path"]): field for field in debug["fields"]}
     assert fields[("model_overrides", "dim")]["default"] == 256
     assert fields[("model_overrides", "n_layers")]["default"] == 4
@@ -28,6 +31,7 @@ def test_configuration_metadata_keeps_runtime_outside_model_reset():
         assert not any(field["path"][0] == "model_overrides" for field in models[name]["fields"])
     common = {tuple(field["path"]): field for field in catalog["fields"]}
     assert common[("seq_len",)]["default"] == 128
+    assert common[("enable_omni_fusion",)]["default"] is False
     assert common[("mixed_precision_reduce",)]["default"] == "bfloat16"
     assert [c["value"] for c in common[("mixed_precision_reduce",)]["choices"]] == ["bfloat16", "float32"]
     assert common[("memory_offload_optimizer_states",)]["default"] is False
@@ -84,7 +88,7 @@ def test_draft_closed_fields_and_nested_geometry_probe_native_combinations():
     assert modes["selective"]["failed_check"] is None and modes["selective"]["failed_path"] is None
     assert not modes["full"]["available"] and "selective" in modes["full"]["reason"]
     target = describe_configuration_field(config, ["target_npu_device_type"])
-    assert [(i["value"], i["available"]) for i in target["field"]["choices"]] == [("non_a5", True), ("a5", False)]
+    assert [(i["value"], i["available"]) for i in target["field"]["choices"]] == [("non_a5", True), ("a5", True)]
     result = describe_configuration_field(config, ["model_overrides", "moe_args", "top_k"], candidates=[1, -1])
     assert [i["available"] for i in result["field"]["choices"]] == [True, False]
     assert config.model_overrides is None

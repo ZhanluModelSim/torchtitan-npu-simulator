@@ -74,8 +74,8 @@ def test_k3_1_sparse_capture_retains_selection_gradients_and_frozen_memory(world
     names = [node.annotations["raw_op_type"] for node in nodes]
     selected = "npu.npu_sparse_flash_attention.default"
     selected_grad = "npu.npu_sparse_flash_attention_grad.default"
-    assert "kimi_sim.dsa_indexer.default" in names
-    assert "kimi_sim.dsa_attention.default" not in names
+    assert "virt.dsa_indexer.default" in names
+    assert "virt.dsa_attention.default" not in names
     assert "npu.npu_fusion_attention_v3.default" not in names
     fwd = next(node for node in nodes if node.annotations["raw_op_type"] == selected)
     bwd = next(node for node in nodes if node.annotations["raw_op_type"] == selected_grad)

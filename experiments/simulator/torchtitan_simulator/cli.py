@@ -23,7 +23,7 @@ def main(argv=None):
     parser.add_argument("--simulation.world-size", dest="world_size", type=int, default=1)
     parser.add_argument("--simulation.logical-rank", dest="logical_rank", type=int, default=0)
     parser.add_argument(
-        "--simulation.target-npu-device-type", dest="target_npu_device_type", choices=["non_a5", "a5"], default="non_a5"
+        "--simulation.target-npu-device-type", dest="target_npu_device_type", choices=["non_a5", "a5"], default="a5"
     )
     for option, destination, choices, default in (
         ("dtype", "training_dtype", ["float32", "bfloat16"], None),
@@ -52,10 +52,16 @@ def main(argv=None):
         "--simulation.memory-offload-optimizer-states", dest="memory_offload_optimizer_states", action="store_true"
     )
     parser.add_argument(
-        "--simulation.enable-sla2-fusion",
-        dest="enable_sla2_fusion",
+        "--simulation.enable-omni-fusion",
+        dest="enable_omni_fusion",
         action="store_true",
-        help="Opt-in the multi_head_moe SLA2 virtual fusions; the default runs the reference eager operators",
+        help="Capture Omni100T DSA norm, rotary, causal attention, MoE reordering, SwiGLU and stream fusions",
+    )
+    parser.add_argument(
+        "--simulation.enable-bsa-fusion",
+        dest="enable_bsa_fusion",
+        action="store_true",
+        help="Opt-in the multi_head_moe BSA virtual fusion; the default runs the reference eager operators",
     )
     parser.add_argument(
         "--simulation.kimi-k31-short-sparse",

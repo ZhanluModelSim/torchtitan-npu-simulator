@@ -9,7 +9,11 @@ DP/FSDP/HSDP and EP follow the shared decoder recipe: native AC policy first,
 then ``apply_fsdp_to_decoder`` (routed experts land on the expert FSDP mesh
 when EP > 1). The ``spmd_types`` sharding-config backend is the only supported
 backend -- the shared decoder seam removed ``full_dtensor``'s input path
-stack-wide, and the entry rejects it (and any other backend) fail-fast.
+stack-wide, and the entry rejects it (and any other backend) fail-fast. The
+small dim-0 parameters that dim-0 sharding would pad (the multimodal
+``pos_embed`` tables, ``modality_type_embedding`` and the GDN2 ``da_proj``)
+ride a replicated FSDP unit and all-reduce their gradients instead (see
+``_system3_replicated_params``).
 
 TP and CP fail fast: the ISA/GDN2 head axes and the mHC branch mixing would
 need head-sharded layouts, and the compressed KV grid, GDN2 state and Engram
@@ -56,6 +60,55 @@ def _shard_system3_engram_tables(
             if wire_replicas is not None:
                 wire_replicas(edp_mesh=edp_mesh, edp_mesh_dims=edp_mesh_dims)
     return ignored_params
+
+
+def _system3_replicated_params(model, *, fsdp_world: int) -> set[torch.nn.Parameter]:
+    """Owner-approved dim-0 parameters that ride a replicated FSDP unit.
+
+    Dim-0 FSDP sharding pads every parameter with ``dim0 % fsdp_world != 0``
+    up to the next multiple of ``fsdp_world`` in every all-gather and
+    reduce-scatter of its FSDP unit. At the production geometry
+    (``preview40t_l20_multimodal``, dp_shard 1024) the dim-0 padding audit
+    flags 183 parameters worth 59.45 GB/step of padded communication; the
+    dominated entries move to a replicated FSDP placement instead: stored
+    whole (no padding, no all-gather) and all-reduced over the DP mesh in
+    backward. Included:
+
+    - the image/audio/haptic ``pos_embed`` ([1, frames, width], dim-0 padded
+      1024x: 25.8/19.3/12.9 GB/step of padded all-gather+reduce-scatter, vs
+      34/25/17 MB replicate all-reduce),
+    - ``modality_type_embedding`` ([5, hidden], 204.8x: 100.7 -> 0.7 MB),
+    - the GDN2 ``da_proj`` weights ([heads*da, hidden], 5.33x: 100.7 ->
+      25.2 MB per layer, 15 layers in the audited geometry).
+
+    Excluded on purpose: the ratio-1.33 encoder weights (audio ``mlp_down``/
+    ``qkv``/``stem_conv2``), whose replicate all-reduce exactly equals the
+    padded all-gather+reduce-scatter (a layout change, not a placement
+    change, is the real fix — the HyperMix ``fn`` precedent); the ratio-2.0
+    point3d/haptic MLP and attention output weights, whose per-step padding
+    is below the 2 MiB/step threshold; and the remaining tail (``mix_weights``
+    256x but 24 KB, ``da_norm``, the encoder norms, the small stems and
+    ``mlp_in`` — all below the same threshold). The MoE router carries no
+    dim-0 padding at this geometry (its weight is [hidden, experts]).
+
+    No-op at ``fsdp_world == 1``: a single-rank world neither pads nor
+    all-gathers, so the plain FSDP path stays byte-identical there.
+    """
+    if fsdp_world <= 1:
+        return set()
+    replicated: set[torch.nn.Parameter] = set()
+    modality_encoder = getattr(model, "modality_encoder", None)
+    if modality_encoder is not None:
+        for encoder_name in ("image_encoder", "audio_encoder", "haptic_encoder"):
+            encoder = getattr(modality_encoder, encoder_name, None)
+            if encoder is not None:
+                replicated.add(encoder.pos_embed)
+        replicated.add(modality_encoder.modality_type_embedding.weight)
+    for block in model.layers.values():
+        da_proj = getattr(block.attention, "da_proj", None)
+        if da_proj is not None:
+            replicated.add(da_proj.weight)
+    return replicated
 
 
 def parallelize_system3(
@@ -110,10 +163,15 @@ def parallelize_system3(
         edp_mesh=edp_mesh if parallel_dims.ep_enabled else dp_mesh,
         edp_mesh_dims=edp_mesh_dims if parallel_dims.ep_enabled else dp_mesh_dims,
     )
+    # Replicate+all-reduce rides the spmd_types DTensor path (the replicated
+    # unit takes the routed-expert spec path there); CP is rejected above, so
+    # the FSDP world is the dp_shard axis alone.
+    replicated_params = _system3_replicated_params(model, fsdp_world=parallel_dims.dp_shard)
     apply_fsdp_to_decoder(
         model,
         dp_mesh,
         ignored_params=ignored_params,
+        replicated_params=replicated_params,
         param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
         pp_enabled=parallel_dims.pp_enabled,

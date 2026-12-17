@@ -24,7 +24,50 @@ from torchtitan.distributed.fsdp import (
 from torchtitan.tools.logging import logger
 
 if TYPE_CHECKING:
+    from torch.distributed.fsdp._fully_shard._fsdp_common import HSDPMeshInfo
     from torchtitan.models.common.decoder import Decoder
+
+
+def _build_replicated_mesh_info(
+    dp_mesh: DeviceMesh,
+    dp_mesh_dims: "DataParallelMeshDims | None" = None,
+) -> "HSDPMeshInfo":
+    """Degenerate HSDP mesh info: replicate over the whole DP mesh, shard over one rank.
+
+    A parameter placed on this mesh info forms its own FSDP unit with
+    ``shard_mesh_size=1``: the full (unsharded) parameter is stored, dim-0
+    sharding never pads it, and unshard all-gathers nothing (world size 1).
+    Backward sums the gradient over the replicate axis, i.e. one all-reduce
+    across the whole DP mesh — the FSDP2-native "replicate + all_reduce"
+    placement for parameters whose dim-0 sharding would pad the all-gather
+    bucket.
+
+    Without ``dp_mesh_dims`` (plain fsdp2 storage) the mesh info is built
+    directly. With ``dp_mesh_dims`` (spmd_types / full_dtensor storage) the
+    mesh info must be SPMD-flavored: the spmd_types storage resolution
+    requires a named full storage mesh and DP axes to type as ``spmd.R``, so
+    the caller's DP axes are redeclared as replicate-only dims on the same
+    storage mesh and the group takes the same spec path as its neighbors.
+    The one-rank shard dim never appears in the SPMD dim names.
+    """
+    from torch.distributed.fsdp._fully_shard._fsdp_common import HSDPMeshInfo
+
+    world = dp_mesh.size()
+    mesh = DeviceMesh(
+        dp_mesh.device_type,
+        torch.arange(world).view(world, 1),
+        mesh_dim_names=("dp_replicate", "fsdp"),
+    )
+    if dp_mesh_dims is not None:
+        dp_names = (*dp_mesh_dims.shard_names, *dp_mesh_dims.replicate_names)
+        return HSDPMeshInfo(
+            mesh,
+            shard_mesh_dim=1,
+            replicate_mesh_dim=0,
+            dp_mesh_dims=DataParallelMeshDims(shard=None, replicate=dp_names),
+            spmd_mesh=dp_mesh,
+        )
+    return HSDPMeshInfo(mesh, shard_mesh_dim=1, replicate_mesh_dim=0)
 
 
 def apply_fsdp_to_vision_encoder(
@@ -73,6 +116,7 @@ def apply_fsdp_to_decoder(
     enable_symm_mem: bool = False,
     *,
     ignored_params: set[nn.Parameter] | None = None,
+    replicated_params: set[nn.Parameter] | None = None,
 ):
     """
     Apply data parallelism (via FSDP2) to a decoder-style transformer model.
@@ -113,6 +157,15 @@ def apply_fsdp_to_decoder(
         edp_mesh_dims: Sibling of ``dp_mesh_dims`` for the sparse SPMD mesh
             used by routed experts. ``None`` outside full_dtensor.
         ignored_params: Parameters managed outside FSDP, forwarded to every shard.
+        replicated_params: Parameters placed on a replicated FSDP unit
+            (``shard_mesh_size=1``) instead of the dim-0 shard: stored whole
+            with no all-gather, gradients all-reduced over the DP mesh in
+            backward. Intended for small dim-0 parameters whose sharding
+            would pad the all-gather/reduce-scatter buckets. Works with both
+            plain parameters (fsdp2 backend) and DTensor parameters riding a
+            full SPMD mesh (spmd_types / full_dtensor backends), where the
+            replicated unit takes the same TP/EP spec path as the routed
+            experts.
         enable_symm_mem (bool): Whether to enable symmetric-memory FSDP
             communication.
     """
@@ -131,6 +184,36 @@ def apply_fsdp_to_decoder(
 
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(reshard_after_forward_policy, pp_enabled)
 
+    replicate_mesh_info = None
+    replicate_set: set[nn.Parameter] = set()
+    if replicated_params:
+        replicate_mesh_info = _build_replicated_mesh_info(dp_mesh, dp_mesh_dims)
+        replicate_set = replicated_params
+
+    def _replicate_placement(
+        base_fn: Any | None = None,
+    ) -> Any | None:
+        """Wrap a per-param placement fn with the replicated-unit diversion.
+
+        ``None`` (no base fn) stays ``None`` when nothing is replicated, so
+        the plain FSDP calls keep their fast path unchanged.
+        """
+        if replicate_mesh_info is None:
+            return base_fn
+        from torch.distributed.fsdp._fully_shard._fsdp_common import ShardPlacementResult
+
+        def placement_fn(
+            param: nn.Parameter,
+            _base_fn: Any | None = base_fn,
+            _replicated: set[nn.Parameter] = replicate_set,
+            _mesh_info: Any = replicate_mesh_info,
+        ) -> Any:
+            if param in _replicated:
+                return ShardPlacementResult(placement=Shard(0), mesh_info=_mesh_info)
+            return _base_fn(param) if _base_fn is not None else None
+
+        return placement_fn
+
     if model.enable_weight_tying:
         # When weights are tied, tok_embeddings and output share the same parameter.
         # Group them together in one FSDP unit to avoid duplicate all-gathers.
@@ -139,6 +222,7 @@ def apply_fsdp_to_decoder(
             modules,
             **fsdp_config,
             reshard_after_forward=reshard_after_forward_policy == "always",
+            shard_placement_fn=_replicate_placement(),
         )
     else:
         if model.tok_embeddings is not None:
@@ -146,6 +230,7 @@ def apply_fsdp_to_decoder(
                 model.tok_embeddings,
                 **fsdp_config,
                 reshard_after_forward=reshard_after_forward,
+                shard_placement_fn=_replicate_placement(),
             )
         # As an optimization, do not reshard_after_forward the last layers
         # by default since FSDP would prefetch them immediately.
@@ -154,6 +239,7 @@ def apply_fsdp_to_decoder(
                 [model.norm, model.lm_head],
                 **fsdp_config,
                 reshard_after_forward=reshard_after_forward_policy == "always",
+                shard_placement_fn=_replicate_placement(),
             )
 
     for layer_id, transformer_block in model.layers.items():
@@ -189,6 +275,7 @@ def apply_fsdp_to_decoder(
                     transformer_block,
                     **fsdp_config,
                     reshard_after_forward=reshard_after_forward,
+                    shard_placement_fn=_replicate_placement(),
                 )
             elif ep_degree == 1:
                 # ep_degree == 1 but need Shard(1) for experts to avoid padding
@@ -204,7 +291,7 @@ def apply_fsdp_to_decoder(
                     transformer_block,
                     **fsdp_config,
                     reshard_after_forward=reshard_after_forward,
-                    shard_placement_fn=_experts_shard_placement_fn,
+                    shard_placement_fn=_replicate_placement(_experts_shard_placement_fn),
                 )
             else:
                 # ep_degree > 1: per-param mesh
@@ -244,16 +331,17 @@ def apply_fsdp_to_decoder(
                     transformer_block,
                     **fsdp_config,
                     reshard_after_forward=reshard_after_forward,
-                    shard_placement_fn=_shard_placement_fn,
+                    shard_placement_fn=_replicate_placement(_shard_placement_fn),
                 )
         else:
             fully_shard(
                 transformer_block,
                 **fsdp_config,
                 reshard_after_forward=reshard_after_forward,
+                shard_placement_fn=_replicate_placement(),
             )
 
-    fully_shard(model, **fsdp_config)
+    fully_shard(model, **fsdp_config, shard_placement_fn=_replicate_placement())
 
     if enable_symm_mem:
         enable_fsdp_symm_mem(model)

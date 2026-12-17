@@ -34,6 +34,10 @@ def test_metadata_lift_preserves_views_and_repeated_identity_but_keeps_host_spli
     assert lifted.send_splits_tensor is splits
 
 
+# Vendor Meta exposes one of two opaque int32 buffer lengths across CANN builds.
+_FORWARD_METADATA_SHAPES = ((1024,), (2048,))
+
+
 def test_selected_li_metadata_uses_vendor_shape_without_device_initialization():
     prepared = prepare_config(SimulationConfig())
     from torchtitan_npu.override.deepseek_v4.sparse_attn import ascendc
@@ -58,24 +62,22 @@ def test_selected_li_metadata_uses_vendor_shape_without_device_initialization():
             cmp_ratio=4,
         )
 
-    # LI's public vendor Meta implementation and C++ definition both specify
-    # 1024 int32 entries; this test checks geometry, not opaque device values.
     assert metadata.device.type == "meta"
-    assert metadata.shape == (1024,) and metadata.dtype == torch.int32
+    assert metadata.shape in _FORWARD_METADATA_SHAPES and metadata.dtype == torch.int32
     assert torch.equal(cu_q, torch.tensor([0, 128], dtype=torch.int32))
     assert ascendc.lightning_indexer_metadata is original
 
 
 @pytest.mark.parametrize(
-    "name,size",
+    "name,shapes",
     [
-        ("lightning_indexer_metadata", 1024),
-        ("sparse_flash_mla_metadata", 1024),
-        ("sparse_flash_mla_grad_metadata", 1024),
-        ("sparse_lightning_indexer_kl_loss_grad_metadata", 64),
+        ("lightning_indexer_metadata", _FORWARD_METADATA_SHAPES),
+        ("sparse_flash_mla_metadata", _FORWARD_METADATA_SHAPES),
+        ("sparse_flash_mla_grad_metadata", ((1024,),)),
+        ("sparse_lightning_indexer_kl_loss_grad_metadata", ((64,),)),
     ],
 )
-def test_vendor_metadata_dispatch_preserves_consumer_dependency_and_restores_scope(name, size):
+def test_vendor_metadata_dispatch_preserves_consumer_dependency_and_restores_scope(name, shapes):
     prepared = prepare_config(SimulationConfig())
     from torchtitan_npu.override.deepseek_v4.sparse_attn import ascendc
 
@@ -96,7 +98,7 @@ def test_vendor_metadata_dispatch_preserves_consumer_dependency_and_restores_sco
         native = next(
             node for node in nodes.values() if node.annotations["raw_op_type"] == f"cann_ops_transformer.{name}.default"
         )
-        assert result.shape == (size,) and result.dtype == torch.int32 and result.device.type == "meta"
+        assert result.shape in shapes and result.dtype == torch.int32 and result.device.type == "meta"
         assert native.successors
         assert all(native.op_id in nodes[key].predecessors for key in native.successors)
         assert getattr(ascendc, name) is original
@@ -141,16 +143,16 @@ def test_healthy_vendor_metadata_meta_kernel_is_not_overridden():
 
 @pytest.mark.parametrize("call_style", ["positional", "keyword"])
 @pytest.mark.parametrize(
-    "name,key_heads,size",
+    "name,key_heads,shapes",
     [
-        ("lightning_indexer_metadata", "num_heads_k", 1024),
-        ("sparse_flash_mla_metadata", "num_heads_kv", 1024),
-        ("sparse_flash_mla_grad_metadata", "num_heads_kv", 1024),
-        ("sparse_lightning_indexer_kl_loss_grad_metadata", "num_heads_k", 64),
+        ("lightning_indexer_metadata", "num_heads_k", _FORWARD_METADATA_SHAPES),
+        ("sparse_flash_mla_metadata", "num_heads_kv", _FORWARD_METADATA_SHAPES),
+        ("sparse_flash_mla_grad_metadata", "num_heads_kv", ((1024,),)),
+        ("sparse_lightning_indexer_kl_loss_grad_metadata", "num_heads_k", ((64,),)),
     ],
 )
 def test_opaque_vendor_metadata_wrapper_uses_schema_and_keeps_native_dependencies(
-    monkeypatch, name, key_heads, size, call_style
+    monkeypatch, name, key_heads, shapes, call_style
 ):
     prepared = prepare_config(SimulationConfig())
     from torchtitan_npu.override.deepseek_v4.sparse_attn import ascendc
@@ -180,7 +182,7 @@ def test_opaque_vendor_metadata_wrapper_uses_schema_and_keeps_native_dependencie
     assert native[0].attrs["head_dim"] == 128
     assert native[0].successors
     assert all(native[0].op_id in nodes[key].predecessors for key in native[0].successors)
-    assert result.shape == (size,) and result.dtype == torch.int32 and result.device.type == "meta"
+    assert result.shape in shapes and result.dtype == torch.int32 and result.device.type == "meta"
     assert cpu_offsets.device.type == "cpu" and cpu_offsets.tolist() == [0, 128]
     assert getattr(ascendc, name) is opaque
 
@@ -237,3 +239,38 @@ def test_native_smoke_with_opaque_metadata_wrappers_keeps_gradients_and_memory(m
     assert actual["capture_validation"]["graph_acyclic"]
     assert actual["capture_validation"]["peak_storage_unique"]
     assert all(getattr(ascendc, name) is opaque for name in METADATA_OPERATORS)
+
+
+def test_dsv4_carry_bounds_meta_bridge_preserves_multidoc_shape_and_restores_scope():
+    from torchtitan_simulator.compat.deepseek_v4 import (
+        install_deepseek_v4_input_adapter,
+        install_deepseek_v4_meta_support,
+    )
+    from torchtitan_simulator.compat.patches import PatchScope
+
+    from torchtitan_npu.models.deepseek_v4.cp_compressor import CarryExchange
+    from torchtitan_npu.models.deepseek_v4.metadata import KernelFrame
+    from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
+
+    original_bounds = CarryExchange._bounds
+    had_build_masks = hasattr(DeepSeekV4Model, "build_attention_masks")
+    carry = CarryExchange(CarryExchange.Config(ratio=4))
+    frame = to_meta_metadata(
+        KernelFrame(
+            cu_seqlens=torch.tensor([0, 64, 160, 256], dtype=torch.int32),
+            seqused=torch.tensor([64, 96, 96], dtype=torch.int32),
+        )
+    )
+    with pytest.raises(RuntimeError, match="abort"), PatchScope() as scope:
+        install_deepseek_v4_input_adapter(scope)
+        install_deepseek_v4_meta_support(scope)
+        assert hasattr(DeepSeekV4Model, "build_attention_masks")
+        bounds = carry._bounds(frame.cu_seqlens, first=124, width=132)
+        assert bounds.device.type == "meta" and bounds.dtype == torch.int32
+        assert bounds.shape == (3,)
+        assert bounds._sim_host_attention_values == (0, 36, 132)
+        with pytest.raises(RuntimeError, match="host cu_seqlens"):
+            carry._bounds(torch.empty(3, dtype=torch.int32, device="meta"), first=0, width=128)
+        raise RuntimeError("abort")
+    assert CarryExchange._bounds is original_bounds
+    assert hasattr(DeepSeekV4Model, "build_attention_masks") is had_build_masks

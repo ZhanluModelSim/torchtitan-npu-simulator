@@ -55,6 +55,8 @@ def run_simulation_step(
     forward_backward_step: Callable[..., torch.Tensor],
     input_dict: dict[str, torch.Tensor],
     labels: torch.Tensor,
+    extra_loss_inputs: dict[str, torch.Tensor] | None = None,
+    extra_initial_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
     optimizer_step: Callable[[], None],
     lr_scheduler_step: Callable[[], None],
     local_batch_size: int,
@@ -78,7 +80,12 @@ def run_simulation_step(
     scoped_backward_phases: bool = False,
 ) -> WorkloadGraph:
     """Capture one non-PP microbatch, or the configured PP schedule, and
-    return the resulting four-layer WorkloadGraph. Bypasses
+    return the resulting four-layer WorkloadGraph. `extra_loss_inputs`
+    declares caller-owned tensors (e.g. offline-distillation teacher
+    outputs) that predate the step: they join `input_dict`/`labels` in the
+    initial-memory registration so the estimator sees their step-start
+    residency instead of inferring an external-input lifecycle at first
+    use. Bypasses
     `Trainer.train_step()` deliberately: that method's `dist_sum`-based
     token counting and loss/grad-norm logging both call `.item()` on
     device tensors, which raises under meta-device execution (see design
@@ -98,6 +105,10 @@ def run_simulation_step(
 
     if gradient_accumulation < 1:
         raise ValueError("gradient_accumulation must be positive")
+    if extra_loss_inputs:
+        for name, tensor in extra_loss_inputs.items():
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"extra loss input {name!r} must be a torch.Tensor")
     if parallel_dims.pp_enabled and gradient_accumulation > 1:
         raise ValueError(
             "PP gradient accumulation across multiple schedule steps is not supported by simulator capture"
@@ -200,6 +211,7 @@ def run_simulation_step(
         default_collective_context,
     )
     from torchtitan_simulator.capture.optimizer import (
+        collect_optimizer_state_refs_and_layers,
         optimizer_state_values,
         optimizer_workspace_values,
         split_optimizer_state_residency,
@@ -209,6 +221,7 @@ def run_simulation_step(
     )
 
     optimizer_state_tensors = None
+    optimizer_state_layers = None
     optimizer_host_state_tensors = None
     optimizer_workspace_tensors = None
     get_optional_mesh = getattr(parallel_dims, "get_optional_mesh", None)
@@ -229,7 +242,15 @@ def run_simulation_step(
         if initial_states is not None:
             initial_states, _host_initial_states = split_optimizer_state_residency(initial_states)
         capture.record_initial_memory_tensors(
-            (input_dict, labels, global_valid_tokens, initial_states, workspace)
+            (
+                input_dict,
+                labels,
+                global_valid_tokens,
+                initial_states,
+                workspace,
+                extra_loss_inputs or {},
+                extra_initial_tensors or (),
+            )
         )
         if enable_memory_tracking:
             optimizer_workspace_tensors = capture.memory_tensor_refs(workspace, name_prefix="optimizer_workspace")
@@ -276,7 +297,13 @@ def run_simulation_step(
         states = optimizer_state_values(optimizer_step)
         if enable_memory_tracking and states is not None:
             device_states, host_states = split_optimizer_state_residency(states)
-            optimizer_state_tensors = capture.memory_tensor_refs(device_states, name_prefix="optimizer_state")
+            optimizer_state_tensors, optimizer_state_layers = collect_optimizer_state_refs_and_layers(
+                device_states,
+                capture=capture,
+                model_parts=model_parts,
+                optimizer_step=optimizer_step,
+                name_prefix="optimizer_state",
+            )
             if any(host_states):
                 optimizer_host_state_tensors = capture.memory_tensor_refs(
                     host_states, name_prefix="optimizer_host_state"
@@ -376,6 +403,7 @@ def run_simulation_step(
             storage_lifetimes=capture.storage_lifetime_events(),
             initial_tensors=capture.initial_memory_tensors(),
             optimizer_state_tensors=optimizer_state_tensors,
+            optimizer_state_layers=optimizer_state_layers,
             optimizer_workspace_tensors=optimizer_workspace_tensors,
             host_optimizer_state_refs=optimizer_host_state_tensors,
             counted_device_type=memory_device_type,

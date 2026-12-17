@@ -54,6 +54,33 @@ def causal_fusion_attention_v3(query, key, value, scale=None):
     )
 
 
+def masked_fusion_attention_v3(query, key, value, visible):
+    """Full BNSD mask for hard-selected GQA. The mask already includes causality."""
+    import torch_npu
+
+    if visible.dtype != torch.bool or visible.shape != (query.size(0), 1, query.size(2), key.size(2)):
+        raise ValueError("Masked GQA requires a boolean [batch, 1, query, key] visibility mask")
+    if key.shape != value.shape or query.size(1) % key.size(1):
+        raise ValueError("Masked GQA requires matching KV and a whole number of query groups")
+    # NPU masks exclude True positions, opposite to SDPA. A compressed
+    # triangular template cannot encode the per-query top-k selection.
+    return _FusionAttentionV3MetaAutograd.apply(
+        query,
+        key,
+        value,
+        ~visible,
+        None,
+        query.size(1),
+        query.size(-1) ** -0.5,
+        2147483647,
+        2147483647,
+        torch_npu.npu_fusion_attention_v3,
+        "BNSD",
+        0,
+        None,
+    )
+
+
 class _FusionAttentionV3MetaAutograd(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -285,7 +312,9 @@ class _NpuFusionAttentionMetaAutograd(torch.autograd.Function):
     def forward(ctx, query, key, value, head_num, scale, original):
         # Call the raw op, not the torch_npu wrapper: the wrapper queries the
         # device count, which fails in device-less Meta containers. The Meta
-        # kernels registered above make this dispatch pure.
+        # kernels registered at install time make this dispatch pure; a build
+        # that refuses registration raises during install and never reaches
+        # this class.
         result = torch.ops.npu.npu_fusion_attention.default(
             query, key, value, head_num, "BSND", scale=scale, keep_prob=1.0, sparse_mode=0
         )
@@ -346,9 +375,23 @@ def install_npu_fusion_attention_autograd(scope):
     # deregisters its impls and the vendor device-touching Meta kernel
     # would win the dispatch again.
     global _NPU_FA_META_LIBRARY
-    _NPU_FA_META_LIBRARY = torch.library.Library("npu", "FRAGMENT")
-    _NPU_FA_META_LIBRARY.impl("npu_fusion_attention", _npu_fusion_attention_meta, "Meta")
-    _NPU_FA_META_LIBRARY.impl("npu_fusion_attention_grad", _npu_fusion_attention_grad_meta, "Meta")
+    try:
+        _NPU_FA_META_LIBRARY = torch.library.Library("npu", "FRAGMENT")
+        _NPU_FA_META_LIBRARY.impl("npu_fusion_attention", _npu_fusion_attention_meta, "Meta")
+        _NPU_FA_META_LIBRARY.impl("npu_fusion_attention_grad", _npu_fusion_attention_grad_meta, "Meta")
+    except RuntimeError as error:
+        # Newer torch_npu ships its own device-touching python Meta kernel for
+        # these ops and refuses re-registration. In that build the dispatch
+        # would reach the vendor kernel, which fails without hardware, so the
+        # encoder attention nodes (npu_fusion_attention, npu_fusion_attention_grad)
+        # could not appear in the captured stream either way. Fail loudly
+        # instead of silently degrading to an attention-less capture.
+        raise RuntimeError(
+            "npu_fusion_attention/npu_fusion_attention_grad Meta registration was "
+            "refused by this torch_npu build; capture cannot record encoder "
+            "attention without hardware. Install the matching torch_npu version "
+            f"or run on a device: {error}"
+        ) from error
 
     seam = fusion_attention._encoder_fusion_attention
 

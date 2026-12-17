@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, TypedDict
 
-from torchtitan_simulator.memory.layer_scope import activation_layer_scope
+from torchtitan_simulator.memory.layer_scope import activation_layer_scope, layer_scope_sort_key
 
 
 class LayerOffloadTransfer(TypedDict):
@@ -24,7 +24,9 @@ class MemorySummary(TypedDict):
     steady_state_backward_active_bytes_peak: int | None
     steady_state_optimizer_active_bytes_peak: int | None
     persistent_param_bytes: int
+    persistent_param_bytes_by_layer: dict[str, int]
     optimizer_state_bytes: int | None
+    optimizer_state_bytes_by_layer: dict[str, int] | None
     host_param_bytes: int
     host_optimizer_state_bytes: int | None
     activation_offload_by_layer: list[LayerOffloadTransfer]
@@ -219,6 +221,7 @@ class MemoryPlan:
     offload_ac_saved_tensors: bool = False
     offload_optimizer_states: bool = False
     persistent_param_bytes: int = 0
+    persistent_param_bytes_by_layer: dict[str, int] = field(default_factory=dict)
     persistent_buffer_bytes: int = 0
     host_param_bytes: int = 0
     host_optimizer_state_bytes: int | None = None
@@ -245,6 +248,7 @@ class MemoryPlan:
     capture_metadata: dict[str, Any] = field(default_factory=dict)
 
     optimizer_state_bytes: int | None = None
+    optimizer_state_bytes_by_layer: dict[str, int] | None = None
     optimizer_state_storage_count: int | None = None
     steady_state_peak_active_bytes: int | None = None
     steady_state_forward_peak_active_bytes: int | None = None
@@ -264,14 +268,18 @@ class MemoryPlan:
         ]
 
     def to_summary_dict(self) -> MemorySummary:
-        """Return six per-rank budgets and one per-layer offload payload list."""
+        """Return per-rank budgets, per-layer static breakdowns, and per-layer offload payloads."""
         return {
             "steady_state_active_bytes_peak": self.steady_state_peak_active_bytes,
             "steady_state_forward_active_bytes_peak": self.steady_state_forward_peak_active_bytes,
             "steady_state_backward_active_bytes_peak": self.steady_state_backward_peak_active_bytes,
             "steady_state_optimizer_active_bytes_peak": self.steady_state_optimizer_peak_active_bytes,
             "persistent_param_bytes": self.persistent_param_bytes,
+            "persistent_param_bytes_by_layer": dict(self.persistent_param_bytes_by_layer),
             "optimizer_state_bytes": self.optimizer_state_bytes,
+            "optimizer_state_bytes_by_layer": (
+                None if self.optimizer_state_bytes_by_layer is None else dict(self.optimizer_state_bytes_by_layer)
+            ),
             "host_param_bytes": self.host_param_bytes,
             "host_optimizer_state_bytes": self.host_optimizer_state_bytes,
             "activation_offload_by_layer": self._activation_offload_by_layer(),
@@ -293,13 +301,10 @@ class MemoryPlan:
                 payloads = sizes.setdefault(layer, {})
                 payloads[storage] = max(payloads.get(storage, 0), size)
 
-        def order(layer: str) -> tuple[int, int, str]:
-            scope = activation_layer_scope(layer)
-            if scope:
-                return (1 if scope.startswith("mtp_layers.") else 0, int(scope.rsplit(".", 1)[1]), layer)
-            return (2, 0, layer)
-
-        return [{"layer": layer, "transfer_bytes": sum(sizes[layer].values())} for layer in sorted(sizes, key=order)]
+        return [
+            {"layer": layer, "transfer_bytes": sum(sizes[layer].values())}
+            for layer in sorted(sizes, key=layer_scope_sort_key)
+        ]
 
     def _checkpoint_saved_activations_by_marker(self) -> dict[str, dict[str, Any]]:
         instances_by_marker: dict[

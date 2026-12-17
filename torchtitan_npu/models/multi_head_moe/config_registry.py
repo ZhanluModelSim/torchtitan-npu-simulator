@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Native training configurations for the SLA2 + Multi-Head-MoE decoder.
+"""Native training configurations for the BSA + Multi-Head-MoE decoder.
 
 The reference geometry (``external_models/multi_head_moe``) is a 2.5T preview:
 dim=8192, 80 layers, 32 MoE heads x 896 experts. The debug flavor shrinks the
@@ -33,46 +33,41 @@ from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
 from .model import (
-    BlockRouter,
-    InnerBlockSLA2,
+    BSAAttention,
+    InnerBlockBSA,
     MultiHeadGate,
     MultiHeadMoE,
     MultiHeadMoEModel,
     RMSNorm,
     RopeGeometry,
-    SLA2Attention,
     TransformerBlock,
 )
 
 _LIN = Linear.Config
 
 
-def _sla2_attention_config(
+def _bsa_attention_config(
     *,
     dim: int,
     n_heads: int,
     head_dim: int,
     block_size: int,
+    bsa_topk_blocks: int,
     norm_eps: float,
     rope_theta: float,
     max_seq_len: int,
-    sla2_topk_ratio_1m: float,
-    sla2_topk_ratio_5m: float,
-    router_proj_dim: int,
-    temp: float,
-) -> SLA2Attention.Config:
+) -> BSAAttention.Config:
     def _head_norm() -> RMSNorm.Config:
         return RMSNorm.Config(dim=head_dim, eps=norm_eps)
 
     def _head_linear() -> _LIN:
         return _LIN(in_features=dim, out_features=n_heads * head_dim, bias=False)
 
-    return SLA2Attention.Config(
+    return BSAAttention.Config(
         n_heads=n_heads,
         head_dim=head_dim,
         block_size=block_size,
-        sla2_topk_ratio_1m=sla2_topk_ratio_1m,
-        sla2_topk_ratio_5m=sla2_topk_ratio_5m,
+        bsa_topk_blocks=bsa_topk_blocks,
         rope_theta=rope_theta,
         rope=RopeGeometry(max_seq_len=max_seq_len),
         to_q=_head_linear(),
@@ -81,15 +76,10 @@ def _sla2_attention_config(
         to_out=_LIN(in_features=n_heads * head_dim, out_features=dim, bias=False),
         norm_q=_head_norm(),
         norm_k=_head_norm(),
-        inner=InnerBlockSLA2.Config(
+        inner=InnerBlockBSA.Config(
             d_head=head_dim,
             n_heads=n_heads,
             block_size=block_size,
-            temp=temp,
-            router=BlockRouter.Config(
-                proj_q=_LIN(in_features=head_dim, out_features=router_proj_dim, bias=False),
-                proj_k=_LIN(in_features=head_dim, out_features=router_proj_dim, bias=False),
-            ),
         ),
     )
 
@@ -102,7 +92,7 @@ def _moe_config(
     head_hidden: int,
     experts_per_head: int,
     k_per_head: int,
-    expert_inter_mult: int,
+    expert_inter_dim: int,
     shared_inter_dim: int,
 ) -> MultiHeadMoE.Config:
     head_total = moe_heads * head_hidden
@@ -128,7 +118,7 @@ def _moe_config(
         routed_experts=RoutedExperts.Config(
             inner_experts=GroupedExperts.Config(
                 dim=head_hidden,
-                hidden_dim=head_hidden * expert_inter_mult,
+                hidden_dim=expert_inter_dim,
                 num_experts=moe_heads * experts_per_head,
                 param_init=experts_init,
             ),
@@ -158,7 +148,7 @@ def _layer_config(
     """Front-2 / back-2 dense layers, Multi-Head MoE in between (reference rule)."""
     is_dense = layer_idx < 2 or layer_idx >= n_layers - 2
     return TransformerBlock.Config(
-        attention=_sla2_attention_config(**attn_kwargs),
+        attention=_bsa_attention_config(**attn_kwargs),
         attention_norm=RMSNorm.Config(dim=dim, eps=norm_eps),
         ffn_norm=RMSNorm.Config(dim=dim, eps=norm_eps),
         feed_forward=(
@@ -176,12 +166,7 @@ def _layer_config(
 
 @dataclass(frozen=True)
 class _Geometry:
-    """Debug geometry: every structural path, shrunk numbers.
-
-    The published 2.5T preview is dim=8192 / 80 layers / 32 heads x 896
-    experts; the debug flavor keeps the layer split (front-2/back-2 dense),
-    the per-head gate and the shared expert with capture-sized widths.
-    """
+    """Debug geometry: every structural path, shrunk numbers (BSA + Multi-Head MoE)."""
 
     dim: int = 256
     vocab_size: int = 102400
@@ -190,19 +175,74 @@ class _Geometry:
     head_dim: int = 64
     inter_dim: int = 512
     block_size: int = 64
-    router_proj_dim: int = 64
-    temp: float = 0.1
+    bsa_topk_blocks: int = 1
     norm_eps: float = 1e-6
     rope_theta: float = 10000.0
-    sla2_topk_ratio_1m: float = 0.005
-    sla2_topk_ratio_5m: float = 0.001
     moe_heads: int = 4
     head_hidden: int = 64
     experts_per_head: int = 16
     k_per_head: int = 4
-    expert_inter_mult: int = 2
+    expert_inter_dim: int = 128
     shared_inter_dim: int = 128
     max_seq_len: int = 4096
+
+
+@dataclass(frozen=True)
+class _MagiExtend1TGeometry(_Geometry):
+    """Magi-Extend 1T geometry: MHA 64x128 (q_dim=8192, dim=4096), BSA 256x256 top-100 KV blocks,
+    4 MoE heads x 768 experts/head, expert_dim=1536, top-20/head, 80 layers, 1080P 30s default=131072.
+    """
+
+    dim: int = 4096
+    vocab_size: int = 102400
+    n_layers: int = 80
+    n_heads: int = 64
+    head_dim: int = 128
+    inter_dim: int = 12288
+    block_size: int = 256
+    bsa_topk_blocks: int = 100
+    norm_eps: float = 1e-6
+    rope_theta: float = 10000.0
+    moe_heads: int = 4
+    head_hidden: int = 1024
+    experts_per_head: int = 768
+    k_per_head: int = 20
+    expert_inter_dim: int = 1536
+    shared_inter_dim: int = 4096
+    max_seq_len: int = 131072
+
+
+@dataclass(frozen=True)
+class _Production2P5TGeometry(_Geometry):
+    """Published 2.5T preview geometry adapted to BSA attention."""
+
+    dim: int = 8192
+    vocab_size: int = 102400
+    n_layers: int = 80
+    n_heads: int = 64
+    head_dim: int = 128
+    inter_dim: int = 16384
+    block_size: int = 64
+    bsa_topk_blocks: int = 1
+    norm_eps: float = 1e-6
+    rope_theta: float = 10000.0
+    moe_heads: int = 32
+    head_hidden: int = 384
+    experts_per_head: int = 896
+    k_per_head: int = 16
+    expert_inter_dim: int = 1536
+    shared_inter_dim: int = 4096
+    max_seq_len: int = 5_000_000
+
+
+def _production_model_config() -> MultiHeadMoEModel.Config:
+    return _model_config_from_geometry(_Production2P5TGeometry())
+
+
+def _production_head_parallel_model_config() -> MultiHeadMoEModel.Config:
+    config = _production_model_config()
+    config.head_parallel = True
+    return config
 
 
 def _make_model_config(
@@ -239,20 +279,16 @@ def _make_model_config(
     )
 
 
-def _debugmodel_model_config() -> MultiHeadMoEModel.Config:
-    g = _Geometry()
+def _model_config_from_geometry(g: _Geometry) -> MultiHeadMoEModel.Config:
     attn_kwargs = dict(
         dim=g.dim,
         n_heads=g.n_heads,
         head_dim=g.head_dim,
         block_size=g.block_size,
+        bsa_topk_blocks=g.bsa_topk_blocks,
         norm_eps=g.norm_eps,
         rope_theta=g.rope_theta,
         max_seq_len=g.max_seq_len,
-        sla2_topk_ratio_1m=g.sla2_topk_ratio_1m,
-        sla2_topk_ratio_5m=g.sla2_topk_ratio_5m,
-        router_proj_dim=g.router_proj_dim,
-        temp=g.temp,
     )
     moe_kwargs = dict(
         dim=g.dim,
@@ -260,7 +296,7 @@ def _debugmodel_model_config() -> MultiHeadMoEModel.Config:
         head_hidden=g.head_hidden,
         experts_per_head=g.experts_per_head,
         k_per_head=g.k_per_head,
-        expert_inter_mult=g.expert_inter_mult,
+        expert_inter_dim=g.expert_inter_dim,
         shared_inter_dim=g.shared_inter_dim,
     )
     return _make_model_config(
@@ -274,8 +310,22 @@ def _debugmodel_model_config() -> MultiHeadMoEModel.Config:
     )
 
 
+def _debugmodel_model_config() -> MultiHeadMoEModel.Config:
+    return _model_config_from_geometry(_Geometry())
+
+
 def _debugmodel_head_parallel_model_config() -> MultiHeadMoEModel.Config:
     config = _debugmodel_model_config()
+    config.head_parallel = True
+    return config
+
+
+def _magi_extend_1t_model_config() -> MultiHeadMoEModel.Config:
+    return _model_config_from_geometry(_MagiExtend1TGeometry())
+
+
+def _magi_extend_1t_head_parallel_model_config() -> MultiHeadMoEModel.Config:
+    config = _magi_extend_1t_model_config()
     config.head_parallel = True
     return config
 
@@ -283,6 +333,10 @@ def _debugmodel_head_parallel_model_config() -> MultiHeadMoEModel.Config:
 multi_head_moe_configs = {
     "debugmodel": _debugmodel_model_config,
     "debugmodel-head-parallel": _debugmodel_head_parallel_model_config,
+    "magi-extend-1t": _magi_extend_1t_model_config,
+    "magi-extend-1t-head-parallel": _magi_extend_1t_head_parallel_model_config,
+    "2p5t": _production_model_config,
+    "2p5t-head-parallel": _production_head_parallel_model_config,
 }
 
 
@@ -368,3 +422,83 @@ def multi_head_moe_debugmodel_head_parallel() -> Trainer.Config:
         ),
         activation_checkpoint=FullAC.Config(),
     )
+
+
+def multi_head_moe_magi_extend_1t() -> Trainer.Config:
+    model_spec = model_registry("magi-extend-1t")
+    return Trainer.Config(
+        loss=ChunkedLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(model_spec),
+            ),
+        ),
+        hf_assets_path="./tests/assets/tokenizer",
+        model_spec=model_spec,
+        optimizer=default_adamw(lr=3e-4),
+        lr_scheduler=LRSchedulersContainer.Config(
+            warmup_steps=2,
+            decay_ratio=0.8,
+            decay_type="linear",
+            min_lr_factor=0.0,
+        ),
+        training=TrainingConfig(
+            local_batch_size=1,
+            seq_len=131072,
+            steps=10,
+        ),
+        dataloader=HuggingFaceTextDataLoader.Config(
+            dataset="c4_test",
+        ),
+        metrics=MetricsProcessor.Config(log_freq=1),
+        checkpoint=CheckpointManager.Config(
+            interval=10,
+            last_save_model_only=False,
+        ),
+        activation_checkpoint=FullAC.Config(),
+    )
+
+
+def multi_head_moe_magi_extend_1t_head_parallel() -> Trainer.Config:
+    cfg = multi_head_moe_magi_extend_1t()
+    cfg.model_spec = model_registry("magi-extend-1t-head-parallel")
+    return cfg
+
+
+def multi_head_moe_2p5t() -> Trainer.Config:
+    model_spec = model_registry("2p5t")
+    return Trainer.Config(
+        loss=ChunkedLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(model_spec),
+            ),
+        ),
+        hf_assets_path="./tests/assets/tokenizer",
+        model_spec=model_spec,
+        optimizer=default_adamw(lr=8e-4),
+        lr_scheduler=LRSchedulersContainer.Config(
+            warmup_steps=2,
+            decay_ratio=0.8,
+            decay_type="linear",
+            min_lr_factor=0.0,
+        ),
+        training=TrainingConfig(
+            local_batch_size=1,
+            seq_len=4096,
+            steps=10,
+        ),
+        dataloader=HuggingFaceTextDataLoader.Config(
+            dataset="c4_test",
+        ),
+        metrics=MetricsProcessor.Config(log_freq=1),
+        checkpoint=CheckpointManager.Config(
+            interval=10,
+            last_save_model_only=False,
+        ),
+        activation_checkpoint=FullAC.Config(),
+    )
+
+
+def multi_head_moe_2p5t_head_parallel() -> Trainer.Config:
+    cfg = multi_head_moe_2p5t()
+    cfg.model_spec = model_registry("2p5t-head-parallel")
+    return cfg

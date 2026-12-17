@@ -16,7 +16,7 @@ the markers and the router's vision bias belong to
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -26,9 +26,7 @@ from torchtitan_npu.extensions.mx_storage_reader.engram import EngramHuggingFace
 
 from .engram.checkpoint import checkpoint_shard
 from .indexer import REUSE
-
-if TYPE_CHECKING:
-    from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
+from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
 
 
 class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
@@ -122,14 +120,14 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                         )
                 self.from_hf_map.update(indexer_map)
 
-        # Imported here, not at module scope: the vision package pulls in the tower and,
-        # through it, the multimodal dataset stack -- a text-only run must not need them.
         from .model import DeepSeekV41MultimodalModel
 
         if isinstance(model_config, DeepSeekV41MultimodalModel.Config):
-            from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
-
             self._vision_adapter = DeepSeekV41VisionStateDictAdapter()
+        else:
+            self._drop_vision_keys_from_export_mapping()
+        # mtp is unsupported, the keys of mtp should be filtered
+        self._drop_mtp_keys_from_export_mapping()
 
     def _owns_vision_hf_key(self, key: str) -> bool:
         return self._vision_adapter is not None and self._vision_adapter.owns_hf_key(key)
@@ -162,6 +160,23 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
             result.update(self._vision_adapter.to_hf(vision_local))
         return result
 
+    def _drop_vision_keys_from_export_mapping(self):
+        """Keep vision keys out of a text-only model's HF export"""
+        if not self.fqn_to_index_mapping:
+            return
+        self.fqn_to_index_mapping = {
+            key: index
+            for key, index in self.fqn_to_index_mapping.items()
+            if not DeepSeekV41VisionStateDictAdapter.owns_hf_key(key)
+        }
+
+    def _drop_mtp_keys_from_export_mapping(self):
+        if not self.fqn_to_index_mapping:
+            return
+        self.fqn_to_index_mapping = {
+            key: index for key, index in self.fqn_to_index_mapping.items() if not key.startswith("mtp.")
+        }
+
     # ---- the text-backbone halves (the V4.1-effective DSV4 mapping) ----
 
     def _from_hf_text(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
@@ -177,9 +192,9 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                     raise ValueError(f"HF checkpoint contains Engram for unconfigured layer {layer_id}")
                 abstract = re.sub(r"(\d+)", "{}", key, count=1)
                 local_key = self.from_hf_map[abstract].format(layer_id)
-                if hasattr(value, "_engram_native_key"):
+                if hasattr(value, "_engram_valid_rows"):
                     value[value._engram_valid_rows :].zero_()
-                    state_dict[value._engram_native_key] = value
+                    state_dict[local_key] = value
                     continue
                 scale = hf_state_dict.get(key.removesuffix("weight") + "scale") if key.endswith(".weight") else None
                 if scale is not None:
@@ -250,24 +265,26 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
 
         for key, value in state_dict.items():
             if ".engram.table.weight" in key:
-                match = re.fullmatch(
-                    r"layers\.(\d+)\.engram\.table\.weight(?:\.(?:efsdp_)?ep_shard_(\d+)_of_(\d+))?", key
-                )
+                match = re.fullmatch(r"layers\.(\d+)\.engram\.table\.weight", key)
                 if match is None:
                     raise ValueError(f"Unexpected Engram table key: {key}")
                 layer_id = int(match[1])
                 config = self._engram_tables[layer_id]
-                rank, size = (int(match[2]), int(match[3])) if match[2] else (0, 1)
-                if not 0 <= rank < size or config.num_embeddings % size:
-                    raise ValueError(f"Invalid Engram table shard: {key}")
-                shard_rows = config.num_embeddings // size
+                shard_rows = config.num_embeddings
+                offset = 0
+                if hasattr(value, "global_shape"):
+                    if tuple(value.global_shape) != (config.num_embeddings, config.embedding_dim):
+                        raise ValueError(f"Unexpected global Engram table shape for {key}: {value.global_shape}")
+                    offset = value.global_offsets[0][0]
+                    shard_rows = value.local_sizes[0][0]
                 if tuple(value.shape) != (shard_rows, config.embedding_dim):
                     raise ValueError(f"Unexpected native Engram shard shape for {key}: {value.shape}")
                 logical_rows = sum(config.head_vocab_sizes)
+                # Full-table HF exports also support writers that do not read shard metadata.
                 hf_state_dict[f"layers.{layer_id}.engram.embed.weight"] = (
-                    value[:logical_rows]
-                    if size == 1
-                    else checkpoint_shard(value, key=key, offset=rank * shard_rows, logical_rows=logical_rows)
+                    checkpoint_shard(value, offset=offset, logical_rows=logical_rows)
+                    if offset != 0 or shard_rows != config.num_embeddings
+                    else value[:logical_rows]
                 )
 
             elif any(t in key for t in ("compressor", "indexer")):
