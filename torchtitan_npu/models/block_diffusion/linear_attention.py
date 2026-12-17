@@ -111,7 +111,13 @@ class LinearAttention(Attention):
                 attended = numer / denom.clamp_min(1e-12).unsqueeze(-1)
             else:
                 attended, state, normalizer = run_linear_attention_scan(
-                    q, k, v, state, normalizer, self.block_size, n // 2 if phase == "training" else 0,
+                    q,
+                    k,
+                    v,
+                    state,
+                    normalizer,
+                    self.block_size,
+                    n // 2 if phase == "training" else 0,
                     phase == "training",
                 )
         output = self.o_proj(

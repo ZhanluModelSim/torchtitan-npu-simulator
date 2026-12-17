@@ -87,9 +87,7 @@ def _scan_math(q, k, v, state, normalizer, block_size, clean_start, include_nois
 
 
 def _block_attention_math(q, k, v, mask, scale, enable_gqa):
-    return torch.nn.functional.scaled_dot_product_attention(
-        q, k, v, attn_mask=mask, scale=scale, enable_gqa=enable_gqa
-    )
+    return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale, enable_gqa=enable_gqa)
 
 
 @torch.library.custom_op("fused::gated_retrieval_tiles", mutates_args=())
@@ -109,7 +107,9 @@ def gated_retrieval_tiles(
 
 
 @gated_retrieval_tiles.register_fake
-def _gated_retrieval_tiles_fake(qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, block_index, block_size, window, out_dtype):
+def _gated_retrieval_tiles_fake(
+    qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, block_index, block_size, window, out_dtype
+):
     b, hkv, groups, total_q, _ = qf.shape
     head_dim = clean_v.shape[-1]
     return qf.new_empty((b, total_q, hkv * groups * head_dim), dtype=out_dtype)
@@ -133,7 +133,9 @@ def gated_retrieval_tiles_grad(
 
 
 @gated_retrieval_tiles_grad.register_fake
-def _gated_retrieval_tiles_grad_fake(qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, block_index, block_size, window, out_dtype, dy):
+def _gated_retrieval_tiles_grad_fake(
+    qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, block_index, block_size, window, out_dtype, dy
+):
     return [torch.empty_like(t) for t in (qf, clean_kf, clean_v, noisy_kf, noisy_v, iq, block_index)]
 
 
@@ -199,7 +201,9 @@ def linear_attention_scan_grad(
 
 
 @linear_attention_scan_grad.register_fake
-def _linear_attention_scan_grad_fake(q, k, v, state, normalizer, block_size, clean_start, include_noisy, dy, d_state, d_normalizer):
+def _linear_attention_scan_grad_fake(
+    q, k, v, state, normalizer, block_size, clean_start, include_noisy, dy, d_state, d_normalizer
+):
     return [torch.empty_like(t) for t in (q, k, v, state, normalizer)]
 
 
@@ -288,9 +292,7 @@ def _register_fusion_semantics(forward, backward, inputs, outputs, output_is_lis
         first = outputs[0]
         output_gradient = TensorMeaning("output_gradient", first.axes, first.unknown_leading_axes)
     else:
-        output_gradient = TensorMeaning(
-            "output_gradient", outputs[0].axes, outputs[0].unknown_leading_axes
-        )
+        output_gradient = TensorMeaning("output_gradient", outputs[0].axes, outputs[0].unknown_leading_axes)
     gradients = tuple(
         TensorMeaning(f"{meaning.role}_gradient", meaning.axes, meaning.unknown_leading_axes) for _, meaning in inputs
     )

@@ -29,6 +29,11 @@ class MetaDeviceModule:
 
     name = "Meta_Simulator"
 
+    # Cross-capture (stale warmup/previous-step) event waits skipped instead of
+    # recorded as empty-frontier joins. Diagnostic counter; reads stay legal
+    # outside captures and the count never feeds prediction or scheduling.
+    stale_event_waits_skipped = 0
+
     def __init__(self):
         self._default_stream = self.Stream()
         self._stream_context: ContextVar[MetaDeviceModule.Stream | None] = ContextVar(
@@ -179,7 +184,9 @@ class MetaDeviceModule:
                     # already fired, so recording a join here would anchor the
                     # waiting stream to the current compute frontier and
                     # serialize prefetched AllGathers behind the previous
-                    # unit's compute in the DES.
+                    # unit's compute in the DES. Count the skip so silently
+                    # dropped joins stay visible to capture audits.
+                    MetaDeviceModule.stale_event_waits_skipped += 1
                     return
                 capture.record_stream_wait(
                     self,

@@ -90,9 +90,7 @@ def run_gated_retrieval_tiles(
             if noisy:
                 y = y + torch.einsum("bhgqk,bhkd->bhgqd", w / den, vs)
             out.append(y)
-    return (
-        torch.cat(out, dim=3).reshape(b, hq, 2 * offset, -1).transpose(1, 2).reshape(b, 2 * offset, -1).to(out_dtype)
-    )
+    return torch.cat(out, dim=3).reshape(b, hq, 2 * offset, -1).transpose(1, 2).reshape(b, 2 * offset, -1).to(out_dtype)
 
 
 class RetrievalAttention(nn.Module):

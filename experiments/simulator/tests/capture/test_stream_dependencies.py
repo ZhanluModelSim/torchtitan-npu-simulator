@@ -110,6 +110,31 @@ def test_old_event_does_not_reference_previous_capture_nodes(monkeypatch):
     assert all(not old_ids.intersection(node.predecessors) for node in nodes.values())
 
 
+def test_stale_warmup_event_wait_is_skipped_and_counted_fresh_waits_still_record(monkeypatch):
+    device = MetaDeviceModule()
+    monkeypatch.setattr(torch, "meta", device, raising=False)
+    waiting = device.Stream()
+    with OpDispatchCapture():
+        torch.empty(4, device="meta").sin()
+        stale_event = waiting.record_event()
+    baseline = MetaDeviceModule.stale_event_waits_skipped
+    capture = OpDispatchCapture()
+    with capture:
+        x = torch.empty(4, device="meta")
+        compute = capture.record_synthetic_op("comm.allreduce", [x], [x])
+        waiting.wait_event(stale_event)
+        # A same-capture event carries the compute frontier as its join.
+        fresh_event = device.current_stream().record_event()
+        waiting.wait_event(fresh_event)
+    assert MetaDeviceModule.stale_event_waits_skipped == baseline + 1
+    nodes = capture.build_nodes()
+    waits = [node for node in nodes.values() if node.op_type == "stream_wait"]
+    assert len(waits) == 1
+    assert waits[0].attrs["kind"] == "wait_event"
+    assert waits[0].annotations["zero_duration"]
+    assert compute in waits[0].predecessors
+
+
 def test_metadata_alias_does_not_serialize_an_unwaited_stream(monkeypatch):
     device = MetaDeviceModule()
     monkeypatch.setattr(torch, "meta", device, raising=False)

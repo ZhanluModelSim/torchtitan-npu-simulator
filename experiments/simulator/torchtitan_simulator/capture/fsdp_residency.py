@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextvars
 import itertools
+import logging
 from contextlib import nullcontext
 from typing import Any
 
@@ -282,6 +283,14 @@ def install_fsdp_residency_hooks(scope, model: torch.nn.Module | None = None) ->
     import torchtitan_simulator.meta_env as meta_env
 
     forward_sources = _forward_prefetch_sources(model) if model is not None else {}
+    if model is not None:
+        # The attribution reads private FSDP2 state; record the validated
+        # torch version and the resolution coverage for capture audits.
+        logging.getLogger(__name__).info(
+            "FSDP forward prefetch attribution: torch=%s resolved_groups=%d",
+            torch.__version__,
+            len(forward_sources),
+        )
     original_unshard = FSDPParamGroup.unshard
     original_wait_for_unshard = FSDPParamGroup.wait_for_unshard
     original_reshard = FSDPParamGroup.reshard
@@ -657,6 +666,14 @@ def install_fsdp_residency_hooks(scope, model: torch.nn.Module | None = None) ->
         source_fqn = _active_fsdp_state_source.get()
         if not source_fqn and pass_type == "forward":
             source_fqn = forward_sources.get(id(target_param_group), "")
+            if not source_fqn:
+                # The private FSDP2 prefetch registry did not map this group;
+                # keep the capture alive but surface the unresolved source.
+                logging.getLogger(__name__).debug(
+                    "Forward prefetch source unresolved for FSDPParamGroup id=%s (torch %s)",
+                    id(target_param_group),
+                    torch.__version__,
+                )
         token = _active_fsdp_prefetch_source.set((source_fqn, str(pass_type)))
         try:
             return orig_prefetch_unshard(target_param_group, pass_type)

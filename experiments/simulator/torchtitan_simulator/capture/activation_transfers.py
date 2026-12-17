@@ -38,8 +38,6 @@ class ActivationTransferPlan:
     ready_seq: int
     forward_release_seq: int
     forward: ExecutionBlock
-    forward_window: ExecutionBlock | None
-    forward_wait: ExecutionBlock | None
     backward: ExecutionBlock
     backward_window: ExecutionBlock | None
     backward_start_seq: int
@@ -113,12 +111,11 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
         fend = fmatches[-1]
         window_index = next((i for i in range(fend + 1, len(forward)) if forward[i].end_seq >= ready_seq), None)
         window = forward[window_index] if window_index is not None else None
-        wait = forward[window_index + 1] if window_index is not None and window_index + 1 < len(forward) else None
         phase_end = max(node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "F")
         if ready_seq > fblock.end_seq:
             # Late unscoped head producers cannot meet the original neighbor
-            # window. Drain at the F barrier and retain their buffers to F end.
-            window = wait = None
+            # window. Release at the F barrier and retain their buffers to F end.
+            window = None
         plans.append(
             ActivationTransferPlan(
                 layer,
@@ -127,8 +124,6 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
                 ready_seq,
                 window.end_seq if window is not None else phase_end,
                 fblock,
-                window,
-                wait,
                 bblock,
                 backward[bi - 1] if bi else None,
                 backward[bi - 1].start_seq
