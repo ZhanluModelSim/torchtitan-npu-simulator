@@ -216,8 +216,15 @@ def _enable_indexer_aux_loss(model: DeepSeekV4Model.Config) -> None:
 def _dsv4_muon_profile(model: DeepSeekV4Model.Config) -> MuonOptimizerProfile:
     """Build the DSV4-owned parameter and FlexShard policy for Muon."""
     model_config = model
-    # GraphTrainer SimpleFSDP flattens the dense DP mesh to "fsdp".
-    dense_dp_axes = (MeshAxisName.DP_SHARD.value, "fsdp")
+    # FSDP folds the (dp_shard, cp) storage mesh into the single
+    # ``dp_shard_cp`` axis when context parallelism is enabled.  ComputeLayout
+    # resolution filters declarations by the parameter's actual storage mesh,
+    # so keep every axis name to cover CP/non-CP, eager and GraphTrainer runs.
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        "fsdp",
+    )
     owned = make_owned_layout(dense_dp_axes)
     attention_shardings = {"wq_a": owned, "wkv": owned, "wo_b": owned}
     attention_per_head_projections = ("wq_b", "wo_a")

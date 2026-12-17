@@ -55,7 +55,13 @@ def with_lora_compute_layouts(model: Module.Config, profile: MuonOptimizerProfil
         a_layout = (
             base_layout
             if isinstance(config, GroupedLinear.Config)
-            else make_owned_layout((MeshAxisName.DP_SHARD.value,))
+            else make_owned_layout(
+                (
+                    MeshAxisName.DP_SHARD.value,
+                    f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+                    "fsdp",
+                )
+            )
         )
         names = (f"{fqn}.lora_a.weight", f"{fqn}.lora_b.weight")
         layouts.update(zip(names, (a_layout, base_layout), strict=True))

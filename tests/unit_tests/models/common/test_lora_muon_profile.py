@@ -89,5 +89,6 @@ def test_actual_lora_recipe_muon_groups_cover_adapters_with_layouts_and_unique_b
         a_layout = muon.compute_sharding_by_fqn[f"{prefix}.lora_a.weight"]
         b_layout = muon.compute_sharding_by_fqn[f"{prefix}.lora_b.weight"]
         assert all(isinstance(placement, Owned) for placement in a_layout.shardings_by_mesh_axis.values())
+        assert {"dp_shard", "dp_shard_cp", "fsdp"} <= a_layout.shardings_by_mesh_axis.keys()
         assert b_layout == muon.compute_sharding_by_fqn[f"{prefix}.weight"]
         assert all(isinstance(placement, BlockShard) for placement in b_layout.shardings_by_mesh_axis.values())

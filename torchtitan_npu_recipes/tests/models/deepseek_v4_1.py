@@ -90,8 +90,15 @@ def _v41_muon_profile(model: DeepSeekV41Model.Config) -> MuonOptimizerProfile:
     does not change the parameter policy the verified stacks ran with.
     """
     model_config = model
-    # SimpleFSDP names the dense parameter storage axis fsdp.
-    dense_dp_axes = (MeshAxisName.DP_SHARD.value, "fsdp")
+    # FSDP folds the (dp_shard, cp) storage mesh into the single
+    # ``dp_shard_cp`` axis when context parallelism is enabled.  ComputeLayout
+    # resolution filters declarations by the parameter's actual storage mesh,
+    # so keep every axis name to cover CP/non-CP, eager and GraphTrainer runs.
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        "fsdp",
+    )
     owned = make_owned_layout(dense_dp_axes)
     owned_attention_projections = {"wq_a": owned, "wkv": owned, "wo_b": owned}
     attention_projections = (*owned_attention_projections, "wq_b", "wo_a")

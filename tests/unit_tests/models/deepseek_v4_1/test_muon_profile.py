@@ -108,11 +108,25 @@ def test_muon_groups_match_real_parameters_layouts_and_buckets(version):
     assert isinstance(out_shard, BlockShard) and out_shard.block_sizes == (
         config.layers[0].attention.o_lora_rank if version == "v4" else config.layers[0].attention.wo_a.out_features,
     )
+    cp_axis = f"{dp}_{MeshAxisName.CP.value}"
     for name in ("layers.0.feed_forward.router.gate.weight", "layers.0.attention.wq_a.weight"):
         assert isinstance(layouts[name].shardings_by_mesh_axis[dp], Owned)
         assert isinstance(layouts[name].shardings_by_mesh_axis["fsdp"], Owned)
+        assert isinstance(layouts[name].shardings_by_mesh_axis[cp_axis], Owned)
+    for name in (
+        "layers.0.attention.wq_b.weight",
+        "layers.0.attention.wo_a.weight",
+    ):
+        assert cp_axis in layouts[name].shardings_by_mesh_axis
     expert = layouts["layers.0.feed_forward.routed_experts.w13.weight"]
-    # Both models support GraphTrainer's flattened SimpleFSDP mesh.
-    expected_expert_axes = {dp, "fsdp", MeshAxisName.EDP_SHARD.value, MeshAxisName.EP.value}
+    # Both models support GraphTrainer's flattened SimpleFSDP mesh and the
+    # FSDP-folded context-parallel storage axis (dp_shard_cp).
+    expected_expert_axes = {
+        dp,
+        f"{dp}_{MeshAxisName.CP.value}",
+        "fsdp",
+        MeshAxisName.EDP_SHARD.value,
+        MeshAxisName.EP.value,
+    }
     assert set(expert.shardings_by_mesh_axis) == expected_expert_axes
     assert all(isinstance(shard, Shard) and shard.dim == 0 for shard in expert.shardings_by_mesh_axis.values())
