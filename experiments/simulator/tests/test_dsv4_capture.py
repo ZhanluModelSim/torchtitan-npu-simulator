@@ -53,6 +53,12 @@ def test_native_dsv4_mtp_capture_has_gradients_closed_graph_and_memory(kwargs):
         assert parameter in gradients
         assert gradients[parameter]["dtype"] == "torch.float32"
     nodes = {op_id: node for template in workload.step_templates.values() for op_id, node in template.nodes.items()}
+    if kwargs == {"world_size": 1}:
+        # Attention and FFN each use one mHC pre in four main blocks and one MTP block.
+        counts = Counter(node.annotations["raw_op_type"] for node in nodes.values())
+        expected_calls = 2 * (4 + 1)
+        assert counts["cann_ops_transformer.mhc_pre_sinkhorn.default"] == expected_calls
+        assert counts["cann_ops_transformer.mhc_pre_sinkhorn_backward.default"] == expected_calls
     assert all(template.is_acyclic for template in workload.step_templates.values())
     assert all(predecessor in nodes for node in nodes.values() for predecessor in node.predecessors)
     successors = defaultdict(list)

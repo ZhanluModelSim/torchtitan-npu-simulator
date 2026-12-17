@@ -38,137 +38,73 @@ from torchtitan_simulator.compat.virt_engram_transfer import engram_h2d
 from torchtitan_simulator.compat.virt_sparse_adam import sparse_adam_update
 
 
-def _meta_sparse_adam_step(self, closure=None):
-    """Meta twin of the native SparseAdam step (PR #19 review).
+@torch.no_grad()
+def _meta_sparse_adam_step(optimizer, closure=None):
+    """Record each native Host Engram row chunk through the sparse update boundary."""
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import _SPARSE_ADAM_CHUNK_ROWS
 
-    Mirrors the native parameter selection, dense-gradient rejection and
-    lazy state materialization exactly; the per-table update runs through
-    the declared virtual boundary because the native functional needs
-    SparseMeta kernels that do not exist.
-    """
     loss = None
     if closure is not None:
         with torch.enable_grad():
             loss = closure()
-    with torch.no_grad():
-        for group in self.param_groups:
-            beta1, beta2 = group["betas"]
-            for parameter in group["params"]:
-                if parameter.grad is None:
-                    continue
-                grad = parameter.grad
-                if not grad.is_sparse:
-                    raise RuntimeError("SparseAdam does not support dense gradients, please consider Adam instead")
-                with host_only_work():
-                    # State materialization and the sparse row extraction are
-                    # CPU work in production; only the declared update boundary
-                    # below belongs to the captured graph.
-                    state = self.state[parameter]
-                    if len(state) == 0:
-                        state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(parameter, memory_format=torch.preserve_format)
-                        state["exp_avg_sq"] = torch.zeros_like(parameter, memory_format=torch.preserve_format)
-                    state["step"] += 1
-                    grad_indices = grad._indices()
-                    grad_values = grad._values()
-                # The extracted rows carry the backward gradient and the
-                # applied clip coefficient across the host boundary; record
-                # both so the update node stays connected to the graph.
-                sources = list(getattr(parameter, "_pending_grad_sources", ()) or ())
-                applied_scale = getattr(parameter, "_last_sparse_scale", None)
-                if applied_scale is not None:
-                    sources.append(applied_scale)
-                record_host_boundary(sources, grad_indices)
-                record_host_boundary(sources, grad_values)
-                parameter._pending_grad_sources = []
-                sparse_adam_update(
-                    parameter,
-                    grad_indices,
-                    grad_values,
-                    state["exp_avg"],
-                    state["exp_avg_sq"],
-                    state["step"],
-                    group["lr"],
-                    beta1,
-                    beta2,
-                    group["eps"],
-                )
+    chunk_rows = getattr(optimizer, "_chunk_rows", _SPARSE_ADAM_CHUNK_ROWS)
+    for group in optimizer.param_groups:
+        beta1, beta2 = group["betas"]
+        for parameter in group["params"]:
+            table = optimizer._bound_host_tables[parameter]
+            if not table.has_pending_sparse_grad():
+                continue
+            blocks = table.consume_pending_grad_blocks()
+            sources = table._simulator_grad_sources
+            applied_scale = table._simulator_clip_scale
+            table._simulator_grad_sources = []
+            table._simulator_clip_scale = None
+            with host_only_work():
+                state = optimizer.state[parameter]
+                if not state:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(parameter, memory_format=torch.preserve_format)
+                    state["exp_avg_sq"] = torch.zeros_like(parameter, memory_format=torch.preserve_format)
+                state["step"] += 1
+            for (row_ids, rows), (ids_source, grad_source) in zip(blocks, sources, strict=True):
+                for start in range(0, row_ids.numel(), chunk_rows):
+                    end = start + chunk_rows
+                    with host_only_work():
+                        grad_indices = row_ids[start:end].unsqueeze(0)
+                        grad_values = rows[start:end].to(parameter.dtype)
+                    record_host_boundary((ids_source,), grad_indices)
+                    record_host_boundary((grad_source, applied_scale), grad_values)
+                    sparse_adam_update(
+                        parameter,
+                        grad_indices,
+                        grad_values,
+                        state["exp_avg"],
+                        state["exp_avg_sq"],
+                        state["step"],
+                        group["lr"],
+                        beta1,
+                        beta2,
+                        group["eps"],
+                    )
+                    with record_function("engram::refresh_lookup_storage"), host_only_work():
+                        table.refresh_lookup_storage(grad_indices[0])
     return loss
 
 
 def _meta_accumulate_sparse_gradient(self, local_row_ids: torch.Tensor, grad_rows: torch.Tensor) -> None:
-    """Meta twin of the CPU accumulation: no device moves, no value reads.
-
-    Production moves rows to CPU, range-checks ids by value and coalesces the
-    sparse gradient; SparseMeta has no coalesce kernel and meta has no data
-    to move, read or deduplicate, so this twin keeps the FP32 sparse
-    accumulation as index/value concatenation and marks the result coalesced
-    by declaration -- every downstream sparse consumer (the clipping rescale,
-    ``prepare_sparse_optimizer_step`` and the SparseAdam update) requires the
-    coalesced flag, and on meta the entries carry shapes only. The coalesce
-    itself is host-only work in production and stays outside the device graph.
-    """
-    with host_only_work():
-        local_row_ids = local_row_ids.reshape(-1).to(dtype=torch.int64)
-        grad_rows = grad_rows.reshape(local_row_ids.numel(), self.embedding_dim).to(dtype=torch.float32)
-        if self._pending_sparse_grad is None:
-            self._pending_sparse_grad = torch.sparse_coo_tensor(
-                local_row_ids.unsqueeze(0),
-                grad_rows,
-                size=self.weight.shape,
-                dtype=torch.float32,
-                check_invariants=False,
-            )
-        else:
-            pending = self._pending_sparse_grad
-            self._pending_sparse_grad = torch.sparse_coo_tensor(
-                torch.cat((pending.indices(), local_row_ids.unsqueeze(0)), dim=1),
-                torch.cat((pending.values(), grad_rows), dim=0),
-                size=self.weight.shape,
-                dtype=torch.float32,
-                check_invariants=False,
-            )
-        self._pending_sparse_grad._coalesced_(True)
-    # Remember the device-side gradient rows this pending gradient was
-    # accumulated from (stashed on the weight, which is the identity the
-    # SparseAdam step sees); the sparse update and the clip squares register
-    # their cross-boundary dependency on them (see record_host_boundary).
-    sources = getattr(self.weight, "_pending_grad_sources", None)
-    if sources is None:
-        sources = []
-        self.weight._pending_grad_sources = sources
-    sources.append(grad_rows)
-
-
-def _meta_scale_pending_sparse_grad(self, scale) -> None:
-    """Meta twin of the clipping rescale, keeping the coalesced declaration."""
-    if self._pending_sparse_grad is None:
-        return
-    # The scale tensor feeds the cross-boundary dependency of the sparse
-    # update (the extracted rows carry the applied coefficient).
-    self.weight._last_sparse_scale = scale
-    with host_only_work():
-        self._pending_sparse_grad = torch.sparse_coo_tensor(
-            self._pending_sparse_grad.indices(),
-            self._pending_sparse_grad.values() * scale,
-            self._pending_sparse_grad.shape,
-            check_invariants=False,
-        )
-        self._pending_sparse_grad._coalesced_(True)
-
-
-def _meta_prepare_sparse_optimizer_step(self) -> None:
-    """Meta twin of the pending-to-weight.grad attach.
-
-    Production converts the pending gradient to the weight dtype; on meta
-    the conversion is FP32 identity but dispatches ``_to_copy`` with a
-    sparse operand, which is host work and must not enter the graph.
-    """
-    if self._pending_sparse_grad is None:
-        self.weight.grad = None
-        return
-    with host_only_work():
-        self.weight.grad = self._pending_sparse_grad.to(dtype=self.weight.dtype)
+    """Retain owner-local gradient blocks with the capture's request-count approximation."""
+    if not self.has_pending_sparse_grad():
+        self._simulator_grad_sources = []
+        self._simulator_clip_scale = None
+    self._has_pending_sparse_grad = True
+    if local_row_ids.numel():
+        # Actual duplicates are unknowable on Meta. Use one independent host
+        # block per microbatch and leave its incoming device gradient untouched.
+        with host_only_work():
+            ids = local_row_ids.detach().reshape(-1).to(dtype=torch.int64)
+            values = grad_rows.detach().reshape(ids.numel(), self.embedding_dim).to(dtype=torch.float32, copy=True)
+        self._pending_grad_blocks.append((ids, values))
+        self._simulator_grad_sources.append((local_row_ids, grad_rows))
 
 
 def _meta_reduce_sparse_gradient_across_replicas(self) -> None:
@@ -212,7 +148,7 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
     registered_tables = sorted(tables, key=lambda table: table.layer_id)
     for table in registered_tables:
         table.reduce_sparse_gradient_across_replicas()
-    pending_tables = [table for table in registered_tables if table.pending_sparse_grad() is not None]
+    pending_tables = [table for table in registered_tables if table.has_pending_sparse_grad()]
     if not pending_tables:
         return dense_norm
     if norm_type != 2.0:
@@ -229,14 +165,9 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         group = lookup_mesh.get_group() if lookup_mesh is not None else None
         if group not in group_squares:
             group_squares[group] = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
-        pending = table.pending_sparse_grad()
-        assert pending is not None
-        # The sparse square is host-computed in production; only its scalar
-        # joins the device coefficient math below. The boundary dependency
-        # keeps it connected to the backward gradient it was derived from.
-        with host_only_work():
-            squares = pending.values().detach().float().pow(2).sum()
-        record_host_boundary(getattr(table.weight, "_pending_grad_sources", ()), squares)
+        with host_only_work(), torch.device(table.weight.device):
+            squares = table.pending_sparse_grad_squared_norm()
+        record_host_boundary((grads for _, grads in table._simulator_grad_sources), squares)
         group_squares[group] = group_squares[group] + squares
     sparse_sq = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
     for group, local_sq in group_squares.items():
@@ -264,59 +195,15 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
                 if parameter.grad is not None:
                     parameter.grad.mul_(correction)
     for table in pending_tables:
-        table.scale_pending_sparse_grad(total_coef)
+        table._simulator_clip_scale = total_coef
+        with host_only_work():
+            table.scale_pending_sparse_grad(total_coef)
     return total_norm.to(dense_norm.dtype)
-
-
-def _meta_host_sparse_container_step(self, closure=None):
-    """Meta twin of ``HostSparseOptimizersContainer.step`` (PR #19 review).
-
-    The native SparseAdam functional needs SparseMeta kernels that do not
-    exist; the container twin keeps the production body -- prepare,
-    per-optimizer steps, refresh, mark -- and routes the sparse table
-    optimizers through the meta step, which records the per-table update
-    through the declared virtual boundary.
-
-    TorchTitan's ``OptimizersContainer._post_init`` runs
-    ``Optimizer.__init__`` on the container instance, whose
-    ``_patch_step_function`` rebinds the class ``step`` with
-    ``profile_hook_step`` (its own escape hatch is the ``hooked`` marker on
-    an already-wrapped step). The marker below keeps this binding intact
-    through the first container construction; the profile wrapper only adds
-    a ``record_function`` envelope that the twin already carries, and the
-    step-boundary tracker still saves and restores the twin exactly.
-    """
-    assert closure is None, "OptimizersContainer does not support closures"
-    with record_function("engram::sparse_grad_attach"):
-        for table in self._iter_host_tables():
-            table.prepare_sparse_optimizer_step()
-    for optimizer in self.optimizers:
-        if isinstance(optimizer, torch.optim.SparseAdam):
-            _meta_sparse_adam_step(optimizer)
-        else:
-            optimizer.step()
-    for table in self._iter_host_tables():
-        pending = table.pending_sparse_grad()
-        if pending is not None:
-            with record_function("engram::refresh_lookup_storage"):
-                with host_only_work():
-                    refresh_row_ids = pending.indices()[0]
-                table.refresh_lookup_storage(refresh_row_ids)
-        table.mark_sparse_step_complete()
-    return None
-
-
-# Torch's Optimizer._patch_step_function skips its profile wrapper for steps
-# already carrying the 'hooked' marker; without it the first container build
-# would wrap this binding over and the patch ownership check would fire.
-_meta_host_sparse_container_step.hooked = True  # pyrefly: ignore [missing-attribute]
 
 
 def install_deepseek_v4_1_meta_support(scope):
     """Allow the host-offload Engram table to initialize and train on meta."""
-    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
-        HostSparseOptimizersContainer,
-    )
+    from torchtitan_npu.extensions.torchtitan.components.optimizer import optimizer as optimizer_module
     from torchtitan_npu.models.deepseek_v4_1.engram.core import EngramTable
     from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
     from torchtitan_npu.models.deepseek_v4_1.engram.lookup import HostEngramLookup
@@ -370,21 +257,8 @@ def install_deepseek_v4_1_meta_support(scope):
 
     scope.replace(HostEngramTable, "_init_self_parameters", _meta_init_self_parameters)
     scope.replace(EngramTable, "_init_self_buffers", _meta_init_self_buffers)
-    # The production accumulator moves rows to CPU and reads ids by value,
-    # neither of which exists on meta; the meta twin keeps the FP32 sparse
-    # accumulation structure (PR #19 review).
-    scope.replace(HostEngramTable, "accumulate_sparse_gradient", _meta_accumulate_sparse_gradient)
-    # The production clipping rescale coalesces; SparseMeta cannot.
-    scope.replace(HostEngramTable, "scale_pending_sparse_grad", _meta_scale_pending_sparse_grad)
-    # The production attach converts the pending gradient to the weight
-    # dtype, which dispatches a sparse _to_copy; the meta twin keeps it as
-    # host-only work (FP32 identity on the capture path).
-    scope.replace(HostEngramTable, "prepare_sparse_optimizer_step", _meta_prepare_sparse_optimizer_step)
-    # The native SparseAdam functional needs SparseMeta kernels that do not
-    # exist; the container twin routes the sparse table optimizers through
-    # the meta step, which records the per-table update through the declared
-    # virtual boundary (see _meta_host_sparse_container_step).
-    scope.replace(HostSparseOptimizersContainer, "step", _meta_host_sparse_container_step)
+    # Keep the native container step and its auxiliary-loss and MoE hooks.
+    scope.replace(optimizer_module, "_chunked_sparse_adam_step", _meta_sparse_adam_step)
     # The production replica reduction pads and all-gathers on CPU with
     # value-read row counts; SparseMeta cannot run it and the single-process
     # capture has no peer rows to gather (see the twin docstring).
@@ -433,7 +307,7 @@ def install_deepseek_v4_1_meta_support(scope):
             (row_ids,) = ctx.saved_tensors
             local_ids = row_ids.reshape(-1)
             grad_rows = grad_output.reshape(-1, grad_output.shape[-1])
-        ctx.table.accumulate_sparse_gradient(local_ids, grad_rows)
+        _meta_accumulate_sparse_gradient(ctx.table, local_ids, grad_rows)
         return None, None, None, None
 
     scope.replace(HostEngramTable, "_distributed_lookup", _meta_distributed_lookup)
@@ -441,62 +315,7 @@ def install_deepseek_v4_1_meta_support(scope):
     scope.replace(HostEngramLookup, "backward", _meta_lookup_backward)
     # The production wrapper reads norms by value; the meta twin keeps the
     # op structure with symbolic scalars instead.
-    scope.replace(HostSparseOptimizersContainer, "clip_grad_norm", _meta_container_clip_grad_norm)
+    scope.replace(optimizer_module.HostSparseOptimizersContainer, "clip_grad_norm", _meta_container_clip_grad_norm)
 
 
-def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, load_balancer_type=None):
-    """The runner's transitional seam for the V4.1 attention-metadata map.
-
-    V4.1 has no model-level ``build_attention_masks``; the pinned decoder
-    patch constructs the ``AttentionMetadataMap`` itself through
-    ``_get_attention_metadata``. The adapter reuses exactly that builder so
-    the capture path matches the production prepare-input branch, and keeps
-    CP out of scope as for the other families.
-    """
-    if cp_mesh is not None:
-        if load_balancer_type is not None:
-            raise NotImplementedError("DeepSeek-V4.1 simulator capture does not use a CP load balancer")
-        raise NotImplementedError("DeepSeek-V4.1 simulator capture does not support context parallel")
-    from torchtitan_npu.patches.torchtitan.models.common.decoder import _get_attention_metadata
-
-    metadata = _get_attention_metadata(self, extra_inputs.get("positions"))
-    extra = dict(extra_inputs)
-    if metadata:
-        extra["attention_metadata"] = metadata
-    return tokens, labels, extra
-
-
-def install_deepseek_v4_1_input_adapter(scope):
-    """Bind the runner's transitional input contract to the metadata map."""
-    from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
-
-    scope.replace(DeepSeekV41Model, "build_attention_masks", _build_attention_masks)
-
-
-def configure_deepseek_v4_1_indexer_denominator(model) -> tuple[int, torch.Tensor | None]:
-    """Attach the step query denominator required by fused V4.1 selectors.
-
-    Production ``DeepSeekV41Trainer.forward_backward_step`` sets
-    ``selector.num_global_queries`` to a float32 device scalar equal to the
-    global step query count before running forward/backward. Meta capture
-    computes no values, so attaching one shared float32 Meta scalar per fused
-    ``Selector`` subclass mirrors that contract without introducing a host
-    reduction. Returns ``(selector_count, denominator)`` so the caller can
-    register the pre-step scalar with the capture's initial memory inputs.
-    """
-    from torchtitan_npu.models.deepseek_v4_1.indexer import Selector
-
-    selectors = [module for module in model.modules() if isinstance(module, Selector) and type(module) is not Selector]
-    if not selectors:
-        return 0, None
-    denominator = torch.empty((), device="meta", dtype=torch.float32)
-    for selector in selectors:
-        selector.num_global_queries = denominator
-    return len(selectors), denominator
-
-
-__all__ = [
-    "configure_deepseek_v4_1_indexer_denominator",
-    "install_deepseek_v4_1_input_adapter",
-    "install_deepseek_v4_1_meta_support",
-]
+__all__ = ["install_deepseek_v4_1_meta_support"]

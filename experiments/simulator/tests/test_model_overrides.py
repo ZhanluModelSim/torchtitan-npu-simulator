@@ -149,7 +149,7 @@ def test_legacy_boolean_cli_alias_preserves_explicit_false(monkeypatch):
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8"])
-def test_legacy_zero_compression_runs_as_native_window_attention(quantized):
+def test_legacy_ratio_one_runs_as_native_window_attention(quantized):
     if quantized and not mx_capture_routes_to_quant_matmul():
         pytest.skip("torchao-npu build degrades the meta-capture MX matmul to aten.mm")
     from torchtitan_simulator.runner import simulate
@@ -162,12 +162,12 @@ def test_legacy_zero_compression_runs_as_native_window_attention(quantized):
         enable_quantized_training=quantized,
     )
     runs = []
-    for plain_ratio in (0, 1):
+    for plain_ratio in (1, 0):
         overrides = ModelOverrides(n_layers=3, dim=128, vocab_size=512, compress_ratios=(plain_ratio, 4, 128))
         prepared = prepare_config(SimulationConfig(**common, model_overrides=overrides))
         model = prepared.trainer.model_spec.model
-        assert model.compress_ratios == (1, 4, 128)
-        assert model.layers[0].attention.compress_ratio == 1
+        assert model.compress_ratios == (0, 4, 128)
+        assert model.layers[0].attention.compress_ratio == 0
         assert model.layers[0].attention.compressor is None
         assert model.layers[0].attention.indexer is None
         runs.append(simulate(SimulationConfig(**common, model_overrides=overrides)).iteration.schedule.annotations)
@@ -184,6 +184,6 @@ def test_20t_preset_retains_plain_last_layer_with_native_ratio():
     prepared = prepare_config(SimulationConfig(config="deepseek_v4_pro_20t", num_mtp_modules=1))
     model = prepared.trainer.model_spec.model
     assert model.n_layers == 96
-    assert model.compress_ratios == (128, 4) * 47 + (128, 1)
-    assert model.layers[-1].attention.compress_ratio == 1
+    assert model.compress_ratios == (128, 4) * 47 + (128, 0)
+    assert model.layers[-1].attention.compress_ratio == 0
     assert model.layers[-1].attention.compressor is None

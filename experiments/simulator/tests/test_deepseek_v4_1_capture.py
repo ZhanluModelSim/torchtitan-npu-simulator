@@ -5,7 +5,7 @@
 
 """DeepSeek-V4.1 text-capture contracts: A5 fused stack, Engram EP lookup, Muon."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 
 import pytest
 import torch
@@ -13,7 +13,7 @@ from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
 from torchtitan_simulator.capture.saved_tensors import AutogradSavedTensorCapture
 from torchtitan_simulator.cli import main
 from torchtitan_simulator.compat.deepseek_v4_1 import install_deepseek_v4_1_meta_support
-from torchtitan_simulator.compat.mhc import install_meta_mhc_pre_autograd, install_meta_sinkhorn_autograd
+from torchtitan_simulator.compat.mhc import install_meta_sinkhorn_autograd
 from torchtitan_simulator.compat.patches import PatchScope
 from torchtitan_simulator.config import (
     ConfigurationCheckError,
@@ -22,7 +22,7 @@ from torchtitan_simulator.config import (
     prepare_config,
 )
 from torchtitan_simulator.configuration_metadata import describe_configuration_field
-from torchtitan_simulator.runner import simulate
+from torchtitan_simulator.runner import _isolated_aux_loss_state, simulate
 from torchtitan_simulator.validation import validate_workload
 
 # Native deepseek_v4_1_debugmodel geometry, text-only: dim=512, 40 layers,
@@ -38,6 +38,45 @@ _DENSE_NUMEL = _TOTAL_NUMEL - _ENGRAM_NUMEL
 _TOTAL_PARAM_TENSORS = 966
 _DENSE_GRADIENT_TENSORS = 964
 _FSDP_ODD_SKEW = 40
+
+
+def test_native_aux_loss_normalization_and_state_restoration(monkeypatch):
+    from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
+    from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+
+    previous_denominator = torch.tensor(7)
+    previous_counts = defaultdict(int, {("loss", "indexer_loss"): 3})
+    previous_accumulators = {("loss", "indexer_loss"): torch.tensor(4.0)}
+    monkeypatch.setattr(AuxLoss, "_step_denominator", previous_denominator)
+    monkeypatch.setattr(AuxLoss, "_group_counts", previous_counts)
+    monkeypatch.setattr(AuxLoss, "group_acc", previous_accumulators)
+
+    def run_auxiliary_backward(token_count):
+        with _isolated_aux_loss_state() as aux:
+            assert aux._step_denominator is None and not aux._group_counts and not aux.group_acc
+            loss = IndexerLoss.Config(coeff=0.5).build()
+            aux.set_step_denominator(torch.tensor(token_count))
+            student = torch.tensor(3.0, requires_grad=True)
+            carrier = torch.tensor(9.0, requires_grad=True)
+            loss.inject(2 * student, carrier=carrier).backward()
+            # The carrier passes its own gradient unchanged. The independent
+            # auxiliary gradient is 2 * 0.5 divided by this step's token count.
+            torch.testing.assert_close(carrier.grad, torch.tensor(1.0))
+            torch.testing.assert_close(student.grad, torch.tensor(1 / token_count))
+            torch.testing.assert_close(loss.instance_acc, torch.tensor(6 / token_count))
+            assert dict(aux._group_counts) == {("loss", "indexer_loss"): 1}
+
+    with pytest.raises(RuntimeError, match="aborted capture"), _isolated_aux_loss_state() as aux:
+        aux.set_step_denominator(torch.tensor(80))
+        aux.group_acc[("loss", "indexer_loss")] = torch.tensor(80.0)
+        raise RuntimeError("aborted capture")
+
+    run_auxiliary_backward(40)
+    run_auxiliary_backward(112)
+    assert AuxLoss._step_denominator is previous_denominator
+    assert previous_denominator.item() == 7
+    assert AuxLoss._group_counts is previous_counts and previous_counts[("loss", "indexer_loss")] == 3
+    assert AuxLoss.group_acc is previous_accumulators and previous_accumulators[("loss", "indexer_loss")].item() == 4
 
 
 def _ancestors(nodes_by_id, op_id):
@@ -64,7 +103,7 @@ def _engram_h2d_transfers(nodes):
     ]
 
 
-def _assert_v41_a5_fused_op_counts(counts: Counter, *, full_ac: bool) -> None:
+def _assert_v41_a5_fused_op_counts(workload, counts: Counter, *, full_ac: bool) -> None:
     """Assert the complete 40-layer A5 fused operator stack ran (no eager fallback)."""
     mult = 2 if full_ac else 1
     assert counts["cann_ops_transformer.sparse_flash_mla.default"] == 40 * mult
@@ -78,8 +117,12 @@ def _assert_v41_a5_fused_op_counts(counts: Counter, *, full_ac: bool) -> None:
     assert counts["cann_ops_transformer.mhc_post_backward.default"] == 80
     assert counts["npu.npu_mhc_sinkhorn.default"] == 80 * mult
     assert counts["npu.npu_mhc_sinkhorn_backward.default"] == 80
-    # 40 shared + 40 routed forward (x2 under full AC) + 40 weighted routed y_origin in backward
-    assert counts["cann_ops_nn.swiglu_group.default"] == 80 * mult + 40
+    # Native CANN saves y_origin in forward. The Meta bridge recomputes it
+    # once per weighted routed expert layer on software without native autograd.
+    swiglu_autograd = workload.iteration.schedule.annotations["runtime_capabilities"]["swiglu_meta_autograd"]
+    assert swiglu_autograd in {"native", "bridge_fake_vendor_ops", "bridge_vendor_gradient_arity"}
+    extra_y_origin = 0 if swiglu_autograd == "native" else 40
+    assert counts["cann_ops_nn.swiglu_group.default"] == 80 * mult + extra_y_origin
     assert counts["cann_ops_nn.swiglu_group_backward.default"] == 80
     # 40*4 layer norms + 4 compressor + 4 indexer k_norm (x2 under full AC) + 1 final norm
     assert counts["npu.npu_rms_norm.default"] == 168 * mult + 1
@@ -90,21 +133,32 @@ def _assert_v41_a5_fused_op_counts(counts: Counter, *, full_ac: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "world,replicate,rank,ac",
+    "world,replicate,rank,ac,ga",
     [
-        (1, 1, 0, "none"),
-        (2, 1, 0, "none"),
-        (2, 1, 1, "none"),
-        (1, 1, 0, "full"),
+        (1, 1, 0, "none", 1),
+        (2, 1, 0, "none", 2),
+        (2, 1, 1, "none", 1),
+        (1, 1, 0, "full", 1),
     ],
-    ids=["single", "fsdp-first", "fsdp-last", "full-ac"],
+    ids=["single", "fsdp-first-ga2", "fsdp-last", "full-ac"],
 )
-def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replicate, rank, ac):
+def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replicate, rank, ac, ga, monkeypatch):
+    from torchtitan.components.optimizer import OptimizersContainer
+
+    # Simulate an earlier task constructing the base container.
+    base_step = OptimizersContainer.step
+    if getattr(base_step, "hooked", False):
+        base_step = base_step.__wrapped__
+    wrapped = torch.optim.Optimizer.profile_hook_step(base_step)
+    wrapped.hooked = True
+    monkeypatch.setattr(OptimizersContainer, "step", wrapped)
     workload = simulate(
         SimulationConfig(
             config="deepseek_v4_1_debugmodel_text",
             seq_len=128,
             world_size=world,
+            local_batch_size=1,
+            global_batch_size=world * ga,
             logical_rank=rank,
             data_parallel_shard_degree=world // replicate,
             data_parallel_replicate_degree=replicate,
@@ -112,14 +166,26 @@ def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replic
             activation_checkpoint_mode=ac,
         )
     )
+    assert OptimizersContainer.step is wrapped
+    optimizer_nodes = workload.step_templates["s0_OPTIMIZER"].nodes.values()
+    optimizer_counts = Counter(node.annotations["raw_op_type"] for node in optimizer_nodes)
+    # One update for each of the 40 MoE layers.
+    assert optimizer_counts["aten.sign.default"] == 40
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
 
-    # The metadata-map adapter binds the runner's transitional input seam to
-    # the per-backend map the patched decoder builds; the capture reaches a
-    # steady-state F/B/O iteration with every dense gradient present.
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["batch_configuration"]["global_valid_tokens"] == 128 * world * ga
+    assert annotations["capture"]["warmup_microbatches"] == ga
+    # Native preprocess_inputs builds the metadata consumed by the F/B/O iteration.
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     assert len(gradients) == _DENSE_GRADIENT_TENSORS
+    # The first four source layers own index keys. The last four reindex the
+    # shared bank. Reuse layers must contribute teacher gradients without
+    # creating their own query projections.
+    assert {name for name in gradients if name.endswith(".indexer.wq_b.weight")} == {
+        f"layers.{layer}.attention.indexer.wq_b.weight" for layer in (2, 8, 14, 20, 24, 28, 32, 36)
+    }
     # Only the sparse host tables are exempt from the dense gradient contract;
     # their gate projections stay ordinary dense parameters.
     assert not any(name.endswith("engram.table.weight") for name in gradients)
@@ -139,7 +205,7 @@ def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replic
 
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    _assert_v41_a5_fused_op_counts(counts, full_ac=(ac == "full"))
+    _assert_v41_a5_fused_op_counts(workload, counts, full_ac=(ac == "full"))
 
     unpermute = "torchtitan_npu.npu_moe_token_unpermute.default"
     assert counts[unpermute] == (80 if ac == "full" else 40)
@@ -157,8 +223,8 @@ def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replic
     # from the graph, so the update consumes tensors that must trace back to
     # the Engram lookup backward gradient AND the clip coefficient chain.
     nodes_by_id = {n.op_id: n for n in nodes}
-    # The 3-D BF16->FP32 gradient cast leaving EngramGate into HostEngramTable /
-    # HostEngramLookup.backward feeds only the host sparse accumulator, never any
+    # The 3-D BF16->FP32 input-gradient cast from the native wkv projection
+    # feeds the host sparse accumulator through HostEngramLookup, never any
     # dense parameter gradient; verifying it reaches both the clip correction and
     # the sparse update proves the cross-boundary host link is intact.
     engram_table_bwd = {
@@ -167,7 +233,7 @@ def test_deepseek_v4_1_capture_reaches_iteration_with_metadata_map(world, replic
         if n.annotations.get("comp_type") == "B"
         and n.annotations.get("execution_kind") != "recompute"
         and n.annotations["raw_op_type"] == "aten._to_copy.default"
-        and n.annotations.get("module_path", "").endswith(".engram.gate")
+        and n.annotations.get("module_path", "").endswith(".engram.gate.wkv")
         and n.inputs
         and n.inputs[0].dtype == "bfloat16"
         and n.outputs
@@ -251,42 +317,6 @@ def test_mhc_sinkhorn_meta_autograd_bridge_and_restoration():
     assert torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_sinkhorn_backward", "Meta") == had_meta_bwd
 
 
-def test_mhc_pre_meta_autograd_bridge_and_restoration():
-    import torch_npu
-
-    original = torch_npu.npu_mhc_pre
-    had_meta_bwd = torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta")
-    x = torch.empty((1, 8, 4, 32), dtype=torch.bfloat16, device="meta", requires_grad=True)
-    phi = torch.empty((24, 128), dtype=torch.float32, device="meta", requires_grad=True)
-    alpha = torch.empty((3,), dtype=torch.float32, device="meta", requires_grad=True)
-    bias = torch.empty((24,), dtype=torch.float32, device="meta", requires_grad=True)
-    capture = OpDispatchCapture()
-    with PatchScope() as scope:
-        status = install_meta_mhc_pre_autograd(scope)
-        assert status in {"bridge", "native"}
-        with capture, AutogradSavedTensorCapture():
-            h_in, h_post, h_res, _, _, _ = torch_npu.npu_mhc_pre(
-                x, phi, alpha, bias, norm_eps=1e-6, hc_eps=1e-6, out_flag=1, inner_precise=1
-            )
-            (h_in.float().sum() + h_post.sum() + h_res.sum()).backward()
-        capture.finalize_autograd_saved_tensors()
-        for tensor in (x, phi, alpha, bias):
-            assert tensor.grad is not None and tensor.grad.shape == tensor.shape and tensor.grad.dtype == tensor.dtype
-    assert torch_npu.npu_mhc_pre is original
-    assert torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta") == had_meta_bwd
-
-    nodes = capture.build_nodes()
-    raw_ops = {n.annotations["raw_op_type"] for n in nodes.values()}
-    assert {"npu.npu_mhc_pre.default", "npu.npu_mhc_pre_backward.default"} <= raw_ops
-    assert capture.autograd_saved_tensor_events()
-
-    with pytest.raises(RuntimeError, match="boom"), PatchScope() as scope:
-        install_meta_mhc_pre_autograd(scope)
-        raise RuntimeError("boom")
-    assert torch_npu.npu_mhc_pre is original
-    assert torch._C._dispatch_has_kernel_for_dispatch_key("npu::npu_mhc_pre_backward", "Meta") == had_meta_bwd
-
-
 def test_deepseek_v4_1_a5_target_selection_and_catalog(monkeypatch):
     from importlib import import_module
 
@@ -313,8 +343,8 @@ def test_deepseek_v4_1_a5_target_selection_and_catalog(monkeypatch):
         import_module(name)
         for name in (
             "torchtitan_npu.override",
-            "torchtitan_npu.override.deepseek_v4_1.sparse_attn.ascendc",
-            "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.ascendc",
+            "torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc",
+            "torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc",
         )
     ]
     for owner in owners:
@@ -401,8 +431,11 @@ def test_deepseek_v4_1_engram_ep_lookup_unit_facts_and_restoration(positions, pe
             assert node.attrs["input_split_sizes"] == send[1] and node.attrs["output_split_sizes"] == receive[1]
             assert "unresolved_fields" not in facts
         assert rows.shape == (positions, 8)
-        assert table.pending_sparse_grad() is not None
-        assert table.pending_sparse_grad().values().shape == (2 * per_owner[1], 8)
+        assert table.has_pending_sparse_grad()
+        ((row_ids, grad_rows),) = table.consume_pending_grad_blocks()
+        assert row_ids.shape == (2 * per_owner[1],)
+        assert grad_rows.shape == (2 * per_owner[1], 8)
+        assert not table.has_pending_sparse_grad()
     finally:
         torch.distributed.destroy_process_group()
 
@@ -431,7 +464,7 @@ def test_deepseek_v4_1_a5_engram_ep_and_mxfp8_capture():
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     nodes_by_id = {n.op_id: n for n in nodes}
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    _assert_v41_a5_fused_op_counts(counts, full_ac=True)
+    _assert_v41_a5_fused_op_counts(workload, counts, full_ac=True)
 
     # 2 tables x (3 fwd + 3 recompute + 1 bwd) = 14 Engram A2As; 4 visible H2D transfers.
     engram_a2a = [
@@ -487,7 +520,7 @@ def test_deepseek_v4_1_a5_engram_ep_and_mxfp8_capture():
     assert validate_workload(quant_workload)["graph_acyclic"]
     quant_nodes = [n for template in quant_workload.step_templates.values() for n in template.nodes.values()]
     quant_counts = Counter(n.annotations["raw_op_type"] for n in quant_nodes)
-    _assert_v41_a5_fused_op_counts(quant_counts, full_ac=False)
+    _assert_v41_a5_fused_op_counts(quant_workload, quant_counts, full_ac=False)
     assert quant_workload.iteration.schedule.annotations["quantization_configuration"]["quantized_parameters"]
 
 
@@ -539,7 +572,7 @@ def test_deepseek_v4_1_muon_captures_mixed_distmuon_adamw_and_sparse_adam(kwargs
     assert {group["algorithm"] for group in groups} == {"SparseAdam", "DistMuon", "AdamW"}
     assert owners["layers.1.engram.table.weight"] == "SparseAdam"
     assert owners["layers.14.engram.table.weight"] == "SparseAdam"
-    assert owners["layers.1.engram.gate.wkv"] == "DistMuon"
+    assert owners["layers.1.engram.gate.wkv.weight"] == "DistMuon"
     assert owners["layers.0.hc_attn_pre.hc_fn"] == "DistMuon"
     assert owners["layers.0.moe.routed_experts.inner_experts.w1_EFD"] == "DistMuon"
     assert owners["tok_embeddings.weight"] == "AdamW"
@@ -786,7 +819,7 @@ def test_deepseek_v4_1_flash_text_capture_without_external_token_map(monkeypatch
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     nodes_by_id = {n.op_id: n for n in nodes}
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    _assert_v41_a5_fused_op_counts(counts, full_ac=True)
+    _assert_v41_a5_fused_op_counts(workload, counts, full_ac=True)
 
     engram_a2a = [
         n
@@ -825,3 +858,27 @@ def test_deepseek_v4_1_flash_text_capture_without_external_token_map(monkeypatch
         reach = _ancestors(nodes_by_id, update.op_id)
         assert reach & engram_bwd_a2a
         assert reach & coefficient_reach
+
+
+def test_optimizer_step_wrapper_is_scoped_and_restored():
+    from torchtitan.components.optimizer import OptimizersContainer
+    from torchtitan_simulator.runner import _isolated_optimizer_step
+
+    original = OptimizersContainer.step
+    base = getattr(original, "__wrapped__", original)
+
+    def wrapped(*args, **kwargs):
+        return base(*args, **kwargs)
+
+    wrapped.__wrapped__ = base
+    wrapped.hooked = True
+    OptimizersContainer.step = wrapped
+    try:
+        with pytest.raises(RuntimeError, match="aborted"):
+            with _isolated_optimizer_step():
+                assert OptimizersContainer.step is base
+                OptimizersContainer.step = lambda *args, **kwargs: None
+                raise RuntimeError("aborted")
+        assert OptimizersContainer.step is wrapped
+    finally:
+        OptimizersContainer.step = original
