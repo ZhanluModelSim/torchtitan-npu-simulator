@@ -757,6 +757,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 quantization,
                 model_compile_enabled=False,
                 override_config=trainer.override if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} else None,
+                trainer.model_spec, quantization, model_compile_enabled=False
             )
             adaptations.append("native TorchAO-NPU all_mxfp8 recipe; native FQN selection without simulator overrides")
     from torchtitan.config.override import apply_overrides
