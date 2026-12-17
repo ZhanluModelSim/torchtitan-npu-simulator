@@ -7,7 +7,9 @@
 
 import re
 
-_LAYER_PATH_PATTERN = re.compile(r"(?:^|\.)((?:mtp_)?layers\.\d+)(?:\.|$)")
+_LAYER_PATH_PATTERN = re.compile(
+    r"(?:^|\.)((?:(?:mtp_)?layers|student\.(?:backbone\.vision|action)\.blocks)\.\d+)(?:\.|$)"
+)
 _CHECKPOINT_WRAPPER_SEGMENT = "._checkpoint_wrapped_module"
 _CHECKPOINT_WRAPPER_PREFIX = "_checkpoint_wrapped_module."
 

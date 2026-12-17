@@ -63,3 +63,7 @@
 - 自定义 Triton/TileLang/DeepEP 路径、额外优化器和未列出的模型需独立接入，不能按旧版本经验声称可用。
 
 测试文件是复验入口，不是本次执行日志。代码或环境变化后按[开发指南](developer-guide.md)重跑对应范围，保留实际版本、配置、命令与结果；完整几何执行成本由调用者评估，不复用历史时间常数作为验收阈值。
+
+## MotVLA v4
+
+[MotVLA 训练捕获](motvla-integration.md)支持完整 patch、多模态联合训练的 tiny 配置，以及原生 30B／300B 学生几何。基础 preset 覆盖单 rank 和 FSDP。可选 grouped preset 复用 GroupedMatmul 和 TorchTitan EP，tiny 已验证 FSDP 4 rank、EP 2 的 Meta 全流程。完整蒸馏依赖额外 teacher checkpoint，真实 NPU 执行仍待验证。

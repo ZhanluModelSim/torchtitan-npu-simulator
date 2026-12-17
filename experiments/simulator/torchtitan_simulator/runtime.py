@@ -167,6 +167,33 @@ class RuntimeSession:
             self.capabilities["deepseek_v4_carry_bounds_meta"] = (
                 "host-backed CarryExchange._bounds shape derivation on Meta"
             )
+        if prepared.trainer.model_spec.name == "motvla":
+            from torchtitan_simulator.compat.motvla import (
+                install_motvla_fusions,
+                install_motvla_meta_routing,
+            )
+
+            cfg = prepared.trainer.model_spec.model
+            image_tokens = cfg.views * cfg.geometry.image_tokens
+            install_motvla_meta_routing(
+                self.patches,
+                image_tokens=image_tokens,
+                prefix_tokens=image_tokens + prepared.simulation.seq_len,
+            )
+            install_motvla_fusions(self.patches)
+            self.capabilities["motvla_fusions"] = (
+                "fused::rms_norm and fused::gqa_sink_attention boundaries; kernels keep the "
+                "reference math verbatim; RMSNorm priced by the RMSNorm family, attention by "
+                "FlashAttention with causal-bound mask ratio and one sink softmax slot"
+            )
+            if cfg.grouped_experts:
+                from torchtitan_simulator.compat.motvla import install_motvla_grouped_offsets
+
+                install_motvla_grouped_offsets(self.patches)
+            self.capabilities["motvla_routing"] = (
+                "fixed-shape nonzero and bincount; balanced expert counts, all image tokens valid, "
+                "seven text pads; " + ("grouped expert GEMMs" if cfg.grouped_experts else "eager experts")
+            )
         if prepared.trainer.model_spec.name == "deepseek_v4_1":
             from torchtitan_simulator.compat.deepseek_v4_1 import (
                 install_deepseek_v4_1_input_adapter,

@@ -52,18 +52,28 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         }
         if not updates <= window or any(owner[key] != template_id for key in window):
             raise ValueError("Muon offload requires the complete native optimizer step scope in one O template")
+
+    def _closure(seeds: set[int], edges) -> set[int]:
+        """Non-window nodes reachable from ``seeds`` across the whole graph."""
+        seen: set[int] = set(window)
+        pending = list(seeds)
+        while pending:
+            key = pending.pop()
+            for neighbor in edges(key):
+                if neighbor in seen:
+                    continue
+                seen.add(neighbor)
+                pending.append(neighbor)
+        return seen - window
+
+    # Grouped optimizers interleave non-update work (per-group step counters and
+    # clip scalars) between updates on one stream, so those nodes both descend
+    # from and feed window nodes. The shared gates must not claim them: the
+    # native edges already order them, and gating would create a silent cycle.
+    downstream = _closure(set(window), lambda key: source[key].successors)
+    upstream = _closure(set(window), lambda key: source[key].predecessors)
     external_parents = {parent for key in window for parent in source[key].predecessors if parent not in window}
-    # A shared gate cannot wait on a node downstream of an update. Such an
-    # interleaved optimizer needs separate windows, rather than a silent cycle.
-    pending = list(external_parents)
-    visited: set[int] = set()
-    while pending:
-        key = pending.pop()
-        if key in window:
-            raise ValueError("Optimizer offload does not support interleaved non-update preparation nodes")
-        if key not in visited:
-            visited.add(key)
-            pending.extend(source[key].predecessors)
+    entry_parents = external_parents - downstream
     nodes = {
         key: replace(
             node,
@@ -107,7 +117,7 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         return key
 
     if state_bytes:
-        entry = add_node("stream_wait", external_parents)
+        entry = add_node("stream_wait", entry_parents)
         for key in window:
             nodes[key].predecessors = sorted(set(nodes[key].predecessors) | {entry})
         load = add_node("optimizer_h2d", {entry}, direction="h2d")
@@ -115,7 +125,7 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         exit_id = add_node("stream_wait", window | {load, store}, exit_node=True)
         for key in window:
             for successor in source[key].successors:
-                if successor not in window:
+                if successor not in window and successor not in upstream:
                     nodes[successor].predecessors = sorted(set(nodes[successor].predecessors) | {exit_id})
     for node in nodes.values():
         for parent in node.predecessors:
