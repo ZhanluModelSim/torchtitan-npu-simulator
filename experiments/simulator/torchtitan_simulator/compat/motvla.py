@@ -277,7 +277,7 @@ register_tensor_semantics(
 )
 register_tensor_semantics(
     str(_fused_rms_norm_grad._opoverload),
-    OperatorTensorSemantics(_RMS_GRAD_INPUTS, _gradient_meanings(_RMS_GRAD_INPUTS[:2])),
+    OperatorTensorSemantics(_RMS_GRAD_INPUTS, _gradient_meanings(_RMS_INPUTS)),
 )
 register_tensor_semantics(
     str(_gqa_sink_attention._opoverload),

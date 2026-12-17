@@ -238,3 +238,54 @@ def test_motvla_grouped_meta_casts_fp32_master_weights_for_native_gemm():
         output.sum().backward()
     assert output.shape == tokens.shape and output.dtype == torch.float32
     assert experts.gate.grad.shape == experts.gate.shape
+
+
+def test_motvla_student30b_config_and_optimizer_build_validate():
+    """The student30b preset builds its config and grouped AdamW and captures cleanly."""
+    workload = simulate(
+        SimulationConfig(
+            config="motvla_student30b",
+            seq_len=100,
+            local_batch_size=1,
+            world_size=1,
+            data_parallel_shard_degree=1,
+        )
+    )
+    validation = validate_workload(workload)
+    assert validation["graph_acyclic"] and validation["peak_storage_unique"]
+    annotations = workload.iteration.schedule.annotations
+    manifest = annotations["gradient_validation"]
+    assert "student.backbone.lm_head.weight" in manifest
+    # No distillation preset: neither the frozen teacher nor the distiller
+    # projection participates in the captured step.
+    assert not any(name.startswith("teacher.") or name.startswith("distiller.") for name in manifest)
+    layouts = annotations["parameter_layouts"]
+    trainable_bytes = sum(layouts[name]["storage_bytes"] for name in manifest)
+    memory = annotations["memory_plan"]
+    assert memory.optimizer_state_bytes == 2 * trainable_bytes + 4 * len(manifest)
+
+
+def test_motvla_student300b_grouped_ep2_captures_grouped_exchange_geometry():
+    """The student300b grouped preset builds with EP2 and keeps balanced exchanges."""
+    from torchtitan_npu.models.motvla.model import get_config
+
+    cfg = get_config("student300b")
+    workload = simulate(
+        SimulationConfig(
+            config="motvla_student300b_grouped",
+            seq_len=100,
+            local_batch_size=1,
+            world_size=4,
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    validation = validate_workload(workload)
+    assert validation["graph_acyclic"] and validation["peak_storage_unique"]
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    counts = Counter(node.annotations["raw_op_type"] for node in nodes)
+    assert counts["aten._grouped_mm.default"] == cfg.layers * (3 + 6)
+    proofs = [facts["a2a_proof"] for node in nodes if "a2a_proof" in (facts := node.attrs.get("collective_facts", {}))]
+    assert proofs and all(proof["ordered_group"] == [0, 1] for proof in proofs)
+    annotations = workload.iteration.schedule.annotations
+    assert "student.backbone.layers.0.ffn.grouped.experts.gate" in annotations["gradient_validation"]
