@@ -231,6 +231,7 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
                 "virt.mhc_collapse",
                 "virt.mhc_expand",
                 "virt.swiglu_clamp",
+                    "virt.mhc_",
                 "virt.sparse_adam_update",
                 "torchtitan_npu.npu_moe_",
             )

@@ -319,7 +319,7 @@ def test_multi_head_moe_head_parallel_config_tolerates_dense_only_model():
 
 
 def _head_parallel_two_rank_worker(rank: int, rendezvous: str, queue) -> None:
-    """Forked gloo worker: uneven token shards fail fast, even shards dispatch (PR #23 review)."""
+    """Spawned gloo worker: uneven token shards fail fast, even shards dispatch (PR #23 review)."""
     import dataclasses
     import traceback
     from datetime import timedelta
@@ -337,9 +337,9 @@ def _head_parallel_two_rank_worker(rank: int, rendezvous: str, queue) -> None:
         torch.set_num_threads(1)
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
         base_cfg = _moe_layer_module_config(bias=False)
-        # Devices=[] keeps the fork CPU-only: this worker runs meta/cpu math
+        # Devices=[] keeps the subprocess CPU-only: this worker runs meta/cpu math
         # and a default fork_rng() would touch the NPU rng state, which
-        # cannot re-initialize in a forked subprocess.
+        # cannot re-initialize outside the parent process.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(313)
             module = HeadParallelMultiHeadMoE.Config(
@@ -414,11 +414,11 @@ def test_multi_head_moe_head_parallel_two_rank_token_shard_validation(tmp_path):
     """
     import multiprocessing
 
-    from torchtitan_npu.models.multi_head_moe.head_parallel import (
-        HeadParallelMultiHeadMoE,  # noqa: F401 — loaded before the fork so workers inherit it
-    )
+    import torchtitan_npu.models.multi_head_moe.head_parallel  # noqa: F401
 
-    context = multiprocessing.get_context("fork")
+    # Spawn avoids forking a multi-threaded pytest/Torch process; the worker
+    # imports the head-parallel model itself.
+    context = multiprocessing.get_context("spawn")
     queue = context.Queue()
     workers = [
         context.Process(target=_head_parallel_two_rank_worker, args=(rank, str(tmp_path / "rendezvous"), queue))
