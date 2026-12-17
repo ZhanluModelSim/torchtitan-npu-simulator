@@ -226,6 +226,7 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
             (
                 "virt.vit_flash_attention",
                 "virt.swiglu_clamp",
+                    "virt.mhc_",
                 "virt.sparse_adam_update",
                 "torchtitan_npu.npu_moe_",
             )

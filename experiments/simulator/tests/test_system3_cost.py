@@ -92,7 +92,6 @@ def test_system3_residual_unknowns_are_control_or_view_nodes(_annotated_nodes) -
         # scalars before combining them with the dense norm; the precise
         # elementwise family rejects scalar adds without captured values and
         # no declared fallback claims ``aten.add``.
-        "aten.add.Tensor",
         # Declared host-side SparseAdam boundary (PR #24 review): the update
         # math is host work behind the dense gradient exemption; its cost
         # modeling belongs to the operator-performance-models package.
@@ -135,15 +134,16 @@ def test_system3_fallback_families_cover_the_eager_math(_annotated_nodes) -> Non
     fused = ("aten.constant_pad_nd.default", "aten.masked_fill_.Scalar")
     assert not [n for n in nodes if n.annotations.get("raw_op_type") in fused]
     # The Engram rows H2D transfers are visible device traffic and carry a
-    # byte-based cost through the ToCopy family (not an unknown).
+    # byte-based cost through the explicit EngramH2d family (not an unknown).
     table_transfers = [
         n
         for n in nodes
-        if n.annotations.get("raw_op_type") == "aten._to_copy.default"
+        if n.annotations.get("raw_op_type") == "simulator.engram_h2d.default"
         and n.annotations.get("module_path", "").endswith("engram.hash_tables.0")
     ]
     assert len(table_transfers) == 6
     for node in table_transfers:
         assert "cost_unknown" not in node.annotations
         assert node.annotations.get("memory_traffic_bytes", 0) > 0
-        assert node.annotations.get("duration_us", 0) > 0
+            # The roofline profile records visible traffic only; platform host
+            # transfer adds the link duration after selecting its topology.
