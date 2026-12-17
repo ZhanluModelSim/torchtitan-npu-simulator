@@ -46,6 +46,28 @@ def qwen3_5_debugmodel(*, num_mtp_layers: int = 0):
     return _qwen3_5_trainer_config("qwen35_debugmodel", num_mtp_layers=num_mtp_layers)
 
 
+def qwen3_5_27b_full(*, num_mtp_layers: int = 0):
+    """The full 27B 4k-SFT geometry through the NPU capture adapter."""
+    if num_mtp_layers:
+        raise ValueError("Qwen3.5 has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.qwen3_5._fla_compat import ensure_qwen3_5_importable
+    from torchtitan_npu.models.qwen3_5.config_registry import qwen35_27b_4k_sft
+
+    ensure_qwen3_5_importable()
+    config = qwen35_27b_4k_sft()
+
+    def _parallelize_text_capture(model, **kwargs):
+        # The 4k-SFT factory is text-only; the unused multimodal tower would
+        # otherwise enter the gradient-validation manifest without gradients.
+        model.vision_encoder = None
+        from torchtitan_npu.override.qwen3_5.parallelize import parallelize_qwen3_5_npu
+
+        return parallelize_qwen3_5_npu(model, **kwargs)
+
+    config.model_spec = replace(config.model_spec, parallelize_fn=_parallelize_text_capture)
+    return config
+
+
 def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
     return _qwen3_5_trainer_config("qwen35_debugmodel_moe", num_mtp_layers=num_mtp_layers)
 
