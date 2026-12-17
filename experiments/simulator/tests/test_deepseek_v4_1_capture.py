@@ -521,7 +521,14 @@ def test_deepseek_v4_1_a5_engram_ep_and_mxfp8_capture():
     quant_nodes = [n for template in quant_workload.step_templates.values() for n in template.nodes.values()]
     quant_counts = Counter(n.annotations["raw_op_type"] for n in quant_nodes)
     _assert_v41_a5_fused_op_counts(quant_workload, quant_counts, full_ac=False)
-    assert quant_workload.iteration.schedule.annotations["quantization_configuration"]["quantized_parameters"]
+    quantized = set(quant_workload.iteration.schedule.annotations["quantization_configuration"]["quantized_parameters"])
+    assert {f"layers.{layer}.engram.gate.wkv.weight" for layer in (1, 14)} <= quantized
+    quant_updates = [n for n in quant_nodes if n.annotations["raw_op_type"] == "virt.sparse_adam_update.default"]
+    assert len(quant_updates) == 2
+    for update in quant_updates:
+        assert update.inputs[1].shape == (1, 768)
+        assert update.inputs[2].shape == (768, 128)
+        assert update.inputs[1].dtype == "int64" and update.inputs[2].dtype == "float32"
 
 
 @pytest.mark.parametrize(

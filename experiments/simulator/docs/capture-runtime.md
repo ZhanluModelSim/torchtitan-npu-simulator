@@ -22,6 +22,12 @@ FSDP 前置检查实现见 [compat/fsdp.py](../torchtitan_simulator/compat/fsdp.
 
 `OpDispatchCapture` 在原生 dispatch 周围记录事件，`build_nodes()` 组装事实，不运行 costmodel。节点保留原始 overload、shape/dtype/stride、FQN、执行身份、依赖和必要参数；不输出训练侧 FLOPs、预测耗时、性能分类或重复峰值。
 
+### MXFP8 矩阵乘
+
+TorchAO-NPU 的 MX 训练路径通过张量子类将 `mm`、`bmm` 和 `_grouped_mm` 分发给量化算子。只观察外层 ATen 调用会丢失量化数据、scale 和实际算子身份。[捕获器](../torchtitan_simulator/capture/dispatch_capture.py) 在 MX 子类执行时重新进入 dispatch 记录内层算子，外层矩阵乘不重复入图。分组偏移量的 dtype 转换独立保留，普通张量按原路径捕获。
+
+[保存钩子](../torchtitan_simulator/capture/saved_tensors.py) 记录 MX 包装中实际保存的 code 和 scale，各自追踪存储、解包和释放。反向仍取得原生包装。回归见 [MXFP8 测试](../tests/test_s4_mxfp8.py)，每种矩阵乘均核对一次前向、两次反向量化调用及各自的保存字节。Meta 验证范围限于算子分发、图依赖和静态存储。
+
 ### 参数 occurrence 与 scalar
 
 一般算子的输入按位置参数、再按关键字插入顺序展开张量，同一张量重复传入保留多个位置。`attrs["input_tensor_bindings"]` 保存 `(参数名, 结构)` 元组：整数引用本节点输入索引，元组保留 list/tuple 边界，`None` 表示缺席。例如：

@@ -9,7 +9,6 @@ from dataclasses import fields, is_dataclass
 
 import pytest
 from torchtitan_simulator.cli import main
-from torchtitan_simulator.compat.torchao_capture import mx_capture_routes_to_quant_matmul
 from torchtitan_simulator.config import SimulationConfig, prepare_config
 from torchtitan_simulator.model_overrides import ModelOverrides, MoEOverrides
 
@@ -47,8 +46,6 @@ def test_empty_override_preserves_the_native_config_tree(preset):
 
 @pytest.mark.parametrize("mode", ["none", "full", "selective"])
 def test_typed_cli_geometry_reaches_quantization_loss_backward_and_optimizer(mode, tmp_path):
-    if not mx_capture_routes_to_quant_matmul():
-        pytest.skip("torchao-npu build degrades the meta-capture MX matmul to aten.mm")
     workload = main(
         [
             "--extension.quantization.enable-quantized-training",
@@ -100,7 +97,10 @@ def test_typed_cli_geometry_reaches_quantization_loss_backward_and_optimizer(mod
     assert geometry["dim"] == 128 and geometry["vocab_size"] == 512
     assert geometry["num_layers"] == 3 and geometry["num_mtp_layers"] == 1
     assert geometry["overrides"]["moe_args"]["top_k"] == 2
-    assert len(annotations["quantization_configuration"]["quantized_parameters"]) == 45
+    selected = annotations["quantization_configuration"]["quantized_parameters"]
+    assert len(selected) == 47
+    assert "mtp_layers.0.e_proj.weight" in selected
+    assert "mtp_layers.0.h_proj.weight" in selected
     raw = annotations["memory_plan"].raw_events
     assert any(event.raw_op_type == "npu.npu_quant_matmul.default" for event in raw)
     assert any(event.raw_op_type == "aten._fused_adamw_.default" for event in raw)
@@ -150,8 +150,6 @@ def test_legacy_boolean_cli_alias_preserves_explicit_false(monkeypatch):
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8"])
 def test_legacy_ratio_one_runs_as_native_window_attention(quantized):
-    if quantized and not mx_capture_routes_to_quant_matmul():
-        pytest.skip("torchao-npu build degrades the meta-capture MX matmul to aten.mm")
     from torchtitan_simulator.runner import simulate
 
     common = dict(
