@@ -16,13 +16,17 @@ import torch
 import torch.distributed as dist
 import torch_npu
 import torchtitan.distributed.utils as distributed_utils
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor._ops._math_ops import (
+    _get_norm_reduction_op,
+    get_placement_from_reduction_op,
+)
 from torch.distributed.tensor.placement_types import _is_shard_like
 
 from torchtitan_npu.extensions.cpu_offload import runtime as clip_state
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable
 
     from torchtitan_npu.extensions.cpu_offload.staging import TransferHandle
 
@@ -36,20 +40,6 @@ _CHUNK_BYTES = 64 * 1024 * 1024  # NPU bounce-buffer granularity for clip stagin
 class _NormSlot:
     buffer: torch.Tensor
     done: Any | None = None
-
-
-@dataclass(slots=True)
-class _NormGroup:
-    mesh: Any
-    reduce_dims: tuple[int, ...]
-    value: torch.Tensor
-
-
-@dataclass(slots=True)
-class _CachedNormItem:
-    npu_gradient: torch.Tensor
-    group: _NormGroup
-    handles: tuple[TransferHandle, ...]
 
 
 class _NormPipeline:
@@ -99,20 +89,23 @@ def clear() -> None:
     _PIPELINES.clear()
 
 
-def _norm_group_key(gradient: DTensor) -> tuple[object, tuple[int, ...]]:
-    """Return mesh axes that contribute distinct shards to the global norm."""
-    reduce_dims = []
-    for mesh_dim, placement in enumerate(gradient.placements):
+def _norm_dtensor_placements(gradient: DTensor, norm_type: float) -> tuple[Any, ...]:
+    """Validate gradient placements and return matching 0-D norm placements."""
+    reduction = get_placement_from_reduction_op(_get_norm_reduction_op(norm_type))
+    placements = []
+    for placement in gradient.placements:
         if getattr(placement, "is_partial", lambda: False)():
             raise NotImplementedError(
                 "CPU gradient clipping does not support Partial placements; "
                 "FSDP must materialize a sharded or replicated gradient first"
             )
-        if _is_shard_like(placement) and gradient.device_mesh.size(mesh_dim) > 1:
-            reduce_dims.append(mesh_dim)
-        elif not placement.is_replicate() and not _is_shard_like(placement):
+        if _is_shard_like(placement):
+            placements.append(reduction)
+        elif placement.is_replicate():
+            placements.append(Replicate())
+        else:
             raise NotImplementedError(f"CPU gradient clipping does not support {placement!r} placements")
-    return gradient.device_mesh, tuple(reduce_dims)
+    return tuple(placements)
 
 
 def _compute_device(parameters: list[torch.Tensor]) -> torch.device | None:
@@ -130,74 +123,58 @@ def _compute_device(parameters: list[torch.Tensor]) -> torch.device | None:
     return None
 
 
-def _get_norm_group(
-    groups: dict[tuple[int, tuple[int, ...]], _NormGroup],
-    gradient: DTensor,
-    device: torch.device,
-    *,
-    infinite: bool,
-) -> _NormGroup:
-    mesh, reduce_dims = _norm_group_key(gradient)
-    key = (id(mesh), reduce_dims)
-    group = groups.get(key)
-    if group is None:
-        initial = float("-inf") if infinite else 0.0
-        group = _NormGroup(
-            mesh,
-            reduce_dims,
-            torch.full((), initial, dtype=torch.float32, device=device),
-        )
-        groups[key] = group
-    return group
-
-
-def _finish_norm(
-    groups: dict[tuple[int, tuple[int, ...]], _NormGroup],
+def _reduce_dtensor_total(
+    dtensors: list[DTensor],
+    reduce_group: Callable[[list[DTensor]], torch.Tensor],
     device: torch.device,
     norm_type: float,
     pp_mesh,
-    stream,
-) -> tuple[torch.Tensor, Any]:
-    infinite = math.isinf(norm_type)
-    # HCCL collectives may not honor the surrounding NPU stream context:
-    # order the all_reduce after the local norm accumulation by making the
-    # current stream (where the collective actually executes) wait for the
-    # compute stream to finish writing the partial sums.
-    local_done = torch_npu.npu.Event()
-    local_done.record(stream)
-    caller = torch_npu.npu.current_stream(device)
-    caller.wait_event(local_done)
-    with torch_npu.npu.stream(caller):
-        if dist.is_initialized():
-            operation = dist.ReduceOp.MAX if infinite else dist.ReduceOp.SUM
-            for group in groups.values():
-                for mesh_dim in group.reduce_dims:
-                    dist.all_reduce(
-                        group.value,
-                        op=operation,
-                        group=group.mesh.get_group(mesh_dim),
-                    )
+    ep_enabled: bool,
+) -> torch.Tensor:
+    """Reduce EP/non-EP subgroups and PP mesh identically to upstream ``clip_grad_norm_``."""
 
-        initial = float("-inf") if infinite else 0.0
-        total = torch.full((), initial, dtype=torch.float32, device=device)
-        for group in groups.values():
-            if infinite:
-                total.copy_(torch.maximum(total, group.value))
-            else:
-                total.add_(group.value)
-        if pp_mesh is not None and dist.is_initialized():
-            dist.all_reduce(
-                total,
-                op=dist.ReduceOp.MAX if infinite else dist.ReduceOp.SUM,
-                group=pp_mesh.get_group(),
-            )
-        if infinite:
-            total.copy_(torch.where(torch.isneginf(total), torch.zeros_like(total), total))
+    def combine(norms: list[torch.Tensor]) -> torch.Tensor:
+        if not norms:
+            return torch.zeros((), dtype=torch.float32, device=device)
+        if len(norms) == 1:
+            return norms[0]
+        if math.isinf(norm_type):
+            result = norms[0]
+            for value in norms[1:]:
+                result = torch.maximum(result, value)
+            return result
+        result = norms[0] ** norm_type
+        for value in norms[1:]:
+            result = result + value**norm_type
+        return result ** (1.0 / norm_type)
+
+    def run(group: list[DTensor]) -> torch.Tensor:
+        if not group:
+            return torch.zeros((), dtype=torch.float32, device=device)
+        by_mesh: dict[Any, list[DTensor]] = {}
+        for item in group:
+            by_mesh.setdefault(item.device_mesh, []).append(item)
+        norms = []
+        for mesh_group in by_mesh.values():
+            norm = reduce_group(mesh_group)
+            norms.append(norm.full_tensor() if isinstance(norm, DTensor) else norm)
+        return combine(norms)
+
+    if ep_enabled:
+        ep = [g for g in dtensors if "ep" in (g.device_mesh.mesh_dim_names or ())]
+        non_ep = [g for g in dtensors if "ep" not in (g.device_mesh.mesh_dim_names or ())]
+        total = combine([run(ep), run(non_ep)])
+    else:
+        total = run(dtensors)
+
+    if pp_mesh is not None and dist.is_initialized():
+        if math.isinf(norm_type):
+            dist.all_reduce(total, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
         else:
-            total = total.clamp_min(0).pow(1.0 / norm_type)
-        ready = torch_npu.npu.Event()
-        ready.record(stream)
-    return total, ready
+            total **= norm_type
+            dist.all_reduce(total, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
+            total **= 1.0 / norm_type
+    return total
 
 
 def _submit_gradient(
@@ -219,122 +196,65 @@ def _submit_gradient(
     )
 
 
-def _cached_batches(
-    parameter_gradients: list[tuple[torch.Tensor, DTensor]],
-    pipeline: _NormPipeline,
-    groups: dict[tuple[int, tuple[int, ...]], _NormGroup],
-    norm_type: float,
-    cache_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-) -> Iterator[list[_CachedNormItem]]:
-    batch: list[_CachedNormItem] = []
-    batch_bytes = 0
-    batch_dtype: torch.dtype | None = None
-    chunk_bytes = _CHUNK_BYTES
-    infinite = math.isinf(norm_type)
-
-    for parameter, gradient in parameter_gradients:
-        cpu_gradient = clip_state.local_tensor(gradient).detach()
-        transfer_source = cpu_gradient if cpu_gradient.is_contiguous() else cpu_gradient.contiguous()
-        npu_gradient = torch.empty(
-            cpu_gradient.shape,
-            dtype=cpu_gradient.dtype,
-            device=pipeline.device,
-        )
-        cache_entries.append((parameter, cpu_gradient, npu_gradient))
-        # Register the norm group **before** the empty-shard early exit. FSDP2
-        # does not pad a shard, so a parameter whose numel is smaller than the
-        # FSDP world leaves some ranks with a zero-element local shard. Skipping
-        # those ranks' group here makes them issue one all_reduce fewer than
-        # their peers, and HCCL matches collectives by order on a communicator:
-        # the peers park in the extra all_reduce while these ranks move on to
-        # the next op, and the device reports the mismatch much later as a
-        # notify timeout. _bounded_local_norm registers before its numel check;
-        # the cached path (the one CPU offload uses) did not.
-        group = _get_norm_group(groups, gradient, pipeline.device, infinite=infinite)
-        if cpu_gradient.numel() == 0:
-            continue
-
-        size_bytes = cpu_gradient.numel() * cpu_gradient.element_size()
-        if batch and (batch_dtype != cpu_gradient.dtype or batch_bytes + size_bytes > chunk_bytes):
-            yield batch
-            batch = []
-            batch_bytes = 0
-        batch.append(
-            _CachedNormItem(
-                npu_gradient,
-                group,
-                _submit_gradient(pipeline, transfer_source, npu_gradient),
-            )
-        )
-        batch_bytes += size_bytes
-        batch_dtype = cpu_gradient.dtype
-
-    if batch:
-        yield batch
-
-
-def _accumulate_cached_batch(
-    batch: list[_CachedNormItem],
-    norm_type: float,
-    stream,
-) -> None:
-    for item in batch:
-        for handle in item.handles:
-            handle.wait_on(stream)
-
-    with torch_npu.npu.stream(stream):
-        norms = torch._foreach_norm(
-            [item.npu_gradient for item in batch],
-            norm_type,
-        )
-        by_group: dict[int, tuple[_NormGroup, list[torch.Tensor]]] = {}
-        for item, norm in zip(batch, norms, strict=True):
-            _, values = by_group.setdefault(id(item.group), (item.group, []))
-            values.append(norm.float())
-        for group, values in by_group.values():
-            stacked = torch.stack(values)
-            if math.isinf(norm_type):
-                group.value.copy_(torch.maximum(group.value, stacked.amax()))
-            else:
-                group.value.add_(stacked.pow(norm_type).sum())
-
-
 @torch.no_grad()
 def _cached_local_norm(
     parameter_gradients: list[tuple[torch.Tensor, DTensor]],
     device: torch.device,
     norm_type: float,
     pp_mesh,
+    *,
+    error_if_nonfinite: bool = False,
+    foreach: bool | None = None,
+    ep_enabled: bool = False,
 ) -> tuple[
     torch.Tensor,
     Any,
     list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
 ]:
     pipeline = _pipeline(device)
-    groups: dict[tuple[int, tuple[int, ...]], _NormGroup] = {}
+    caller = torch_npu.npu.current_stream(device)
+    # Order staging H2D after caller_stream so newly allocated NPU buffers
+    # cannot race with in-flight caller-stream ops reusing caching-allocator blocks.
+    pipeline.staging.stream.wait_stream(caller)
+
     cache_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    pending: list[_CachedNormItem] | None = None
+    npu_dtensors: list[DTensor] = []
+    last_handle: TransferHandle | None = None
 
-    for batch in _cached_batches(
-        parameter_gradients,
-        pipeline,
-        groups,
-        norm_type,
-        cache_entries,
-    ):
-        if pending is not None:
-            _accumulate_cached_batch(pending, norm_type, pipeline.compute_stream)
-        pending = batch
-    if pending is not None:
-        _accumulate_cached_batch(pending, norm_type, pipeline.compute_stream)
+    for parameter, gradient in parameter_gradients:
+        _norm_dtensor_placements(gradient, norm_type)
+        cpu_gradient = clip_state.local_tensor(gradient).detach()
+        transfer_source = cpu_gradient if cpu_gradient.is_contiguous() else cpu_gradient.contiguous()
+        npu_gradient = torch.empty(cpu_gradient.shape, dtype=cpu_gradient.dtype, device=pipeline.device)
+        cache_entries.append((parameter, cpu_gradient, npu_gradient))
+        npu_dtensors.append(
+            DTensor.from_local(
+                npu_gradient,
+                gradient.device_mesh,
+                gradient.placements,
+                shape=gradient.size(),
+                stride=gradient.stride(),
+                run_check=False,
+            )
+        )
+        if cpu_gradient.numel() == 0:
+            continue
+        handles = _submit_gradient(pipeline, transfer_source, npu_gradient)
+        if handles:
+            last_handle = handles[-1]
 
-    total, ready = _finish_norm(
-        groups,
+    if last_handle is not None:
+        last_handle.wait_on(caller)
+    total = _reduce_dtensor_total(
+        npu_dtensors,
+        lambda group: torch.nn.utils.get_total_norm(group, norm_type, error_if_nonfinite, foreach),
         device,
         norm_type,
         pp_mesh,
-        pipeline.compute_stream,
+        ep_enabled,
     )
+    ready = torch_npu.npu.Event()
+    ready.record(caller)
     return total, ready, cache_entries
 
 
@@ -344,34 +264,33 @@ def _bounded_local_norm(
     device: torch.device,
     norm_type: float,
     pp_mesh,
+    *,
+    ep_enabled: bool = False,
 ) -> tuple[torch.Tensor, Any]:
-    infinite = math.isinf(norm_type)
     pipeline = _pipeline(device)
+    caller = torch_npu.npu.current_stream(device)
     transfer_stream = pipeline.staging.stream
     compute_stream = pipeline.compute_stream
-    groups: dict[tuple[int, tuple[int, ...]], _NormGroup] = {}
-    pending: tuple[_NormSlot, TransferHandle, _NormGroup, int] | None = None
+    transfer_stream.wait_stream(caller)
+    compute_stream.wait_stream(caller)
+    chunk_norms: list[list[torch.Tensor]] = [[] for _ in gradients]
+    pending: tuple[_NormSlot, TransferHandle, int, int] | None = None
     slot_indices: dict[tuple[torch.dtype, int], int] = {}
 
-    def finish(item: tuple[_NormSlot, TransferHandle, _NormGroup, int]) -> None:
-        slot, handle, group, valid_numel = item
+    def finish(item: tuple[_NormSlot, TransferHandle, int, int]) -> None:
+        slot, handle, grad_index, valid_numel = item
         handle.wait_on(compute_stream)
         with torch_npu.npu.stream(compute_stream):
             # Only the first ``valid_numel`` elements were written by the H2D
-            # copy; the rest of the chunk-sized slot buffer holds stale data
-            # from a previous chunk and must not enter the norm.
-            values = slot.buffer[:valid_numel].float()
-            if infinite:
-                group.value.copy_(torch.maximum(group.value, values.abs().amax()))
-            else:
-                group.value.add_(values.abs().pow(norm_type).sum())
+            # copy; the rest of the chunk-sized slot buffer holds stale data.
+            chunk_norms[grad_index].append(torch.linalg.vector_norm(slot.buffer[:valid_numel], norm_type))
             done = torch_npu.npu.Event()
             done.record(compute_stream)
         slot.done = done
 
     chunk_bytes = _CHUNK_BYTES
-    for gradient in gradients:
-        group = _get_norm_group(groups, gradient, device, infinite=infinite)
+    for grad_index, gradient in enumerate(gradients):
+        _norm_dtensor_placements(gradient, norm_type)
         local = clip_state.local_tensor(gradient).detach()
         if local.numel() == 0:
             continue
@@ -395,11 +314,47 @@ def _bounded_local_norm(
             )
             if pending is not None:
                 finish(pending)
-            pending = (slot, handle, group, source.numel())
+            pending = (slot, handle, grad_index, source.numel())
     if pending is not None:
         finish(pending)
 
-    return _finish_norm(groups, device, norm_type, pp_mesh, compute_stream)
+    with torch_npu.npu.stream(compute_stream):
+        local_norms = [
+            torch.zeros((), dtype=clip_state.local_tensor(g).dtype, device=device)
+            if not chunks
+            else chunks[0]
+            if len(chunks) == 1
+            else torch.linalg.vector_norm(torch.stack(chunks), norm_type)
+            for g, chunks in zip(gradients, chunk_norms, strict=True)
+        ]
+        local_done = torch_npu.npu.Event()
+        local_done.record(compute_stream)
+
+    caller.wait_event(local_done)
+    dt_norms = []
+    for gradient, local_norm in zip(gradients, local_norms, strict=True):
+        local_norm.record_stream(caller)
+        dt_norms.append(
+            DTensor.from_local(
+                local_norm,
+                gradient.device_mesh,
+                _norm_dtensor_placements(gradient, norm_type),
+                shape=torch.Size(),
+                stride=(),
+                run_check=False,
+            )
+        )
+
+    def stack_by_dtype(group: list[DTensor]) -> torch.Tensor:
+        by_dtype: dict[torch.dtype, list[DTensor]] = {}
+        for item in group:
+            by_dtype.setdefault(item.dtype, []).append(item)
+        return torch.linalg.vector_norm(torch.stack([n for items in by_dtype.values() for n in items]), norm_type)
+
+    total = _reduce_dtensor_total(dt_norms, stack_by_dtype, device, norm_type, pp_mesh, ep_enabled)
+    ready = torch_npu.npu.Event()
+    ready.record(caller)
+    return total, ready
 
 
 def _normalize_norm_type(norm_type: float | str) -> float:
@@ -481,6 +436,9 @@ def clip_grad_norm_(
             device,
             norm_type,
             pp_mesh,
+            error_if_nonfinite=error_if_nonfinite,
+            foreach=foreach,
+            ep_enabled=ep_enabled,
         )
     else:
         total_norm, norm_ready = _bounded_local_norm(
@@ -488,19 +446,14 @@ def clip_grad_norm_(
             device,
             norm_type,
             pp_mesh,
+            ep_enabled=ep_enabled,
         )
     caller_stream = torch_npu.npu.current_stream(device)
     caller_stream.wait_event(norm_ready)
     if error_if_nonfinite and not bool(torch.isfinite(total_norm).item()):
         raise RuntimeError(f"The total norm of order {norm_type} for gradients is non-finite")
 
-    # Compute the clip coefficient on the caller's stream: the optimizers
-    # consume it on this same stream, so stream FIFO ordering makes the value
-    # visible without cross-stream event plumbing. The recorded event still
-    # protects any consumer that runs on a different stream.
-    coefficient = (torch.as_tensor(float(max_norm), dtype=torch.float32, device=device) / (total_norm + 1e-6)).clamp(
-        max=1.0
-    )
+    coefficient = torch.clamp(float(max_norm) / (total_norm + 1e-6), max=1.0)
     coefficient_ready = torch_npu.npu.Event()
     coefficient_ready.record(caller_stream)
 
@@ -509,11 +462,11 @@ def clip_grad_norm_(
             raise RuntimeError("cache entries without a consumer channel")
         channel.publish(cache_entries, coefficient, coefficient_ready)
     else:
-        value = float(coefficient.item())
-        if value != 1.0:
+        cpu_coefficient = coefficient.to("cpu")
+        if float(cpu_coefficient.item()) != 1.0:
             torch._foreach_mul_(
                 [clip_state.local_tensor(gradient) for gradient in cpu_gradients],
-                value,
+                cpu_coefficient,
             )
     return total_norm
 

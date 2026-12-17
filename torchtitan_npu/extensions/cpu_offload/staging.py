@@ -168,6 +168,7 @@ class CpuStaging:
         try:
             with torch.no_grad(), torch_npu.npu.stream(target):
                 destination.copy_(transfer_source, non_blocking=True)
+                destination.record_stream(target)
                 complete = torch_npu.npu.Event()
                 complete.record(target)
         except Exception:

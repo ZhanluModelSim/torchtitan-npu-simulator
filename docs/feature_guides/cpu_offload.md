@@ -121,6 +121,6 @@ Chunk 大小（64 MiB）为内部调优常量，非用户配置。
 ## 限制
 
 - 优化器固定支持 `CpuOffloadAdamW` 和 `CpuOffloadDistributedMuon`（Muon）
-- 不支持 `amsgrad`、`fused`、`capturable`、`differentiable`、`foreach`、复数张量
+- `CpuOffloadAdamW` 支持 `fused`、`foreach`、`for-loop`（`fused` 与 `foreach` 不可同时为 `True`）；不支持 `amsgrad`、`capturable`、`differentiable`、复数张量
 - 梯度 clip 仅支持 L2 和 inf 范数
 - DistMuon 需要 DTensor 参数 + FlexShard compute layout 配置

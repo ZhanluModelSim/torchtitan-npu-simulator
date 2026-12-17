@@ -495,20 +495,9 @@ def virtual(
 
 
 def _build_cpu_offload_adamw(params, **kwargs: Any) -> CpuOffloadAdamW:
-    """Adapt master optimizer implementation flags to the CPU-offload kernel."""
-    # The master container always adds ``fused``/``foreach`` according to
-    # ``optimizer.implementation``.  CPU-offload uses a staged functional
-    # update and therefore owns those implementation choices internally.
-    kwargs.pop("fused", None)
-    kwargs.pop("foreach", None)
+    """Construct CpuOffloadAdamW while preserving implementation flags."""
     params = (params,) if isinstance(params, dict) else params
-    normalized_params = [
-        {key: value for key, value in group.items() if key not in {"fused", "foreach"}}
-        if isinstance(group, dict)
-        else group
-        for group in params
-    ]
-    return CpuOffloadAdamW(normalized_params, **kwargs)
+    return CpuOffloadAdamW(params, **kwargs)
 
 
 class CpuOffloadOptimizersContainer(OptimizersContainer):
@@ -541,11 +530,12 @@ class CpuOffloadOptimizersContainer(OptimizersContainer):
             self._compute_device,
             owner=f"optimizer.rank{rank}",
         )
+        self._adamw_state_dtype = torch.bfloat16 if config.implementation == "fused_opt_states_bf16" else None
         # The channel is the explicit clip->optimizer handoff: injected into
         # the optimizers below and exposed to the patched clip through the
         # module-level active handle (see GradientClipChannel).
         self._clip_channel = clip_state.GradientClipChannel(
-            preserve_coefficient_dtype=isinstance(self, HostSparseOptimizersContainer),
+            preserve_coefficient_dtype=True,
         )
         clip_state.set_active_channel(self._clip_channel)
         self._closed = False
@@ -628,6 +618,7 @@ class CpuOffloadOptimizersContainer(OptimizersContainer):
                 staging=self._staging,
                 clip_channel=self._clip_channel,
                 offload_states=self._offload_states,
+                state_dtype=self._adamw_state_dtype,
             )
         raise ValueError(f"CPU-offload optimizer does not support {name}")
 

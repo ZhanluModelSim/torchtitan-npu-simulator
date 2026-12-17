@@ -7,13 +7,13 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
 from torch import Tensor
+from torch.optim.adamw import adamw as functional_adamw
 
 _BATCH_BYTES = 64 * 1024 * 1024
 
@@ -54,6 +54,19 @@ class _AdamWEntry:
     canonical: tuple[Tensor, Tensor, Tensor, Tensor]
 
 
+def _restore_state_dtype(optimizer: torch.optim.Optimizer) -> None:
+    target_dtype = getattr(optimizer, "_state_dtype", None)
+    if target_dtype is None:
+        return
+    for state in optimizer.state.values():
+        if not isinstance(state, dict):
+            continue
+        for key in ("exp_avg", "exp_avg_sq"):
+            moment = state.get(key)
+            if moment is not None and moment.dtype != target_dtype:
+                state[key] = moment.to(dtype=target_dtype)
+
+
 class CpuOffloadAdamW(torch.optim.AdamW):
     """Keep standard AdamW state on CPU and execute each update on NPU."""
 
@@ -74,10 +87,9 @@ class CpuOffloadAdamW(torch.optim.AdamW):
         staging: CpuStaging,
         clip_channel: GradientClipChannel | None = None,
         offload_states: bool = True,
+        state_dtype: torch.dtype | None = None,
     ) -> None:
         unsupported = {
-            "foreach": bool(foreach),
-            "fused": bool(fused),
             "amsgrad": amsgrad,
             "capturable": capturable,
             "differentiable": differentiable,
@@ -88,6 +100,7 @@ class CpuOffloadAdamW(torch.optim.AdamW):
         self._staging = staging
         self._clip_channel = clip_channel
         self._offload_states = offload_states
+        self._state_dtype = state_dtype
         self._compute_device = staging.device  # pyrefly: ignore [read-only]
         self._work_buffers: dict[tuple[int, int, torch.dtype], Tensor] = {}
         self._batch_work_buffers: dict[tuple[int, int, int, torch.dtype], Tensor] = {}
@@ -99,14 +112,18 @@ class CpuOffloadAdamW(torch.optim.AdamW):
             weight_decay=weight_decay,
             amsgrad=False,
             maximize=maximize,
-            foreach=False,
+            foreach=foreach,
             capturable=False,
             differentiable=False,
-            fused=False,
+            fused=fused,
         )
         for group in self.param_groups:
             if option := next((name for name in unsupported if group.get(name)), None):
                 raise ValueError(f"CPU-offloaded AdamW does not support {option}")
+            if group.get("fused") and group.get("foreach"):
+                raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
+        if state_dtype is not None:
+            self.register_load_state_dict_post_hook(_restore_state_dtype, prepend=True)
 
     def materialize_state(self) -> None:
         """Create the standard AdamW state directly on canonical CPU storage.
@@ -124,23 +141,30 @@ class CpuOffloadAdamW(torch.optim.AdamW):
                 if state:
                     if set(state) != {"step", "exp_avg", "exp_avg_sq"}:
                         raise RuntimeError("unexpected AdamW state keys")
-                    if not self._offload_states:
-                        for key in ("exp_avg", "exp_avg_sq"):
-                            if state[key].device.type != self._compute_device.type:
-                                state[key] = state[key].to(self._compute_device)
+                    target_dtype = getattr(self, "_state_dtype", None)
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        if target_dtype is not None and state[key].dtype != target_dtype:
+                            state[key] = state[key].to(dtype=target_dtype)
+                        if not self._offload_states and state[key].device.type != self._compute_device.type:
+                            state[key] = state[key].to(self._compute_device)
                     continue
-                state["step"] = torch.tensor(0.0)
+                state["step"] = torch.tensor(0.0, dtype=torch.float32)
                 state["exp_avg"] = self._momentum_like(parameter)
                 state["exp_avg_sq"] = self._momentum_like(parameter)
 
     def _momentum_like(self, parameter: Tensor) -> Tensor:
         """Allocate a moment mirroring the parameter; NPU-resident when the
         optimizer state does not join the CPU-offload plane."""
-        moment = torch.zeros_like(parameter, memory_format=torch.preserve_format)
+        moment = torch.zeros_like(
+            parameter,
+            dtype=getattr(self, "_state_dtype", None) or parameter.dtype,
+            memory_format=torch.preserve_format,
+        )
         if not self._offload_states:
             moment = moment.to(self._compute_device)
         return moment
 
+    @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
         loss = None
         if closure is not None:
@@ -189,14 +213,16 @@ class CpuOffloadAdamW(torch.optim.AdamW):
             # full-optimizer NPU allocation. Dtype grouping still happens
             # inside each batch.
             for batch_entries in self._iter_entry_batches(tuple(entries)):
+                transfer_stream.wait_stream(compute_stream)
                 current = self._enqueue_batch(0, batch_entries, compute_stream)
                 for handle in current.h2d:
                     handle.wait_on(compute_stream)
                 with torch_npu.npu.stream(compute_stream):
-                    for entry, work in zip(current.entries, current.works, strict=True):
-                        if self._clip_channel is not None:
+                    if self._clip_channel is not None:
+                        for work in current.works:
                             self._clip_channel.apply_pending(work.gradient)
-                        self._update_one(entry, work)
+                    self._update_batch(current.entries, current.works, compute_stream)
+                    for entry, work in zip(current.entries, current.works, strict=True):
                         for tensor in (work.parameter, work.gradient, work.exp_avg, work.exp_avg_sq):
                             tensor.record_stream(compute_stream)
                         torch.autograd.graph.increment_version(entry.parameter)
@@ -288,25 +314,55 @@ class CpuOffloadAdamW(torch.optim.AdamW):
         )
         return _AdamWBatchWork(entries, tuple(works), handles, tuple(buffer_keys))
 
-    @staticmethod
-    def _update_one(entry: _AdamWEntry, work: _AdamWWork) -> None:
-        gradient = -work.gradient if entry.group["maximize"] else work.gradient
-        lr = entry.group["lr"]
-        beta1, beta2 = entry.group["betas"]
-        weight_decay = entry.group["weight_decay"]
-        eps = entry.group["eps"]
-        entry.state["step"] += 1
-        step = int(entry.state["step"].item())
-        bias_correction1 = 1 - beta1**step
-        bias_correction2 = 1 - beta2**step
-        step_size = lr / bias_correction1
-        bias_correction2_sqrt = math.sqrt(bias_correction2)
-        if weight_decay != 0:
-            work.parameter.mul_(1 - lr * weight_decay)
-        work.exp_avg.lerp_(gradient, 1 - beta1)
-        work.exp_avg_sq.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)
-        denom = (work.exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(eps)
-        work.parameter.addcdiv_(work.exp_avg, denom, value=-step_size)
+    def _update_batch(
+        self,
+        entries: tuple[_AdamWEntry, ...],
+        works: tuple[_AdamWWork, ...],
+        compute_stream: Any,
+    ) -> None:
+        by_group: dict[int, tuple[dict[str, Any], list[_AdamWEntry], list[_AdamWWork]]] = {}
+        for entry, work in zip(entries, works, strict=True):
+            _, group_entries, group_works = by_group.setdefault(id(entry.group), (entry.group, [], []))
+            group_entries.append(entry)
+            group_works.append(work)
+
+        for group, group_entries, group_works in by_group.values():
+            fused = bool(group.get("fused", False))
+            beta1, beta2 = group["betas"]
+            step_buffer: Tensor | None = None
+            if fused:
+                step_buffer = torch.tensor(
+                    [float(entry.state["step"].item()) for entry in group_entries],
+                    dtype=torch.float32,
+                    device=self._compute_device,
+                )
+                state_steps = list(step_buffer.unbind(0))
+            else:
+                state_steps = [entry.state["step"] for entry in group_entries]
+
+            functional_adamw(
+                [work.parameter for work in group_works],
+                [work.gradient for work in group_works],
+                [work.exp_avg for work in group_works],
+                [work.exp_avg_sq for work in group_works],
+                [],
+                state_steps,
+                foreach=False if fused else group.get("foreach", None),
+                capturable=False,
+                differentiable=False,
+                fused=fused,
+                amsgrad=False,
+                beta1=beta1,
+                beta2=beta2,
+                lr=group["lr"],
+                weight_decay=group["weight_decay"],
+                eps=group["eps"],
+                maximize=group["maximize"],
+            )
+            if step_buffer is not None:
+                step_buffer.record_stream(compute_stream)
+                for entry in group_entries:
+                    entry.state["step"] += 1
 
     def _submit_batch_d2h(
         self,

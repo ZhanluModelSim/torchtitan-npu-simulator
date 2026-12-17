@@ -66,7 +66,7 @@ class GradientClipChannel:
     calls with no data path between them.
     """
 
-    def __init__(self, *, preserve_coefficient_dtype: bool = False) -> None:
+    def __init__(self, *, preserve_coefficient_dtype: bool = True) -> None:
         self._preserve_coefficient_dtype = preserve_coefficient_dtype
         self._consumers = 0
         self._pending: _PendingClip | None = None
@@ -149,8 +149,9 @@ class GradientClipChannel:
         if state.ready_event is not None:
             current = torch.get_device_module(tensor.device).current_stream(tensor.device)
             current.wait_event(state.ready_event)
-        # HostSparse follows eager coefficient precision even on steps without
-        # a sparse correction. Ordinary offload retains its existing cast.
+        # Preserve the clip coefficient dtype to match upstream
+        # ``torch._foreach_mul_(grads, clip_coef_clamped)`` (for example,
+        # scaling bf16 gradients with an fp32 clip coefficient).
         coefficient = (
             state.coefficient if self._preserve_coefficient_dtype else state.coefficient.to(dtype=tensor.dtype)
         )
