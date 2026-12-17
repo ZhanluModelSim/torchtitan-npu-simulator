@@ -450,7 +450,7 @@ MHC 的 `asc_hc_pre` / `asc_hc_post` 与 `triton_hc_pre` / `triton_hc_post` / `t
 `tilelang_hc_post` 与 `asc_hc_post` 声明同一 `HcPost.Config` 节点，两者互斥，只能启用其一；二者均可与 `asc_hc_pre` 共存。
 `tilelang_hc_pre` 与 `asc_hc_pre`、`triton_hc_pre` 作用于同一 `HcPre.Config` 节点，只能选择一个；它可以与作用于 `HcPost.Config` 的 `asc_hc_post` 同时启用。
 
-依赖的 tilelang/tile_kernels 暂时未开源，不随默认 requirements 安装。
+依赖的 `tilelang` 运行时与 `tile_kernels` 算子包均已开源，但仍属可选依赖：默认 requirements 不包含它们，需按目标机的 CANN 版本自行安装匹配版本。
 单卡调试使用 [DeepSeek-V4 配方](../../torchtitan_npu_recipes/tests/models/deepseek_v4.py)，先在配方中设置资产路径，再运行：
 
 ```bash
@@ -523,7 +523,7 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `mhc.asc_sinkhorn` | `HcPre.Config`（精确匹配） | `AscV41HcPre.Config` | 仅融合 Sinkhorn，保留调用方的 pre mix |
 | `mhc.asc_hc_premix` | `HcPre.Config`（精确匹配） | `AscV41HcPrePremix.Config` | 单趟完成系数推导、Sinkhorn 与压流：前向走统一算子的 `pre_mix` 路径，反向走 `mhc_pre_sinkhorn_backward_v2` 取回 `gradPremix`。**约束**：`hc_mult=4`、`sinkhorn_iters=20`，`c` 需 128 对齐且取值 [1, 100000]；工厂在 build 前校验算子可用性。与 `mhc.asc_sinkhorn` 同 target，互斥 |
 | `mhc.asc_hc_post` | `HcPost.Config`（精确匹配） | `AscV41HcPost.Config` | `cann_ops_transformer.ops.mhc_post` |
-| `tilelang.tilelang_hc_pre` | `HcPre.Config`（精确匹配） | `TilelangV41HcPre.Config` | 单趟 mHC pre，由 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` 完成 |
+| `tilelang.tilelang_hc_pre` | `HcPre.Config`（精确匹配） | `TilelangV41HcPre.Config` | 单趟 mHC pre，由 TileKernels 的 `mhc_pre_split_mixes_fwd` / `mhc_pre_apply_mix_fwd` 与 `torch_npu.npu_mhc_sinkhorn` 完成；与 `mhc.asc_sinkhorn` / `mhc.asc_hc_premix` 同 target，互斥 |
 | `tilelang.tilelang_hc_post` | `HcPost.Config`（精确匹配） | `TilelangV41HcPost.Config` | 由外部 TileKernels `mhc_post` 算子完成 mHC post；与 `mhc.asc_hc_post` 同 target，互斥 |
 | `engram.host_offload` | `HostEngramTable.Config`（精确匹配） | `HostOffloadEngramTable.Config` | CANN EngramFetch/EngramFetchGrad |
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
@@ -538,6 +538,13 @@ torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn
 ```
 
 `mhc.asc_hc_premix` 是 A5 非 QAT 配方的默认 pre 入口；`mhc.asc_sinkhorn` 保留作回退。
+
+`tilelang.tilelang_hc_pre` / `tilelang.tilelang_hc_post` 直接调用开源
+ [`TileKernels`](https://github.com/deepseek-ai/TileKernels)（`tile_kernels`，版本与依赖要求见其
+ [`README.md` 的 Requirements 章节](https://github.com/deepseek-ai/TileKernels/blob/main/README.md#requirements)）的
+ raw kernel，不依赖 V4.0 旧包布局。TileKernels（TileLang）的 Ascend 实现只支持 `hc_mult=4`、仅 Ascend 950、要求
+ `bfloat16` 输入、`hidden % 64 == 0`，split 还要求本地 token 数为 64 的倍数；在 Flash 配方中启用需替换
+ `_flash_overrides()` 中互斥的 `mhc.asc_hc_premix` / `mhc.asc_hc_post`。
 
 `deepseek_v4_1/` 没有 `__init__.py`：导入该 package 不注册任何 V4.1 override，每个入口
 只在 `override.imports` 按完整 `module.function` 列名导入时注册。`mhc` 下的

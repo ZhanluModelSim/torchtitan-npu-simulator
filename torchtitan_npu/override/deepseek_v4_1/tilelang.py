@@ -21,6 +21,7 @@ from torchtitan.config import derive, override
 
 from torchtitan_npu.models.deepseek_v4_1.mhc import HcPost, HcPre
 from torchtitan_npu.ops.tilelang import tilelang_mhc_post, tilelang_mhc_pre_v41
+from torchtitan_npu.ops.tilelang.mhc_pre_v41 import MHC_SPLIT_TOKEN_BLOCK
 
 
 class TilelangV41HcPre(HcPre):
@@ -40,8 +41,13 @@ class TilelangV41HcPre(HcPre):
             )
         if x.device.type != "npu":
             raise ValueError(f"TileLang V4.1 HcPre requires NPU input, got {x.device}")
-        if x.ndim != 4:
-            raise ValueError(f"TileLang V4.1 HcPre expects x with shape [B,S,N,D], got {tuple(x.shape)}")
+        # master's V4.1 stack is token-major: the residual branches arrive as
+        # ``[T, N, D]`` with batch and sequence already folded.  ``[1, T, ...]`` is
+        # the batch-first form the TileKernels split/apply path was validated for,
+        # so fold the token axis in and restore the caller's shape on the way out.
+        folded = x.ndim == 3
+        if x.ndim not in (3, 4):
+            raise ValueError(f"TileLang V4.1 HcPre expects x with shape [T,N,D] or [B,S,N,D], got {tuple(x.shape)}")
         if self.hc_mult != 4:
             raise ValueError(f"TileLang V4.1 HcPre currently supports only hc_mult=4, got {self.hc_mult}")
         if x.shape[-2] != self.hc_mult:
@@ -54,12 +60,18 @@ class TilelangV41HcPre(HcPre):
             raise ValueError(f"TileLang V4.1 HcPre requires torch.bfloat16 input, got {x.dtype}")
         if not x.is_contiguous():
             raise ValueError("TileLang V4.1 HcPre requires contiguous input")
-        batch, seq = x.shape[:2]
-        if pre_mix.ndim != 3:
-            raise ValueError(f"TileLang V4.1 HcPre expects pre_mix with shape [B,S,N], got {tuple(pre_mix.shape)}")
-        if pre_mix.shape != (batch, seq, self.hc_mult):
+        # The split kernel consumes the token axis in fixed blocks; validating the
+        # alignment here fails at the override boundary (and in ``torch.compile`` fake
+        # runs) instead of deep inside the kernel call.
+        tokens = x.numel() // (self.hc_mult * x.shape[-1])
+        if tokens % MHC_SPLIT_TOKEN_BLOCK:
             raise ValueError(
-                "TileLang V4.1 HcPre requires pre_mix shape [B,S,N] to match x [B,S,N,D], "
+                f"TileLang V4.1 HcPre requires the token count to be a multiple of {MHC_SPLIT_TOKEN_BLOCK}, "
+                f"got tokens={tokens} for x={tuple(x.shape)}"
+            )
+        if pre_mix.shape != (*x.shape[:-2], self.hc_mult):
+            raise ValueError(
+                "TileLang V4.1 HcPre requires pre_mix to match the leading dims of x, "
                 f"got pre_mix={tuple(pre_mix.shape)} for x={tuple(x.shape)}"
             )
         if pre_mix.dtype != torch.float32:
@@ -67,9 +79,9 @@ class TilelangV41HcPre(HcPre):
         if not pre_mix.is_contiguous():
             raise ValueError("TileLang V4.1 HcPre requires contiguous pre_mix")
 
-        return tilelang_mhc_pre_v41(
-            x,
-            pre_mix,
+        outs = tilelang_mhc_pre_v41(
+            x.unsqueeze(0) if folded else x,
+            pre_mix.unsqueeze(0) if folded else pre_mix,
             self._to_local(self.hc_fn).float(),
             self._to_local(self.hc_scale).float(),
             self._to_local(self.hc_base).float(),
@@ -78,6 +90,10 @@ class TilelangV41HcPre(HcPre):
             self.hc_eps,
             self.norm_eps,
         )
+        if not folded:
+            return outs
+        y, pre, post, comb = outs
+        return y.squeeze(0), pre.squeeze(0), post.squeeze(0), comb.squeeze(0)
 
 
 class TilelangV41HcPost(HcPost):
@@ -101,6 +117,17 @@ class TilelangV41HcPost(HcPost):
         residual_was_3d = residual.ndim == 3
         post_was_2d = post.ndim == 2
         comb_was_3d = comb.ndim == 3
+        # The four operands come from the same caller, so they must agree on the rank
+        # convention.  Mixing them (for example a 2-D ``y`` with a 4-D ``residual``)
+        # would otherwise pass the shape checks below whenever B == 1 and hand back a
+        # result with the wrong rank, or fail with a message that blames ``residual``.
+        if not (y_was_2d == residual_was_3d == post_was_2d == comb_was_3d):
+            raise ValueError(
+                "TileLang V4.1 HcPost expects y/residual/post/comb to be either all "
+                "token-major ([T,D]/[T,N,D]/[T,N]/[T,N,N]) or all batch-first, got "
+                f"y={tuple(y.shape)}, residual={tuple(residual.shape)}, "
+                f"post={tuple(post.shape)}, comb={tuple(comb.shape)}"
+            )
         if y_was_2d:
             y = y.unsqueeze(0)
         if residual_was_3d:

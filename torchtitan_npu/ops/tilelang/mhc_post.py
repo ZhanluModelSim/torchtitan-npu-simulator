@@ -58,7 +58,15 @@ def tilelang_mhc_post_bwd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the TileKernels backward kernel behind a compile-safe schema."""
     _, mhc_post_bwd = _load_tile_kernels()
-    return mhc_post_bwd(x, residual, post_layer_mix, comb_res_mix, grad_output)
+    grads = mhc_post_bwd(x, residual, post_layer_mix, comb_res_mix, grad_output)
+    # The TileLang kernel allocates its outputs through DLPack, so the tensors it
+    # returns do not carry a torch_npu ``NPUStorageImpl`` of their own.  Only the
+    # gradient for ``x`` leaves this boundary towards other CANN operators -- it is
+    # the one the DeepEP elastic buffer rejected with ``get_npu_format`` -- so only
+    # that tensor is rebuilt on the torch_npu allocator.  The other three stay on
+    # torch-side autograd paths (residual add, HcPre custom op), and copying
+    # ``d_residual`` alone would cost ~168 MB per layer at 4k/8p.
+    return (grads[0].clone(), grads[1], grads[2], grads[3])
 
 
 @tilelang_mhc_post_bwd.register_fake

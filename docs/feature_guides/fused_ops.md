@@ -201,6 +201,10 @@ python -m torchtitan_npu.train \
   系数推导、Sinkhorn 与压流交给统一算子的 `pre_mix` 路径一次算完，与 `mhc.asc_sinkhorn`
   同 target，需 CANN 提供带 `pre_mix` 的 `mhc_pre_sinkhorn` 与反向 v2。A5 非 QAT 配方
   默认启用 `mhc.asc_hc_premix`。
+- DeepSeek-V4.1 的 `tilelang.tilelang_hc_pre` 与 `mhc.asc_sinkhorn` / `mhc.asc_hc_premix` 互斥，
+  `tilelang.tilelang_hc_post` 与 `mhc.asc_hc_post` 互斥。`--override` / `override.imports` 只追加
+  不移除既有条目，在 Flash 配方中启用需替换 `_flash_overrides()` 中对应的 `mhc.asc_*` 入口；
+  硬件、形状与 `tile_kernels` 依赖约束见 `torchtitan_npu/override/README.md#deepseek-v41`。
 - 两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 `fqns` 缩小范围。
 
