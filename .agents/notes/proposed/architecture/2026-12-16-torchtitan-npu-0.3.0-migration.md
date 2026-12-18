@@ -102,6 +102,7 @@ Host Engram 从 `_pending_sparse_grad` 改为 `_pending_grad_blocks`、`_has_pen
 - M5 复核将观察器辅助张量操作隔离到 `host_only_work()`，并把窗口事实作用域收敛到原生交换。V4 smoke CP=2 与 V4.1 debug CP=2、EP=2 分别删除 52 和 160 个观察器节点，得到 5,508 和 53,016 个节点；原生模型、集合通信及反向仍在捕获路径内。固定平台 `f153ffe` 的三项复测中，通信节点签名、通信字节、静态峰值和预测时延均与修正前一致。V4 CP=2 的成功预测由 2,523 变为 2,515，只减少观察器的 4 次 `zeros` 和 4 次 `copy_`，miss=0、fail=0，时延保持 12,245.707016 µs/步；V4.1 CP=2 保持 22,933 个成功预测、miss=0、fail=0、64,834.277564 µs/步，保留 Host Engram 的 2 个既有占位。原始 CP=1 A5 任务保持 2.668987 秒/步、miss=0、fail=0。Qwen CP 仍归 M6。
 - M6 完成 Qwen3、Qwen3.5 contiguous CP=2 仿真验收。Qwen3 新增 dense 生产接线，保留全局 VarlenMetadata、K/V 聚合和 Q／输出头交换。Qwen3.5 复用原生 asc_cp 和 GDN CP，保留 reset AllGather 到文档边界的依赖，CPU offsets 构造和切片在设备图外完成。
 - 四卡 rank 3 的 CP×FSDP 和 CP×DP Replicate 分别核对通信组和载荷。Qwen3.5 debug、full AC 下，CP 域的 62 次通信包含 48 次 AllToAll、8 次 K/V AllGather、4 次 ReduceScatter 和 2 次 bool reset AllGather。Qwen3 和 Qwen3.5 分别保留 16 和 14 个既有 miss，fail 均为 0。DTensor 仅计传输。两条双卡 ST 已注册，真实 NPU 训练和性能校准仍未验证。
+- M7 已完成候选全量回归、平台逐图核对和 M0 回退演练：sidecar 1003 项、生产 UT 含 Gemma 2696 项、OPM 6987 项、平台适用 unit/integration 3453 项均通过。GLM 的 BNSD Meta 注册改为随 PatchScope 释放，TorchAO wrapper 路径恢复独立 w1/w3/w2 量化 GMM，普通张量仍走原融合路径。M5 与 Qwen 平台结果保持，原始量化 A5 因该功能修正改变工作负载，不直接比较旧时延。pre-commit 除基线 Pyrefly 类型债务外均通过；候选相对基线新增 Pyrefly 错误为 0，但整体不记为通过。M7 尚未勾选，PR 和最终合入提交复验待完成，真实 NPU ST 未执行。
 
 ### 对照环境与任务
 
