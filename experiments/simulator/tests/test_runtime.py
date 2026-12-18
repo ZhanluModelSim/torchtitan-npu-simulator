@@ -70,10 +70,23 @@ def test_glm_flash_attention_fake_registration_is_scoped():
     from torchtitan_simulator.compat import flash_attention
     from torchtitan_simulator.compat.patches import PatchScope
 
+    def snapshot():
+        return (
+            torch._C._dispatch_dump("npu::npu_fusion_attention"),
+            torch._C._dispatch_dump("npu::npu_fusion_attention_grad"),
+            torch_npu.npu_fusion_attention,
+        )
+
+    original = snapshot()
     assert flash_attention._FA_OPS_LIB is None
-    with PatchScope() as scope:
-        status = flash_attention.install_meta_flash_attention(scope)
-        if status == "native":
-            pytest.skip("Vendor Meta autograd is already available")
-        assert flash_attention._FA_OPS_LIB is not None
-    assert flash_attention._FA_OPS_LIB is None
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="scope-exit"):
+            with PatchScope() as scope:
+                status = flash_attention.install_meta_flash_attention(scope)
+                if status == "native":
+                    pytest.skip("Vendor Meta autograd is already available")
+                assert flash_attention._FA_OPS_LIB is not None
+                assert snapshot() != original
+                raise RuntimeError("scope-exit")
+        assert flash_attention._FA_OPS_LIB is None
+        assert snapshot() == original
