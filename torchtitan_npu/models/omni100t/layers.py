@@ -832,6 +832,7 @@ class MemoryLayer(Module):
     def __init__(self, cfg: TinyGeometry, idx: int):
         super().__init__()
         self.cfg, self.idx = cfg, idx
+        self.lookup_stream = None
         O, Hm, Dm, R = len(cfg.ngram_orders), cfg.mem_heads, cfg.mem_dim, cfg.mem_rows
         if isinstance(cfg, Omni100TDsaGeometry) and cfg.host_engram:
             from .host_engram import OmniHostTable
@@ -939,10 +940,27 @@ class MemoryLayer(Module):
             st.update(S=S, pk=K[:, n_full:], pu=U[:, n_full:])
         return o
 
-    def forward(self, x, ctx: StepCtx, write: bool = True):
+    def prefetch(self, ctx: StepCtx, length: int) -> torch.Tensor | None:
+        if self.lookup_stream is None:
+            return None
+        device = torch.get_device_module(ctx.ids_ctx.device)
+        self.lookup_stream.wait_stream(device.current_stream())
+        with device.stream(self.lookup_stream):
+            return self._lookup(ctx.ids_ctx, length)
+
+    def forward(self, x, ctx: StepCtx, write: bool = True, prefetched: torch.Tensor | None = None):
         c = self.cfg
         T = x.shape[1]
-        m = self._lookup(ctx.ids_ctx, T)
+        if prefetched is None:
+            m = self._lookup(ctx.ids_ctx, T)
+        else:
+            # Only the table projections need the rows. The residual and attention
+            # paths can run while requests and replies are in flight.
+            main = torch.get_device_module(x.device).current_stream()
+            main.wait_stream(self.lookup_stream)
+            if not prefetched.is_meta:
+                prefetched.record_stream(main)
+            m = prefetched
         kx, vx = self.wk(m), self.wv(m)
         g = torch.sigmoid((self.gate_nx(x) * self.gate_nk(kx)).sum(-1, keepdim=True) / math.sqrt(c.d_model))
         out = g * vx
@@ -1055,6 +1073,8 @@ class DecoderLayer(Module):
                 ctx.cache.dsa_selection[writer] = selection
         else:
             ple = ctx.ple[:, :, self.idx]
+        # Keep the result local to this call so checkpoint replay cannot reuse stale rows.
+        rows = self.mem.prefetch(ctx, x.shape[1]) if self.mem is not None and first_pass else None
         x = self.attn_mix(
             x,
             lambda y: self.attn(
@@ -1064,7 +1084,7 @@ class DecoderLayer(Module):
             ),
         )
         if self.mem is not None and first_pass:
-            x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), ctx, True))
+            x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), ctx, True, prefetched=rows))
         if isinstance(self.ffn, MoE) and run_ffn:
             x = self.ffn_mix(
                 x, lambda y: self.ffn(self.ffn_norm(y), later=not first_pass, replay=replay, cp_mesh=ctx.cp_mesh)

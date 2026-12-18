@@ -26,6 +26,8 @@ the sparse work the dense gradient contract exempts. Real-device execution
 is untouched.
 """
 
+import math
+
 import torch
 from torch.distributed._functional_collectives import all_reduce, all_to_all_single
 from torch.distributed.device_mesh import DeviceMesh
@@ -102,6 +104,21 @@ def _meta_scale_pending_sparse_grad(self, scale) -> None:
     # The scale tensor feeds the cross-boundary dependency of the sparse
     # update (the extracted rows carry the applied coefficient).
     self.weight._last_sparse_scale = scale
+    if getattr(self.weight, "_engram_device_sparse", False):
+        with host_only_work():
+            values = self._pending_sparse_grad._values()
+        record_host_boundary(self.weight._pending_grad_sources, values)
+        scaled = values * scale
+        self.weight._pending_grad_sources = [scaled]
+        with host_only_work():
+            self._pending_sparse_grad = torch.sparse_coo_tensor(
+                self._pending_sparse_grad.indices(),
+                scaled,
+                self._pending_sparse_grad.shape,
+                is_coalesced=True,
+                check_invariants=False,
+            )
+        return
     with host_only_work():
         self._pending_sparse_grad = torch.sparse_coo_tensor(
             self._pending_sparse_grad.indices(),
@@ -151,6 +168,23 @@ def _meta_reduce_sparse_gradient_across_replicas(self) -> None:
     group = self._replica_group
     if group is None:
         return
+
+
+def _device_sparse_adam_rows(parameter, indices, values, exp_avg, exp_avg_sq, step, lr, beta1, beta2, eps):
+    """SparseAdam on coalesced rows, without materializing a dense table gradient.
+
+    Meta retains request counts before deduplication. Indices are symbolic, so
+    this captures an upper bound on row work, not a measured unique-row count.
+    """
+    rows = indices.flatten()
+    first = exp_avg.index_select(0, rows)
+    second = exp_avg_sq.index_select(0, rows)
+    first.add_((values - first) * (1 - beta1))
+    second.add_((values.square() - second) * (1 - beta2))
+    exp_avg.index_copy_(0, rows, first)
+    exp_avg_sq.index_copy_(0, rows, second)
+    rate = lr * math.sqrt(1 - beta2**step) / (1 - beta1**step)
+    parameter.index_add_(0, rows, first.div_(second.sqrt_().add_(eps)).mul_(-rate))
 
 
 def _meta_sparse_adam_step(self, closure=None):
@@ -207,7 +241,13 @@ def _meta_sparse_adam_step(self, closure=None):
                 record_host_boundary(sources, grad_values)
                 parameter._pending_grad_sources = []
                 parameter._meta_pending_grad = None
-                sparse_adam_update(
+                # Device shards must not be reported as a host-only optimizer boundary.
+                update = (
+                    _device_sparse_adam_rows
+                    if getattr(parameter, "_engram_device_sparse", False)
+                    else sparse_adam_update
+                )
+                update(
                     parameter,
                     grad_indices,
                     grad_values,
@@ -310,9 +350,16 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
         # The sparse square is host-computed in production; only its scalar
         # joins the device coefficient math below. The boundary dependency
         # keeps it connected to the backward gradient it was derived from.
-        with host_only_work():
-            squares = pending.values().detach().float().pow(2).sum()
-        record_host_boundary(getattr(table.weight, "_pending_grad_sources", ()), squares)
+        sources = getattr(table.weight, "_pending_grad_sources", ())
+        if getattr(table.weight, "_engram_device_sparse", False):
+            with host_only_work():
+                values = pending._values()
+            record_host_boundary(sources, values)
+            squares = values.detach().float().pow(2).sum()
+        else:
+            with host_only_work():
+                squares = pending.values().detach().float().pow(2).sum()
+            record_host_boundary(sources, squares)
         group_squares[group] = group_squares[group] + squares if group in group_squares else squares
     sparse_sq = torch.zeros((), dtype=torch.float32, device=dense_norm.device)
     for group, local_sq in group_squares.items():
@@ -564,16 +611,21 @@ def _balanced_omni_lookup(ctx, weight, row_ids, table):
         routes.append((mesh, requests, replies))
 
     ctx.layer = f"model.layers.{table.layer_idx}.mem.table"
-    host_ids = _engram_transfer(ids, "d2h", ctx.layer)
-    with host_only_work():
-        rows_host = torch.empty((ids.numel(), weight.shape[1]), dtype=weight.dtype, device="cpu")
-    record_host_boundary((host_ids,), rows_host)
-    rows = _engram_transfer(rows_host, "h2d", ctx.layer)
+    ctx.device_rows = getattr(weight, "_engram_device_sparse", False)
+    if ctx.device_rows:
+        local_ids = ids
+        rows = weight.index_select(0, local_ids)
+    else:
+        local_ids = _engram_transfer(ids, "d2h", ctx.layer)
+        with host_only_work():
+            rows_host = torch.empty((ids.numel(), weight.shape[1]), dtype=weight.dtype, device="cpu")
+        record_host_boundary((local_ids,), rows_host)
+        rows = _engram_transfer(rows_host, "h2d", ctx.layer)
     for (mesh, requests, replies), order in zip(reversed(routes), reversed(permutations), strict=True):
         received = _exchange_omni_rows(rows, mesh, replies, requests)
         rows = received.index_select(0, torch.argsort(order))
     ctx.routes = routes
-    ctx.save_for_backward(host_ids, *permutations)
+    ctx.save_for_backward(local_ids, *permutations)
     return rows.view(*row_ids.shape, weight.shape[1])
 
 
@@ -582,7 +634,9 @@ def _balanced_omni_lookup_grad(ctx, grad_output):
     rows = grad_output.reshape(-1, grad_output.shape[-1]).float()
     for (mesh, requests, replies), order in zip(ctx.routes, permutations, strict=True):
         rows = _exchange_omni_rows(rows.index_select(0, order), mesh, requests, replies)
-    return _engram_transfer(rows, "d2h", ctx.layer), ids
+    if not ctx.device_rows:
+        rows = _engram_transfer(rows, "d2h", ctx.layer)
+    return rows, ids
 
 
 def install_system3_engram_meta_support(scope):

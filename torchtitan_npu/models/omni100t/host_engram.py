@@ -29,6 +29,13 @@ class OmniHostTable(System3HostHashTable):
         rows[valid] = hits
         return rows
 
+    def use_device_rows(self) -> None:
+        """Keep the sparse training protocol but place the captured shard on device."""
+        if not self.weight.is_meta:
+            raise ValueError("Device-resident sharded Omni lookup requires Meta capture")
+        self.weight._engram_host_offload = False
+        self.weight._engram_device_sparse = True
+
     def shard_meta_rows(self, dims) -> None:
         if not self.weight.is_meta:
             raise ValueError("Omni distributed host tables require Meta capture")
@@ -41,8 +48,11 @@ class OmniHostTable(System3HostHashTable):
         # local row = id // world. The first remainder ranks own one extra row.
         self._ep_size = self._ep_mesh.size()
         self._ep_rank = self._ep_mesh.get_local_rank()
+        on_device = getattr(self.weight, "_engram_device_sparse", False)
         rows, width = self.weight.shape
         quotient, remainder = divmod(rows, self._ep_size)
         local_rows = quotient + int(self._ep_rank < remainder)
         self.weight = nn.Parameter(self.weight.new_empty((local_rows, width)), requires_grad=self.weight.requires_grad)
         self._mark_host_weight()
+        if on_device:
+            self.use_device_rows()

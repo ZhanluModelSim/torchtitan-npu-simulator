@@ -159,3 +159,20 @@ def test_untagged_native_failure_does_not_blame_probed_field(monkeypatch):
     assert not choice["available"]
     assert choice["failed_check"] == "native_configuration" and choice["failed_path"] is None
     assert choice["reason"] == "factory constraint"
+
+
+def test_omni_dsa_engram_fields_follow_native_sharding_requirements():
+    from torchtitan_simulator.config import SimulationConfig
+    from torchtitan_simulator.configuration_metadata import describe_configuration_field
+
+    draft = SimulationConfig(config="omni100t_dsa_tiny", enable_omni_fusion=True, seq_len=8)
+    residency = describe_configuration_field(draft, ["omni_engram_residency"])["field"]
+    assert residency["default"] is None
+    assert [option["value"] for option in residency["choices"] if option["available"]] == ["host", "npu"]
+    for placement in (None, "host", "npu"):
+        draft.omni_engram_residency = placement
+        prefetch = describe_configuration_field(draft, ["enable_omni_engram_prefetch"])["field"]
+        assert prefetch["default"] is False
+        assert [o["value"] for o in prefetch["choices"] if o["available"]] == (
+            [False] if placement is None else [False, True]
+        )

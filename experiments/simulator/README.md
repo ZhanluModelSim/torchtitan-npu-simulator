@@ -87,6 +87,12 @@ python -m torchtitan_simulator --config omni100t_dsa_host --training.seq-len 204
   --simulation.memory-offload-optimizer-states
 ```
 
+Fast Weights 虚拟融合与 Engram 预取可以独立配置。在上面的训练命令中追加以下参数，可让同层 Attention 与查表分流执行，同时融合 Fast Weights 递推。将 `npu` 改为 `host` 可保留主机驻留和预取。显式指定驻留位置后，普通 DSA 和带 `_host` 后缀的配置都使用分片表。省略驻留选项时沿用原配置，稠密表不支持预取。
+
+```text
+--simulation.enable-omni-fusion --simulation.enable-omni-engram-prefetch --simulation.omni-engram-residency npu
+```
+
 主机方案保留 Omni 的哈希、掩码、门控及 fast weights，查表使用全局行号。普通 FSDP 跳过表权重。每行仅有一个 owner，先在 EP 组内路由，再沿专家 FSDP 维度路由。主机表使用 SparseAdam 更新命中行，其余参数沿用 AdamW。此时表的优化器语义和参数名发生变化，不能按稠密 AdamW 的更新轨迹或检查点直接续训。CPU 单进程支持数值对照。分布式路径仅支持 Meta 捕获，假设请求均衡且不去重，详见[行路由与传输](docs/capture-runtime.md#omni100t-主机记忆表)。下游需支持训练 Engram 的双向传输并配置主机链路。
 
 动态阈值控制器保留原计算。分布式 Meta 按平均激活数轮转分配专家，沿用[EP 交换](docs/ep-single-transport.md)的全组 split 规则。每条派发行携带一个通道组数，返回时只传专家输出。普通参数和专家存储均为 FP32，专家 gate、up、down 使用 BF16 全宽 GMM，激活按每条路由的通道前缀掩码处理。该方案包含未激活通道的矩阵计算。均衡路由仅供模拟，无法反映数据相关的专家倾斜。序列很短时各 rank 从相同的首个专家开始分配，可能造成空收包。捕获成功仅表示生成了训练负载，实际性能和可部署性还需要下游验证。
