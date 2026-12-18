@@ -7,11 +7,10 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from _support.testing_utils import target_devices
 from torchao_npu.quantization.quant_configs import MXQuantizeConfig
 from torchao_npu.quantized_tensors.mx_tensor import MXTensor
 from torchao_npu.wrapper_tensors.mx_wrapper_tensor import MXTrainingWeightWrapperTensor
-
-from _support.testing_utils import target_devices
 
 
 @pytest.mark.parametrize("device", target_devices)

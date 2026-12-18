@@ -61,17 +61,17 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
     from torch.distributed.device_mesh import DeviceMesh
     from torchtitan.models.common.attention import VarlenMetadata
     from torchtitan.models.common.decoder import Decoder
-    from torchtitan_npu.patches.torchtitan.distributed.varlen_cp import CPVarlenMetadata
-
-    from torchtitan_npu.override.qwen3_5.parallelize import (
-        _install_qwen_cp_shard,
-        build_sequence_metadata,
-    )
     from torchtitan_simulator.compat.qwen3_5 import (
         _build_attention_masks,
         _build_sequence_metadata_meta,
     )
     from torchtitan_simulator.metadata import to_meta_metadata
+
+    from torchtitan_npu.override.qwen3_5.parallelize import (
+        _install_qwen_cp_shard,
+        build_sequence_metadata,
+    )
+    from torchtitan_npu.patches.torchtitan.distributed.varlen_cp import CPVarlenMetadata
 
     class HostModel:
         config = SimpleNamespace(first_attention=None)
@@ -82,9 +82,7 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
             masks = VarlenMetadata(offsets, offsets, 3, 5, (0, 3, 8))
             return {"quadratic_attention": masks, "deltanet": masks}
 
-    dist.init_process_group(
-        "fake", init_method=f"file://{tmp_path / 'group'}", rank=rank, world_size=2
-    )
+    dist.init_process_group("fake", init_method=f"file://{tmp_path / 'group'}", rank=rank, world_size=2)
     try:
         mesh = DeviceMesh.from_group(dist.group.WORLD, "cpu")
         model = HostModel()
@@ -124,9 +122,7 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
             meta_mesh = DeviceMesh.from_group(dist.group.WORLD, "meta")
             capture = OpDispatchCapture(record_memory=False)
             with capture:
-                result = _build_sequence_metadata_meta(
-                    lifted, meta_mesh, 1, 4, original=build_sequence_metadata
-                )
+                result = _build_sequence_metadata_meta(lifted, meta_mesh, 1, 4, original=build_sequence_metadata)
             assert result.cu_seqlens.device.type == "meta"
             assert result.cu_seqlens.shape == (3,)
             assert result.cu_seqlens_cpu.tolist() == [0, 3, 8]
@@ -138,8 +134,7 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
             ag = next(
                 node
                 for node in nodes
-                if node.annotations["raw_op_type"]
-                == "_c10d_functional.all_gather_into_tensor.default"
+                if node.annotations["raw_op_type"] == "_c10d_functional.all_gather_into_tensor.default"
             )
             assert [tuple(value.shape) for value in ag.inputs] == [(1, 4)]
             assert [tuple(value.shape) for value in ag.outputs] == [(2, 4)]
@@ -262,17 +257,12 @@ def _assert_qwen35_cp_layer_dependencies(nodes, events_by_op):
     for layer in range(8):
         full = layer in (3, 7)
         kernel_path = f"layers.{layer}.attn.inner_attention" if full else f"layers.{layer}.attn.kernel"
-        kernel_name = (
-            "npu.npu_fusion_attention.default" if full else "virt.gated_delta_rule.default"
-        )
-        grad_name = (
-            "npu.npu_fusion_attention_grad.default" if full else "virt.gated_delta_rule_grad.default"
-        )
+        kernel_name = "npu.npu_fusion_attention.default" if full else "virt.gated_delta_rule.default"
+        grad_name = "npu.npu_fusion_attention_grad.default" if full else "virt.gated_delta_rule_grad.default"
         kernels = [
             node
             for node in nodes
-            if model_path(node) == kernel_path
-            and node.annotations["raw_op_type"] in {kernel_name, grad_name}
+            if model_path(node) == kernel_path and node.annotations["raw_op_type"] in {kernel_name, grad_name}
         ]
         exchanges = [
             node
@@ -294,8 +284,7 @@ def _assert_qwen35_cp_layer_dependencies(nodes, events_by_op):
             kernel = next(
                 node
                 for node in kernels
-                if node.annotations["raw_op_type"] == kernel_name
-                and node.annotations["execution_kind"] == execution
+                if node.annotations["raw_op_type"] == kernel_name and node.annotations["execution_kind"] == execution
             )
             before = [
                 node
@@ -313,8 +302,7 @@ def _assert_qwen35_cp_layer_dependencies(nodes, events_by_op):
         backward = next(
             node
             for node in kernels
-            if node.annotations["raw_op_type"] == grad_name
-            and node.annotations["execution_kind"] == "backward"
+            if node.annotations["raw_op_type"] == grad_name and node.annotations["execution_kind"] == "backward"
         )
         backward_exchanges = sorted(
             (node for node in exchanges if node.annotations["execution_kind"] == "backward"),
@@ -350,9 +338,7 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
     assert counts["virt.gated_delta_rule.default"] == 12  # six original + six recompute
     assert counts["virt.gated_delta_rule_grad.default"] == 6
     assert counts["virt.flex_attention.default"] == 0
-    events_by_op = {
-        event["op_id"]: event for event in annotations["communication_events"]
-    }
+    events_by_op = {event["op_id"]: event for event in annotations["communication_events"]}
     _assert_qwen35_cp_layer_dependencies(nodes, events_by_op)
     nodes_by_id = {node.op_id: node for node in nodes}
     reset_ag = [
@@ -361,9 +347,7 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
         if node.annotations["raw_op_type"] == "_c10d_functional.all_gather_into_tensor.default"
         and node.inputs[0].dtype == "bool"
     ]
-    assert Counter(node.annotations["execution_kind"] for node in reset_ag) == {
-        "original_forward": 2
-    }
+    assert Counter(node.annotations["execution_kind"] for node in reset_ag) == {"original_forward": 2}
     for node in reset_ag:
         assert [tuple(value.shape) for value in node.inputs] == [(1, 8)]
         assert [tuple(value.shape) for value in node.outputs] == [(2, 8)]
@@ -385,8 +369,7 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
         wraps = [
             candidate
             for candidate in nodes
-            if candidate.annotations["raw_op_type"]
-            == "_c10d_functional._wrap_tensor_autograd.default"
+            if candidate.annotations["raw_op_type"] == "_c10d_functional._wrap_tensor_autograd.default"
             and node.op_id in candidate.predecessors
         ]
         assert len(wraps) == 1
@@ -397,15 +380,9 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
             for candidate in nodes
         )
 
-    attention = [
-        node
-        for node in nodes
-        if node.annotations["raw_op_type"] == "npu.npu_fusion_attention.default"
-    ]
+    attention = [node for node in nodes if node.annotations["raw_op_type"] == "npu.npu_fusion_attention.default"]
     attention_grad = [
-        node
-        for node in nodes
-        if node.annotations["raw_op_type"] == "npu.npu_fusion_attention_grad.default"
+        node for node in nodes if node.annotations["raw_op_type"] == "npu.npu_fusion_attention_grad.default"
     ]
     for node in attention:
         assert [tuple(value.shape) for value in node.inputs] == [
@@ -433,8 +410,7 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
         candidates = [node for node in attention if node.annotations["module_path"] == path]
         grad_event = raw_events[grad.op_id]
         candidate_storage = [
-            {raw_events[node.op_id].outputs[index].storage_key for node in candidates}
-            for index in range(3)
+            {raw_events[node.op_id].outputs[index].storage_key for node in candidates} for index in range(3)
         ]
         assert grad_event.inputs[bindings["attention_in"]].storage_key in candidate_storage[0]
         assert grad_event.inputs[bindings["softmax_max"]].storage_key in candidate_storage[1]
@@ -445,11 +421,7 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
             (16, 1, 64),
         ]
 
-    gdn = [
-        node
-        for node in nodes
-        if node.annotations["raw_op_type"] == "virt.gated_delta_rule.default"
-    ]
+    gdn = [node for node in nodes if node.annotations["raw_op_type"] == "virt.gated_delta_rule.default"]
     for node in gdn:
         assert [tuple(value.shape) for value in node.inputs] == [
             (1, 16, 1, 64),

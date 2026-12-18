@@ -53,9 +53,7 @@ class AscVarlenAttention(VarlenAttention):
                 actual_seq = actual_seq.tolist()
         else:
             fusion_attention = torch.ops.npu.npu_fusion_attention_v3
-        backward_op = (
-            torch.ops.npu.npu_fusion_attention_grad if _IS_A5 else torch.ops.npu.npu_fusion_attention_grad_v3
-        )
+        backward_op = torch.ops.npu.npu_fusion_attention_grad if _IS_A5 else torch.ops.npu.npu_fusion_attention_grad_v3
         if k_BLNH.size(1) == q_BLNH.size(1):
             q_BLNH, k_BLNH, v_BLNH = exchange_sequence_heads((q_BLNH, k_BLNH, v_BLNH), mesh, 2)
         else:

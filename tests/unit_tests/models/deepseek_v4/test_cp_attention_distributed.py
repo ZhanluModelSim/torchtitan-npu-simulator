@@ -68,10 +68,9 @@ def _worker(rank: int, port: int) -> None:
         world_size=_CP,
     )
     try:
+        from torchtitan_npu.models.deepseek_v4.context_parallel import ContextParallelCompressorMixin
         from torchtitan_npu.models.deepseek_v4.cp_layout import DocChunkCPLoadBalancer
         from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata
-
-        from torchtitan_npu.models.deepseek_v4.context_parallel import ContextParallelCompressorMixin
 
         group = dist.group.WORLD
         compressor = ContextParallelCompressorMixin()

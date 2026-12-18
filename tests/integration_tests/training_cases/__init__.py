@@ -6,7 +6,8 @@
 """Model-owned definitions for base, PR and Nightly training."""
 
 from tests.integration_tests import OverrideDefinitions
-from . import base, pr, nightly
+
+from . import base, nightly, pr
 
 
 def build_test_list() -> list[OverrideDefinitions]:

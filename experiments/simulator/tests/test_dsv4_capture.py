@@ -202,10 +202,7 @@ def test_native_dsv4_mtp_capture_has_gradients_closed_graph_and_memory(kwargs):
         ]
         assert carry
         assert all(list(node.attrs["collective_facts"]["recv_rows"][0]) == [0, 0] for node in carry)
-        assert all(
-            list(node.attrs["collective_facts"]["rank_output_shapes"][0]) == [0, 256]
-            for node in carry
-        )
+        assert all(list(node.attrs["collective_facts"]["rank_output_shapes"][0]) == [0, 256] for node in carry)
 
 
 def test_native_dsv4_cp_full_ac_captures_every_native_exchange():

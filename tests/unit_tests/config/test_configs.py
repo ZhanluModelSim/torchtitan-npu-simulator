@@ -17,10 +17,10 @@ import torchtitan_npu.config as npu_config
 import torchtitan_npu.extensions.torchtitan.trainer as trainer_module
 from torchtitan_npu.config import (
     ExtensionConfig,
-    ParallelismExtensionConfig,
     MuonOptimizerProfile,
     OptimizerConfig,
     ParallelismConfig,
+    ParallelismExtensionConfig,
     QuantizationExtensionConfig,
     TrainingExtensionConfig,
 )
@@ -284,13 +284,19 @@ def test_config_manager_parses_qwen35_dense_recipe(monkeypatch, tmp_path, recipe
 def test_config_manager_parses_mixed_precision_fqns(tmp_path):
     config = ConfigManager().parse_args(
         [
-            "--module", "torchtitan_npu.models.qwen3_5",
-            "--config", "qwen35_debugmodel",
-            "--hf-assets-path", str(tmp_path),
+            "--module",
+            "torchtitan_npu.models.qwen3_5",
+            "--config",
+            "qwen35_debugmodel",
+            "--hf-assets-path",
+            str(tmp_path),
             "--extension.quantization.enable-quantized-training",
-            "--extension.quantization.recipe", "W4A8_W8A8_MIX",
-            "--extension.quantization.w4a8-fqns", "",
-            "--extension.quantization.w8a8-fqns", "attention.wq, delta_net.in_proj_q",
+            "--extension.quantization.recipe",
+            "W4A8_W8A8_MIX",
+            "--extension.quantization.w4a8-fqns",
+            "",
+            "--extension.quantization.w8a8-fqns",
+            "attention.wq, delta_net.in_proj_q",
         ]
     )
 

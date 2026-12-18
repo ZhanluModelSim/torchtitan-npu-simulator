@@ -33,11 +33,7 @@ def test_qwen_cp_preserves_actual_mixed_parallel_process_groups(config, replicat
     assert validate_workload(workload)["graph_acyclic"]
     annotations = workload.iteration.schedule.annotations
     events = annotations["communication_events"]
-    nodes = {
-        node.op_id: node
-        for graph in workload.step_templates.values()
-        for node in graph.nodes.values()
-    }
+    nodes = {node.op_id: node for graph in workload.step_templates.values() for node in graph.nodes.values()}
 
     cp = [event for event in events if event["comm_dim"] == "cp"]
     expected = (
@@ -55,8 +51,7 @@ def test_qwen_cp_preserves_actual_mixed_parallel_process_groups(config, replicat
     fsdp = [
         event
         for event in events
-        if event["group_name"] == "fsdp"
-        and event["comm_primitive"] in {"allgather", "reduce_scatter"}
+        if event["group_name"] == "fsdp" and event["comm_primitive"] in {"allgather", "reduce_scatter"}
     ]
     assert fsdp
     for event in fsdp:
@@ -68,14 +63,14 @@ def test_qwen_cp_preserves_actual_mixed_parallel_process_groups(config, replicat
         assert "unresolved_fields" not in facts
         input_elements = prod(event["input_shapes"][0])
         output_elements = prod(event["output_shapes"][0])
-        assert output_elements == input_elements * len(expected_fsdp) if event[
-            "comm_primitive"
-        ] == "allgather" else input_elements == output_elements * len(expected_fsdp)
+        assert (
+            output_elements == input_elements * len(expected_fsdp)
+            if event["comm_primitive"] == "allgather"
+            else input_elements == output_elements * len(expected_fsdp)
+        )
 
     if replicate == 2:
-        replicate_events = [
-            event for event in events if event["group_name"] == "dp_replicate"
-        ]
+        replicate_events = [event for event in events if event["group_name"] == "dp_replicate"]
         assert replicate_events
         for event in replicate_events:
             assert event["comm_primitive"] == "allreduce"
@@ -87,8 +82,7 @@ def test_qwen_cp_preserves_actual_mixed_parallel_process_groups(config, replicat
         reset_ag = [
             node
             for node in nodes.values()
-            if node.annotations["raw_op_type"]
-            == "_c10d_functional.all_gather_into_tensor.default"
+            if node.annotations["raw_op_type"] == "_c10d_functional.all_gather_into_tensor.default"
             and node.inputs[0].dtype == "bool"
         ]
         assert len(reset_ag) == 2

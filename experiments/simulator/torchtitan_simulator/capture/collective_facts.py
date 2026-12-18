@@ -305,9 +305,7 @@ def _dtensor_exchange_facts(func, args, kwargs, operands, result, group: list[in
         or result.shape[src_dim] != source.shape[src_dim] * size
         or result.shape[dst_dim] * size != source.shape[dst_dim]
         or any(
-            result.shape[axis] != source.shape[axis]
-            for axis in range(source.ndim)
-            if axis not in {src_dim, dst_dim}
+            result.shape[axis] != source.shape[axis] for axis in range(source.ndim) if axis not in {src_dim, dst_dim}
         )
     ):
         raise ValueError("DTensor A2A shape contradicts the native shard-dimension transpose")

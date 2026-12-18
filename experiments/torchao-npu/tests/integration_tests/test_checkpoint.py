@@ -16,6 +16,8 @@ bit-exact forward output.
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
+from _support.reference_moe import MoE
+from _support.testing_utils import _expert_weight_filter, _moe_input, create_moe_model, target_devices
 from torchao.quantization.quant_api import quantize_
 from torchao_npu.configs import ParamSwapConfig
 from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
@@ -23,9 +25,6 @@ from torchao_npu.wrapper_tensors import (
     BaseTrainingWeightWrapperTensor,
     BlockMXTrainingWeightWrapperTensor,
 )
-
-from _support.reference_moe import MoE
-from _support.testing_utils import _expert_weight_filter, _moe_input, create_moe_model, target_devices
 
 
 def _quantize_moe(model):

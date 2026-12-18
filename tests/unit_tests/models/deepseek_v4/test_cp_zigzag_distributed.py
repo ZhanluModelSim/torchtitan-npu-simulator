@@ -22,7 +22,11 @@ def _gather_worker(rank, rendezvous, kind):
     from torchtitan.protocols.module import Module
     from torchtitan.protocols.sharding import ShardingConfig, SpmdLayout
 
-    from torchtitan_npu.models.deepseek_v4.context_parallel import CPAttention, CPIndexer, ContextParallelCompressorMixin
+    from torchtitan_npu.models.deepseek_v4.context_parallel import (
+        ContextParallelCompressorMixin,
+        CPAttention,
+        CPIndexer,
+    )
     from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata, FlattenMetadata
     from torchtitan_npu.patches.torchtitan.distributed.context_parallel import build_load_balancer
 
@@ -46,10 +50,9 @@ def _gather_worker(rank, rendezvous, kind):
 
         class PackedAttentionOracle(Module):
             def forward(self, q, swa_k, attn_sink, attention_metadata, **kwargs):
-                expected_keys = (
-                    ([1, 5], [2, 3, 4, 6, 7, 8]) if rank == 0
-                    else ([1, 2, 5, 6], [1, 2, 3, 5, 6, 7])
-                )[0 if attention_metadata.factor == 1 else 1]
+                expected_keys = (([1, 5], [2, 3, 4, 6, 7, 8]) if rank == 0 else ([1, 2, 5, 6], [1, 2, 3, 5, 6, 7]))[
+                    0 if attention_metadata.factor == 1 else 1
+                ]
                 torch.testing.assert_close(swa_k.flatten(), torch.tensor(expected_keys).float())
                 length = len(expected_keys) // 2
                 assert attention_metadata.swa_k.cu_seqlens.tolist() == [0, length, 2 * length]
@@ -62,7 +65,9 @@ def _gather_worker(rank, rendezvous, kind):
         class PackedIndexerOracle(Module):
             def forward(self, idx_q_BLHiDi, idx_k_BNDi, idx_w_BLHi, *, attention_metadata, candidates_BL1C):
                 seen.append(idx_k_BNDi)
-                scores = (idx_q_BLHiDi[..., 0] * (idx_k_BNDi.square().sum() / 2) + idx_w_BLHi) * attention_metadata.factor
+                scores = (
+                    idx_q_BLHiDi[..., 0] * (idx_k_BNDi.square().sum() / 2) + idx_w_BLHi
+                ) * attention_metadata.factor
                 torch.testing.assert_close(candidates_BL1C, idx_q_BLHiDi.int())
                 return idx_q_BLHiDi[..., 0].int(), scores, candidates_BL1C
 
@@ -75,7 +80,11 @@ def _gather_worker(rank, rendezvous, kind):
         module = CPAttention(inner) if kind == "attention" else CPIndexer(inner)
         module.parallelize(SimpleNamespace(spmd_backend="spmd_types", get_optional_mesh=lambda name: mesh))
         frames = row.per_doc_cp_metadata(
-            permutation=permutation, cp_size=2, cp_rank=rank, window_size=3, zigzag=True,
+            permutation=permutation,
+            cp_size=2,
+            cp_rank=rank,
+            window_size=3,
+            zigzag=True,
         )
         metadata = SimpleNamespace(
             head=SimpleNamespace(factor=1, swa_k=frames.head.swa_k),
@@ -83,14 +92,20 @@ def _gather_worker(rank, rendezvous, kind):
             xchg=frames.xchg,
         )
         real_redistribute = framework.spmd_redistribute_per_axis
-        with set_current_spmd_mesh(mesh), patch.object(
-            framework, "spmd_redistribute_per_axis", wraps=real_redistribute
-        ) as redistribution:
+        with (
+            set_current_spmd_mesh(mesh),
+            patch.object(framework, "spmd_redistribute_per_axis", wraps=real_redistribute) as redistribution,
+        ):
             if kind == "attention":
                 scores = held.reshape(1, 4, 1).clone().requires_grad_()
                 output = module(
-                    q, source, torch.zeros(1), attention_metadata=metadata, cmp_k=key,
-                    topk_indices=scores.detach().int(), topk_scores=scores,
+                    q,
+                    source,
+                    torch.zeros(1),
+                    attention_metadata=metadata,
+                    cmp_k=key,
+                    topk_indices=scores.detach().int(),
+                    topk_scores=scores,
                 )
             else:
                 candidates = q.detach().int()
@@ -135,11 +150,16 @@ def test_cp_dispatch_gathers_once_before_both_halves_and_reduces_shared_gradient
 
 _WINDOW_CASES = {
     "doc_chunk": ([8, 4], 2, 3, [([0, 1, 2, 3, 8, 9], None), ([2, 3, 4, 5, 6, 7, 8, 9, 10, 11], None)]),
-    "doc_zigzag": ([12, 6], 3, 5, [
-        ([0, 1, 12], [6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17]),
-        ([0, 1, 2, 3, 12, 13], [4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16]),
-        ([0, 1, 2, 3, 4, 5, 12, 13, 14], [2, 3, 4, 5, 6, 7, 12, 13, 14, 15]),
-    ]),
+    "doc_zigzag": (
+        [12, 6],
+        3,
+        5,
+        [
+            ([0, 1, 12], [6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17]),
+            ([0, 1, 2, 3, 12, 13], [4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16]),
+            ([0, 1, 2, 3, 4, 5, 12, 13, 14], [2, 3, 4, 5, 6, 7, 12, 13, 14, 15]),
+        ],
+    ),
 }
 
 
@@ -152,13 +172,20 @@ def _window_worker(rank, rendezvous, layout):
     try:
         positions = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
         row = DeepSeekV4Metadata.from_positions(positions, 1)
-        permutation = build_load_balancer(layout, seq_len=sum(lengths), cp_size=degree, attention_metadata=row).generate_permutation()
+        permutation = build_load_balancer(
+            layout, seq_len=sum(lengths), cp_size=degree, attention_metadata=row
+        ).generate_permutation()
         metadata = row.per_doc_cp_metadata(
-            permutation=permutation, cp_size=degree, cp_rank=rank, window_size=window, zigzag=layout == "doc_zigzag",
+            permutation=permutation,
+            cp_size=degree,
+            cp_rank=rank,
+            window_size=window,
+            zigzag=layout == "doc_zigzag",
         )
         held = permutation.flatten().chunk(degree)[rank]
         keys = (held + 1).double().reshape(1, -1, 1).requires_grad_()
         from torchtitan.protocols.module import Module
+
         from torchtitan_npu.models.deepseek_v4.context_parallel import CPAttention
 
         attention = CPAttention(Module())
@@ -189,6 +216,9 @@ def _window_worker(rank, rendezvous, layout):
 @pytest.mark.parametrize("layout", ["doc_chunk", "doc_zigzag"])
 def test_swa_windows_exchange_prefixes_and_accumulate_owner_gradients(tmp_path, layout):
     torch.multiprocessing.start_processes(
-        _window_worker, args=(f"file://{tmp_path / 'window'}", layout),
-        nprocs=_WINDOW_CASES[layout][1], join=True, start_method="spawn",
+        _window_worker,
+        args=(f"file://{tmp_path / 'window'}", layout),
+        nprocs=_WINDOW_CASES[layout][1],
+        join=True,
+        start_method="spawn",
     )

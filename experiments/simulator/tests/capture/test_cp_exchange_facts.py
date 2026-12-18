@@ -9,7 +9,6 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
-
 from torchtitan_simulator.capture.comm_events import observe_collectives
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
 from torchtitan_simulator.compat.cp_exchange import (
@@ -23,9 +22,7 @@ from torchtitan_simulator.metadata import to_meta_metadata
 
 @pytest.fixture
 def cp_mesh(tmp_path):
-    dist.init_process_group(
-        "fake", init_method=f"file://{tmp_path / 'group'}", rank=0, world_size=3
-    )
+    dist.init_process_group("fake", init_method=f"file://{tmp_path / 'group'}", rank=0, world_size=3)
     try:
         yield DeviceMesh.from_group(dist.group.WORLD, "meta")
     finally:
@@ -81,15 +78,11 @@ def test_cp_exchange_counts_match_the_native_planner_for_every_rank():
     ],
     ids=["chunk-crosses-compression-block", "chunk-empty-splits", "zigzag-asymmetric-windows"],
 )
-def test_cp_exchange_counts_match_native_boundaries_for_every_rank(
-    lengths, cp_size, window_size, ratio, zigzag
-):
+def test_cp_exchange_counts_match_native_boundaries_for_every_rank(lengths, cp_size, window_size, ratio, zigzag):
     options = dict(lengths=lengths, cp_size=cp_size, window_size=window_size, ratio=ratio, zigzag=zigzag)
     permutation = _native_permutation(lengths=lengths, cp_size=cp_size, ratio=ratio, zigzag=zigzag)
     flat = _flatten_counts(permutation, cp_size)
-    window = _window_counts(
-        permutation, _native_metadata(0, **options), window_size=window_size, cp_size=cp_size
-    )
+    window = _window_counts(permutation, _native_metadata(0, **options), window_size=window_size, cp_size=cp_size)
 
     for rank in range(cp_size):
         metadata = _native_metadata(rank, **options)
@@ -162,6 +155,7 @@ def test_cp_metadata_preserves_token_coverage_and_indexer_causal_ownership():
 
 def test_native_cp_attention_retains_full_group_forward_and_backward_facts(cp_mesh):
     from torch.distributed._functional_collectives import all_to_all_single
+
     from torchtitan_npu.models.deepseek_v4.context_parallel import CPAttention
 
     class Inner(torch.nn.Module):
@@ -219,12 +213,8 @@ def test_native_cp_attention_retains_full_group_forward_and_backward_facts(cp_me
         assert "unresolved_fields" not in backward_facts
         assert list(forward_facts["send_rows"][0]) == metadata.xchg.swa.send_split_sizes()
         assert list(forward_facts["recv_rows"][0]) == metadata.xchg.swa.recv_split_sizes()
-        assert backward_facts["send_rows"] == [
-            list(row) for row in zip(*forward_facts["send_rows"], strict=True)
-        ]
-        assert backward_facts["recv_rows"] == [
-            list(row) for row in zip(*forward_facts["recv_rows"], strict=True)
-        ]
+        assert backward_facts["send_rows"] == [list(row) for row in zip(*forward_facts["send_rows"], strict=True)]
+        assert backward_facts["recv_rows"] == [list(row) for row in zip(*forward_facts["recv_rows"], strict=True)]
         observed_ops = [node.annotations["raw_op_type"] for node in nodes.values()]
     assert CPAttention.forward is original_forward
     assert CPAttention._exchange_window is original_window
@@ -356,19 +346,15 @@ def test_cp_compressor_observers_rebind_permutation_without_changing_native_grap
     for initial, grad in zip(forward, reversed(backward), strict=True):
         initial_facts = initial.attrs["collective_facts"]
         grad_facts = grad.attrs["collective_facts"]
-        assert grad_facts["send_rows"] == [
-            list(row) for row in zip(*initial_facts["send_rows"], strict=True)
-        ]
-        assert grad_facts["recv_rows"] == [
-            list(row) for row in zip(*initial_facts["recv_rows"], strict=True)
-        ]
+        assert grad_facts["send_rows"] == [list(row) for row in zip(*initial_facts["send_rows"], strict=True)]
+        assert grad_facts["recv_rows"] == [list(row) for row in zip(*initial_facts["recv_rows"], strict=True)]
 
 
 def test_cp_observer_restores_native_methods_after_an_error():
     from torchtitan_npu.models.deepseek_v4.context_parallel import (
-        CPAttention,
         ContextParallelCompressor,
         ContextParallelCompressorMixin,
+        CPAttention,
     )
 
     original = (
@@ -377,10 +363,9 @@ def test_cp_observer_restores_native_methods_after_an_error():
         ContextParallelCompressorMixin._restore_flat_input,
         ContextParallelCompressor._prepend_carry,
     )
-    with pytest.raises(RuntimeError, match="abort capture"):
-        with PatchScope() as scope:
-            observe_deepseek_v4_cp_exchange(scope)
-            raise RuntimeError("abort capture")
+    with pytest.raises(RuntimeError, match="abort capture"), PatchScope() as scope:
+        observe_deepseek_v4_cp_exchange(scope)
+        raise RuntimeError("abort capture")
     assert original == (
         CPAttention.forward,
         CPAttention._exchange_window,
@@ -407,9 +392,7 @@ def _native_group_splits(permutation, exchange):
     row = DeepSeekV4Metadata.from_positions(torch.tensor([[*range(12), *range(12)]]), ratio=4)
     plans = [
         getattr(
-            row.per_doc_cp_metadata(
-                permutation=permutation, cp_size=3, cp_rank=rank, window_size=4
-            ).xchg,
+            row.per_doc_cp_metadata(permutation=permutation, cp_size=3, cp_rank=rank, window_size=4).xchg,
             exchange,
         )
         for rank in range(3)

@@ -18,7 +18,6 @@ from collections import Counter
 from math import prod
 
 import pytest
-
 from torchtitan_simulator.config import SimulationConfig
 from torchtitan_simulator.cost.hardware import npu_910b3
 from torchtitan_simulator.cost.op_cost_model import annotate_workload_costs

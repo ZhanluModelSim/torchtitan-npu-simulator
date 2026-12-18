@@ -5,14 +5,14 @@
 
 """Host partitioning and capture/replay ownership contracts on CPU."""
 
+import weakref
 from contextlib import contextmanager
 from operator import getitem
 from types import SimpleNamespace
-import weakref
 
+import pytest
 import torch
 import torch_npu
-import pytest
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.distributed.device_mesh import DeviceMesh
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -53,7 +53,9 @@ def mtp_aclgraph_trainer(monkeypatch):
         model = config.model_spec.model.build()
     monkeypatch.setattr(torch_npu.npu, "get_task_queue_enable", lambda: 1, raising=False)
     return SimpleNamespace(
-        config=config, model_parts=[model], close=lambda: None,
+        config=config,
+        model_parts=[model],
+        close=lambda: None,
         parallel_dims=SimpleNamespace(pp_enabled=False, cp_enabled=False, tp_enabled=False),
     )
 
@@ -69,13 +71,16 @@ def test_aclgraph_preparation_rejects_mtp_before_modifying_the_model(mtp_aclgrap
     preprocess = model.preprocess_inputs
     attention_metadata = model._get_attention_metadata
 
-    with pytest.raises(ValueError, match="ACLGraph does not support MTP.*num_mtp_layers=0 or disable ACLGraph"):
+    with pytest.raises(ValueError, match=r"ACLGraph does not support MTP.*num_mtp_layers=0 or disable ACLGraph"):
         POST_INIT_HOOKS[trainer.config.compile.pass_pipeline](trainer)
 
     assert model.preprocess_inputs == preprocess
     assert model._get_attention_metadata == attention_metadata
     assert not hasattr(model, "_static_metadata_buffers")
-    assert all(layer.moe.routed_experts.token_dispatcher is original for layer, original in zip(layers, dispatchers))
+    assert all(
+        layer.moe.routed_experts.token_dispatcher is original
+        for layer, original in zip(layers, dispatchers, strict=False)
+    )
 
 
 @pytest.mark.parametrize("pp_enabled", [False, True], ids=["pp1", "pp2"])
@@ -99,7 +104,10 @@ def test_disabling_aclgraph_preserves_mtp_model_preparation(mtp_aclgraph_trainer
     assert model.preprocess_inputs == preprocess
     assert model._get_attention_metadata == attention_metadata
     assert not hasattr(model, "_static_metadata_buffers")
-    assert all(layer.moe.routed_experts.token_dispatcher is original for layer, original in zip(layers, dispatchers))
+    assert all(
+        layer.moe.routed_experts.token_dispatcher is original
+        for layer, original in zip(layers, dispatchers, strict=False)
+    )
 
 
 def test_aclgraph_rejects_pipeline_parallelism_before_preparation(monkeypatch):
@@ -118,7 +126,10 @@ def test_aclgraph_rejects_pipeline_parallelism_before_preparation(monkeypatch):
 
     monkeypatch.setattr(torch_npu.npu, "get_task_queue_enable", get_queue_mode, raising=False)
     monkeypatch.setattr(
-        torch_npu.npu, "set_task_queue_enable", lambda mode: effects.append(("set queue", mode)), raising=False,
+        torch_npu.npu,
+        "set_task_queue_enable",
+        lambda mode: effects.append(("set queue", mode)),
+        raising=False,
     )
     monkeypatch.setitem(PASS_PIPELINE_REGISTRY, "mutation-functionalization", original_pipeline)
     original_close = lambda: None
@@ -137,7 +148,9 @@ def test_aclgraph_rejects_pipeline_parallelism_before_preparation(monkeypatch):
         ValueError, match="ACLGraph does not support pipeline parallelism; set PP=1 or disable ACLGraph"
     ):
         PASS_PIPELINE_REGISTRY[config.compile.pass_pipeline](
-            SimpleNamespace(num_static_inputs=0), config, parallel_dims=trainer.parallel_dims,
+            SimpleNamespace(num_static_inputs=0),
+            config,
+            parallel_dims=trainer.parallel_dims,
         )
 
     assert effects == []
@@ -150,7 +163,11 @@ def test_aclgraph_rejects_pipeline_parallelism_before_preparation(monkeypatch):
     ids=["s4k", "s16k", "batch2", "align256", "unknown-loader"],
 )
 def test_aclgraph_preparation_sizes_document_frames_for_the_training_config(
-    monkeypatch, batch_size, seq_len, alignment, expected_capacity,
+    monkeypatch,
+    batch_size,
+    seq_len,
+    alignment,
+    expected_capacity,
 ):
     config = graph_trainer_deepseek_v4_debugmodel()
     config.compile.pass_pipeline = "mutation-functionalization+aclgraph"
@@ -163,7 +180,9 @@ def test_aclgraph_preparation_sizes_document_frames_for_the_training_config(
     with torch.device("meta"):
         model = config.model_spec.model.build()
     trainer = SimpleNamespace(
-        config=config, model_parts=[model], close=lambda: None,
+        config=config,
+        model_parts=[model],
+        close=lambda: None,
         parallel_dims=SimpleNamespace(pp_enabled=False, cp_enabled=False, tp_enabled=False),
     )
     monkeypatch.setattr(torch_npu.npu, "get_task_queue_enable", lambda: 1, raising=False)
@@ -187,9 +206,9 @@ def test_aclgraph_preparation_sizes_document_frames_for_the_training_config(
         x = torch.randn(batch_size, seq_len, compressor.wkv.in_features)
         for length in (alignment or 128, 2 * (alignment or 128)):
             positions = (torch.arange(seq_len) % length).repeat(batch_size, 1)
-            metadata = reuse_metadata_buffers(
-                model._get_attention_metadata(positions), buffers
-            )[core.attention_metadata_key]
+            metadata = reuse_metadata_buffers(model._get_attention_metadata(positions), buffers)[
+                core.attention_metadata_key
+            ]
             compact = DeepSeekV4Metadata.from_positions(positions, 4)
             documents = batch_size * seq_len // length
 
@@ -223,7 +242,9 @@ def test_aclgraph_preprocess_builds_backend_metadata_from_fixed_frames(monkeypat
     if quantized is not None:
         for layer in recipe.model_spec.model.layers:
             layer.attention.inner_attention = derive(
-                layer.attention.inner_attention, quantized.QuantizedV4SparseAttention.Config, quant_mode=quant_mode,
+                layer.attention.inner_attention,
+                quantized.QuantizedV4SparseAttention.Config,
+                quant_mode=quant_mode,
             )
     with torch.device("meta"):
         model = recipe.model_spec.model.build()
@@ -246,8 +267,11 @@ def test_aclgraph_preprocess_builds_backend_metadata_from_fixed_frames(monkeypat
     for lengths, boundaries in [((128, 128, 256), [0, 0, 128, 256, 512]), ((256, 256), [0, 0, 0, 256, 512])]:
         positions = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
         _, _, extra = model.preprocess_inputs(
-            {"input": tokens, "positions": positions}, tokens, parallel_dims=parallel_dims,
-            device=torch.device("cpu"), parallelism=SimpleNamespace(spmd_backend="partial_dtensor"),
+            {"input": tokens, "positions": positions},
+            tokens,
+            parallel_dims=parallel_dims,
+            device=torch.device("cpu"),
+            parallelism=SimpleNamespace(spmd_backend="partial_dtensor"),
         )
         entries = {entry.ratio: entry for entry in extra["attention_metadata"].values()}
         assert set(entries) == {0, 4, 128}
@@ -300,7 +324,7 @@ def capture(monkeypatch):
 @pytest.mark.parametrize("pp_enabled", [False, True], ids=["pp1", "pp2"])
 def test_disabling_aclgraph_uses_original_pipeline_and_cpu_result(monkeypatch, pp_enabled):
     def original_pass(gm, _inputs):
-        output = next(node for node in gm.graph.nodes if node.op == 'output')
+        output = next(node for node in gm.graph.nodes if node.op == "output")
         with gm.graph.inserting_before(output):
             scaled = gm.graph.call_function(torch.mul, (output.args[0], 3))
         output.args = (scaled,)
@@ -308,22 +332,27 @@ def test_disabling_aclgraph_uses_original_pipeline_and_cpu_result(monkeypatch, p
         return gm
 
     monkeypatch.setitem(PASS_PIPELINE_REGISTRY, "mutation-functionalization", lambda *args, **kwargs: [original_pass])
-    config = SimpleNamespace(compile=SimpleNamespace(
-        enable_passes=True, disable_passes=['aclgraph_pass'],
-        mode='aot_fx_trace', inductor_compilation='regional',
-        ep_overlap=SimpleNamespace(enabled=False),
-    ))
-    passes = PASS_PIPELINE_REGISTRY['mutation-functionalization+aclgraph'](
-        SimpleNamespace(num_static_inputs=0), config,
+    config = SimpleNamespace(
+        compile=SimpleNamespace(
+            enable_passes=True,
+            disable_passes=["aclgraph_pass"],
+            mode="aot_fx_trace",
+            inductor_compilation="regional",
+            ep_overlap=SimpleNamespace(enabled=False),
+        )
+    )
+    passes = PASS_PIPELINE_REGISTRY["mutation-functionalization+aclgraph"](
+        SimpleNamespace(num_static_inputs=0),
+        config,
         parallel_dims=SimpleNamespace(pp_enabled=pp_enabled, cp_enabled=False),
     )
     assert passes == [original_pass]
     gm = torch.fx.symbolic_trace(lambda x: x + 2)
-    value = torch.tensor([1., 5.])
+    value = torch.tensor([1.0, 5.0])
     for graph_pass in passes:
         gm = graph_pass(gm, (value,))
-    torch.testing.assert_close(gm(value), torch.tensor([9., 21.]), rtol=0, atol=0)
-    assert not hasattr(gm, '_aclgraph_wrappers')
+    torch.testing.assert_close(gm(value), torch.tensor([9.0, 21.0]), rtol=0, atol=0)
+    assert not hasattr(gm, "_aclgraph_wrappers")
 
 
 def test_aclgraph_staging_rejects_aliases_whose_source_follows_them():
@@ -348,22 +377,26 @@ def test_aclgraph_releases_borrowed_inputs_after_their_last_capture_use(capture,
 
     def check_released(*values):
         assert all(reference() is None for reference in references)
-        return torch.tensor([7.])
+        return torch.tensor([7.0])
 
     graph = torch.fx.Graph()
     consumed = [graph.call_function(torch.neg, (graph.placeholder(f"input_{i}"),)) for i in range(num_inputs)]
     graph.output(graph.call_function(check_released, tuple(consumed)))
     interpreter = torch.fx.Interpreter(torch.fx.GraphModule({}, graph))
     wrapper = ACLGraphWrapper(
-        interpreter.run, static_input_indices=range(num_inputs), borrowed_input_indices=range(num_inputs),
-        capture_runnable=interpreter.boxed_run, capture_boxed=True, clone_outputs=False,
+        interpreter.run,
+        static_input_indices=range(num_inputs),
+        borrowed_input_indices=range(num_inputs),
+        capture_runnable=interpreter.boxed_run,
+        capture_boxed=True,
+        clone_outputs=False,
         capture_coordinator=_CaptureCoordinator(),
     )
     wrapper.warmed_up = True
 
     result = wrapper.call_boxed(inputs)
 
-    torch.testing.assert_close(result, torch.tensor([7.]), rtol=0, atol=0)
+    torch.testing.assert_close(result, torch.tensor([7.0]), rtol=0, atol=0)
     assert inputs == []
     assert len(capture.recordings) == 1
 
@@ -377,6 +410,7 @@ def replay_capture(capture, monkeypatch):
         inputs = list(args)
         output = original_run(interpreter, args)
         if capture.graph is not None:
+
             def replay():
                 current = torch.fx.Interpreter(interpreter.module).run(*inputs)
                 for saved, value in zip(tree_leaves(output), tree_leaves(current), strict=True):
@@ -393,10 +427,15 @@ def replay_capture(capture, monkeypatch):
                     return value
                 storage = value.untyped_storage()
                 handle = torch._C._construct_storage_from_data_pointer(
-                    storage.data_ptr(), value.device, storage.nbytes(),
+                    storage.data_ptr(),
+                    value.device,
+                    storage.nbytes(),
                 )
                 return torch.empty(0, dtype=value.dtype).set_(
-                    handle, value.storage_offset(), value.shape, value.stride(),
+                    handle,
+                    value.storage_offset(),
+                    value.shape,
+                    value.stride(),
                 )
 
             return tree_map(non_owning_handle, output)
@@ -436,14 +475,16 @@ def test_aclgraph_preserves_returned_aliases_without_extra_partitions(replay_cap
     final.meta["val"] = value.clone()
     graph.output((final, none_grad, view, mutated) if return_base else (final, none_grad, view))
     gm = aclgraph_module.aclgraph_pass(
-        torch.fx.GraphModule({}, graph), (value, 7, None), static_input_indices=[1, 2],
+        torch.fx.GraphModule({}, graph),
+        (value, 7, None),
+        static_input_indices=[1, 2],
     )
     assert [part["eager"] for part in gm.meta["aclgraph_partitions"]] == (
         [False, True, False] if eager_mutation else [False]
     )
 
     retained = []
-    for values in ([2., 3.], [4., 5.], [-2., 1.], [0., 6.]):
+    for values in ([2.0, 3.0], [4.0, 5.0], [-2.0, 1.0], [0.0, 6.0]):
         source = torch.tensor(values)
         actual = gm(source, 7, None)
         expected = (14 * source + 2, None, 2 * source + 3)
@@ -482,7 +523,7 @@ def test_aclgraph_preserves_views_of_eager_results(replay_capture, mutate):
     assert [part["eager"] for part in compiled.meta["aclgraph_partitions"]] == [False, True, False]
 
     retained = []
-    for values in ([2., 3.], [10., 20.], [100., 200.], [-1., 4.]):
+    for values in ([2.0, 3.0], [10.0, 20.0], [100.0, 200.0], [-1.0, 4.0]):
         x = torch.tensor(values)
         actual = compiled(x)
         y = 2 * x + (3 if mutate else 0)
@@ -529,7 +570,7 @@ def test_aclgraph_preserves_unaligned_backing_storage(replay_capture):
     compiled = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[])
 
     retained = []
-    for start in (1., 3., -2., 5.):
+    for start in (1.0, 3.0, -2.0, 5.0):
         raw = torch.zeros(10, dtype=torch.uint8)
         source = raw[:8].view(torch.float32)
         source.copy_(torch.tensor([start, start + 1]))
@@ -544,15 +585,15 @@ def test_aclgraph_rejects_dispatch_changes_before_replay(capture, change):
     class TensorSubclass(torch.Tensor):
         pass
 
-    source = torch.tensor([1., 2., 3.])
+    source = torch.tensor([1.0, 2.0, 3.0])
     wrapped = ACLGraphWrapper(lambda x: 2 * x, static_input_indices=[0])
     wrapped(source)
     wrapped(source)
     changed = source._neg_view() if change == "negative-view" else source.as_subclass(TensorSubclass)
 
-    with pytest.raises(ValueError, match="dispatch|Tensor type|guard"):
+    with pytest.raises(ValueError, match=r"dispatch|Tensor type|guard"):
         wrapped(changed)
-    torch.testing.assert_close(source, torch.tensor([1., 2., 3.]), rtol=0, atol=0)
+    torch.testing.assert_close(source, torch.tensor([1.0, 2.0, 3.0]), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("return_aliases", [False, True], ids=["single-view", "alias-group"])
@@ -582,10 +623,14 @@ def test_aclgraph_copies_nested_output_views_preserving_their_storage_layout(rep
         actual = compiled(source)
         expected_base = source * 2
         expected_slice = expected_base.as_strided((2, 2), (4, 1), 5)
-        expected = {
-            "views": [expected_slice, expected_base.t(), expected_base.view(torch.int32), expected_slice],
-            "base": expected_base,
-        } if return_aliases else {"views": [expected_slice]}
+        expected = (
+            {
+                "views": [expected_slice, expected_base.t(), expected_base.view(torch.int32), expected_slice],
+                "base": expected_base,
+            }
+            if return_aliases
+            else {"views": [expected_slice]}
+        )
         if return_aliases:
             assert actual["views"][0] is actual["views"][3]
             assert all(
@@ -620,7 +665,7 @@ def test_aclgraph_preserves_input_views_across_steps(replay_capture):
     gm = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[])
 
     retained = []
-    for values in ([1., 2.], [2., 3.], [3., 4.], [-1., 5.]):
+    for values in ([1.0, 2.0], [2.0, 3.0], [3.0, 4.0], [-1.0, 5.0]):
         source = torch.tensor(values)
         actual = gm(source)
         retained.append((actual, (source.clone(), -7 * source)))
@@ -647,7 +692,7 @@ def test_aclgraph_preserves_caller_mesh_outputs_without_disabling_capture(replay
     compiled = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[1])
     assert [part["eager"] for part in compiled.meta["aclgraph_partitions"]] == [False]
 
-    for values in ([1., -2., 3., -4.], [4., 3., 2., 1.], [0., 1., 0., -1.]):
+    for values in ([1.0, -2.0, 3.0, -4.0], [4.0, 3.0, 2.0, 1.0], [0.0, 1.0, 0.0, -1.0]):
         source = torch.tensor(values)
         returned_mesh, actual, alias = compiled(source, mesh)
         assert returned_mesh is mesh
@@ -696,7 +741,7 @@ def test_aclgraph_preserves_absolute_offsets_of_sliced_inputs(replay_capture):
     gm = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[])
 
     retained = []
-    for start in (11., 21., 31., 41.):
+    for start in (11.0, 21.0, 31.0, 41.0):
         base = torch.arange(start, start + 4)
         source = base[1:]
         actual = gm(source)
@@ -724,12 +769,14 @@ def test_aclgraph_preserves_storage_offsets_in_staging(capture, shared):
 
     coordinator = _CaptureCoordinator()
     wrapped = ACLGraphWrapper(
-        step, static_input_indices=[], capture_coordinator=coordinator,
+        step,
+        static_input_indices=[],
+        capture_coordinator=coordinator,
         reusable_input_indices=[0] if shared else [],
     )
     coordinator.wrappers.append(wrapped)
     retained = []
-    for start in (11., 21., 31., 41.):
+    for start in (11.0, 21.0, 31.0, 41.0):
         source = torch.arange(start, start + 4)[1:]
         retained.append((wrapped(source), torch.tensor([-start - 2])))
 
@@ -741,18 +788,21 @@ def test_aclgraph_preserves_storage_offsets_in_staging(capture, shared):
 @pytest.mark.parametrize("change", ["storage_offset", "storage size"], ids=["offset", "storage-size"])
 def test_aclgraph_rejects_changed_storage_offsets_before_replay(capture, change):
     wrapped = ACLGraphWrapper(
-        torch.add, static_input_indices=[], capture_coordinator=_CaptureCoordinator(), reusable_input_indices=[0],
+        torch.add,
+        static_input_indices=[],
+        capture_coordinator=_CaptureCoordinator(),
+        reusable_input_indices=[0],
     )
-    wrapped(torch.tensor([1., 2., 3.]), torch.tensor([1., 2., 3.]))
-    wrapped(torch.tensor([4., 5., 6.]), torch.tensor([4., 5., 6.]))
-    base = torch.tensor([11., 12., 13., 14.])
+    wrapped(torch.tensor([1.0, 2.0, 3.0]), torch.tensor([1.0, 2.0, 3.0]))
+    wrapped(torch.tensor([4.0, 5.0, 6.0]), torch.tensor([4.0, 5.0, 6.0]))
+    base = torch.tensor([11.0, 12.0, 13.0, 14.0])
     source = base[1:] if change == "storage_offset" else base[:3]
 
     with pytest.raises(ValueError, match=change):
-        wrapped(torch.tensor([21., 22., 23.]), source)
+        wrapped(torch.tensor([21.0, 22.0, 23.0]), source)
 
-    torch.testing.assert_close(wrapped.args[0], torch.tensor([4., 5., 6.]), rtol=0, atol=0)
-    torch.testing.assert_close(wrapped.args[1], torch.tensor([4., 5., 6.]), rtol=0, atol=0)
+    torch.testing.assert_close(wrapped.args[0], torch.tensor([4.0, 5.0, 6.0]), rtol=0, atol=0)
+    torch.testing.assert_close(wrapped.args[1], torch.tensor([4.0, 5.0, 6.0]), rtol=0, atol=0)
 
 
 def test_aclgraph_reuses_region_inputs_without_overwriting_live_sources(replay_capture):
@@ -783,7 +833,7 @@ def test_aclgraph_reuses_region_inputs_without_overwriting_live_sources(replay_c
     gm = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[])
 
     retained = []
-    for values in ([1., 2., -3., 4.], [-4., 3., 2., -1.], [5., -2., 1., -3.], [0., 1., 2., 3.]):
+    for values in ([1.0, 2.0, -3.0, 4.0], [-4.0, 3.0, 2.0, -1.0], [5.0, -2.0, 1.0, -3.0], [0.0, 1.0, 2.0, 3.0]):
         source = torch.tensor(values)
         retained.append((gm(source), (7 * source + 1, 37 * source + 7)))
         for actual, expected in retained:
@@ -791,10 +841,7 @@ def test_aclgraph_reuses_region_inputs_without_overwriting_live_sources(replay_c
 
     wrappers = gm._aclgraph_wrappers
     assert len(wrappers) == 2
-    pointers = [
-        [wrapper.args[i].data_ptr() for i in sorted(wrapper.reusable_input_indices)]
-        for wrapper in wrappers
-    ]
+    pointers = [[wrapper.args[i].data_ptr() for i in sorted(wrapper.reusable_input_indices)] for wrapper in wrappers]
     assert all(len(addresses) > 1 and len(addresses) == len(set(addresses)) for addresses in pointers)
     assert set(pointers[0]) & set(pointers[1])
     coordinator = gm._aclgraph_capture_coordinator
@@ -843,7 +890,7 @@ def test_aclgraph_keeps_independent_inputs_when_output_storage_can_escape(replay
     gm = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[])
 
     retained = []
-    for values in ([1., 2., -3., 4.], [-4., 3., 2., -1.], [5., -2., 1., -3.]):
+    for values in ([1.0, 2.0, -3.0, 4.0], [-4.0, 3.0, 2.0, -1.0], [5.0, -2.0, 1.0, -3.0]):
         source = torch.tensor(values)
         retained.append((gm(source), 3 * source + 3))
         for actual, expected in retained:
@@ -870,12 +917,12 @@ def test_aclgraph_rejects_stream_changes_before_mutating_inputs(monkeypatch):
     # The native stream query is isolated; CPU tensors cannot create NPU slots.
     coordinator._input_buffer_streams[torch.device("npu:0")] = object()
     monkeypatch.setattr(torch_npu.npu, "current_stream", lambda device: object())
-    source = torch.tensor([2., -3.])
+    source = torch.tensor([2.0, -3.0])
 
     with pytest.raises(ValueError, match="same replay stream across calls"):
         interpreter.run(source)
 
-    torch.testing.assert_close(source, torch.tensor([2., -3.]), rtol=0, atol=0)
+    torch.testing.assert_close(source, torch.tensor([2.0, -3.0]), rtol=0, atol=0)
 
 
 def test_aclgraph_rejects_actual_output_aliases_missing_from_metadata(replay_capture):
@@ -891,7 +938,7 @@ def test_aclgraph_rejects_actual_output_aliases_missing_from_metadata(replay_cap
     view.meta["val"] = value.clone()
     graph.output(view)
     gm = aclgraph_module.aclgraph_pass(torch.fx.GraphModule({}, graph), (), static_input_indices=[])
-    source = torch.tensor([1., -2., 3., -4.])
+    source = torch.tensor([1.0, -2.0, 3.0, -4.0])
 
     torch.testing.assert_close(gm(source), 2 * source, rtol=0, atol=0)
     assert gm._aclgraph_wrappers[0].reusable_input_indices
@@ -903,8 +950,7 @@ def test_aclgraph_replays_fp8_container_inputs_without_tensor_value_comparison(m
     class RejectFP8Equality(TorchDispatchMode):
         def dispatch(self, func, types, args=(), kwargs=None):
             if func in (torch.ops.aten.eq.Tensor, torch.ops.aten.ne.Tensor) and any(
-                isinstance(value, torch.Tensor) and value.dtype == torch.float8_e4m3fn
-                for value in tree_leaves(args)
+                isinstance(value, torch.Tensor) and value.dtype == torch.float8_e4m3fn for value in tree_leaves(args)
             ):
                 raise AssertionError("FP8 input guards must not compare tensor values")
             return func(*args, **(kwargs or {}))
@@ -950,7 +996,8 @@ def test_aclgraph_replays_fp8_container_inputs_without_tensor_value_comparison(m
 
 
 @pytest.mark.parametrize(
-    "producer_owned,escaping", [(False, False), (True, False), (False, True)],
+    "producer_owned,escaping",
+    [(False, False), (True, False), (False, True)],
     ids=["staged", "producer-buffer", "escaping-container"],
 )
 def test_aclgraph_pipeline_partitions_host_reads_and_preserves_replayed_outputs(
@@ -1011,23 +1058,28 @@ def test_aclgraph_pipeline_partitions_host_reads_and_preserves_replayed_outputs(
 
     monkeypatch.setattr(torch.fx.Interpreter, "boxed_run", boxed_run)
     monkeypatch.setitem(PASS_PIPELINE_REGISTRY, "mutation-functionalization", lambda *_args, **_kwargs: [])
-    config = SimpleNamespace(compile=SimpleNamespace(
-        mode="aot_fx_trace", inductor_compilation="regional", ep_overlap=SimpleNamespace(enabled=False),
-    ))
+    config = SimpleNamespace(
+        compile=SimpleNamespace(
+            mode="aot_fx_trace",
+            inductor_compilation="regional",
+            ep_overlap=SimpleNamespace(enabled=False),
+        )
+    )
     for graph_pass in PASS_PIPELINE_REGISTRY["mutation-functionalization+aclgraph"](
-        SimpleNamespace(num_static_inputs=0), config,
+        SimpleNamespace(num_static_inputs=0),
+        config,
     ):
         gm = graph_pass(gm, (value, weight.meta["val"], value))
     assert [part["eager"] for part in gm.meta["aclgraph_partitions"]] == [False, True, False, True, False]
     assert [part["capture"] for part in gm.meta["aclgraph_partitions"]] == [True, False, True, False, True]
 
-    real_weight = torch.diag(torch.tensor([2., 1.]))
+    real_weight = torch.diag(torch.tensor([2.0, 1.0]))
     producer_buffer = torch.empty(2, 2)
     torch._dynamo.mark_static_address(producer_buffer, guard=True)
     if producer_owned:
         torch._dynamo.mark_static_address(real_weight, guard=True)
     retained = []
-    values_by_step = ([[1., 2.], [3., 4.]], [[3., 4.], [1., 2.]], [[2., 1.], [2., 5.]])
+    values_by_step = ([[1.0, 2.0], [3.0, 4.0]], [[3.0, 4.0], [1.0, 2.0]], [[2.0, 1.0], [2.0, 5.0]])
     for values in values_by_step:
         source = torch.tensor(values)
         if producer_owned:
@@ -1036,9 +1088,9 @@ def test_aclgraph_pipeline_partitions_host_reads_and_preserves_replayed_outputs(
         canonical = source.view_as(source) if producer_owned else source
         actual = gm(canonical, real_weight, source)
         # Each input has column sums (4, 6), so the host scalar stays 14.
-        expected = 42 * torch.tensor(values) * torch.tensor([4., 3.])
+        expected = 42 * torch.tensor(values) * torch.tensor([4.0, 3.0])
         if escaping:
-            expected = (torch.tensor(values) * torch.tensor([2., 1.]), 14, expected)
+            expected = (torch.tensor(values) * torch.tensor([2.0, 1.0]), 14, expected)
         retained.append((actual, expected))
         for observed, expected in retained:
             torch.testing.assert_close(observed, expected, rtol=0, atol=0)
@@ -1053,7 +1105,8 @@ def test_aclgraph_pipeline_partitions_host_reads_and_preserves_replayed_outputs(
     if producer_owned:
         assert any(
             isinstance(arg, torch.Tensor) and arg.data_ptr() == producer_buffer.data_ptr()
-            for wrapper in gm._aclgraph_wrappers for arg in wrapper.args
+            for wrapper in gm._aclgraph_wrappers
+            for arg in wrapper.args
         )
     assert len(capture.recordings) == 3
     with pytest.raises(ValueError, match="shared input alias changed"):
@@ -1083,6 +1136,7 @@ def test_aclgraph_borrows_intermediates_from_a_region_with_an_escaping_gradient(
         inputs = list(args)
         output = original_run(interpreter, args)
         if capture.graph is not None:
+
             def replay():
                 current = torch.fx.Interpreter(interpreter.module).run(*inputs)
                 for target, actual in zip(tree_leaves(output), tree_leaves(current), strict=True):
@@ -1103,7 +1157,7 @@ def test_aclgraph_borrows_intermediates_from_a_region_with_an_escaping_gradient(
     outputs = [node.name for node in tree_leaves(producer_output.args)]
     saved_output = outputs.index(saved.name)
     retained = []
-    for values in ([1., 2., 3., 4.], [4., 3., 2., 1.], [-1., 2., -3., 4.], [0., 1., 0., -1.]):
+    for values in ([1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0], [-1.0, 2.0, -3.0, 4.0], [0.0, 1.0, 0.0, -1.0]):
         x = torch.tensor(values)
         retained.append((gm(x), (6 * x, 32 * x)))
         for actual, expected in retained:
@@ -1125,7 +1179,7 @@ def test_aclgraph_keeps_dynamic_routed_expert_forward_and_backward_eager(capture
         return loss, torch.autograd.grad(loss, x)[0]
 
     with preserve_node_meta():
-        gm = make_fx(joint, tracing_mode="symbolic")(torch.tensor([1., -1., 2., -2.], requires_grad=True))
+        gm = make_fx(joint, tracing_mode="symbolic")(torch.tensor([1.0, -1.0, 2.0, -2.0], requires_grad=True))
     mode = FakeTensorMode()
     for node in gm.graph.nodes:
         if isinstance(value := node.meta.get("val"), torch.Tensor):
@@ -1136,6 +1190,7 @@ def test_aclgraph_keeps_dynamic_routed_expert_forward_and_backward_eager(capture
         inputs = list(args)
         output = original_run(interpreter, args)
         if capture.graph is not None:
+
             def replay():
                 current = torch.fx.Interpreter(interpreter.module).run(*inputs)
                 for saved, value in zip(tree_leaves(output), tree_leaves(current), strict=True):
@@ -1153,16 +1208,24 @@ def test_aclgraph_keeps_dynamic_routed_expert_forward_and_backward_eager(capture
         if hasattr(region, "_aclgraph_wrapper"):
             assert not any(
                 "routed_experts" in node.meta.get("custom", {}).get("module_fqn", "")
-                for node in region.graph.nodes if node.op != "placeholder"
+                for node in region.graph.nodes
+                if node.op != "placeholder"
             )
     # The number of routed rows changes 2 -> 4 -> 1 -> 0 -> 3. The independent
     # formula checks both the loss and the input gradient of the joint graph.
     retained = []
-    for values in ([1., -1., 2., -2.], [1., 2., 3., 4.], [-1., -2., 3., -4.], [-1., -2., -3., -4.], [2., 1., -1., 3.]):
+    for values in (
+        [1.0, -1.0, 2.0, -2.0],
+        [1.0, 2.0, 3.0, 4.0],
+        [-1.0, -2.0, 3.0, -4.0],
+        [-1.0, -2.0, -3.0, -4.0],
+        [2.0, 1.0, -1.0, 3.0],
+    ):
         square_sum = sum(value * value for value in values if value > 0)
-        expected = (torch.tensor(16. * square_sum**2), torch.tensor([
-            64 * square_sum * value if value > 0 else 0. for value in values
-        ]))
+        expected = (
+            torch.tensor(16.0 * square_sum**2),
+            torch.tensor([64 * square_sum * value if value > 0 else 0.0 for value in values]),
+        )
         retained.append((gm(torch.tensor(values)), expected))
         for actual, reference in retained:
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -1198,6 +1261,7 @@ def test_aclgraph_static_replay_preserves_state_and_rejects_changed_inputs(captu
     ]
     for values, scale, expected_state, expected in sequence:
         if wrapped.graph is not None:
+
             def unexpected_coordination(*args, **kwargs):
                 pytest.fail("Static replay must not coordinate across ranks")
 
@@ -1211,12 +1275,12 @@ def test_aclgraph_static_replay_preserves_state_and_rejects_changed_inputs(captu
         retained.append((result["gradient"], expected))
         for saved, saved_expected in retained:
             torch.testing.assert_close(saved, torch.tensor(saved_expected), rtol=0, atol=0)
-    with pytest.raises(ValueError, match="static replay inputs changed.*shape"):
+    with pytest.raises(ValueError, match=r"static replay inputs changed.*shape"):
         wrapped(torch.tensor([1.0, 2.0, 3.0]), state, 2)
-    with pytest.raises(ValueError, match="static replay inputs changed.*scalar"):
+    with pytest.raises(ValueError, match=r"static replay inputs changed.*scalar"):
         wrapped(torch.tensor([1.0, 2.0]), state, 3)
     accumulator.data = accumulator.clone()
-    with pytest.raises(ValueError, match="static replay inputs changed.*static address"):
+    with pytest.raises(ValueError, match=r"static replay inputs changed.*static address"):
         wrapped(torch.tensor([1.0, 2.0]), state, 2)
     assert accumulator.item() == 13.0
     assert len(capture.recordings) == 1

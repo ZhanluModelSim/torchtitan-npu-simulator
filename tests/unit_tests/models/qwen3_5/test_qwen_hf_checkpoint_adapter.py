@@ -378,7 +378,7 @@ def test_missing_safetensors_member_is_reported_and_a_repaired_shard_can_be_read
     save_file({_MTP_NORM: missing[_MTP_NORM]}, filename)
     adapter = adapter_cls(config, str(tmp_path))
 
-    with pytest.raises(SafetensorError, match="model.visual.patch_embed.proj.weight"):
+    with pytest.raises(SafetensorError, match=r"model.visual.patch_embed.proj.weight"):
         adapter.to_hf(text)
 
     save_file(missing, filename)

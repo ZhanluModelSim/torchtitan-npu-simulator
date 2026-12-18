@@ -66,9 +66,7 @@ class TestMHcAdapters:
         comb = torch.rand(B, T, n, n, dtype=torch.float32)
 
         def mhc_post(residual, comb, y, post):
-            out = post.unsqueeze(-1) * y.unsqueeze(-2) + torch.sum(
-                comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=2
-            )
+            out = post.unsqueeze(-1) * y.unsqueeze(-2) + torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=2)
             return out.type_as(y)
 
         monkeypatch.setattr(torch_mod.ops.cann_ops_transformer, "mhc_post", mhc_post)
@@ -106,9 +104,7 @@ class TestMHcAdapters:
 
         def mhc_post(x, h_res, h_out, h_post):
             received.append(tuple(t.dim() for t in (x, h_res, h_out, h_post)))
-            out = h_post.unsqueeze(-1) * h_out.unsqueeze(-2) + torch.sum(
-                h_res.unsqueeze(-1) * x.unsqueeze(-2), dim=2
-            )
+            out = h_post.unsqueeze(-1) * h_out.unsqueeze(-2) + torch.sum(h_res.unsqueeze(-1) * x.unsqueeze(-2), dim=2)
             return out.type_as(h_out)
 
         monkeypatch.setattr(torch_mod.ops.cann_ops_transformer, "mhc_post", mhc_post)
@@ -173,7 +169,7 @@ class TestMHcAdapters:
         except RuntimeError:
             # A CANN build without the unified operator must reject the entry at
             # build time instead of failing on the first mHC call.
-            with pytest.raises(RuntimeError, match="use mhc.asc_sinkhorn"):
+            with pytest.raises(RuntimeError, match=r"use mhc.asc_sinkhorn"):
                 apply_overrides(OverrideConfig(imports=[MHC_PREMIX_OVERRIDE]), cfg)
             return
 
@@ -200,9 +196,7 @@ class TestMHcAdapters:
         pre_mix = torch.full((batch, seq, n), 0.25, dtype=torch.float32)
         seen = {}
 
-        def premix_op(
-            x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps, out_flag, premix, **hf32_kwargs
-        ):
+        def premix_op(x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps, out_flag, premix, **hf32_kwargs):
             seen["hf32_kwargs"] = hf32_kwargs
             seen["premix"] = premix
             seen["out_flag"] = out_flag
@@ -216,7 +210,7 @@ class TestMHcAdapters:
         monkeypatch.setattr(torch_mod.ops.cann_ops_transformer, "mhc_pre_sinkhorn", premix_op)
 
         with torch.no_grad():
-            y, pre, post, comb = module(x, pre_mix)
+            y, _pre, _post, comb = module(x, pre_mix)
         assert seen["premix"] is pre_mix
         assert seen["out_flag"] is True
         torch.testing.assert_close(y, module.collapse(x, pre_mix), rtol=0, atol=0)
@@ -252,7 +246,7 @@ class TestMHcAdapters:
 
         monkeypatch.setattr(torch_mod.ops.cann_ops_transformer, "mhc_pre_sinkhorn", premix_op)
 
-        y, pre, post, comb = module(x, pre_mix)
+        y, _pre, _post, comb = module(x, pre_mix)
 
         assert seen["premix"] is pre_mix
         assert seen["out_flag"] is True
@@ -436,9 +430,7 @@ class TestMHcAdapters:
         ctx, saved = self._premix_backward_fixture(with_premix=True)
         recorded = self._install_recording_premix_backward(monkeypatch)
 
-        mhc_ops._mhc_pre_sinkhorn_autograd_backward(
-            ctx, None, torch.randn(2, 3, 4), torch.randn(2, 3, 16), None, None
-        )
+        mhc_ops._mhc_pre_sinkhorn_autograd_backward(ctx, None, torch.randn(2, 3, 4), torch.randn(2, 3, 16), None, None)
 
         args = recorded["args"]
         x = saved[0]

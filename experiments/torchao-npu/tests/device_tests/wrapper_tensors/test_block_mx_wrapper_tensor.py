@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 import torch
 import torch.nn.functional as F
+from _support.testing_utils import _SizeOnlyMesh, target_devices
 from torch import nn
 from torch.distributed._tensor import DeviceMesh, DTensor, Shard
 from torch.distributed.fsdp import MixedPrecisionPolicy
@@ -16,8 +17,6 @@ from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuan
 from torchao_npu.quantized_tensors.block_mx_tensor import BlockMXTensor
 from torchao_npu.quantized_tensors.mx_tensor import MXTensor
 from torchao_npu.wrapper_tensors.block_mx_wrapper_tensor import BlockMXTrainingWeightWrapperTensor
-
-from _support.testing_utils import _SizeOnlyMesh, target_devices
 
 
 @pytest.mark.parametrize("device", target_devices)

@@ -166,9 +166,7 @@ def _assert_v41_cp_key_aggregation(nodes):
     for layer in source_layers:
         for component in ("compressor", "indexer"):
             prefix = f"layers.{layer}._checkpoint_wrapped_module.attention.{component}"
-            layer_gathers = [
-                node for node in gathers if node.annotations["module_path"].startswith(prefix)
-            ]
+            layer_gathers = [node for node in gathers if node.annotations["module_path"].startswith(prefix)]
             reductions = [
                 node
                 for node in nodes
@@ -178,9 +176,7 @@ def _assert_v41_cp_key_aggregation(nodes):
             ]
             assert len(layer_gathers) == 2
             assert len(reductions) == 1
-            recompute = [
-                node for node in layer_gathers if node.annotations["execution_kind"] == "recompute"
-            ]
+            recompute = [node for node in layer_gathers if node.annotations["execution_kind"] == "recompute"]
             assert len(recompute) == 1
             reduction = reductions[0]
             local, full = reduction.outputs[0], reduction.inputs[1]
@@ -938,11 +934,10 @@ def test_optimizer_step_wrapper_is_scoped_and_restored():
     wrapped.hooked = True
     OptimizersContainer.step = wrapped
     try:
-        with pytest.raises(RuntimeError, match="aborted"):
-            with _isolated_optimizer_step():
-                assert OptimizersContainer.step is base
-                OptimizersContainer.step = lambda *args, **kwargs: None
-                raise RuntimeError("aborted")
+        with pytest.raises(RuntimeError, match="aborted"), _isolated_optimizer_step():
+            assert OptimizersContainer.step is base
+            OptimizersContainer.step = lambda *args, **kwargs: None
+            raise RuntimeError("aborted")
         assert OptimizersContainer.step is wrapped
     finally:
         OptimizersContainer.step = original
@@ -968,10 +963,7 @@ def test_deepseek_v4_1_cp_capture_retains_native_exchange_facts(world, rank, ep)
     )
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
-    assert (
-        len(workload.iteration.schedule.annotations["gradient_validation"])
-        == _DENSE_GRADIENT_TENSORS
-    )
+    assert len(workload.iteration.schedule.annotations["gradient_validation"]) == _DENSE_GRADIENT_TENSORS
     nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
     counts = Counter(node.annotations["raw_op_type"] for node in nodes)
     _assert_v41_a5_fused_op_counts(workload, counts, full_ac=True)
@@ -982,10 +974,7 @@ def test_deepseek_v4_1_cp_capture_retains_native_exchange_facts(world, rank, ep)
     ]
     assert cp_nodes
     assert all("unresolved_fields" not in node.attrs["collective_facts"] for node in cp_nodes)
-    assert all(
-        node.attrs["collective_facts"]["ordered_group"] == [0, 1]
-        for node in cp_nodes
-    )
+    assert all(node.attrs["collective_facts"]["ordered_group"] == [0, 1] for node in cp_nodes)
     assert Counter(node.annotations["execution_kind"] for node in cp_nodes) == {
         "original_forward": 40,
         "recompute": 40,

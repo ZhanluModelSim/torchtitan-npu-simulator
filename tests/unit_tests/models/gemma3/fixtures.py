@@ -14,12 +14,15 @@ from torchtitan_npu.models.gemma3 import _make_gemma3_config, debug_gemma3_text_
 
 _SHARED_TOKENIZER_DIR = Path(__file__).parents[3] / "assets" / "deepseek_v3"
 
-_TEST_CHAT_TEMPLATE = """{%- for message in messages -%}
-{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\\n' + (message['content'] | trim) + '<end_of_turn>\\n' }}
-{%- endfor -%}
-{%- if add_generation_prompt -%}
-{{ '<start_of_turn>model\\n' }}
-{%- endif -%}"""
+_TEST_CHAT_TEMPLATE = (
+    "{%- for message in messages -%}"
+    "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\\n' }}"
+    "{{ (message['content'] | trim) + '<end_of_turn>\\n' }}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}"
+    "{{ '<start_of_turn>model\\n' }}"
+    "{%- endif -%}"
+)
 
 
 def _write_tokenizer(root: Path) -> None:

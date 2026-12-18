@@ -8,7 +8,6 @@
 import json
 from pathlib import Path
 
-
 MANIFEST = Path(__file__).resolve().parents[4] / ".github" / "ci" / "suites.json"
 
 

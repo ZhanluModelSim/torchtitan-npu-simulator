@@ -300,11 +300,7 @@ def _resolve_world_size(group: Any) -> int:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     group_name = getattr(group, "group_name", None)
-    if (
-        active_context is not None
-        and group is not active_context[1]
-        and _uses_default_group(group, group_name)
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
         return _resolve_world_size(active_context[1])
     if group is None:
         return dist.get_world_size() if dist.is_initialized() else 1
@@ -339,11 +335,7 @@ def _group_name(group: object) -> str:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     raw_group_name = getattr(group, "group_name", None)
-    if (
-        active_context is not None
-        and group is not active_context[1]
-        and _uses_default_group(group, raw_group_name)
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, raw_group_name):
         return active_context[0]
     if group is None:
         return "default"
@@ -374,11 +366,7 @@ def _resolve_comm_ranks(group: Any) -> list[list[int]]:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     group_name = getattr(group, "group_name", None)
-    if (
-        active_context is not None
-        and group is not active_context[1]
-        and _uses_default_group(group, group_name)
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
         return _resolve_comm_ranks(active_context[1])
     if group is None:
         ws = dist.get_world_size() if dist.is_initialized() else 1

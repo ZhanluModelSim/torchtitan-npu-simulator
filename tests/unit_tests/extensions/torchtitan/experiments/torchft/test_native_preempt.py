@@ -253,9 +253,8 @@ def test_launcher_reports_duplicate_without_starting_workers(tmp_path, monkeypat
         with pytest.raises(ValueError, match="Another launcher already holds the lock for torchtitan_ft_0 on node-a"):
             preempt.launch(args)
         # A failed contender must leave the original lock held.
-        with (tmp_path / "torchtitan_ft_0-node-a.lock").open("a") as contender:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (tmp_path / "torchtitan_ft_0-node-a.lock").open("a") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     popen.assert_not_called()
 

@@ -1583,9 +1583,7 @@ class EngramModule(Module):
         # static token mask (positions without a token id, id == 0, inject
         # no memory).
         x_proj = self.query_proj(self.input_norm(hidden_states))
-        return self._gate(
-            x_proj, self.key_proj(mem), self.value_proj(mem), input_ids
-        ).to(hidden_states.dtype)
+        return self._gate(x_proj, self.key_proj(mem), self.value_proj(mem), input_ids).to(hidden_states.dtype)
 
     def _gate(self, x_proj, table_proj, value_proj, input_ids):
         """rmsnorm_ssr static gate over the projected engram streams.

@@ -6,6 +6,7 @@
 """Test the CPU side of the NPU and FLA operator contracts."""
 
 import importlib
+import itertools
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -73,7 +74,7 @@ def _distinct_tensor(shape, offset=0, dtype=torch.float32):
 
 def _offsets(*values):
     cu = torch.tensor(values, dtype=torch.int64)
-    max_length = max(end - start for start, end in zip(values[:-1], values[1:], strict=True))
+    max_length = max(end - start for start, end in itertools.pairwise(values))
     return build_sequence_metadata(VarlenMetadata(cu, cu, max_length, max_length), None, batch=1, length=values[-1])
 
 

@@ -29,6 +29,7 @@ from torchtitan_npu.models.gemma3 import (
     model_registry,
     parse_gemma3_text_config,
 )
+
 from .fixtures import _write_tokenizer
 
 

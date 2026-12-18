@@ -94,8 +94,15 @@ DEFAULT_RULES: tuple[CategoryRule, ...] = (
             "swap_optimizer",
         ),
         files=("/optim/", "/optimizer.py", "/dist_muon.py", "/_optimizer_reshard_runtime.py", "swap_optimizer"),
-        stop_names=("forward", "backward", "_engine_run_backward", "closure", "recompute_fn",
-                    "cross_entropy", "cross_entropy_loss"),
+        stop_names=(
+            "forward",
+            "backward",
+            "_engine_run_backward",
+            "closure",
+            "recompute_fn",
+            "cross_entropy",
+            "cross_entropy_loss",
+        ),
     ),
     CategoryRule(
         "gradient",
@@ -113,8 +120,12 @@ DEFAULT_RULES: tuple[CategoryRule, ...] = (
         ),
         files=("reduce_scatter",),
         exact_names=("post_backward", "_post_backward"),
-        required_files=("torch/distributed/fsdp/", "torch/distributed/_composable/fsdp/",
-                        "torch/csrc/autograd/", "torch/distributed/algorithms/ddp_comm_hooks/"),
+        required_files=(
+            "torch/distributed/fsdp/",
+            "torch/distributed/_composable/fsdp/",
+            "torch/csrc/autograd/",
+            "torch/distributed/algorithms/ddp_comm_hooks/",
+        ),
     ),
     CategoryRule(
         "moe_communication",
@@ -177,9 +188,7 @@ DEFAULT_RULES: tuple[CategoryRule, ...] = (
 def _rules_from_json(path: Path) -> tuple[CategoryRule, ...]:
     with path.open(encoding="utf-8") as handle:
         payload = json.load(handle)
-    raw_rules = (
-        payload.get("rules", payload) if isinstance(payload, Mapping) else payload
-    )
+    raw_rules = payload.get("rules", payload) if isinstance(payload, Mapping) else payload
     if not isinstance(raw_rules, list):
         raise ValueError("规则文件必须是 {'rules': [...]} 或规则数组")
     rules: list[CategoryRule] = []
@@ -257,14 +266,11 @@ def _as_frames(value: Any) -> list[dict[str, Any]]:
 
 def _stack_text(frames: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(
-        f"{frame.get('name', '?')} ({frame.get('filename', '?')}:{frame.get('line', '?')})"
-        for frame in frames
+        f"{frame.get('name', '?')} ({frame.get('filename', '?')}:{frame.get('line', '?')})" for frame in frames
     )
 
 
-def _action_events(
-    snapshot: Mapping[str, Any], trace_index: int | None
-) -> tuple[list[dict[str, Any]], int]:
+def _action_events(snapshot: Mapping[str, Any], trace_index: int | None) -> tuple[list[dict[str, Any]], int]:
     traces = snapshot.get("device_traces", [])
     if isinstance(traces, Mapping):
         trace_items = [(int(key), value) for key, value in traces.items()]
@@ -278,16 +284,12 @@ def _action_events(
             candidates.append((index, trace))
     nonempty = [(index, trace) for index, trace in candidates if trace]
     if trace_index is None:
-        selected_index, selected = (
-            nonempty[0] if nonempty else ((candidates[0] if candidates else (-1, [])))
-        )
+        selected_index, selected = nonempty[0] if nonempty else (candidates[0] if candidates else (-1, []))
     else:
         # ``trace_index`` addresses non-empty traces, which is convenient for
         # snapshots containing one trace per rank with empty placeholders.
         if trace_index < 0 or trace_index >= len(nonempty):
-            raise ValueError(
-                f"--trace-index {trace_index} 超出非空 device trace 数量 {len(nonempty)}"
-            )
+            raise ValueError(f"--trace-index {trace_index} 超出非空 device trace 数量 {len(nonempty)}")
         selected_index, selected = nonempty[trace_index]
     events: list[dict[str, Any]] = []
     for trace_event_index, raw in enumerate(selected):
@@ -297,11 +299,7 @@ def _action_events(
             # contain hundreds of thousands of events but only a few hundred
             # distinct frame dictionaries; copying every stack is needlessly
             # expensive.  Consumers below tolerate an absent/malformed value.
-            event["frames"] = (
-                event.get("frames")
-                if isinstance(event.get("frames"), (list, tuple))
-                else []
-            )
+            event["frames"] = event.get("frames") if isinstance(event.get("frames"), (list, tuple)) else []
             event["trace_event_index"] = trace_event_index
             event["addr"] = event.get("addr")
             if event["action"] == "oom":
@@ -314,9 +312,7 @@ def _action_events(
     return events, selected_index
 
 
-def _segment_info(
-    snapshot: Mapping[str, Any], trace_index: int, events: Sequence[Mapping[str, Any]]
-) -> dict[str, Any]:
+def _segment_info(snapshot: Mapping[str, Any], trace_index: int, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     segments = snapshot.get("segments")
     if not isinstance(segments, (list, tuple)):
         raise ValueError("snapshot 缺少有效 segments，无法核对最终 active 和 reserved")
@@ -408,9 +404,7 @@ def _segment_info(
     }
 
 
-def _classify(
-    frames: Sequence[Mapping[str, Any]], rules: Sequence[CategoryRule]
-) -> str:
+def _classify(frames: Sequence[Mapping[str, Any]], rules: Sequence[CategoryRule]) -> str:
     if not frames:
         return "workspace_unknown"
     for rule in rules:
@@ -445,17 +439,15 @@ def _allocation_frames(
 
 
 def _empty_categories(order: Sequence[str]) -> dict[str, int]:
-    return {category: 0 for category in order}
+    return dict.fromkeys(order, 0)
 
 
-def _state_tuple(
-    categories: Mapping[str, int], order: Sequence[str]
-) -> tuple[int, ...]:
+def _state_tuple(categories: Mapping[str, int], order: Sequence[str]) -> tuple[int, ...]:
     return tuple(int(categories.get(category, 0)) for category in order)
 
 
 def _state_dict(values: Sequence[int], order: Sequence[str]) -> dict[str, int]:
-    return {category: int(value) for category, value in zip(order, values) if value}
+    return {category: int(value) for category, value in zip(order, values, strict=True) if value}
 
 
 def _replay(
@@ -491,17 +483,19 @@ def _replay(
     oom_points: dict[int, dict[str, Any]] = {}
     oom_events: list[dict[str, Any]] = []
     category_peak_points: dict[str, dict[str, Any]] = {}
-    category_peaks = {
-        category: {"bytes": 0, "event_index": -1, "trace_event_index": -1}
-        for category in order
-    }
+    category_peaks = {category: {"bytes": 0, "event_index": -1, "trace_event_index": -1} for category in order}
     category_dynamics = {
         category: {
-            "initial_bytes": 0, "final_replay_bytes": 0,
-            "first_nonzero_event": None, "last_change_event": None,
-            "increase_count": 0, "decrease_count": 0,
-            "active_interval_count": 0, "zero_return_count": 0,
-            "post_peak_min_bytes": None, "post_peak_min_event": None,
+            "initial_bytes": 0,
+            "final_replay_bytes": 0,
+            "first_nonzero_event": None,
+            "last_change_event": None,
+            "increase_count": 0,
+            "decrease_count": 0,
+            "active_interval_count": 0,
+            "zero_return_count": 0,
+            "post_peak_min_bytes": None,
+            "post_peak_min_event": None,
         }
         for category in order
     }
@@ -535,7 +529,7 @@ def _replay(
             "dynamic_total_bytes": total,
             "reserved_bytes": reserved_bytes if segment_events else None,
         }
-        for category, size in zip(order, values):
+        for category, size in zip(order, values, strict=True):
             stats = category_dynamics[category]
             previous = stats["final_replay_bytes"]
             if index == 0:
@@ -569,10 +563,7 @@ def _replay(
             bucket = min(bucket_count - 1, index * bucket_count // max(1, len(events)))
             current = points.get(bucket)
             if current is None:
-                points[bucket] = {
-                    key: item
-                    for key in ("first", "last", "min", "max", "reserved_min", "reserved_max")
-                }
+                points[bucket] = dict.fromkeys(("first", "last", "min", "max", "reserved_min", "reserved_max"), item)
             else:
                 current["last"] = item
                 if total < current["min"]["dynamic_total_bytes"]:
@@ -646,40 +637,47 @@ def _replay(
             if device_free is not None and device_free < 0:
                 device_free = None
             frames = _as_frames(event.get("frames"))
-            oom_events.append({
+            oom_events.append(
+                {
+                    "event_index": index,
+                    "trace_event_index": event.get("trace_event_index", index),
+                    "requested_bytes": size,
+                    "device_free_bytes": device_free,
+                    "stream": event.get("stream"),
+                    "frames": frames,
+                    "callstack": _stack_text(frames),
+                    "state_before": {
+                        "dynamic_bytes": total,
+                        "by_category": _state_dict(values, order),
+                        "estimated_active_bytes": baseline_bytes + total,
+                        "reserved_bytes": reserved_bytes if segment_events else None,
+                        "observed_pending_free_bytes": sum(active[addr]["size"] for addr in pending),
+                        "observed_active_allocation_count": len(active),
+                        "top_allocations": [
+                            {
+                                "address": address,
+                                "size_bytes": record["size"],
+                                "category": record["category"],
+                                "alloc_event_index": record["alloc_event"],
+                                "stream": record["stream"],
+                                "pending_free": record["pending"],
+                                "frames": record["frames"],
+                                "callstack": _stack_text(record["frames"]),
+                            }
+                            for address, record in sorted(active.items(), key=lambda item: -item[1]["size"])[:20]
+                        ],
+                    },
+                }
+            )
+            oom_points[index] = {
                 "event_index": index,
                 "trace_event_index": event.get("trace_event_index", index),
-                "requested_bytes": size,
-                "device_free_bytes": device_free,
-                "stream": event.get("stream"),
-                "frames": frames,
-                "callstack": _stack_text(frames),
-                "state_before": {
-                    "dynamic_bytes": total,
-                    "by_category": _state_dict(values, order),
-                    "estimated_active_bytes": baseline_bytes + total,
-                    "reserved_bytes": reserved_bytes if segment_events else None,
-                    "observed_pending_free_bytes": sum(active[addr]["size"] for addr in pending),
-                    "observed_active_allocation_count": len(active),
-                    "top_allocations": [
-                        {
-                            "address": address,
-                            "size_bytes": record["size"],
-                            "category": record["category"],
-                            "alloc_event_index": record["alloc_event"],
-                            "stream": record["stream"],
-                            "pending_free": record["pending"],
-                            "frames": record["frames"],
-                            "callstack": _stack_text(record["frames"]),
-                        }
-                        for address, record in sorted(active.items(), key=lambda item: -item[1]["size"])[:20]
-                    ],
-                },
-            })
-            oom_points[index] = {
-                "event_index": index, "trace_event_index": event.get("trace_event_index", index),
-                "action": "oom", "addr": None, "size_bytes": size, "values": values,
-                "dynamic_total_bytes": total, "reserved_bytes": reserved_bytes if segment_events else None,
+                "action": "oom",
+                "addr": None,
+                "size_bytes": size,
+                "values": values,
+                "dynamic_total_bytes": total,
+                "reserved_bytes": reserved_bytes if segment_events else None,
             }
         if action in ALLOCATION_ACTIONS and total > peak_dynamic:
             peak_dynamic = total
@@ -707,9 +705,7 @@ def _replay(
         if peak_event_index >= 0:
             selected[peak_event_index] = {
                 "event_index": peak_event_index,
-                "trace_event_index": events[peak_event_index].get(
-                    "trace_event_index", peak_event_index
-                ),
+                "trace_event_index": events[peak_event_index].get("trace_event_index", peak_event_index),
                 "action": peak_action,
                 "addr": events[peak_event_index].get("addr"),
                 "size_bytes": int(events[peak_event_index].get("size", 0) or 0),
@@ -723,8 +719,8 @@ def _replay(
         for index, item in oom_points.items():
             selected[index] = {**item, "point_kind": "oom"}
         timeline = [selected[index] for index in sorted(selected)]
-    reserved_available = bool(segment_events) and min_reserved >= 0 and all(
-        event["size"] > 0 for event in segment_events
+    reserved_available = (
+        bool(segment_events) and min_reserved >= 0 and all(event["size"] > 0 for event in segment_events)
     )
     reserved_reason = ""
     if not segment_events:
@@ -760,9 +756,7 @@ def _replay(
             is_baseline = addr in baseline_addresses
             peak_active[addr] = {
                 "size": max(0, int(event.get("size", 0) or 0)),
-                "category": "weight_baseline"
-                if is_baseline
-                else classify_cached(frames),
+                "category": "weight_baseline" if is_baseline else classify_cached(frames),
                 "frames": list(frames),
                 "baseline": is_baseline,
             }
@@ -801,9 +795,7 @@ def _replay(
         "category_order": order,
         "category_peaks": category_peaks,
         "category_dynamics": category_dynamics,
-        "final_categories": {
-            category: value for category, value in zip(order, final_values) if value
-        },
+        "final_categories": {category: value for category, value in zip(order, final_values, strict=True) if value},
         "final_dynamic_bytes": final_dynamic,
         "peak_dynamic_bytes": max(0, peak_dynamic),
         "peak_event_index": peak_event_index,
@@ -832,18 +824,12 @@ def _replay(
     }
 
 
-def _classify_static_blocks(
-    info: Mapping[str, Any], rules: Sequence[CategoryRule]
-) -> Counter:
+def _classify_static_blocks(info: Mapping[str, Any], rules: Sequence[CategoryRule]) -> Counter:
     categories = Counter()
     for block in info.get("top_blocks", ()):
         if block.get("inactive"):
             continue
-        category = (
-            "weight_baseline"
-            if block.get("baseline")
-            else _classify(block["frames"], rules)
-        )
+        category = "weight_baseline" if block.get("baseline") else _classify(block["frames"], rules)
         categories[category] += int(block.get("size_bytes", 0) or 0)
     return categories
 
@@ -860,7 +846,7 @@ def _phases(
     for phase in range(phase_count):
         start = phase * len(timeline) // phase_count
         end = (phase + 1) * len(timeline) // phase_count
-        points = timeline[start:max(start + 1, end)]
+        points = timeline[start : max(start + 1, end)]
         totals = [int(point["dynamic_total_bytes"]) for point in points]
         first = totals[0]
         last = totals[-1]
@@ -881,9 +867,7 @@ def _phases(
     return phases
 
 
-def _write_csv(
-    path: Path, timeline: Sequence[Mapping[str, Any]], category_order: Sequence[str]
-) -> None:
+def _write_csv(path: Path, timeline: Sequence[Mapping[str, Any]], category_order: Sequence[str]) -> None:
     used: set[str] = set()
     fields: list[tuple[str, str]] = []
     for category in category_order:
@@ -976,12 +960,7 @@ def _plot(
     ink, grid, baseline_color = "#20395B", "#E2EBF5", "#2B466F"
     reserved_color = "#B33C32"
     x = [point["event_index"] for point in timeline]
-    values = {
-        category: [
-            point.get("categories", {}).get(category, 0) for point in timeline
-        ]
-        for category in order
-    }
+    values = {category: [point.get("categories", {}).get(category, 0) for point in timeline] for category in order}
     maxima = {category: max(values[category]) for category in order}
     visible = [category for category in order if maxima[category] > 0]
     # Both panels and the legend share exactly the same semantic colors.
@@ -1016,19 +995,30 @@ def _plot(
     bottom = [baseline_bytes / GIB] * len(x)
     overview.fill_between(x, 0, bottom, step="post", color=baseline_color, linewidth=0)
     for category in visible:
-        upper = [a + b / GIB for a, b in zip(bottom, values[category])]
+        upper = [a + b / GIB for a, b in zip(bottom, values[category], strict=True)]
         overview.fill_between(x, bottom, upper, step="post", color=colors[category], linewidth=0, alpha=0.82)
         bottom = upper
         dynamic.step(
-            x, [value / 1024**2 for value in values[category]], where="post",
-            color=colors[category], linewidth=1.45, linestyle="-",
+            x,
+            [value / 1024**2 for value in values[category]],
+            where="post",
+            color=colors[category],
+            linewidth=1.45,
+            linestyle="-",
         )
     overview.step(x, bottom, where="post", color=ink, linewidth=0.8, linestyle="-")
     reserved = [point.get("reserved_bytes") for point in timeline]
     overview_max = max(max(bottom), 1e-9)
     if all(value is not None for value in reserved):
-        overview.step(x, [value / GIB for value in reserved], where="post",
-                      color=reserved_color, linewidth=1.45, linestyle="-", zorder=4)
+        overview.step(
+            x,
+            [value / GIB for value in reserved],
+            where="post",
+            color=reserved_color,
+            linewidth=1.45,
+            linestyle="-",
+            zorder=4,
+        )
         overview_max = max(overview_max, max(reserved) / GIB)
         reserved_label = "PTA reserved"
         reserved_value = f"peak {_fmt_bytes(max(reserved))}"
@@ -1040,14 +1030,29 @@ def _plot(
     else:
         reserved_label = ""
     if reserved_label:
-        legend.plot([0, 0.07], [1.13, 1.13], color=reserved_color, linewidth=1.45,
-                    linestyle="-" if reserved_label == "PTA reserved" else "None",
-                    marker=None if reserved_label == "PTA reserved" else "o",
-                    transform=legend.transAxes, clip_on=False)
-        legend.text(0.10, 1.13, reserved_label, va="center", color=reserved_color, fontsize=9.5,
-                    transform=legend.transAxes)
-        legend.text(1, 1.13, reserved_value, va="center", ha="right", color=reserved_color, fontsize=9.5,
-                    transform=legend.transAxes)
+        legend.plot(
+            [0, 0.07],
+            [1.13, 1.13],
+            color=reserved_color,
+            linewidth=1.45,
+            linestyle="-" if reserved_label == "PTA reserved" else "None",
+            marker=None if reserved_label == "PTA reserved" else "o",
+            transform=legend.transAxes,
+            clip_on=False,
+        )
+        legend.text(
+            0.10, 1.13, reserved_label, va="center", color=reserved_color, fontsize=9.5, transform=legend.transAxes
+        )
+        legend.text(
+            1,
+            1.13,
+            reserved_value,
+            va="center",
+            ha="right",
+            color=reserved_color,
+            fontsize=9.5,
+            transform=legend.transAxes,
+        )
     overview.set_ylim(0, overview_max * 1.18)
     largest = max(maxima.values(), default=0)
     dynamic.set_ylim(0, max(largest / 1024**2, 1e-9) * 1.1)
@@ -1062,17 +1067,23 @@ def _plot(
     spacing = min(0.085, 0.88 / max(len(legend_items), 1))
     for index, (category, size) in enumerate(legend_items):
         y = 0.93 - index * spacing
-        legend.plot([0, 0.07], [y, y], color=colors[category], linewidth=2.4,
-                    linestyle="-", transform=legend.transAxes)
+        legend.plot([0, 0.07], [y, y], color=colors[category], linewidth=2.4, linestyle="-", transform=legend.transAxes)
         # Wrap compound descriptions without shrinking the type.
         label = labels[category].replace(" / ", " /\n")
         if len(label) > 25:
             label = label.replace(" (", "\n(", 1)
         legend.text(0.10, y, label, va="center", color=ink, fontsize=9.5, transform=legend.transAxes)
-        legend.text(1, y, _fmt_bytes(size), va="center", ha="right", color=ink, fontsize=9.5,
-                    transform=legend.transAxes)
-    legend.text(0, -0.02, "Peaks may occur at different events; do not sum.", color=ink, fontsize=8.5,
-                transform=legend.transAxes)
+        legend.text(
+            1, y, _fmt_bytes(size), va="center", ha="right", color=ink, fontsize=9.5, transform=legend.transAxes
+        )
+    legend.text(
+        0,
+        -0.02,
+        "Peaks may occur at different events; do not sum.",
+        color=ink,
+        fontsize=8.5,
+        transform=legend.transAxes,
+    )
     legend.set_xlim(0, 1)
     legend.set_ylim(0, 1)
 
@@ -1082,21 +1093,32 @@ def _plot(
         style_axis(detail, "MiB")
         detail.set_title("Small categories / Separate scale", loc="left", color=ink, fontsize=11, pad=14)
         for category in small:
-            detail.step(x, [value / 1024**2 for value in values[category]], where="post",
-                        color=colors[category], linewidth=1.3, linestyle="-")
+            detail.step(
+                x,
+                [value / 1024**2 for value in values[category]],
+                where="post",
+                color=colors[category],
+                linewidth=1.3,
+                linestyle="-",
+            )
         detail.set_ylim(0, max(maxima[category] for category in small) / 1024**2 * 1.15)
         # Do not change the shared x locator just to reduce this panel's ticks.
         detail.tick_params(axis="x", labelsize=8)
-        detail.text(0, -0.26, "Same colors as the curves and legend", color=ink, fontsize=8.5,
-                    transform=detail.transAxes)
+        detail.text(
+            0, -0.26, "Same colors as the curves and legend", color=ink, fontsize=8.5, transform=detail.transAxes
+        )
 
     if peak_event in x:
         peak = bottom[x.index(peak_event)]
         overview.plot(peak_event, peak, "o", color=ink, markersize=4)
         overview.annotate(
             f"Estimated peak {peak:.3f} GiB / event {peak_event:,}",
-            xy=(peak_event, peak), xytext=(6 if peak_event < x[-1] * 0.6 else -6, 12),
-            textcoords="offset points", color=ink, fontsize=10, zorder=5,
+            xy=(peak_event, peak),
+            xytext=(6 if peak_event < x[-1] * 0.6 else -6, 12),
+            textcoords="offset points",
+            color=ink,
+            fontsize=10,
+            zorder=5,
             ha="left" if peak_event < x[-1] * 0.6 else "right",
             bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.9, "pad": 2},
         )
@@ -1105,13 +1127,18 @@ def _plot(
 
     source_name = path.stem.removesuffix("_timeline").encode("ascii", "backslashreplace").decode()
     fig.text(0.065, 0.945, "Memory snapshot", color=ink, fontsize=23, weight="bold")
-    fig.text(0.065, 0.905, f"{source_name} / Single-file history / {x[-1] + 1:,} allocator events",
-             color=ink, fontsize=11)
+    fig.text(
+        0.065, 0.905, f"{source_name} / Single-file history / {x[-1] + 1:,} allocator events", color=ink, fontsize=11
+    )
     baseline_note = "Weight: external baseline override. " if baseline_overridden else "Weight: inferred baseline. "
-    fig.text(0.065, 0.058,
-             baseline_note + "Allocation-stack attribution. Checkpoint includes forward workspace; "
-             "optimizer includes states and buffers.",
-             color=ink, fontsize=9)
+    fig.text(
+        0.065,
+        0.058,
+        baseline_note + "Allocation-stack attribution. Checkpoint includes forward workspace; "
+        "optimizer includes states and buffers.",
+        color=ink,
+        fontsize=9,
+    )
     note = "Active = trace replay + weight baseline. Reserved = allocator segments; excludes external allocations."
     if replay_delta_bytes:
         note += f"  Replay - final segments (dynamic): {_fmt_bytes(replay_delta_bytes)}."
@@ -1139,9 +1166,7 @@ def _analysis_payload(
     # total.  Use segment active blocks for the final breakdown and replay only
     # for the dynamic high-water mark.
     final_dynamic_categories = {
-        category: value
-        for category, value in static_categories.items()
-        if category != "weight_baseline" and value
+        category: value for category, value in static_categories.items() if category != "weight_baseline" and value
     }
     final_dynamic_bytes = sum(final_dynamic_categories.values())
     static_top = []
@@ -1163,9 +1188,7 @@ def _analysis_payload(
                 "callstack": _stack_text(frames),
             }
         )
-    inactive = max(
-        0, totals.get("reserved_bytes", 0) - totals.get("active_bytes", 0)
-    )
+    inactive = max(0, totals.get("reserved_bytes", 0) - totals.get("active_bytes", 0))
     peak_event = replay.get("peak_event_index", -1)
     payload = {
         "input": str(input_path),
@@ -1199,14 +1222,11 @@ def _analysis_payload(
             "by_category": final_dynamic_categories,
             "estimated_active_bytes": baseline_bytes + final_dynamic_bytes,
             "snapshot_active_bytes": totals.get("active_bytes", 0),
-            "replay_dynamic_bytes_before_segment_reconciliation": replay.get(
-                "final_dynamic_bytes", 0
-            ),
+            "replay_dynamic_bytes_before_segment_reconciliation": replay.get("final_dynamic_bytes", 0),
         },
         "dynamic_peak": {
             "bytes": replay.get("peak_dynamic_bytes", 0),
-            "estimated_absolute_active_bytes": baseline_bytes
-            + replay.get("peak_dynamic_bytes", 0),
+            "estimated_absolute_active_bytes": baseline_bytes + replay.get("peak_dynamic_bytes", 0),
             "event_index": peak_event,
             "trace_event_index": replay.get("peak_trace_event_index", peak_event),
             "action": replay.get("peak_action", ""),
@@ -1233,9 +1253,7 @@ def _analysis_payload(
             "category_order": replay.get("category_order", []),
             "category_peaks": replay.get("category_peaks", {}),
             "category_dynamics": replay.get("category_dynamics", {}),
-            "phases": _phases(
-                replay.get("timeline", []), replay.get("category_order", [])
-            ),
+            "phases": _phases(replay.get("timeline", []), replay.get("category_order", [])),
         },
         "reserved_history": replay["reserved_history"],
         "oom_events": replay["oom_events"],
@@ -1274,8 +1292,10 @@ def _default_semantics(rules: Sequence[Mapping[str, Any]]) -> set[str]:
     """Only reuse built-in explanations when the matching criteria are intact."""
     defaults = {rule.name: rule for rule in DEFAULT_RULES}
     return {"workspace_unknown", "other"} | {
-        rule["name"] for rule in rules
-        if rule["name"] in defaults and all(
+        rule["name"]
+        for rule in rules
+        if rule["name"] in defaults
+        and all(
             tuple(rule.get(key, ())) == getattr(defaults[rule["name"]], key)
             for key in ("names", "files", "exact_names", "required_files", "stop_names")
         )
@@ -1295,17 +1315,20 @@ def _diagnostics(payload: Mapping[str, Any]) -> dict[str, Any]:
     default_semantics = _default_semantics(payload["rules"])
     checks = []
     if not available or gap or replay["unmatched_free_completed"] or replay["duplicate_alloc"]:
-        checks.append({
-            "category": None,
-            "priority": "先核对采集",
-            "evidence": (
-                f"回放结束时的分类激活内存比快照中{'多' if gap >= 0 else '少'} {_fmt_bytes(abs(gap))}；"
-                f"未配对释放 {replay['unmatched_free_completed']} 次，重复分配 {replay['duplicate_alloc']} 次。"
-                if available else "没有可回放的分配或释放事件，只能分析快照结束时的 segments。"
-            ),
-            "action": "在目标区间开始前开启 history，确认事件容量未截断；另采短区间，对照同一采集点的 segments。",
-            "validation": "记录差值是否缩小；区分请求大小与 allocator 对齐，未核清前不把峰值作为精确设备占用。",
-        })
+        checks.append(
+            {
+                "category": None,
+                "priority": "先核对采集",
+                "evidence": (
+                    f"回放结束时的分类激活内存比快照中{'多' if gap >= 0 else '少'} {_fmt_bytes(abs(gap))}；"
+                    f"未配对释放 {replay['unmatched_free_completed']} 次，重复分配 {replay['duplicate_alloc']} 次。"
+                    if available
+                    else "没有可回放的分配或释放事件，只能分析快照结束时的 segments。"
+                ),
+                "action": "在目标区间开始前开启 history，确认事件容量未截断；另采短区间，对照同一采集点的 segments。",
+                "validation": "记录差值是否缩小；区分请求大小与 allocator 对齐，未核清前不把峰值作为精确设备占用。",
+            }
+        )
     actions = {
         "optimizer_state": (
             "检查状态初始化、更新算子和 bucket 的分配栈；分别采首步与稳态。确认是持久状态后再评估分片或卸载。",
@@ -1356,15 +1379,18 @@ def _diagnostics(payload: Mapping[str, Any]) -> dict[str, Any]:
         if not size:
             continue
         action, validation = actions[category] if category in default_semantics else custom_action
-        checks.append({
-            "category": category,
-            "priority": "峰值贡献",
-            "evidence": (
-                f"{labels.get(category, category)}：{_fmt_bytes(size)}，占分类激活内存峰值 {size / peak_bytes:.1%}。"
-            ),
-            "action": action,
-            "validation": validation,
-        })
+        checks.append(
+            {
+                "category": category,
+                "priority": "峰值贡献",
+                "evidence": (
+                    f"{labels.get(category, category)}：{_fmt_bytes(size)}，"
+                    f"占分类激活内存峰值 {size / peak_bytes:.1%}。"
+                ),
+                "action": action,
+                "validation": validation,
+            }
+        )
     # An optimizer's own high-water mark can occur well away from the total
     # peak; distinguish this transient pressure from persistent state.
     optimizer_peak = payload["timeline"]["category_peaks"].get("optimizer_state", {})
@@ -1373,10 +1399,11 @@ def _diagnostics(payload: Mapping[str, Any]) -> dict[str, Any]:
         "optimizer_state" in default_semantics
         and optimizer_max > categories.get("optimizer_state", 0)
         and optimizer_max > final["by_category"].get("optimizer_state", 0)
+        and not any(check["category"] == "optimizer_state" for check in checks)
     ):
-        if not any(check["category"] == "optimizer_state" for check in checks):
-            action, validation = actions["optimizer_state"]
-            checks.append({
+        action, validation = actions["optimizer_state"]
+        checks.append(
+            {
                 "category": "optimizer_state",
                 "priority": "其他时刻的峰值",
                 "evidence": (
@@ -1385,13 +1412,15 @@ def _diagnostics(payload: Mapping[str, Any]) -> dict[str, Any]:
                 ),
                 "action": action,
                 "validation": validation,
-            })
+            }
+        )
     return {
         "peak_available": available,
         "peak_unclassified_bytes": unknown,
         "peak_classified_percent": (peak_bytes - unknown) / peak_bytes * 100 if peak_bytes else None,
         "allocation_stack_coverage_percent": replay["allocations_with_frames"] / replay["alloc_count"] * 100
-        if replay["alloc_count"] else None,
+        if replay["alloc_count"]
+        else None,
         "replay_segment_gap_bytes": gap,
         "replay_gap_percent_of_dynamic_peak": abs(gap) / peak_bytes * 100 if peak_bytes else None,
         "checks": checks,
@@ -1425,27 +1454,38 @@ def _curve_analysis(payload: Mapping[str, Any]) -> list[dict[str, str]]:
             meanings[rule["name"]] = "按本次自定义分配栈规则归类；具体用途与生命周期需要结合规则和源码核验。"
     peak, static, final = payload["dynamic_peak"], payload["static"], payload["final_active"]
     baseline = static["weight_baseline_bytes"]
-    curves = [{
-        "category": "weight_baseline", "label": "Weight",
-        "meaning": "叠加在激活内存类别下方的持久占用估计值；水平线来自分析方法，不能反映权重的实际生命周期。",
-        "observation": (
-            f"整段记录使用的基线为 {_fmt_bytes(baseline)}。"
-            + ("该数值由外部提供。" if static["weight_baseline_overridden"] else
-               "该数值根据快照结束时没有调用栈、且未出现在事件记录中的激活内存推断，可能混入其他持久占用。")
-        ),
-    }]
-    curves.insert(0, {
-        "category": "active_estimate", "label": "Active estimate（Overview 堆叠总高度）",
-        "meaning": "回放得到的分类激活内存与 Weight 基线之和；收到释放请求后仍计入，直到释放完成才扣除。",
-        "observation": (
-            f"记录期间的峰值为 {_fmt_bytes(peak['estimated_absolute_active_bytes'])}，"
-            f"出现在事件 {peak['event_index']:,}；回放结束时为 "
-            f"{_fmt_bytes(baseline + final['replay_dynamic_bytes_before_segment_reconciliation'])}，"
-            f"快照结束时按 segments 统计的激活内存为 {_fmt_bytes(payload['snapshot'].get('active_bytes', 0))}。"
-            "两者存在差异时，不能把回放结束值当作实际残留量。"
-            if payload["diagnostics"]["peak_available"] else "没有可回放的分配或释放记录，无法描述激活内存的变化。"
-        ),
-    })
+    curves = [
+        {
+            "category": "weight_baseline",
+            "label": "Weight",
+            "meaning": "叠加在激活内存类别下方的持久占用估计值；水平线来自分析方法，不能反映权重的实际生命周期。",
+            "observation": (
+                f"整段记录使用的基线为 {_fmt_bytes(baseline)}。"
+                + (
+                    "该数值由外部提供。"
+                    if static["weight_baseline_overridden"]
+                    else "该数值根据快照结束时没有调用栈、且未出现在事件记录中的激活内存推断，可能混入其他持久占用。"
+                )
+            ),
+        }
+    ]
+    curves.insert(
+        0,
+        {
+            "category": "active_estimate",
+            "label": "Active estimate（Overview 堆叠总高度）",
+            "meaning": "回放得到的分类激活内存与 Weight 基线之和；收到释放请求后仍计入，直到释放完成才扣除。",
+            "observation": (
+                f"记录期间的峰值为 {_fmt_bytes(peak['estimated_absolute_active_bytes'])}，"
+                f"出现在事件 {peak['event_index']:,}；回放结束时为 "
+                f"{_fmt_bytes(baseline + final['replay_dynamic_bytes_before_segment_reconciliation'])}，"
+                f"快照结束时按 segments 统计的激活内存为 {_fmt_bytes(payload['snapshot'].get('active_bytes', 0))}。"
+                "两者存在差异时，不能把回放结束值当作实际残留量。"
+                if payload["diagnostics"]["peak_available"]
+                else "没有可回放的分配或释放记录，无法描述激活内存的变化。"
+            ),
+        },
+    )
     reserved = payload["reserved_history"]
     reserved_observation = f"仅有快照结束时的数值 {_fmt_bytes(reserved['final_bytes'])}，无法推断此前的变化。"
     if reserved["available"]:
@@ -1454,13 +1494,17 @@ def _curve_analysis(payload: Mapping[str, Any]) -> list[dict[str, str]]:
             f"{_fmt_bytes(reserved['peak']['bytes'])}，出现在事件 {reserved['peak']['event_index']:,}；"
             f"快照结束时为 {_fmt_bytes(reserved['final_bytes'])}。"
         )
-    curves.insert(1, {
-        "category": "reserved", "label": "PTA reserved",
-        "meaning": "内存分配器持有的 segment 总量，包含激活内存与缓存；不与堆叠类别相加，也不代表设备总占用。",
-        "observation": reserved_observation
-        + f"快照结束时，未使用的缓存为 {_fmt_bytes(payload['snapshot']['inactive_bytes'])}。"
-        "激活内存回落后，保留内存仍处于高位可能是为了复用缓存，不能据此判定泄漏或碎片。",
-    })
+    curves.insert(
+        1,
+        {
+            "category": "reserved",
+            "label": "PTA reserved",
+            "meaning": "内存分配器持有的 segment 总量，包含激活内存与缓存；不与堆叠类别相加，也不代表设备总占用。",
+            "observation": reserved_observation
+            + f"快照结束时，未使用的缓存为 {_fmt_bytes(payload['snapshot']['inactive_bytes'])}。"
+            "激活内存回落后，保留内存仍处于高位可能是为了复用缓存，不能据此判定泄漏或碎片。",
+        },
+    )
     for category in payload["timeline"]["category_order"]:
         maximum = payload["timeline"]["category_peaks"].get(category, {})
         final_size = final["by_category"].get(category, 0)
@@ -1485,25 +1529,29 @@ def _curve_analysis(payload: Mapping[str, Any]) -> list[dict[str, str]]:
                 observation += "快照结束时仍有激活内存；应结合采集位置确认是否属于预期保留的状态、梯度或 buffer。"
         else:
             observation = f"回放未记录该类的非零占用；快照结束时为 {_fmt_bytes(final_size)}，无法还原此前的变化。"
-        curves.append({
-            "category": category, "label": labels.get(category, category),
-            "meaning": meanings.get(category, "按本次规则归类，需结合分配操作核验其实际用途。"),
-            "observation": observation,
-        })
+        curves.append(
+            {
+                "category": category,
+                "label": labels.get(category, category),
+                "meaning": meanings.get(category, "按本次规则归类，需结合分配操作核验其实际用途。"),
+                "observation": observation,
+            }
+        )
     return curves
 
 
-def _markdown(
-    payload: Mapping[str, Any], timeline_csv: Path, plot_path: Path | None
-) -> str:
+def _markdown(payload: Mapping[str, Any], timeline_csv: Path, plot_path: Path | None) -> str:
     snapshot, static = payload["snapshot"], payload["static"]
     peak, final, replay = payload["dynamic_peak"], payload["final_active"], payload["replay"]
     diagnosis = payload["diagnostics"]
     labels = {item["name"]: item["label"] for item in payload["rules"]}
-    labels.update({
-        "workspace_unknown": "无调用栈的激活内存", "other": "其他（有调用栈但未归类）",
-        "weight_baseline": "无调用栈的持久基线（推断）",
-    })
+    labels.update(
+        {
+            "workspace_unknown": "无调用栈的激活内存",
+            "other": "其他（有调用栈但未归类）",
+            "weight_baseline": "无调用栈的持久基线（推断）",
+        }
+    )
     baseline_source = "外部提供" if static["weight_baseline_overridden"] else "根据缺少调用栈的持久分配推断"
     available = diagnosis["peak_available"]
 
@@ -1526,29 +1574,44 @@ def _markdown(
     top = sorted(peak["by_category"].items(), key=lambda item: -item[1])[:3]
     contributors = "；".join(f"{labels.get(name, name)} {_fmt_bytes(size)}" for name, size in top)
     lines = [
-        f"# 内存占用分析 · {input_name}", "",
+        f"# 内存占用分析 · {input_name}",
+        "",
         f"设备记录 `{payload['trace_index']}`，包含 {replay['event_count']:,} 个内存分配器事件。"
-        "若采集过程没有重置历史记录，文件可能包含多个训练步骤，峰值不一定属于文件名中的步骤。", "",
-        "## 先看结论", "",
-        "| 关注点 | 结果 |", "| --- | --- |",
+        "若采集过程没有重置历史记录，文件可能包含多个训练步骤，峰值不一定属于文件名中的步骤。",
+        "",
+        "## 先看结论",
+        "",
+        "| 关注点 | 结果 |",
+        "| --- | --- |",
         f"| 记录期间的激活内存峰值（估计） | **{_fmt_bytes(peak['estimated_absolute_active_bytes'])}**，"
         f"出现在事件 **{peak['event_index']:,}**；其中分类激活内存为 {_fmt_bytes(peak['bytes'])} |"
-        if available else "| 记录期间的激活内存峰值 | 无法计算：没有分配或释放事件 |",
+        if available
+        else "| 记录期间的激活内存峰值 | 无法计算：没有分配或释放事件 |",
         f"| 总峰值时的主要激活内存 | {contributors or '没有可归因的激活内存占用'} |",
         f"| 快照结束时（按 segments 统计） | 激活内存 **{_fmt_bytes(snapshot.get('active_bytes', 0))}**，"
         f"保留内存 **{_fmt_bytes(snapshot.get('reserved_bytes', 0))}** |",
         f"| 快照结束时未使用的缓存 | {_fmt_bytes(snapshot['inactive_bytes'])}，"
         f"占保留内存的 {snapshot['inactive_cache_percent']:.1f}%；**不能据此判定碎片** |",
-        f"| 曲线基线 | {_fmt_bytes(static['weight_baseline_bytes'])}（{baseline_source}）；不保证全是权重 |", "",
+        f"| 曲线基线 | {_fmt_bytes(static['weight_baseline_bytes'])}（{baseline_source}）；不保证全是权重 |",
+        "",
     ]
-    lines.insert(-1, "| 源码分析 | 已合入核验文档；证据、结论与适用范围见下文 |"
-                 if payload.get("source_review") else
-                 "| 源码分析 | **未核验**；当前是自动量化报告，合理性与泄漏结论仍需源码及同阶段对照 |")
+    lines.insert(
+        -1,
+        "| 源码分析 | 已合入核验文档；证据、结论与适用范围见下文 |"
+        if payload.get("source_review")
+        else "| 源码分析 | **未核验**；当前是自动量化报告，合理性与泄漏结论仍需源码及同阶段对照 |",
+    )
     if payload["oom_events"]:
-        lines.insert(-1, f"| OOM 现场 | 记录到 **{len(payload['oom_events'])}** 次失败申请；"
-                     "下节列出请求大小与失败前状态，失败请求未计入成功分配 |")
-    lines += ["激活内存（active）包括已分配和等待释放的内存，涵盖权重、梯度、优化器状态、激活张量及临时缓冲区；"
-              "它不等同于模型的激活张量，也不代表设备总占用。分类激活内存不包含单列的权重基线。", ""]
+        lines.insert(
+            -1,
+            f"| OOM 现场 | 记录到 **{len(payload['oom_events'])}** 次失败申请；"
+            "下节列出请求大小与失败前状态，失败请求未计入成功分配 |",
+        )
+    lines += [
+        "激活内存（active）包括已分配和等待释放的内存，涵盖权重、梯度、优化器状态、激活张量及临时缓冲区；"
+        "它不等同于模型的激活张量，也不代表设备总占用。分类激活内存不包含单列的权重基线。",
+        "",
+    ]
     if diagnosis["peak_classified_percent"] is not None:
         lines.append(
             f"总峰值时，分类激活内存中有 **{diagnosis['peak_classified_percent']:.1f}%** 的字节匹配了分类规则；"
@@ -1560,15 +1623,24 @@ def _markdown(
     if diagnosis["replay_segment_gap_bytes"]:
         gap = diagnosis["replay_segment_gap_bytes"]
         difference = "多" if gap > 0 else "少"
-        lines += ["", f"回放结束时的分类激活内存比快照中{difference} **{_fmt_bytes(abs(gap))}**"
-                  + (f"（差值绝对量为分类激活内存峰值的 {gap_percent:.1f}%）" if gap_percent is not None else "")
-                  + "。快照结束时的状态以 segments 为准；历史曲线与峰值仍为估计值，不能用这个差值修补整条曲线。"]
+        lines += [
+            "",
+            f"回放结束时的分类激活内存比快照中{difference} **{_fmt_bytes(abs(gap))}**"
+            + (f"（差值绝对量为分类激活内存峰值的 {gap_percent:.1f}%）" if gap_percent is not None else "")
+            + "。快照结束时的状态以 segments 为准；历史曲线与峰值仍为估计值，不能用这个差值修补整条曲线。",
+        ]
     if payload["oom_events"]:
-        lines += ["", "## OOM 现场", "",
-                  "以下状态来自失败申请前的事件回放，失败请求不增加 active、reserved 或成功分配次数。"
-                  "快照末态可能已经过清理，不能代替 OOM 现场；未记录的初始分配、事件截断或大小对齐差异仍会影响回放。", "",
-                  "| 事件 / 原始 trace | 失败请求 | 设备空闲（事件字段） | 激活内存估计 | Reserved 回放 | 已观测等待释放 | 申请位置 |",
-                  "| --- | ---: | ---: | ---: | ---: | ---: | --- |"]
+        lines += [
+            "",
+            "## OOM 现场",
+            "",
+            "以下状态来自失败申请前的事件回放，失败请求不增加 active、reserved 或成功分配次数。"
+            "快照末态可能已经过清理，不能代替 OOM 现场；未记录的初始分配、事件截断或大小对齐差异仍会影响回放。",
+            "",
+            "| 事件 / 原始 trace | 失败请求 | 设备空闲（事件字段） | 激活内存估计 | "
+            "Reserved 回放 | 已观测等待释放 | 申请位置 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
         for oom in payload["oom_events"]:
             before = oom["state_before"]
             free = oom["device_free_bytes"]
@@ -1586,11 +1658,16 @@ def _markdown(
                 f"{labels.get(name, name)} {_fmt_bytes(size)}"
                 for name, size in sorted(before["by_category"].items(), key=lambda item: -item[1])
             )
-            lines += ["", f"### 事件 {oom['event_index']} 的存活分配", "",
-                      f"分类激活内存：{composition or '没有可回放的存活分配'}。"
-                      f"单列基线为 {_fmt_bytes(static['weight_baseline_bytes'])}（{baseline_source}）。", "",
-                      "| 大小 | 类别 | 等待释放 | 分配事件 / 流 | 分配位置 |",
-                      "| ---: | --- | --- | --- | --- |"]
+            lines += [
+                "",
+                f"### 事件 {oom['event_index']} 的存活分配",
+                "",
+                f"分类激活内存：{composition or '没有可回放的存活分配'}。"
+                f"单列基线为 {_fmt_bytes(static['weight_baseline_bytes'])}（{baseline_source}）。",
+                "",
+                "| 大小 | 类别 | 等待释放 | 分配事件 / 流 | 分配位置 |",
+                "| ---: | --- | --- | --- | --- |",
+            ]
             for allocation in before["top_allocations"][:5]:
                 lines.append(
                     f"| {_fmt_bytes(allocation['size_bytes'])} | "
@@ -1600,20 +1677,33 @@ def _markdown(
                 )
             if not before["top_allocations"]:
                 lines.append("| — | — | — | — | 无已观测的存活分配；不能据此认定失败前没有占用 |")
-        lines += ["", "等待释放量仅包含已观测到 alloc 和 free_requested、尚无 free_completed 的分配；"
-                  "缺少前序历史时不能作为全部等待释放量。设备空闲量只读取 OOM 事件的 device_free 字段，缺失时不推算。"
-                  "当前不重建失败时的 segment/block 布局；不能据缓存差值、失败请求或设备空闲量直接判定碎片或泄漏。", ""]
+        lines += [
+            "",
+            "等待释放量仅包含已观测到 alloc 和 free_requested、尚无 free_completed 的分配；"
+            "缺少前序历史时不能作为全部等待释放量。设备空闲量只读取 OOM 事件的 device_free 字段，缺失时不推算。"
+            "当前不重建失败时的 segment/block 布局；不能据缓存差值、失败请求或设备空闲量直接判定碎片或泄漏。",
+            "",
+        ]
     lines += ["", "## 内存曲线", ""]
     lines += [f"![内存占用与类别曲线]({plot_path.name})"] if plot_path else ["未生成 PNG；可查看下方类别表和 CSV。"]
     reserved_history = payload.get("reserved_history", {})
     if reserved_history.get("available"):
-        lines += ["", "Overview 中的深红色 PTA reserved 线表示分配器保留的总内存，包含激活内存与缓存；"
-                  "该曲线根据快照结束时的 segments 和内存段分配、释放、映射等事件还原，不与类别堆叠相加。"
-                  "曲线准确性取决于内存段事件记录是否完整。"]
-    lines += ["", "横轴是内存分配器的事件序号，不表示经过的时间。各类别峰值可能出现在不同事件，不能相加。", "",
-              "## 逐条曲线：含义与本次变化", "",
-              "以下变化统计来自完整事件回放，不受绘图降采样影响。每个非零区间从占用变为非零时开始，"
-              "到回零或记录结束时为止；区间数量不能当作训练步数、层数或重计算次数。训练阶段需结合实现和日志确认。", ""]
+        lines += [
+            "",
+            "Overview 中的深红色 PTA reserved 线表示分配器保留的总内存，包含激活内存与缓存；"
+            "该曲线根据快照结束时的 segments 和内存段分配、释放、映射等事件还原，不与类别堆叠相加。"
+            "曲线准确性取决于内存段事件记录是否完整。",
+        ]
+    lines += [
+        "",
+        "横轴是内存分配器的事件序号，不表示经过的时间。各类别峰值可能出现在不同事件，不能相加。",
+        "",
+        "## 逐条曲线：含义与本次变化",
+        "",
+        "以下变化统计来自完整事件回放，不受绘图降采样影响。每个非零区间从占用变为非零时开始，"
+        "到回零或记录结束时为止；区间数量不能当作训练步数、层数或重计算次数。训练阶段需结合实现和日志确认。",
+        "",
+    ]
     for curve in payload.get("curve_analysis", []):
         lines += [f"### {curve['label']}", "", curve["meaning"], "", curve["observation"], ""]
     lines += ["## 结合实现判断合理性、泄漏与优化空间", ""]
@@ -1623,98 +1713,159 @@ def _markdown(
     else:
         lines += [
             "**源码未核验，泄漏证据不足。** 当前自动分析没有确认训练 step 边界、采集阶段或预热状态；"
-            "不能凭重复峰值、持续上升或快照结束时仍有仍在使用的分配就断定是否存在泄漏。", "",
+            "不能凭重复峰值、持续上升或快照结束时仍有仍在使用的分配就断定是否存在泄漏。",
+            "",
             f"根据快照中的 segments，结束时的激活内存为 {_fmt_bytes(snapshot.get('active_bytes', 0))}，"
             f"其中等待释放的内存为 {_fmt_bytes(snapshot['pending_free_bytes'])}；"
             f"另有 {_fmt_bytes(snapshot['inactive_bytes'])} 未使用的缓存。"
-            "等待释放的内存可能尚未完成异步释放，未使用的缓存可能用于后续复用。", "",
+            "等待释放的内存可能尚未完成异步释放，未使用的缓存可能用于后续复用。",
+            "",
             "完成分析时，应读取实际采集版本的模型、优化器、分片与 checkpoint 实现，"
             "将大分配与 shape、dtype、状态初始化及释放位置对应起来；"
             "在相同 rank、输入规模和阶段下，比较预热后多个训练步骤的激活内存及各类别占用。"
-            "只有持续增长且无法由预期状态解释的残留才构成进一步追查泄漏的线索。", "",
-            "源码核验结果可通过 `--source-review` 合入本节；下列自动建议仅用于选择核验与对照实验方向。", "",
+            "只有持续增长且无法由预期状态解释的残留才构成进一步追查泄漏的线索。",
+            "",
+            "源码核验结果可通过 `--source-review` 合入本节；下列自动建议仅用于选择核验与对照实验方向。",
+            "",
         ]
     if source_review:
-        lines += ["<details>", "<summary>自动筛查依据（辅助复查）</summary>", "",
-                  "以下按通用类别提出检查方向；实际配置、已启用措施与优化优先级以上述源码分析为准。", ""]
+        lines += [
+            "<details>",
+            "<summary>自动筛查依据（辅助复查）</summary>",
+            "",
+            "以下按通用类别提出检查方向；实际配置、已启用措施与优化优先级以上述源码分析为准。",
+            "",
+        ]
     else:
-        lines += ["## 哪些占用值得优先检查", "",
-                  "以下是基于本次观测的排查与对照实验，不是已证实的根因或节省量。", ""]
+        lines += ["## 哪些占用值得优先检查", "", "以下是基于本次观测的排查与对照实验，不是已证实的根因或节省量。", ""]
     if diagnosis["checks"]:
         lines += ["| 顺序 / 证据 | 下一步 | 验证指标与代价 |", "| --- | --- | --- |"]
         for index, check in enumerate(diagnosis["checks"], 1):
-            lines.append(f"| {index}. **{check['priority']}**：{cell(check['evidence'])} | "
-                         f"{cell(check['action'])} | {cell(check['validation'])} |")
+            lines.append(
+                f"| {index}. **{check['priority']}**：{cell(check['evidence'])} | "
+                f"{cell(check['action'])} | {cell(check['validation'])} |"
+            )
     else:
         lines.append("当前记录未提供可定位的分类激活内存。先在目标计算区间开启 history，再比较同一阶段的 snapshot。")
     if source_review:
         lines += ["", "</details>"]
-    lines += ["", "## 比较总峰值、各类别峰值与快照结束时的占用", "",
-              "总峰值列取自同一个事件；各类别峰值则在完整记录中分别计算，并列出对应的事件序号。"
-              "快照结束时的占用来自 segments，包含等待释放的内存。请求大小与分配器对齐可能造成字节口径差异。", "",
-              "| 类别 | 总峰值时的分类激活内存 / 占分类激活内存峰值比例 | 类别自身峰值及事件 | 快照结束时的激活内存 |",
-              "| --- | ---: | ---: | ---: |"]
+    lines += [
+        "",
+        "## 比较总峰值、各类别峰值与快照结束时的占用",
+        "",
+        "总峰值列取自同一个事件；各类别峰值则在完整记录中分别计算，并列出对应的事件序号。"
+        "快照结束时的占用来自 segments，包含等待释放的内存。请求大小与分配器对齐可能造成字节口径差异。",
+        "",
+        "| 类别 | 总峰值时的分类激活内存 / 占分类激活内存峰值比例 | 类别自身峰值及事件 | 快照结束时的激活内存 |",
+        "| --- | ---: | ---: | ---: |",
+    ]
     highwater = payload["timeline"]["category_peaks"]
     names = set(peak["by_category"]) | set(final["by_category"]) | {k for k, v in highwater.items() if v["bytes"]}
     for name in sorted(names, key=lambda name: -highwater.get(name, {}).get("bytes", 0)):
         size, maximum = peak["by_category"].get(name, 0), highwater.get(name, {})
         max_text = f"{_fmt_bytes(maximum['bytes'])}（事件 {maximum['event_index']:,}）" if maximum.get("bytes") else "—"
         peak_text = f"{_fmt_bytes(size)} / {share(size, peak['bytes'])}" if available else "—"
-        lines.append(f"| {cell(labels.get(name, name))} | {peak_text} | {max_text} | "
-                     f"{_fmt_bytes(final['by_category'].get(name, 0))} |")
-    lines += [f"| 基线（{baseline_source}，单列） | {_fmt_bytes(static['weight_baseline_bytes'])}，不计入该占比 | "
-              f"— | 无调用栈的持久分配 {_fmt_bytes(static['inferred_weight_baseline_bytes'])} |", "",
-              "优化器类别包含状态及工作区；checkpoint 类别包含前向临时量；反向中间结果可能包含参数梯度。"
-              "类别由调用栈推断；单个快照不能证明泄漏，也不能推断设备剩余容量。", "",
-              "## 从大分配定位到代码", "",
-              "下表列出总峰值时最大的 5 个单独分配；算子形状、张量名称及精确用途需结合源码或 profiler 确认。", "",
-              "| 大小 | 类别 | 分配位置与上下文 |", "| ---: | --- | --- |"]
+        lines.append(
+            f"| {cell(labels.get(name, name))} | {peak_text} | {max_text} | "
+            f"{_fmt_bytes(final['by_category'].get(name, 0))} |"
+        )
+    lines += [
+        f"| 基线（{baseline_source}，单列） | {_fmt_bytes(static['weight_baseline_bytes'])}，不计入该占比 | "
+        f"— | 无调用栈的持久分配 {_fmt_bytes(static['inferred_weight_baseline_bytes'])} |",
+        "",
+        "优化器类别包含状态及工作区；checkpoint 类别包含前向临时量；反向中间结果可能包含参数梯度。"
+        "类别由调用栈推断；单个快照不能证明泄漏，也不能推断设备剩余容量。",
+        "",
+        "## 从大分配定位到代码",
+        "",
+        "下表列出总峰值时最大的 5 个单独分配；算子形状、张量名称及精确用途需结合源码或 profiler 确认。",
+        "",
+        "| 大小 | 类别 | 分配位置与上下文 |",
+        "| ---: | --- | --- |",
+    ]
     for allocation in peak.get("top_allocations", [])[:5]:
-        category = labels.get(allocation['category'], allocation['category'])
-        lines.append(f"| {_fmt_bytes(allocation['size_bytes'])} | {cell(category)} | "
-                     f"{cell(location(allocation))} |")
+        category = labels.get(allocation["category"], allocation["category"])
+        lines.append(f"| {_fmt_bytes(allocation['size_bytes'])} | {cell(category)} | {cell(location(allocation))} |")
     if not peak.get("top_allocations"):
         lines.append("| — | — | 无分类激活内存峰值分配记录 |")
-    lines += ["", "## 证据与口径", "",
-              f"[时间线 CSV]({timeline_csv.name}) · "
-              f"[结构化 JSON]({timeline_csv.name.removesuffix('_timeline.csv')}_analysis.json)", "",
-              "<details>", "<summary>展开快照结束时的统计和事件区间</summary>", "",
-              f"输入：`{payload['input']}`。峰值在原始记录中的事件序号：`{peak['trace_event_index']}`。", "",
-              "### 核对快照与回放结束时的占用", "",
-              "| 指标 | 数值 |", "| --- | ---: |"]
+    lines += [
+        "",
+        "## 证据与口径",
+        "",
+        f"[时间线 CSV]({timeline_csv.name}) · "
+        f"[结构化 JSON]({timeline_csv.name.removesuffix('_timeline.csv')}_analysis.json)",
+        "",
+        "<details>",
+        "<summary>展开快照结束时的统计和事件区间</summary>",
+        "",
+        f"输入：`{payload['input']}`。峰值在原始记录中的事件序号：`{peak['trace_event_index']}`。",
+        "",
+        "### 核对快照与回放结束时的占用",
+        "",
+        "| 指标 | 数值 |",
+        "| --- | ---: |",
+    ]
     for label, key in (
-        ("Reserved", "reserved_bytes"), ("Allocated", "allocated_bytes"), ("Active", "active_bytes"),
-        ("Pending free", "pending_free_bytes"), ("Inactive", "inactive_bytes"),
+        ("Reserved", "reserved_bytes"),
+        ("Allocated", "allocated_bytes"),
+        ("Active", "active_bytes"),
+        ("Pending free", "pending_free_bytes"),
+        ("Inactive", "inactive_bytes"),
     ):
         lines.append(f"| {label} | {_fmt_bytes(snapshot.get(key, 0))} |")
-    replay_final_size = _fmt_bytes(final['replay_dynamic_bytes_before_segment_reconciliation'])
-    lines += [f"| 回放结束时的分类激活内存（未修补） | {replay_final_size} |",
-              f"| 快照结束时的分类激活内存（按 segments 统计） | {_fmt_bytes(final['dynamic_bytes'])} |", "",
-              f"alloc {replay['alloc_count']:,}；有分配栈 {replay['allocations_with_frames']:,}；"
-              f"free_requested {replay['free_requested_count']:,}；free_completed {replay['free_completed_count']:,}；"
-              f"未配对释放 {replay['unmatched_free_completed']}；重复 alloc {replay['duplicate_alloc']}。", "",
-              "free_requested 仍算 active，直到 free_completed 才扣除。没有未配对释放不等于记录完整。", "",
-              f"使用外部基线：{'是' if static['weight_baseline_overridden'] else '否'}；"
-              f"根据 segments 中无调用栈的持久分配推断的基线为 {_fmt_bytes(static['inferred_weight_baseline_bytes'])}。"
-              "外部基线只改变曲线估计，不改写 segments 的直接测量。", ""]
-    lines += ["### 内存段及缓存", "", "| Segment | 保留内存 | 激活内存 | 未使用的缓存 | 内存块数 |",
-              "| ---: | ---: | ---: | ---: | ---: |"]
+    replay_final_size = _fmt_bytes(final["replay_dynamic_bytes_before_segment_reconciliation"])
+    lines += [
+        f"| 回放结束时的分类激活内存（未修补） | {replay_final_size} |",
+        f"| 快照结束时的分类激活内存（按 segments 统计） | {_fmt_bytes(final['dynamic_bytes'])} |",
+        "",
+        f"alloc {replay['alloc_count']:,}；有分配栈 {replay['allocations_with_frames']:,}；"
+        f"free_requested {replay['free_requested_count']:,}；free_completed {replay['free_completed_count']:,}；"
+        f"未配对释放 {replay['unmatched_free_completed']}；重复 alloc {replay['duplicate_alloc']}。",
+        "",
+        "free_requested 仍算 active，直到 free_completed 才扣除。没有未配对释放不等于记录完整。",
+        "",
+        f"使用外部基线：{'是' if static['weight_baseline_overridden'] else '否'}；"
+        f"根据 segments 中无调用栈的持久分配推断的基线为 {_fmt_bytes(static['inferred_weight_baseline_bytes'])}。"
+        "外部基线只改变曲线估计，不改写 segments 的直接测量。",
+        "",
+    ]
+    lines += [
+        "### 内存段及缓存",
+        "",
+        "| Segment | 保留内存 | 激活内存 | 未使用的缓存 | 内存块数 |",
+        "| ---: | ---: | ---: | ---: | ---: |",
+    ]
     for segment in static.get("segments", []):
-        lines.append(f"| {segment['index']} | {_fmt_bytes(segment['reserved_bytes'])} | "
-                     f"{_fmt_bytes(segment['active_bytes'])} | {_fmt_bytes(segment['inactive_bytes'])} | "
-                     f"{segment['blocks']} |")
-    lines += ["", "未使用的缓存是分配器当前可复用的内存，不能单凭其占比判定碎片。", "",
-              "### 事件区间摘要", "", "以下按采样点分段，不代表前向、反向、训练步骤或时间边界。", "",
-              "| 事件序号范围 | 分类激活内存最小值 | 分类激活内存最大值 | 区间净变化 |",
-              "| ---: | ---: | ---: | ---: |"]
+        lines.append(
+            f"| {segment['index']} | {_fmt_bytes(segment['reserved_bytes'])} | "
+            f"{_fmt_bytes(segment['active_bytes'])} | {_fmt_bytes(segment['inactive_bytes'])} | "
+            f"{segment['blocks']} |"
+        )
+    lines += [
+        "",
+        "未使用的缓存是分配器当前可复用的内存，不能单凭其占比判定碎片。",
+        "",
+        "### 事件区间摘要",
+        "",
+        "以下按采样点分段，不代表前向、反向、训练步骤或时间边界。",
+        "",
+        "| 事件序号范围 | 分类激活内存最小值 | 分类激活内存最大值 | 区间净变化 |",
+        "| ---: | ---: | ---: | ---: |",
+    ]
     for phase in payload["timeline"].get("phases", []):
-        lines.append(f"| {phase['start_event']}–{phase['end_event']} | {_fmt_bytes(phase['min_dynamic_bytes'])} | "
-                     f"{_fmt_bytes(phase['max_dynamic_bytes'])} | {_fmt_bytes(phase['net_change_bytes'])} |")
+        lines.append(
+            f"| {phase['start_event']}–{phase['end_event']} | {_fmt_bytes(phase['min_dynamic_bytes'])} | "
+            f"{_fmt_bytes(phase['max_dynamic_bytes'])} | {_fmt_bytes(phase['net_change_bytes'])} |"
+        )
     lines += ["", "### 归因边界", ""]
     lines.extend(f"- {item}" for item in payload.get("limitations", []))
-    lines += ["- 自定义算子或框架可通过 `--rules` 提供有证据的分类；规则文件替换默认规则，不按模型名猜测。",
-              "- 实验前后固定设备、记录区间和有效 batch，比较同一口径；记录峰值下降不自动证明设备峰值下降。",
-              "", "</details>", ""]
+    lines += [
+        "- 自定义算子或框架可通过 `--rules` 提供有证据的分类；规则文件替换默认规则，不按模型名猜测。",
+        "- 实验前后固定设备、记录区间和有效 batch，比较同一口径；记录峰值下降不自动证明设备峰值下降。",
+        "",
+        "</details>",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -1745,15 +1896,9 @@ def analyze(args: argparse.Namespace) -> tuple[Path, Path, Path | None, dict[str
         if not block.get("inactive") and not block["frames"]:
             block["frames"] = _as_frames(live_frames.get(block["address"]))
     inferred_baseline = sum(
-        int(block.get("size_bytes", 0) or 0)
-        for block in info["top_blocks"]
-        if block.get("baseline")
+        int(block.get("size_bytes", 0) or 0) for block in info["top_blocks"] if block.get("baseline")
     )
-    baseline_bytes = (
-        args.weight_baseline_bytes
-        if args.weight_baseline_bytes is not None
-        else inferred_baseline
-    )
+    baseline_bytes = args.weight_baseline_bytes if args.weight_baseline_bytes is not None else inferred_baseline
     replay = _replay(
         events,
         rules,
@@ -1835,15 +1980,22 @@ def analyze(args: argparse.Namespace) -> tuple[Path, Path, Path | None, dict[str
         )
     markdown = _markdown(payload, csv_path, plot_path)
     md_path.write_text(markdown, encoding="utf-8")
-    write_html(output_dir / f"{prefix}_analysis.html", markdown, replay["timeline"], rules,
-               baseline_bytes, plot_path, events, info["baseline_addresses"], payload["oom_events"])
+    write_html(
+        output_dir / f"{prefix}_analysis.html",
+        markdown,
+        replay["timeline"],
+        rules,
+        baseline_bytes,
+        plot_path,
+        events,
+        info["baseline_addresses"],
+        payload["oom_events"],
+    )
     return md_path, json_path, plot_path, payload
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="分析 PyTorch/torchtitan/torchtitan-npu memory snapshot"
-    )
+    parser = argparse.ArgumentParser(description="分析 PyTorch/torchtitan/torchtitan-npu memory snapshot")
     parser.add_argument("snapshot", help="可信来源的 .pickle memory snapshot；加载 pickle 可能执行代码")
     parser.add_argument("--output-dir", required=True, help="输出目录")
     parser.add_argument("--prefix", help="输出文件前缀，默认使用 snapshot 文件名")
@@ -1852,12 +2004,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--source-review", help="合入已经核验源码与运行配置的 UTF-8 Markdown 分析；脚本不自动验证其结论"
     )
-    parser.add_argument(
-        "--weight-baseline-bytes", type=int, help="覆盖无栈 active 推断的权重基线（bytes）"
-    )
-    parser.add_argument(
-        "--max-points", type=int, default=20000, help="CSV/曲线的降采样 bucket 数，默认 20000"
-    )
+    parser.add_argument("--weight-baseline-bytes", type=int, help="覆盖无栈 active 推断的权重基线（bytes）")
+    parser.add_argument("--max-points", type=int, default=20000, help="CSV/曲线的降采样 bucket 数，默认 20000")
     parser.add_argument("--top-n", type=int, default=20, help="报告中保留的 Top allocation 数")
     parser.add_argument("--no-plot", action="store_true", help="不生成 PNG 曲线")
     return parser

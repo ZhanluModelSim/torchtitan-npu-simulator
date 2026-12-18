@@ -237,10 +237,7 @@ def _simulate(simulation, timings: HostTimings):
             from torchtitan_simulator.compat.meta_initialization import meta_initialization
 
             bind_cp_permutation = None
-            if (
-                config.model_spec.name in {"deepseek_v4", "deepseek_v4_1"}
-                and dims.get_optional_mesh("cp") is not None
-            ):
+            if config.model_spec.name in {"deepseek_v4", "deepseek_v4_1"} and dims.get_optional_mesh("cp") is not None:
                 from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
 
                 bind_cp_permutation = observe_deepseek_v4_cp_exchange(runtime.patches)
@@ -388,9 +385,7 @@ def _simulate(simulation, timings: HostTimings):
                 if cp_mesh is not None and family in {"deepseek_v4", "deepseek_v4_1"}:
                     permutation = getattr(model, "_cp_permutation", None)
                     if permutation is None:
-                        raise RuntimeError(
-                            "Native CP preprocessing did not retain its token permutation"
-                        )
+                        raise RuntimeError("Native CP preprocessing did not retain its token permutation")
                     assert bind_cp_permutation is not None
                     bind_cp_permutation(permutation)
             else:

@@ -43,9 +43,7 @@ def _assert_layer_contract(nodes, events_by_op):
                 "c10d._reduce_scatter_base_.default",
             }
         ]
-        assert Counter(
-            (node.annotations["raw_op_type"], node.annotations["execution_kind"]) for node in exchanges
-        ) == {
+        assert Counter((node.annotations["raw_op_type"], node.annotations["execution_kind"]) for node in exchanges) == {
             ("_dtensor.shard_dim_alltoall.default", "original_forward"): 2,
             ("_dtensor.shard_dim_alltoall.default", "recompute"): 2,
             ("_dtensor.shard_dim_alltoall.default", "backward"): 2,
@@ -88,9 +86,7 @@ def _assert_layer_contract(nodes, events_by_op):
             key=lambda node: node.seq_idx,
         )
         assert backward_exchanges[0].op_id in _ancestors(nodes_by_id, backward)
-        assert all(
-            backward.op_id in _ancestors(nodes_by_id, node) for node in backward_exchanges[1:]
-        )
+        assert all(backward.op_id in _ancestors(nodes_by_id, node) for node in backward_exchanges[1:])
 
 
 @pytest.mark.parametrize("rank", [0, 1], ids=["cp-first", "cp-last"])

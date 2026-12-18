@@ -630,11 +630,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "kimi_k3_1": _COMMON_OVERRIDES,
                 "multi_head_moe": _MULTI_HEAD_MOE_OVERRIDES,
                 "qwen3": _QWEN3_CP_OVERRIDES if simulation.context_parallel_degree > 1 else _QWEN3_OVERRIDES,
-                "qwen3_5": (
-                    _QWEN3_5_CP_OVERRIDES
-                    if simulation.context_parallel_degree > 1
-                    else _QWEN3_5_OVERRIDES
-                ),
+                "qwen3_5": (_QWEN3_5_CP_OVERRIDES if simulation.context_parallel_degree > 1 else _QWEN3_5_OVERRIDES),
                 "system3": _SYSTEM3_OVERRIDES,
                 # sys2mot reproduces the reference's own RMSNorm math (the
                 # compat module bridges its own classes), so the shared

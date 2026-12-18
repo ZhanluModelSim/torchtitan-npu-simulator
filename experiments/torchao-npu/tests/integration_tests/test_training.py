@@ -8,6 +8,13 @@ import copy
 import pytest
 import torch
 import torch.nn.functional as F
+from _support.reference_moe import MoE
+from _support.testing_utils import (
+    _expert_weight_filter,
+    _moe_input,
+    create_moe_model,
+    target_devices,
+)
 from torchao.float8.float8_utils import compute_error
 from torchao.quantization.qat.fake_quantize_config import Float8FakeQuantizeConfig
 from torchao.quantization.quant_api import quantize_
@@ -17,14 +24,6 @@ from torchao_npu.quantization.quant_configs import (
     MXQuantizeConfig,
 )
 from torchao_npu.wrapper_tensors import BaseTrainingWeightWrapperTensor
-
-from _support.reference_moe import MoE
-from _support.testing_utils import (
-    _expert_weight_filter,
-    _moe_input,
-    create_moe_model,
-    target_devices,
-)
 
 
 @pytest.mark.parametrize("device", target_devices)

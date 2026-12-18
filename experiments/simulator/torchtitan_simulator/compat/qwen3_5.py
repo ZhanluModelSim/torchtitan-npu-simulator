@@ -34,15 +34,14 @@ _TEXT_SPECIAL_TOKENS = {"image_id": -1, "video_id": -1}
 def _build_sequence_metadata_meta(varlen, mesh, batch, length, *, original):
     """Run the native reset AG while replacing only Meta-unreadable data reads."""
     from torch.distributed.tensor import DTensor, Replicate, Shard
+
     from torchtitan_npu.override.qwen3_5.parallelize import QwenCPMetadata
 
     expected = getattr(varlen, "_sim_qwen_cp_offsets", None)
     if expected is None or varlen.cu_seq_q.device.type != "meta":
         return original(varlen, mesh, batch, length)
     expected = tuple(int(value) for value in expected)
-    if not expected or expected[0] != 0 or any(
-        right <= left for left, right in pairwise(expected)
-    ):
+    if not expected or expected[0] != 0 or any(right <= left for left, right in pairwise(expected)):
         raise ValueError("Qwen CP expected offsets must start at zero and strictly increase")
     if expected[-1] != batch * length * mesh.size():
         raise ValueError("Qwen CP expected offsets must cover the gathered global sequence")
@@ -79,6 +78,7 @@ def _build_sequence_metadata_meta(varlen, mesh, batch, length, *, original):
         cu_cpu = torch.tensor(expected, dtype=torch.int64, device="cpu")
         actual_seq_qlen = cu_cpu[1:]
     return QwenCPMetadata(cu, cu_cpu, actual_seq_qlen, actual_seq_qlen.tolist())
+
 
 # Axis names mirror the production kernel boundaries: the Triton-Ascend GDN
 # contracts (batch, sequence, head, dim) per torchtitan_npu.ops.triton.gdn,
@@ -555,11 +555,10 @@ def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, 
 
 def install_qwen3_5_meta_support(scope):
     """Replace the Triton GDN and compiled-flex dispatches, bind the input adapter."""
-    from torchtitan.models.common.attention import FlexAttention
-    from torchtitan.models.qwen3_5.model import Qwen35Model
-
     import spmd_types
     from torch_npu.op_plugin.meta import _meta_registrations as native_meta
+    from torchtitan.models.common.attention import FlexAttention
+    from torchtitan.models.qwen3_5.model import Qwen35Model
 
     from torchtitan_npu.override.qwen3_5 import gated_delta as gdn_owner
     from torchtitan_npu.override.qwen3_5 import parallelize as qwen_parallel

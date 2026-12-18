@@ -170,8 +170,7 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     # device path keeps it.
     assert "aten.bincount.default" not in counts
     assert not any(
-        n.annotations["raw_op_type"].startswith("aten.nonzero")
-        and any(tensor.device == "meta" for tensor in n.inputs)
+        n.annotations["raw_op_type"].startswith("aten.nonzero") and any(tensor.device == "meta" for tensor in n.inputs)
         for n in nodes
     )
     gradients = workload.iteration.schedule.annotations["gradient_validation"]

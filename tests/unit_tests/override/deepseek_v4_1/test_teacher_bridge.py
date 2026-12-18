@@ -10,8 +10,8 @@ import torch
 
 from torchtitan_npu.models.deepseek_v4.cp_layout import DocChunkCPLoadBalancer
 from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
-from torchtitan_npu.override.deepseek_v4.lightning_indexer import ascendc as v4_li
 from torchtitan_npu.override import _IS_A5
+from torchtitan_npu.override.deepseek_v4.lightning_indexer import ascendc as v4_li
 from torchtitan_npu.override.deepseek_v4.sparse_attn import ascendc as v4_attn
 from torchtitan_npu.override.deepseek_v4_1.lightning_indexer import ascendc as v41_li
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn import ascendc as v41_attn
@@ -172,5 +172,7 @@ def test_packed_teacher_preserves_slots_global_scale_and_compact_gradients(monke
     if _IS_A5:
         expected_keys = list(range(1, pool_per_doc * 2 + 1))
     else:
-        expected_keys = [doc * pool_per_doc + offset + 1 for doc in range(2) for offset in range(pool_per_doc // cp_size)]
+        expected_keys = [
+            doc * pool_per_doc + offset + 1 for doc in range(2) for offset in range(pool_per_doc // cp_size)
+        ]
     assert seen["keys"].flatten().tolist() == expected_keys

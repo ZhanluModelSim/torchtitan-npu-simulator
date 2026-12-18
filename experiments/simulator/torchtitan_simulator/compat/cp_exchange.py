@@ -43,9 +43,7 @@ class _PermutationState:
 
 
 _PERMUTATION: ContextVar[_PermutationState | None] = ContextVar("simulator_cp_permutation", default=None)
-_WINDOW_FACTS: ContextVar[dict[str, Any] | None] = ContextVar(
-    "simulator_cp_window_facts", default=None
-)
+_WINDOW_FACTS: ContextVar[dict[str, Any] | None] = ContextVar("simulator_cp_window_facts", default=None)
 _SOURCE = "deepseek_v4_cp_routing_geometry_v2"
 
 
@@ -101,17 +99,9 @@ def _window_counts(
     # The local q frame is already rank-local; the native window planner uses the global row.
     query_cu = cu_seqlens
     head = DocumentRanges.build(rows, query_cu // chunks)
-    tail = (
-        DocumentRanges.build(rows, query_cu // chunks + width // 2)
-        if metadata.head is not None
-        else None
-    )
+    tail = DocumentRanges.build(rows, query_cu // chunks + width // 2) if metadata.head is not None else None
     head_prefix = DocumentRanges(head.window(cu_seqlens, window_size).start, head.start)
-    tail_prefix = (
-        None
-        if tail is None
-        else DocumentRanges(tail.window(cu_seqlens, window_size).start, tail.start)
-    )
+    tail_prefix = None if tail is None else DocumentRanges(tail.window(cu_seqlens, window_size).start, tail.start)
     owners = _locations(permutation) // width
     counts = []
     for peer in range(cp_size):
@@ -119,9 +109,7 @@ def _window_counts(
         if tail_prefix is not None:
             tail_start = torch.maximum(tail_prefix.start[peer], head.start[peer])
             tail_end = torch.maximum(tail_start, tail_prefix.end[peer])
-            tail_tokens = DocumentRanges(
-                tail_start.unsqueeze(0), tail_end.unsqueeze(0)
-            ).token_ids(0)
+            tail_tokens = DocumentRanges(tail_start.unsqueeze(0), tail_end.unsqueeze(0)).token_ids(0)
             tokens = torch.cat((tokens, tail_tokens))
             if tokens.numel() > 1:
                 tokens, _ = torch.sort(tokens)
@@ -181,9 +169,9 @@ def _retain(result: torch.Tensor, facts: dict[str, Any], source: torch.Tensor) -
 def observe_deepseek_v4_cp_exchange(scope):
     """Install CP observers before parallelize binds native forward methods."""
     from torchtitan_npu.models.deepseek_v4.context_parallel import (
-        CPAttention,
         ContextParallelCompressor,
         ContextParallelCompressorMixin,
+        CPAttention,
     )
 
     def bind_permutation(permutation: torch.Tensor) -> None:
@@ -203,12 +191,7 @@ def observe_deepseek_v4_cp_exchange(scope):
     @wraps(original_attention)
     def observe_attention(self, q, swa_k, attn_sink, attention_metadata, **kwargs):
         group = self.group
-        if (
-            q.device.type != "meta"
-            or group is None
-            or group.size() <= 1
-            or attention_metadata.xchg is None
-        ):
+        if q.device.type != "meta" or group is None or group.size() <= 1 or attention_metadata.xchg is None:
             return original_attention(self, q, swa_k, attn_sink, attention_metadata, **kwargs)
         with host_only_work():
             state = _permutation()
@@ -276,12 +259,7 @@ def observe_deepseek_v4_cp_exchange(scope):
     @wraps(original_carry)
     def observe_carry(self, x, positions):
         group = self.group
-        if (
-            x.device.type != "meta"
-            or group is None
-            or group.size() <= 1
-            or self.compress_ratio != 4
-        ):
+        if x.device.type != "meta" or group is None or group.size() <= 1 or self.compress_ratio != 4:
             return original_carry(self, x, positions)
         with host_only_work():
             ranks = _group_ranks(group)
@@ -294,9 +272,7 @@ def observe_deepseek_v4_cp_exchange(scope):
                     # Native rank zero has no predecessor and the last rank has no successor.
                     counts[sender + 1, sender] = block
                 geometry = carry_cache[key] = _geometry(counts)
-            facts = _facts(
-                geometry, tail=x.shape[2:], ranks=ranks, local=ranks.index(dist.get_rank()), plan=None
-            )
+            facts = _facts(geometry, tail=x.shape[2:], ranks=ranks, local=ranks.index(dist.get_rank()), plan=None)
         with collective_fact_scope(facts):
             result = original_carry(self, x, positions)
         with host_only_work():

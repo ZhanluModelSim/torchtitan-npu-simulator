@@ -12,6 +12,7 @@ def qwen35_debugmodel_text_cp2():
     """Text-only varlen debug factory for the real two-NPU CP smoke."""
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
     from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
+
     from torchtitan_npu.models.qwen3_5.config_registry import (
         _parallelize_long_text,
         qwen35_debugmodel_varlen_attn,
@@ -37,6 +38,7 @@ def qwen35_debugmodel_text_cp2():
         "torchtitan_npu.override.qwen3_5.gated_delta.context_parallel",
     ]
     return config
+
 
 # The Qwen3.5 launcher supplies the tokenizer and cc12m-test defaults.  Keep
 # only the common metrics switches here so the suite exercises that launcher

@@ -120,7 +120,7 @@ def _packed_segments(inputs, labels):
     for tokens, targets, positions in zip(inputs["input"], labels, inputs["positions"], strict=True):
         starts = (positions == 0).nonzero(as_tuple=True)[0].tolist()
         assert starts[0] == 0
-        for start, end in zip(starts, starts[1:] + [tokens.numel()], strict=True):
+        for start, end in zip(starts, [*starts[1:], tokens.numel()], strict=True):
             torch.testing.assert_close(positions[start:end], torch.arange(end - start))
             yield tokens[start:end].tolist(), targets[start:end].tolist()
 

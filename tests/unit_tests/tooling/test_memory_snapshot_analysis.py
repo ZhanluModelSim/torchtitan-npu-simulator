@@ -16,8 +16,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = (
-    Path(__file__).resolve().parents[3]
-    / ".agents/skills/memory-snapshot-analysis/scripts/analyze_memory_snapshot.py"
+    Path(__file__).resolve().parents[3] / ".agents/skills/memory-snapshot-analysis/scripts/analyze_memory_snapshot.py"
 )
 pytestmark = pytest.mark.tooling
 
@@ -61,9 +60,13 @@ def _run(tmp_path, snapshot, *options):
 
 def test_html_contains_sampled_category_values_and_escaped_report(tmp_path):
     snapshot = {
-        "device_traces": [[_event("segment_alloc", 1, 1024),
-                           _event("alloc", 1, 100, _frames("forward")),
-                           _event("alloc", 2, 200, _frames("backward"))]],
+        "device_traces": [
+            [
+                _event("segment_alloc", 1, 1024),
+                _event("alloc", 1, 100, _frames("forward")),
+                _event("alloc", 2, 200, _frames("backward")),
+            ]
+        ],
         "segments": [_segment(0, [_block(1, 100), _block(2, 200), _block(3, 724, "inactive")])],
     }
     review = tmp_path / "review.md"
@@ -96,10 +99,25 @@ def test_html_without_trace_explains_interactive_chart_is_unavailable(tmp_path):
 
 def test_html_uses_custom_rule_and_does_not_invent_reserved_history(tmp_path):
     rules = tmp_path / "rules.json"
-    rules.write_text(json.dumps({"rules": [{"name": "custom", "label": "自定义", "plot_label": "Custom",
-                                             "color": "#123456", "names": ["custom_op"]}]}))
-    snapshot = {"device_traces": [[_event("alloc", 1, 256, _frames("custom_op"))]],
-                "segments": [_segment(0, [_block(1, 256)])]}
+    rules.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "name": "custom",
+                        "label": "自定义",
+                        "plot_label": "Custom",
+                        "color": "#123456",
+                        "names": ["custom_op"],
+                    }
+                ]
+            }
+        )
+    )
+    snapshot = {
+        "device_traces": [[_event("alloc", 1, 256, _frames("custom_op"))]],
+        "segments": [_segment(0, [_block(1, 256)])],
+    }
 
     _run(tmp_path, snapshot, "--rules", str(rules))
 
@@ -120,8 +138,7 @@ def test_html_streams_follow_allocations_until_free_completed(tmp_path):
         _event("alloc", 30, 50),
         {**_event("alloc", 20, 30), "stream": 1},
     ]
-    snapshot = {"device_traces": [events],
-                "segments": [_segment(0, [_block(20, 30), _block(30, 50), _block(40, 400)])]}
+    snapshot = {"device_traces": [events], "segments": [_segment(0, [_block(20, 30), _block(30, 50), _block(40, 400)])]}
 
     _, rows, _ = _run(tmp_path, snapshot, "--weight-baseline-bytes", "400")
 
@@ -131,8 +148,10 @@ def test_html_streams_follow_allocations_until_free_completed(tmp_path):
     assert data["points"][2]["streams"] == {"stream:1": 100, "stream:2": 200}
     assert data["points"][3]["streams"] == {"stream:2": 200}
     assert data["points"][5]["streams"] == {"stream:1": 30, "unknown": 50}
-    assert all(sum(point["streams"].values()) == int(row["dynamic_total_bytes"])
-               for point, row in zip(data["points"], rows))
+    assert all(
+        sum(point["streams"].values()) == int(row["dynamic_total_bytes"])
+        for point, row in zip(data["points"], rows, strict=False)
+    )
     assert data["baseline"] == 400
 
 
@@ -196,16 +215,23 @@ def test_traced_stackless_allocation_is_dynamic_not_weight_baseline(tmp_path):
 @pytest.mark.parametrize("with_trace", [True, False], ids=["trace", "segments_only"])
 def test_pending_free_remains_active_and_is_excluded_from_cache(tmp_path, state, with_trace):
     snapshot = {
-        "device_traces": [[
-            _event("alloc", 1024, 512, _frames("backward")),
-            _event("free_requested", 1024, 512),
-            _event("alloc", 2048, 256, _frames("_fused_adam")),
-        ]],
-        "segments": [_segment(0, [
-            _block(1024, 512, state, _frames("backward")),
-            _block(2048, 256, frames=_frames("_fused_adam")),
-            _block(4096, 256, "inactive"),
-        ])],
+        "device_traces": [
+            [
+                _event("alloc", 1024, 512, _frames("backward")),
+                _event("free_requested", 1024, 512),
+                _event("alloc", 2048, 256, _frames("_fused_adam")),
+            ]
+        ],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(1024, 512, state, _frames("backward")),
+                    _block(2048, 256, frames=_frames("_fused_adam")),
+                    _block(4096, 256, "inactive"),
+                ],
+            )
+        ],
     }
     if not with_trace:
         snapshot["device_traces"] = []
@@ -221,7 +247,8 @@ def test_pending_free_remains_active_and_is_excluded_from_cache(tmp_path, state,
     assert payload["static"]["active_by_category"] == {"backward_intermediate": 512, "optimizer_state": 256}
     allocations = payload["top_final_allocations"]
     assert [(item["address"], item["size_bytes"], item["state"]) for item in allocations] == [
-        (1024, 512, state), (2048, 256, "active_allocated"),
+        (1024, 512, state),
+        (2048, 256, "active_allocated"),
     ]
 
 
@@ -258,12 +285,18 @@ def test_oom_preserves_failure_state_through_cleanup_reuse_and_downsampling(tmp_
     assert failures[0]["state_before"]["by_category"] == {"forward_working_set": 100, "backward_intermediate": 200}
     pending = next(item for item in failures[0]["state_before"]["top_allocations"] if item["address"] == 10)
     assert (pending["size_bytes"], pending["alloc_event_index"], pending["stream"], pending["pending_free"]) == (
-        100, 1, 1, True,
+        100,
+        1,
+        1,
+        True,
     )
     reused = failures[2]["state_before"]["top_allocations"]
     assert len(reused) == 1
     assert (reused[0]["address"], reused[0]["size_bytes"], reused[0]["alloc_event_index"], reused[0]["category"]) == (
-        20, 50, 10, "optimizer_state",
+        20,
+        50,
+        10,
+        "optimizer_state",
     )
     assert payload["replay"]["alloc_count"] == 3
     assert payload["replay"]["duplicate_alloc"] == payload["replay"]["unmatched_free_completed"] == 0
@@ -286,11 +319,12 @@ def test_oom_preserves_failure_state_through_cleanup_reuse_and_downsampling(tmp_
     assert "不能代替 OOM 现场" in report
 
 
-@pytest.mark.parametrize("segment_events", [[], [_event("segment_alloc", 8192, 2048)]],
-                         ids=["missing_history", "negative_initial"])
+@pytest.mark.parametrize(
+    "segment_events", [[], [_event("segment_alloc", 8192, 2048)]], ids=["missing_history", "negative_initial"]
+)
 def test_oom_without_prior_allocations_keeps_unknown_history_and_static_pending_block(tmp_path, segment_events):
     snapshot = {
-        "device_traces": [segment_events + [_event("oom", 64, 4096)]],
+        "device_traces": [[*segment_events, _event("oom", 64, 4096)]],
         "segments": [_segment(0, [_block(1024, 512, "active_awaiting_free")])],
     }
 
@@ -341,7 +375,9 @@ def test_missing_selected_device_segments_reports_zero_with_warning(tmp_path, re
     assert payload["static"]["segment_count"] == 0
     assert payload["snapshot"]["no_matching_segments_for_selected_device"] is True
     assert {key: payload["snapshot"][key] for key in ("reserved_bytes", "allocated_bytes", "active_bytes")} == {
-        "reserved_bytes": 0, "allocated_bytes": 0, "active_bytes": 0,
+        "reserved_bytes": 0,
+        "allocated_bytes": 0,
+        "active_bytes": 0,
     }
     assert payload["dynamic_peak"]["bytes"] == 10
     assert "没有与所选设备 0 匹配的 segment" in stderr
@@ -355,47 +391,94 @@ def test_missing_selected_device_segments_reports_zero_with_warning(tmp_path, re
         (_frames("forward", "models/moe/experts.py") + _frames("forward_backward_step"), "forward_working_set"),
         (_frames("cross_entropy") + _frames("forward_backward_step"), "forward_working_set"),
         (_frames("apply", "torch/autograd/function.py") + _frames("forward_backward_step"), "other"),
-        (_frames("forward") + _frames("recompute_fn", "torch/utils/checkpoint.py")
-         + _frames("custom_kernel_post_backward"), "activation_recompute"),
+        (
+            _frames("forward")
+            + _frames("recompute_fn", "torch/utils/checkpoint.py")
+            + _frames("custom_kernel_post_backward"),
+            "activation_recompute",
+        ),
         (_frames("custom_kernel_post_backward") + _frames("backward"), "backward_intermediate"),
         (_frames("post_backward", "torch/distributed/fsdp/_fsdp_param_group.py"), "gradient"),
         (_frames("_zeropower_via_newtonschulz", "torchtitan/distributed/flex_shard/dist_muon.py"), "optimizer_state"),
         (_frames("append_bucket", "torchtitan_npu/override/common/optimizer.py"), "optimizer_state"),
-        (_frames("wait_for_unshard", "torch/distributed/fsdp/_fsdp_param_group.py")
-         + _frames("checkpoint", "torch/utils/checkpoint.py"), "fsdp_communication"),
-        (_frames("all_gather_into_tensor", "torch/distributed/distributed_c10d.py")
-         + _frames("forward", "models/transformer.py"), "forward_working_set"),
+        (
+            _frames("wait_for_unshard", "torch/distributed/fsdp/_fsdp_param_group.py")
+            + _frames("checkpoint", "torch/utils/checkpoint.py"),
+            "fsdp_communication",
+        ),
+        (
+            _frames("all_gather_into_tensor", "torch/distributed/distributed_c10d.py")
+            + _frames("forward", "models/transformer.py"),
+            "forward_working_set",
+        ),
         (_frames("prefetch", "input_pipeline.py"), "other"),
         (_frames("post_backward", "custom_autograd.py") + _frames("backward"), "backward_intermediate"),
         (_frames("save_checkpoint", "training/checkpoint.py"), "other"),
         (_frames("replay", "torch/cuda/graphs.py"), "other"),
-        (_frames("save_for_backward", "torch/autograd/function.py")
-         + _frames("forward", "models/convolution.py"), "forward_working_set"),
-        (_frames("forward", "models/convolution.py") + _frames("closure", "train.py")
-         + _frames("step", "torch/optim/lbfgs.py"), "forward_working_set"),
-        (_frames("_engine_run_backward", "torch/autograd/graph.py") + _frames("closure", "train.py")
-         + _frames("step", "torch/optim/lbfgs.py"), "backward_intermediate"),
+        (
+            _frames("save_for_backward", "torch/autograd/function.py") + _frames("forward", "models/convolution.py"),
+            "forward_working_set",
+        ),
+        (
+            _frames("forward", "models/convolution.py")
+            + _frames("closure", "train.py")
+            + _frames("step", "torch/optim/lbfgs.py"),
+            "forward_working_set",
+        ),
+        (
+            _frames("_engine_run_backward", "torch/autograd/graph.py")
+            + _frames("closure", "train.py")
+            + _frames("step", "torch/optim/lbfgs.py"),
+            "backward_intermediate",
+        ),
         (_frames("_single_tensor_sgd", "torch/optim/sgd.py"), "optimizer_state"),
         (_frames("_init_group", "torch/optim/adamw.py"), "optimizer_state"),
         (_frames("_add_grad", "torch/optim/lbfgs.py") + _frames("step", "torch/optim/lbfgs.py"), "optimizer_state"),
-        (_frames("forward", "models/convolution.py")
-         + _frames("backward", "torch/utils/checkpoint.py")
-         + _frames("_engine_run_backward", "torch/autograd/graph.py"), "activation_recompute"),
-        (_frames("_engine_run_backward", "torch/autograd/graph.py")
-         + _frames("backward", "torch/utils/checkpoint.py"), "backward_intermediate"),
-        (_frames("forward", "models/transformer.py")
-         + _frames("checkpoint", "torch/utils/checkpoint.py"), "activation_checkpoint"),
-        (_frames("prefetch", "input_pipeline.py")
-         + _frames("_call_impl", "torch/distributed/fsdp/_fully_shard.py"), "other"),
+        (
+            _frames("forward", "models/convolution.py")
+            + _frames("backward", "torch/utils/checkpoint.py")
+            + _frames("_engine_run_backward", "torch/autograd/graph.py"),
+            "activation_recompute",
+        ),
+        (
+            _frames("_engine_run_backward", "torch/autograd/graph.py")
+            + _frames("backward", "torch/utils/checkpoint.py"),
+            "backward_intermediate",
+        ),
+        (
+            _frames("forward", "models/transformer.py") + _frames("checkpoint", "torch/utils/checkpoint.py"),
+            "activation_checkpoint",
+        ),
+        (
+            _frames("prefetch", "input_pipeline.py") + _frames("_call_impl", "torch/distributed/fsdp/_fully_shard.py"),
+            "other",
+        ),
     ],
     ids=[
-        "fsdp_all_gather", "moe_expert_forward", "loss_forward", "autograd_forward_apply",
-        "checkpoint_recompute_nested_in_backward", "custom_backward_is_not_fsdp_reduce",
-        "fsdp_post_backward", "muon_workspace", "optimizer_state_bucket", "fsdp_inside_checkpoint",
-        "non_fsdp_collective", "input_prefetch", "custom_post_backward", "disk_checkpoint",
-        "cuda_graph_replay", "regular_autograd_saved_tensor", "optimizer_closure_forward",
-        "optimizer_closure_backward", "sgd_state", "adamw_state", "lbfgs_update",
-        "reentrant_checkpoint_recompute", "reentrant_checkpoint_backward", "checkpoint_forward",
+        "fsdp_all_gather",
+        "moe_expert_forward",
+        "loss_forward",
+        "autograd_forward_apply",
+        "checkpoint_recompute_nested_in_backward",
+        "custom_backward_is_not_fsdp_reduce",
+        "fsdp_post_backward",
+        "muon_workspace",
+        "optimizer_state_bucket",
+        "fsdp_inside_checkpoint",
+        "non_fsdp_collective",
+        "input_prefetch",
+        "custom_post_backward",
+        "disk_checkpoint",
+        "cuda_graph_replay",
+        "regular_autograd_saved_tensor",
+        "optimizer_closure_forward",
+        "optimizer_closure_backward",
+        "sgd_state",
+        "adamw_state",
+        "lbfgs_update",
+        "reentrant_checkpoint_recompute",
+        "reentrant_checkpoint_backward",
+        "checkpoint_forward",
         "prefetch_requires_same_frame_framework_evidence",
     ],
 )
@@ -407,18 +490,33 @@ def test_default_rules_require_specific_communication_or_backward_evidence(tmp_p
 
 def test_custom_rule_context_and_callback_boundary_survive_json_round_trip(tmp_path):
     rules_path = tmp_path / "rules.json"
-    rules_path.write_text(json.dumps({"rules": [
-        {"name": "vendor_operation", "exact_names": "forward", "required_files": "vendor/custom.py",
-         "stop_names": "CLOSURE"},
-        {"name": "generic_forward", "names": ["forward"]},
-        {"name": "optimizer_state", "label": "应用缓存", "exact_names": "allocate_cache"},
-    ]}))
-    snapshot = {"device_traces": [[
-        _event("alloc", 1024, 128, _frames("forward", "vendor/custom.py")),
-        _event("alloc", 2048, 256, _frames("forward", "network.py")),
-        _event("alloc", 4096, 512, _frames("closure", "train.py") + _frames("forward", "vendor/custom.py")),
-        _event("alloc", 8192, 64, _frames("allocate_cache", "application/cache.py")),
-    ]], "segments": []}
+    rules_path.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "name": "vendor_operation",
+                        "exact_names": "forward",
+                        "required_files": "vendor/custom.py",
+                        "stop_names": "CLOSURE",
+                    },
+                    {"name": "generic_forward", "names": ["forward"]},
+                    {"name": "optimizer_state", "label": "应用缓存", "exact_names": "allocate_cache"},
+                ]
+            }
+        )
+    )
+    snapshot = {
+        "device_traces": [
+            [
+                _event("alloc", 1024, 128, _frames("forward", "vendor/custom.py")),
+                _event("alloc", 2048, 256, _frames("forward", "network.py")),
+                _event("alloc", 4096, 512, _frames("closure", "train.py") + _frames("forward", "vendor/custom.py")),
+                _event("alloc", 8192, 64, _frames("allocate_cache", "application/cache.py")),
+            ]
+        ],
+        "segments": [],
+    }
 
     payload, _, _ = _run(tmp_path, snapshot, "--rules", str(rules_path))
     rules_path.write_text(json.dumps({"rules": payload["rules"]}))
@@ -438,9 +536,18 @@ def test_custom_rule_context_and_callback_boundary_survive_json_round_trip(tmp_p
 
 
 def test_empty_trace_reports_static_state_with_warning(tmp_path):
-    snapshot = {"device_traces": [], "segments": [_segment(0, [
-        _block(1024, 512), _block(2048, 128, frames=_frames("_fused_adam")),
-    ])]}
+    snapshot = {
+        "device_traces": [],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(1024, 512),
+                    _block(2048, 128, frames=_frames("_fused_adam")),
+                ],
+            )
+        ],
+    }
 
     payload, rows, stderr = _run(tmp_path, snapshot)
 
@@ -519,17 +626,29 @@ def test_category_highwater_survives_envelope_away_from_total_peak(tmp_path):
         _event("free_completed", 4096, 512),
         _event("alloc", 8192, 256, _frames("backward")),
     ]
-    snapshot = {"device_traces": [events], "segments": [_segment(0, [
-        _block(1024, 128), _block(2048, 1024, "inactive"),
-        _block(4096, 512, "inactive"), _block(8192, 256),
-    ])]}
+    snapshot = {
+        "device_traces": [events],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(1024, 128),
+                    _block(2048, 1024, "inactive"),
+                    _block(4096, 512, "inactive"),
+                    _block(8192, 256),
+                ],
+            )
+        ],
+    }
 
     payload, rows, _ = _run(tmp_path, snapshot, "--max-points", "1")
 
     assert payload["dynamic_peak"]["bytes"] == 1152
     assert payload["dynamic_peak"]["by_category"] == {"other": 128, "forward_working_set": 1024}
     assert payload["timeline"]["category_peaks"]["optimizer_state"] == {
-        "bytes": 512, "event_index": 3, "trace_event_index": 3,
+        "bytes": 512,
+        "event_index": 3,
+        "trace_event_index": 3,
     }
     assert any(int(row["event_index"]) == 3 and int(row["optimizer_state"]) == 512 for row in rows)
     assert payload["final_active"]["by_category"] == {"other": 128, "backward_intermediate": 256}
@@ -542,14 +661,25 @@ def test_cli_generates_png_with_downsampled_large_and_small_categories(tmp_path)
     image = pytest.importorskip("matplotlib.image")
     forward = _frames("forward")
     backward = _frames("backward")
-    snapshot = {"device_traces": [[
-        _event("segment_alloc", 8192, 8 * 1024**2),
-        _event("alloc", 8192, 4 * 1024**2, forward),
-        _event("alloc", 16384, 4096, backward),
-        _event("free_completed", 16384, 4096),
-    ]], "segments": [_segment(0, [
-        _block(8192, 4 * 1024**2, frames=forward), _block(16384, 4 * 1024**2, "inactive"),
-    ])]}
+    snapshot = {
+        "device_traces": [
+            [
+                _event("segment_alloc", 8192, 8 * 1024**2),
+                _event("alloc", 8192, 4 * 1024**2, forward),
+                _event("alloc", 16384, 4096, backward),
+                _event("free_completed", 16384, 4096),
+            ]
+        ],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(8192, 4 * 1024**2, frames=forward),
+                    _block(16384, 4 * 1024**2, "inactive"),
+                ],
+            )
+        ],
+    }
     path = tmp_path / "snapshot.pickle"
     path.write_bytes(pickle.dumps(snapshot))
 
@@ -645,9 +775,18 @@ def test_reserved_tracks_segment_lifecycle_independently_of_tensor_frees(tmp_pat
         _event("segment_unmap", 21024, 1024),
         _event("alloc", 20000, 64, _frames("forward")),
     ]
-    snapshot = {"device_traces": [events], "segments": [_segment(0, [
-        _block(20000, 64), _block(20064, 1472, "inactive"),
-    ])]}
+    snapshot = {
+        "device_traces": [events],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(20000, 64),
+                    _block(20064, 1472, "inactive"),
+                ],
+            )
+        ],
+    }
     options = [] if baseline is None else ["--weight-baseline-bytes", str(baseline)]
 
     payload, rows, _ = _run(tmp_path, snapshot, *options)
@@ -664,14 +803,26 @@ def test_reserved_tracks_segment_lifecycle_independently_of_tensor_frees(tmp_pat
 
 
 def test_reserved_peak_between_tensor_events_survives_downsampling(tmp_path):
-    snapshot = {"device_traces": [[
-        _event("alloc", 1024, 64, _frames("forward")),
-        _event("segment_alloc", 8192, 4096),
-        _event("segment_free", 8192, 4096),
-        _event("alloc", 2048, 128, _frames("forward")),
-    ]], "segments": [_segment(0, [
-        _block(1024, 64), _block(2048, 128), _block(4096, 832, "inactive"),
-    ])]}
+    snapshot = {
+        "device_traces": [
+            [
+                _event("alloc", 1024, 64, _frames("forward")),
+                _event("segment_alloc", 8192, 4096),
+                _event("segment_free", 8192, 4096),
+                _event("alloc", 2048, 128, _frames("forward")),
+            ]
+        ],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(1024, 64),
+                    _block(2048, 128),
+                    _block(4096, 832, "inactive"),
+                ],
+            )
+        ],
+    }
 
     payload, rows, _ = _run(tmp_path, snapshot, "--max-points", "1")
 
@@ -682,15 +833,22 @@ def test_reserved_peak_between_tensor_events_survives_downsampling(tmp_path):
 
 
 def test_reserved_uses_selected_device_and_preserves_raw_trace_indices(tmp_path):
-    snapshot = {"device_traces": {"0": [
-        _event("segment_alloc", 8192, 16384),
-    ], "1": [
-        {"action": "snapshot"}, _event("segment_map", 2048, 1024),
-        _event("alloc", 2048, 128, _frames("forward")),
-    ]}, "segments": [
-        _segment(0, [_block(8192, 16384, "inactive")]),
-        _segment(1, [_block(2048, 128), _block(4096, 1920, "inactive")]),
-    ]}
+    snapshot = {
+        "device_traces": {
+            "0": [
+                _event("segment_alloc", 8192, 16384),
+            ],
+            "1": [
+                {"action": "snapshot"},
+                _event("segment_map", 2048, 1024),
+                _event("alloc", 2048, 128, _frames("forward")),
+            ],
+        },
+        "segments": [
+            _segment(0, [_block(8192, 16384, "inactive")]),
+            _segment(1, [_block(2048, 128), _block(4096, 1920, "inactive")]),
+        ],
+    }
 
     payload, rows, _ = _run(tmp_path, snapshot, "--trace-index", "1")
 
@@ -702,15 +860,21 @@ def test_reserved_uses_selected_device_and_preserves_raw_trace_indices(tmp_path)
     assert payload["dynamic_peak"]["trace_event_index"] == 2
 
 
-@pytest.mark.parametrize("segment_events", [
-    [],
-    [_event("segment_alloc", 8192, 2048)],
-    [_event("segment_free", 8192, 2048), _event("segment_alloc", 8192, 2048)],
-    [_event("segment_map", 8192, 0)],
-], ids=["missing_history", "negative_initial", "negative_intermediate", "invalid_size"])
+@pytest.mark.parametrize(
+    "segment_events",
+    [
+        [],
+        [_event("segment_alloc", 8192, 2048)],
+        [_event("segment_free", 8192, 2048), _event("segment_alloc", 8192, 2048)],
+        [_event("segment_map", 8192, 0)],
+    ],
+    ids=["missing_history", "negative_initial", "negative_intermediate", "invalid_size"],
+)
 def test_unavailable_reserved_history_keeps_final_value_without_fabricating_curve(tmp_path, segment_events):
-    snapshot = {"device_traces": [segment_events + [_event("alloc", 1024, 128, _frames("forward"))]],
-                "segments": [_segment(0, [_block(1024, 128), _block(2048, 896, "inactive")])]}
+    snapshot = {
+        "device_traces": [[*segment_events, _event("alloc", 1024, 128, _frames("forward"))]],
+        "segments": [_segment(0, [_block(1024, 128), _block(2048, 896, "inactive")])],
+    }
 
     payload, rows, stderr = _run(tmp_path, snapshot)
 
@@ -740,9 +904,18 @@ def test_category_dynamics_keep_async_release_and_peak_recovery_without_sampling
         _event("alloc", 32768, 20, forward),
         _event("free_completed", 16384, 40),
     ]
-    snapshot = {"device_traces": [events], "segments": [_segment(0, [
-        _block(32768, 20, frames=forward), _block(65536, 4076, "inactive"),
-    ])]}
+    snapshot = {
+        "device_traces": [events],
+        "segments": [
+            _segment(
+                0,
+                [
+                    _block(32768, 20, frames=forward),
+                    _block(65536, 4076, "inactive"),
+                ],
+            )
+        ],
+    }
 
     payload, rows, _ = _run(tmp_path, snapshot, "--max-points", "1")
 
@@ -763,7 +936,9 @@ def test_category_dynamics_keep_async_release_and_peak_recovery_without_sampling
     dynamics = payload["timeline"]["category_dynamics"]["forward_working_set"]
     assert {key: dynamics[key] for key in expected} == expected
     assert payload["timeline"]["category_peaks"]["forward_working_set"] == {
-        "bytes": 240, "event_index": 9, "trace_event_index": 9,
+        "bytes": 240,
+        "event_index": 9,
+        "trace_event_index": 9,
     }
     assert len(rows) < len(events)
     assert payload["final_active"]["by_category"] == {"forward_working_set": 20}
@@ -773,8 +948,10 @@ def test_source_review_preserves_verified_markdown_in_report(tmp_path):
     review_path = tmp_path / "source_review.md"
     review = "## 调用栈核验\n\n`engine.py:27` 分配缓存，引用在迭代末释放。\n"
     review_path.write_text(review, encoding="utf-8")
-    snapshot = {"device_traces": [[_event("alloc", 1024, 128, _frames("forward"))]],
-                "segments": [_segment(0, [_block(1024, 128)])]}
+    snapshot = {
+        "device_traces": [[_event("alloc", 1024, 128, _frames("forward"))]],
+        "segments": [_segment(0, [_block(1024, 128)])],
+    }
 
     payload, _, _ = _run(tmp_path, snapshot, "--source-review", str(review_path))
 
@@ -790,8 +967,16 @@ def test_missing_source_review_fails_instead_of_claiming_source_verification(tmp
     review_path = tmp_path / "missing_review.md"
 
     result = subprocess.run(
-        [sys.executable, str(SCRIPT), str(snapshot_path), "--output-dir", str(tmp_path),
-         "--no-plot", "--source-review", str(review_path)],
+        [
+            sys.executable,
+            str(SCRIPT),
+            str(snapshot_path),
+            "--output-dir",
+            str(tmp_path),
+            "--no-plot",
+            "--source-review",
+            str(review_path),
+        ],
         capture_output=True,
         text=True,
     )

@@ -252,7 +252,7 @@ def test_full_recovers_non_tensor_attrs_with_recomputed_node_names(boxed_codegen
     )
 
     compiled = compile_pass(gm, (x,))
-    runtime_metadata = tuple([2.0])
+    runtime_metadata = (2.0,)
     compiled._opaque_obj0 = runtime_metadata
     received = []
 
@@ -284,5 +284,5 @@ def test_boxed_region_reports_unrecoverable_placeholder():
     graph.output(missing)
     gm = torch.fx.GraphModule({}, graph)
 
-    with pytest.raises(KeyError, match="missing_metadata.*no recoverable module attribute"):
+    with pytest.raises(KeyError, match=r"missing_metadata.*no recoverable module attribute"):
         inductor_passes._compile_boxed_region(gm, {})

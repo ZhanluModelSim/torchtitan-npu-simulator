@@ -5,6 +5,7 @@
 
 """Exercise real CP collectives on both sides of the CANN attention call."""
 
+import itertools
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -35,7 +36,7 @@ def _tensor_slice(mesh):
 
 def _metadata(offsets):
     boundaries = torch.tensor(offsets, dtype=torch.int32)
-    maximum = max(end - start for start, end in zip(offsets[:-1], offsets[1:], strict=True))
+    maximum = max(end - start for start, end in itertools.pairwise(offsets))
     return build_sequence_metadata(VarlenMetadata(boundaries, boundaries, maximum, maximum), None, _BATCH, _WIDTH)
 
 

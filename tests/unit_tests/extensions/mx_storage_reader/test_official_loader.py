@@ -12,8 +12,8 @@ import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 from safetensors.torch import save_file
-from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint._hf_utils import CUSTOM_METADATA_KEY, SAVED_OFFSETS_KEY
+from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata
 from torch.distributed.checkpoint.planner import LoadPlan
@@ -28,9 +28,7 @@ def _write_package(path: Path, shards: dict[str, dict], offsets: dict[str, dict[
     for name, tensors in shards.items():
         metadata = None
         if name in offsets:
-            metadata = {
-                CUSTOM_METADATA_KEY: json.dumps({k: {SAVED_OFFSETS_KEY: v} for k, v in offsets[name].items()})
-            }
+            metadata = {CUSTOM_METADATA_KEY: json.dumps({k: {SAVED_OFFSETS_KEY: v} for k, v in offsets[name].items()})}
         save_file(tensors, str(path / name), metadata=metadata)
         weight_map.update(dict.fromkeys(tensors, name))
     (path / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
@@ -216,7 +214,7 @@ def test_official_rejects_orphan_fp8_without_scale_targeted(tmp_path):
     )
     reader = OfficialMxHuggingFaceStorageReader(str(tmp_path), table_shapes={})
     target = {"layers.0.attn.wq.weight": torch.empty(2, 32)}
-    with pytest.raises(CheckpointException, match="layers.0.attn.wq.weight"):
+    with pytest.raises(CheckpointException, match=r"layers.0.attn.wq.weight"):
         dcp.load(target, storage_reader=reader)
 
 

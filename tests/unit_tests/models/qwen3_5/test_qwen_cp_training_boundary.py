@@ -7,7 +7,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
-from itertools import accumulate, groupby
+from itertools import accumulate, groupby, pairwise
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -47,7 +47,7 @@ def _expected_local_mask(rows, packed_order, local_positions):
     query_lengths, key_lengths, gather_indices = [], [], []
     for batch_index, lengths in enumerate(rows):
         boundaries = [0, *accumulate(lengths)]
-        for start, end in zip(boundaries[:-1], boundaries[1:], strict=True):
+        for start, end in pairwise(boundaries):
             queries = [token for token in local_positions if start <= token < end]
             for _, run in groupby(enumerate(queries), lambda item: item[1] - item[0]):
                 contiguous = [token for _, token in run]
@@ -93,8 +93,8 @@ def _assert_training_batch(trainer, model, rows, cp_mesh, layout, *, forward_off
     assert quadratic.cu_seq_q.tolist() == q_offsets
     assert quadratic.cu_seq_k.tolist() == k_offsets
     assert quadratic.k_global_gather_indices.tolist() == gather
-    assert quadratic.max_q == max(b - a for a, b in zip(q_offsets[:-1], q_offsets[1:], strict=True))
-    assert quadratic.max_k == max(b - a for a, b in zip(k_offsets[:-1], k_offsets[1:], strict=True))
+    assert quadratic.max_q == max(b - a for a, b in pairwise(q_offsets))
+    assert quadratic.max_k == max(b - a for a, b in pairwise(k_offsets))
 
     if forward_offsets is not None:
         # Use the actual registered forward pre-hooks. Stop at the model
