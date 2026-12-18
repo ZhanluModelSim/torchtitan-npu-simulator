@@ -288,7 +288,8 @@ def test_dsa_full_checkpoint_offloads_one_ple_slice_per_layer():
 
 
 @pytest.mark.parametrize("fused", [False, True])
-def test_dsa_empty_expert_owner_keeps_backward_and_collectives(fused):
+@pytest.mark.parametrize("absorb", [False, True])
+def test_dsa_empty_expert_owner_keeps_backward_and_collectives(fused, absorb):
     run = simulate(
         SimulationConfig(
             config="omni100t_dsa_tiny_host",
@@ -297,6 +298,7 @@ def test_dsa_empty_expert_owner_keeps_backward_and_collectives(fused):
             expert_parallel_degree=8,
             logical_rank=7,
             enable_omni_fusion=fused,
+            omni_absorb_router_scores=absorb,
         )
     )
     annotations = run.iteration.schedule.annotations
@@ -537,6 +539,65 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
         for node in fwd
         if node.annotations["raw_op_type"] == "torchtitan_npu.npu_moe_re_routing.default"
     )
+
+
+@pytest.mark.parametrize("fused, prefetch", [(False, False), (True, False), (True, True)])
+def test_dsa_ep_absorbs_scores_before_down_projection(fused, prefetch):
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            world_size=8,
+            expert_parallel_degree=2,
+            seq_len=8,
+            enable_omni_fusion=fused,
+            omni_absorb_router_scores=True,
+            omni_engram_residency="npu" if prefetch else None,
+            enable_omni_engram_prefetch=prefetch,
+            memory_offload_ac_saved_tensors=True,
+        )
+    )
+    annotations = run.iteration.schedule.annotations
+    assert "model.layers.2.ffn.router.weight" in annotations["gradient_validation"]
+    assert annotations["capture_validation"]["graph_acyclic"]
+    for phase in ("s0_F", "s0_B"):
+        exchanges = [
+            node
+            for node in run.step_templates[phase].nodes.values()
+            if node.op_type == "all_to_all" and node.inputs[0].shape == (16, 1) and node.inputs[0].dtype == "float32"
+        ]
+        assert len(exchanges) == 10
+        if fused:
+            payload_streams = {
+                node.annotations["stream_id"]
+                for node in run.step_templates[phase].nodes.values()
+                if node.op_type == "all_to_all" and node.inputs[0].shape == (16, 65)
+            }
+            assert len(payload_streams) == 1
+            assert {node.annotations["stream_id"] for node in exchanges} == payload_streams
+
+    if prefetch:
+        nodes = [node for step in run.step_templates.values() for node in step.nodes.values()]
+        assert not any(node.attrs.get("engram_transfer") for node in nodes)
+        for op in ("virt.omni_fast_weights.default", "virt.omni_fast_weights_backward.default"):
+            assert sum(node.annotations["raw_op_type"] == op for node in nodes) == 4
+
+    plan = annotations["memory_plan"]
+    lifetimes = {tensor.tensor_id: tensor for tensor in plan.tensor_lifetimes}
+    saved = [
+        lifetimes[record.tensor_id]
+        for record in plan._activation_prefetch_records()
+        if record.checkpoint_id == "part0:layers.2"
+    ]
+    assert any(t.shape == (16, 24) and t.dtype == "bfloat16" for t in saved)
+    assert not any(t.shape == (16, 24) and t.dtype == "float32" for t in saved)
+    assert not any(t.shape == (16, 64) and "_wrap_tensor_autograd" in t.producer_raw_op for t in saved)
+
+
+def test_omni_absorb_router_scores_requires_dsa_ep():
+    with pytest.raises(ValueError, match="omni_absorb_router_scores"):
+        prepare_config(SimulationConfig(config="omni100t_dsa_tiny", omni_absorb_router_scores=True))
+    with pytest.raises(ValueError, match="must be boolean"):
+        SimulationConfig(config="omni100t_dsa_tiny", omni_absorb_router_scores="false").validate()
 
 
 def test_dsa_fused_ep_rejects_excessive_permute_indices():

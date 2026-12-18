@@ -76,6 +76,8 @@ python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 2048 \
 
 普通参数在完整 DP 组内分片。专家权重按连续专家划分，每个 owner 把专家矩阵按行展开，交给同一 EP 位置的 FSDP 组分片。第二个示例每个 owner 负责 16 个专家，专家分片组有 96 个 rank。FSDP 聚齐后才恢复本地三维矩阵。上面两个配置保留原始稠密记忆表，按层聚齐。即使常驻分片很小，整表和稠密梯度仍可能超过单卡容量。
 
+Omni100T DSA 多卡 Meta 捕获（EP > 1）可用 `--simulation.omni-absorb-router-scores` 或 `SimulationConfig(omni_absorb_router_scores=True)`。默认在 Combine 时加权。开启后，FP32 路由分数随 Dispatch 单独交换，经过与 token 相同的专家重排，在通道掩码后、Down 投影前相乘。Combine 只求和。反向增加分数梯度交换，省去为计算路由梯度保存完整专家输出的开销。BF16 舍入位置会变化。普通和融合 EP 都支持此选项。
+
 在 Omni100T DSA 的 Meta 捕获中，追加 `--simulation.enable-omni-fusion` 可将 Fast Weights 的整块递推捕获为一对虚拟前反向算子。投影、K 归一化和更新门保留在图中。每层从空状态开始，序列长度需为 `fw_chunk` 的整数倍（参考配置 64，Tiny 为 4）。有历史状态、尾块不完整或只读时保留原始计算。详见[张量语义](docs/custom-tensor-semantics.md#已覆盖边界)。
 
 要模拟主机驻留的记忆表，可选择 `omni100t_dsa_tiny_host` 或 `omni100t_dsa_host`。以下示例同时启用保存激活和普通优化器状态的卸载。两项开关不影响记忆表本身的分片和驻留。

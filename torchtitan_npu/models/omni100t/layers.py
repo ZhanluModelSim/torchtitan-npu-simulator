@@ -138,6 +138,7 @@ class Omni100TDsaGeometry(TinyGeometry):
     dsa_index_dim: int = 8
     dsa_tie_eps: float = 1e-4
     host_engram: bool = False
+    absorb_router_scores: bool = False
 
     @classmethod
     def reference(cls) -> "Omni100TDsaGeometry":
@@ -551,7 +552,11 @@ class MoE(Module):
             raise ValueError("Omni expert count must be divisible by EP")
         self._debug_force_load_balance = True
         self.token_dispatcher = ChannelDispatcher(
-            ChannelDispatcher.Config(num_experts=self.cfg.n_experts, top_k=round(self.cfg.k_avg))
+            ChannelDispatcher.Config(
+                num_experts=self.cfg.n_experts,
+                top_k=round(self.cfg.k_avg),
+                absorb_router_scores=self.cfg.absorb_router_scores,
+            )
         )
         self.token_dispatcher.wire_meshes(ep_mesh=mesh)
         for name in ("w_gate", "w_up", "w_down"):
@@ -561,7 +566,7 @@ class MoE(Module):
             flat = weight.detach().flatten(0, 1)
             setattr(self, name, nn.Parameter(distribute_tensor(flat, mesh, [Shard(0)])))
 
-    def _grouped_experts(self, payload, counts):
+    def _grouped_experts(self, payload, counts, *, routed_scores: torch.Tensor | None = None):
         c = self.cfg
         # A zero/one-row narrow can be contiguous with a D+1 row stride.
         # The grouped matmul ABI requires an aligned row even on empty owners.
@@ -585,6 +590,10 @@ class MoE(Module):
         up = project(tokens, self.w_up, c.expert_ff, c.d_model)
         mask = torch.arange(active, device=tokens.device) < widths
         hidden = gated_activation(up, gate) * mask
+        if routed_scores is not None:
+            # Apply each route once, after masking and before the bias-free down projection.
+            # A non-scalar FP32 score promotes the multiply without saving an FP32 copy of hidden.
+            hidden = (hidden * routed_scores.float().reshape(-1, 1)).to(hidden.dtype)
         return project(hidden, self.w_down, c.d_model, c.expert_ff).to(payload.dtype)
 
     def _dispatch_balanced(self, x, keep, weights):
@@ -602,7 +611,7 @@ class MoE(Module):
 
     def _ep_experts(self, x, packed, weights, ids, counts):
         payload, local_counts, metadata = self.token_dispatcher.dispatch(packed, weights, ids, counts)
-        output = self._grouped_experts(payload, local_counts)
+        output = self._grouped_experts(payload, local_counts, routed_scores=metadata.routed_scores_R)
         return self.token_dispatcher.combine(output, metadata, x), None
 
     def _route(self, scores, later: bool = False, *, routing=None):

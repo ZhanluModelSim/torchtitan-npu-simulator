@@ -64,6 +64,12 @@ def main(argv=None):
         help="Launch Omni sharded lookup on a separate stream before same-layer attention",
     )
     parser.add_argument(
+        "--simulation.omni-absorb-router-scores",
+        dest="omni_absorb_router_scores",
+        action="store_true",
+        help="Dispatch Omni DSA EP router scores and apply them before the expert down projection",
+    )
+    parser.add_argument(
         "--simulation.enable-omni-fusion",
         dest="enable_omni_fusion",
         action="store_true",

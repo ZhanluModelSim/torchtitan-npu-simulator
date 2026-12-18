@@ -142,8 +142,10 @@ def install_omni_fusions(scope) -> dict[str, str]:
                 packed, weights, ids, counts, before_dispatch=project_gate
             )
             device.retain_backward_stream(payload, packed, weights)
+            if metadata.routed_scores_R is not None:
+                device.retain_backward_stream(metadata.routed_scores_R, packed, weights)
         main.wait_stream(exchange_stream)
-        routed = self._grouped_experts(payload, local_counts)
+        routed = self._grouped_experts(payload, local_counts, routed_scores=metadata.routed_scores_R)
         exchange_stream.wait_stream(main)
         with device.stream(exchange_stream):
             output = dispatcher.combine(routed, metadata, x, after_combine_launch=finish_shared)

@@ -176,3 +176,14 @@ def test_omni_dsa_engram_fields_follow_native_sharding_requirements():
         assert [o["value"] for o in prefetch["choices"] if o["available"]] == (
             [False] if placement is None else [False, True]
         )
+
+
+def test_omni_router_score_option_tracks_expert_parallelism():
+    from torchtitan_simulator.config import SimulationConfig
+    from torchtitan_simulator.configuration_metadata import describe_configuration_field
+
+    for world, ep in ((1, 1), (8, 2)):
+        draft = SimulationConfig(config="omni100t_dsa_tiny", world_size=world, expert_parallel_degree=ep, seq_len=8)
+        field = describe_configuration_field(draft, ["omni_absorb_router_scores"])["field"]
+        assert field["default"] is False
+        assert [o["value"] for o in field["choices"] if o["available"]] == ([False, True] if ep > 1 else [False])

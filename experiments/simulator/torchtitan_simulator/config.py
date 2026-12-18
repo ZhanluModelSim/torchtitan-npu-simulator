@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -72,6 +72,7 @@ class SimulationConfig:
     # Default off per the fusion switch policy; delivered tomls opt in.
     enable_sys2mot_fusion: bool = False
     enable_omni_fusion: bool = False
+    omni_absorb_router_scores: bool = False
     omni_engram_residency: Literal["host", "npu"] | None = None
     enable_omni_engram_prefetch: bool = False
     local_batch_size: int | None = None
@@ -103,6 +104,8 @@ class SimulationConfig:
             raise ValueError("omni_engram_residency must be host or npu")
         if type(self.enable_omni_engram_prefetch) is not bool:
             raise ValueError("enable_omni_engram_prefetch must be boolean")
+        if type(self.omni_absorb_router_scores) is not bool:
+            raise ValueError("omni_absorb_router_scores must be boolean")
         if type(self.enable_omni_fusion) is not bool:
             raise ValueError("enable_omni_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
@@ -540,6 +543,16 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.activation_checkpoint_mode == "selective":
         trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
+    if simulation.omni_absorb_router_scores:
+        if (
+            trainer.model_spec.name != "omni100t"
+            or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}
+            or simulation.expert_parallel_degree <= 1
+            or simulation.world_size <= 1
+        ):
+            raise ValueError("omni_absorb_router_scores requires Omni100T DSA with EP > 1")
+        model.geometry = replace(model.geometry, absorb_router_scores=True)
+        adaptations.append("Omni EP: dispatch FP32 router scores and weight masked activations before down projection")
     if simulation.enable_omni_fusion:
         if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
             raise ValueError("enable_omni_fusion requires Omni100T DSA")
