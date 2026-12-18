@@ -17,6 +17,8 @@ from __future__ import annotations
 
 __all__ = ["_DequantizeGradient", "_quantize_payload", "_wire_tensor"]
 
+from typing import cast
+
 import torch
 
 from torchao_npu.ops.mxfp8_all_to_all import (
@@ -59,7 +61,8 @@ def _wire_tensor(
     if scale.shape[1] % 2 != 0:
         raise ValueError(f"DeepEP MXFP8 packed scale width must be even, got {scale.shape[1]}")
     scale = scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
-    return _mxfp8_wire_tensor(qdata, scale, dtype, quant_params, requires_grad)  # pyrefly: ignore [not-callable]
+    wire_tensor = _mxfp8_wire_tensor(qdata, scale, dtype, quant_params, requires_grad)  # pyrefly: ignore [not-callable]
+    return cast("MXTensor", wire_tensor)
 
 
 class _DequantizeGradient(torch.autograd.Function):

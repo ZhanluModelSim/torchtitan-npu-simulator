@@ -27,12 +27,15 @@ import sys
 from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed.checkpoint as dcp
 from torch import nn
 from torch.distributed.checkpoint.metadata import Metadata, TensorStorageMetadata
+
+if TYPE_CHECKING:
+    from torchao_npu.quantized_tensors.mx_tensor import MXTensor
 
 if __package__:
     from . import dcp_quant_configs as _dcp_quant_configs
@@ -591,7 +594,7 @@ def _quantize_to_plain(
         raise ValueError(
             f"weight_config must be `MXQuantizeConfig` or `BlockMXQuantizeConfig`, got {type(weight_config).__name__}."
         )
-    mx = wrapper.to_inference_weight()
+    mx = cast("MXTensor", wrapper.to_inference_weight())
     # The NPU->CPU copy is bit-exact; storage must land on CPU for safetensors.
     qdata, scale = mx.qdata.cpu(), mx.scale.cpu()
     # vLLM Ascend reinterprets the E8M0 scale bytes as float8_e8m0fnu; the FP4

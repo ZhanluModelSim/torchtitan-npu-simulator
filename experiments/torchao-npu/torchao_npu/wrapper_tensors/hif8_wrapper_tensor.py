@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.utils._pytree as pytree
@@ -210,7 +210,10 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
 
     @classmethod
     def __tensor_unflatten__(cls, tensor_data_dict, tensor_attributes, outer_size, outer_stride):
-        result = super().__tensor_unflatten__(tensor_data_dict, tensor_attributes, outer_size, outer_stride)
+        result = cast(
+            "HiF8TrainingWeightWrapperTensor",
+            super().__tensor_unflatten__(tensor_data_dict, tensor_attributes, outer_size, outer_stride),
+        )
         result._hif8_weight_scale = tensor_data_dict.get("_hif8_weight_scale")
         result._hif8_activation_scale = tensor_data_dict.get("_hif8_activation_scale")
         return result
@@ -230,7 +233,7 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         outer_stride: tuple[int, ...],
         module: nn.Module,
         mp_policy: "MixedPrecisionPolicy",
-    ):
+    ) -> tuple[tuple[torch.Tensor, ...], Any]:
         # The base hook sends the bf16 shard and no metadata; the scales still
         # have to ride along, so only the metadata half is replaced.
         all_gather_inputs, _ = super().fsdp_pre_all_gather(mesh, outer_size, outer_stride, module, mp_policy)
@@ -252,7 +255,11 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             # every step. Sharing the tensors means a scale refresh made during
             # this step's forward is still on `self` next step.
             scales = dict(zip(self._hif8_state_names(), metadata, strict=True))
-            target = result[0] if out is None else (out._local_tensor if isinstance(out, DTensor) else out)
+            if out is None:
+                assert result is not None
+                target = result[0]
+            else:
+                target = out._local_tensor if isinstance(out, DTensor) else out
             for name, value in scales.items():
                 setattr(target, name, value)
         return result
