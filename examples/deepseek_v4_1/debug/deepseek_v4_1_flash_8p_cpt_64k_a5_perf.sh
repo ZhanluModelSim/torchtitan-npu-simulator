@@ -180,9 +180,6 @@ OPTIMIZER_ARGS="
 "
 OPTIMIZER_OVERRIDES="${OPTIMIZER_OVERRIDES-torchtitan_npu.override.common.optimizer.swap_optimizer={\"muon_swap_resident_groups\":${MUON_SWAP_RESIDENT_GROUPS}}}"
 
-# Engram CANN ElasticBuffer lookup capacity: MBS * (SEQ_LEN / CP) * 3 orders * 8 heads.
-ENGRAM_MAX_TOKENS_PER_RANK="${ENGRAM_MAX_TOKENS_PER_RANK:-$((MBS * (SEQ_LEN / CP) * 24))}"
-
 SAC_SAVE_OP_EDITS=(
     -torch.ops.aten.mm.default
     -torch.ops.aten.linear.default
@@ -191,7 +188,7 @@ SAC_SAVE_OP_EDITS=(
     -torch.ops.deepep.dispatch.default
     +torch.ops.aten.bmm.default
     +torch.ops._c10d_functional.all_gather_into_tensor.default
-    +torch.ops.torchtitan_npu.ascendc_engram_lookup.default
+    +torch.ops.torchtitan_npu.host_engram_lookup.default
     +torch.ops.cann_ops_transformer.lightning_indexer.default
 )
 SAC_SAVE_MM_FQNS=(
@@ -221,7 +218,6 @@ NPU_OPS_OVERRIDES=(
     torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post
     torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc
     torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc
-    "torchtitan_npu.override.deepseek_v4_1.engram.host_offload={\"num_max_tokens_per_rank\":${ENGRAM_MAX_TOKENS_PER_RANK}}"
 )
 if [[ "${AC_MODE}" == "selective" ]]; then
     NPU_OPS_OVERRIDES+=("${SAC_OVERRIDE:-${SAC_DEFAULT_OVERRIDE}}")

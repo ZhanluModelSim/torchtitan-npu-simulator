@@ -7,7 +7,7 @@
 # Single-node 8-card A5 performance-tuned wrapper around
 # deepseek_v4_1_flash_8p_cpt_4k_a5.sh. Enables load-balanced MoE routing
 # (fullgraph Inductor), MBS=2 (GA=4), MXFP8 DeepEP communication, fused
-# mhc.asc_hc_premix, CANN Host Engram offload, pure-HBM high-ROI SelectiveAC,
+# mhc.asc_hc_premix, default Torch Host Engram, pure-HBM high-ROI SelectiveAC,
 # and DistMuon swap_optimizer. Use deepseek_v4_1_flash_8p_cpt_4k_a5.sh for
 # normal natural-routing training and accuracy alignment.
 # Append CLI arguments to override the defaults below:
@@ -18,7 +18,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 export MBS="${MBS:-2}"
-ENGRAM_MAX_TOKENS_PER_RANK="${ENGRAM_MAX_TOKENS_PER_RANK:-$((MBS * 4096 * 24))}"
 
 # Offload DistMuon states with 4 resident groups
 MUON_SWAP_RESIDENT_GROUPS="${MUON_SWAP_RESIDENT_GROUPS:-4}"
@@ -34,7 +33,7 @@ SAC_SAVE_OP_EDITS=(
     -torch.ops.aten._scaled_mm.default
     -torch.ops.aten.bmm.default
     -torch.ops.deepep.dispatch.default
-    +torch.ops.torchtitan_npu.ascendc_engram_lookup.default
+    +torch.ops.torchtitan_npu.host_engram_lookup.default
     +torch.ops.cann_ops_transformer.lightning_indexer.default
 )
 SAC_SAVE_MM_FQNS=(
@@ -58,8 +57,7 @@ if [[ "${USE_GOLDEN:-0}" != "1" && -z "${CLI_OVERRIDES:-}" ]]; then
                    torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc \
                    torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc \
                    ${MHC_PRE_OVERRIDE} \
-                   torchtitan_npu.override.common.token_dispatcher.asc_deepep \
-                   torchtitan_npu.override.deepseek_v4_1.engram.host_offload={\"num_max_tokens_per_rank\":${ENGRAM_MAX_TOKENS_PER_RANK}}"
+                   torchtitan_npu.override.common.token_dispatcher.asc_deepep"
     if [[ "${AC_MODE}" == "selective" ]]; then
         CLI_OVERRIDES+=" ${SAC_OVERRIDE:-${SAC_DEFAULT_OVERRIDE}}"
     fi

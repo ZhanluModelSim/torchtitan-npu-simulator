@@ -7,7 +7,7 @@
 # Run this script on each participating node; NODE_IPS lists all 16 node addresses
 # (128 cards, CP=EP=128, 384 experts -> 8192 tokens/card and 3 experts/card).
 # Defaults enable the tuned A5 1M stack: GBS=8 (GA=8), Engram enabled with
-# engram.host_offload, torch.compile(inductor), fsdp-reshard-after-forward=default,
+# default Torch HostEngramTable, torch.compile(inductor), fsdp-reshard-after-forward=default,
 # SelectiveAC + compiled NovaSwap activation offload (pass GBS=1, --no-engram-enabled,
 # --compile.no-enable, or --parallelism.fsdp-reshard-after-forward always to revert).
 # Append CLI arguments to override the defaults below:
@@ -187,7 +187,7 @@ SAC_SAVE_OP_EDITS=(
     -torch.ops.deepep.dispatch.default
     +torch.ops.aten.bmm.default
     +torch.ops._c10d_functional.all_gather_into_tensor.default
-    +torch.ops.torchtitan_npu.ascendc_engram_lookup.default
+    +torch.ops.torchtitan_npu.host_engram_lookup.default
     +torch.ops.cann_ops_transformer.lightning_indexer.default
 )
 SAC_SAVE_MM_FQNS=(
@@ -204,8 +204,6 @@ SAC_EDITS_JOINED="$(IFS=,; printf '%s' "${SAC_SAVE_OP_EDITS[*]}")"
 SAC_MM_FQNS_JOINED="$(IFS=,; printf '%s' "${SAC_SAVE_MM_FQNS[*]}")"
 SAC_DEFAULT_OVERRIDE="torchtitan_npu.override.common.activation_checkpoint.update_save_ops={\"edits\":\"${SAC_EDITS_JOINED}\",\"save_mm_shapes_by_fqns\":\"${SAC_MM_FQNS_JOINED}\",\"save_moe_gmm_w1_w3\":true}"
 
-ENGRAM_MAX_TOKENS_PER_RANK="${ENGRAM_MAX_TOKENS_PER_RANK:-$((MBS * (SEQ_LEN / CP) * 24))}"
-
 # Activation Checkpoint strategy (allowed: selective | full | memory-budget | none).
 AC_MODE="${AC_MODE:-selective}"
 
@@ -219,7 +217,6 @@ NPU_OPS_OVERRIDES=(
     torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post
     torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc
     torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc
-    "torchtitan_npu.override.deepseek_v4_1.engram.host_offload={\"num_max_tokens_per_rank\":${ENGRAM_MAX_TOKENS_PER_RANK}}"
 )
 if [[ "${AC_MODE}" == "selective" ]]; then
     NPU_OPS_OVERRIDES+=("${SAC_OVERRIDE:-${SAC_DEFAULT_OVERRIDE}}")
