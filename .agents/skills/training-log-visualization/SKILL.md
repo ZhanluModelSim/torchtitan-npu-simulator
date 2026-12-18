@@ -103,5 +103,5 @@ python .agents/skills/training-log-visualization/scripts/plot_training_logs.py \
 - 双日志模式下必须额外绘制：
   - `loss abs error`
   - `loss rel error`
-- 将绝对误差计算为 `abs(comparison - baseline)`；相对误差保留差值方向，并使用基线绝对值归一化。
+- 绝对误差和相对误差均采用无符号（非负）方式计算：绝对误差为 `abs(comparison - baseline)`，相对误差为 `abs(comparison - baseline) / max(abs(baseline), 1e-4)`；任一侧为非有限值时绝对误差和相对误差均按 `inf` 处理。
 - 双日志中某个共同 step 的 `grad_norm` 任一侧缺失时，从 `grad_norm` 误差曲线和统计中跳过该 step 并输出告警，不得用 `0` 填充。

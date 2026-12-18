@@ -99,7 +99,7 @@ def test_reader_rejects_nonfinite_step_without_dropping_valid_records(tmp_path):
     assert warnings == ["ignored 1 malformed metric lines"]
 
 
-def test_absolute_error_is_nonnegative_while_relative_error_keeps_direction():
+def test_absolute_and_relative_errors_are_unsigned():
     absolute_errors, relative_errors = PARSER.compute_errors(
         [2.0, -2.0],
         [1.0, -1.0],
@@ -107,4 +107,33 @@ def test_absolute_error_is_nonnegative_while_relative_error_keeps_direction():
     )
 
     assert absolute_errors == [1.0, 1.0]
-    assert relative_errors == [-0.5, 0.5]
+    assert relative_errors == [0.5, 0.5]
+
+    reversed_abs_errors, reversed_rel_errors = PARSER.compute_errors(
+        [2.0, -2.0],
+        [1.0, -1.0],
+        baseline="b",
+    )
+
+    assert reversed_abs_errors == [1.0, 1.0]
+    assert reversed_rel_errors == [1.0, 1.0]
+
+
+def test_relative_error_uses_floor_and_nonfinite_values_become_inf():
+    absolute_errors, relative_errors = PARSER.compute_errors(
+        [0.0, 5e-5, 1.0, 1.0],
+        [0.01, 1.5e-4, 2.0, float("nan")],
+        baseline="a",
+    )
+
+    assert absolute_errors == [0.01, pytest.approx(1e-4), 1.0, math.inf]
+    assert relative_errors == [100.0, pytest.approx(1.0), 1.0, math.inf]
+
+    absolute_errors, relative_errors = PARSER.compute_errors(
+        [float("nan"), float("inf")],
+        [1.0, 1.0],
+        baseline="a",
+    )
+
+    assert absolute_errors == [math.inf, math.inf]
+    assert relative_errors == [math.inf, math.inf]
