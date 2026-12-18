@@ -519,6 +519,7 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
 | `sparse_attn.asc` | `CompressedSparseInnerAttention2.Config`（精确匹配） | `AscV41SparseAttention.Config` | AscendC attention 前后向；`topk_scores` 作为教师边。该 config 按**自己的 `compress_ratio`** 预计算 attention 与 indexer 的 metadata（每个几何每 microbatch 一次，全层共享同一份 entry），因此没有单独的 metadata 入口；kernel geometry 是该 config 自己的必需字段，由 override 参数一次写入，默认值为 V4.1-Flash 形状。本入口不声明任何量化：量化 selector 的 metadata 属于量化后的 attention backend，它替换本节点并自建 entry（见下文），本入口在那条路径上不生效 |
+| `sparse_attn.pypto` | `CompressedSparseInnerAttention2.Config`（精确匹配） | `PyPTOV41SparseAttention.Config`（A3 CSA）或 `AscV41SparseAttention.Config` | [A3 Packed LoRA 的 PyPTO CSA](#a3-pypto-csa)，与 `sparse_attn.asc` 二选一 |
 | `lightning_indexer.asc` | `InnerIndexer.Config`（精确匹配） | `AscInnerIndexer.Config` | 融合 LI 选分与 SLIKG 反向；它的两条 AI_CPU metadata 由 `sparse_attn.asc` 的几何一并预计算，随同一份 map entry 下发 |
 | `mhc.asc_sinkhorn` | `HcPre.Config`（精确匹配） | `AscV41HcPre.Config` | 仅融合 Sinkhorn，保留调用方的 pre mix |
 | `mhc.asc_hc_premix` | `HcPre.Config`（精确匹配） | `AscV41HcPrePremix.Config` | 单趟完成系数推导、Sinkhorn 与压流：前向走统一算子的 `pre_mix` 路径，反向走 `mhc_pre_sinkhorn_backward_v2` 取回 `gradPremix`。**约束**：`hc_mult=4`、`sinkhorn_iters=20`，`c` 需 128 对齐且取值 [1, 100000]；工厂在 build 前校验算子可用性。与 `mhc.asc_sinkhorn` 同 target，互斥 |
@@ -595,6 +596,25 @@ torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc={"num_heads":8,"head_dim":
 每个 `(config 类, compress_ratio)` 是 map 里的一个 entry，所以一个 40 层、三个几何的栈只建三份
 metadata（不是四十份），也不需要任何一层知道整个栈的 ratio 表；CP 下由 `context_parallel` 的
 `CPAttention.prepare_cp_metadata` 按 rank-local frames 重建 entry。
+
+#### A3 PyPTO CSA
+
+A3 64K Packed LoRA 默认使用分块 CSA。要启用 PyPTO，请安装与 CANN 匹配的 [PyPTO 运行时](https://gitcode.com/cann/pypto/blob/master/docs/zh/install/build_and_install.md)，
+并将配方 `_MODEL_OVERRIDES` 中的 `sparse_attn.asc` 元组整体替换为以下字符串：
+
+```python
+"torchtitan_npu.override.deepseek_v4_1.sparse_attn.pypto",
+```
+
+该入口沿用 Packed LoRA 的窗口层和索引器配置，仅在 A3 上为压缩比 1 和 2 的 CSA 选择 PyPTO。
+融合核要求 BF16 输入、64 个头、头维度 512，窗口和 top-k 均为 16 的正整数倍，两者之和为 128 的倍数。
+不满足条件时使用原分块实现（每块 128 个 query）。无法加载 PyPTO 时发出警告并使用分块实现。
+A5 沿用 AscendC 路径。
+
+PyPTO 将键收集与矩阵乘法融合。前向和反向都将 sink 与选中的键放入同一次 FP32 softmax，
+保持与分块实现相同的归一化顺序。反向按最多 512 个 query 一块重算概率并累加键梯度，
+每 128 个 query 归约一次 sink 梯度。索引器冻结时仍记录 KL 损失。
+矩阵乘法使用 FP32 输入和结果，注意力输出和返回的 query、键梯度为 BF16。
 
 #### 量化路径是另一个 backend：它自己建自己的 entry
 

@@ -8,7 +8,7 @@
 The LightningIndexer half lives in its own package, :mod:`...deepseek_v4_1.lightning_indexer`,
 so the two can be selected independently.
 
-There is one entry, not two: the precomputed SMLA metadata belongs to the AscendC attention's own
+Each variant owns its metadata: the precomputed SMLA metadata belongs to the attention's own
 config (upstream #4897 ownership), so swapping the core in builds them.  A second override
 on a metadata node could only be turned on against the attention it is meant to serve, and
 two overrides claiming the same stack is exactly the wiring this removes.
@@ -69,3 +69,19 @@ def asc(
         a3_csa_reference=a3_csa_reference,
         a3_query_tile=a3_query_tile,
     )
+
+
+@override(
+    target=CompressedSparseInnerAttention2.Config,
+    exact=True,
+    description="V4.1 Flash with PyPTO CSA on A3 and AscendC for window attention",
+)
+def pypto(cfg: CompressedSparseInnerAttention2.Config):
+    """Use the A3 packed LoRA geometry and fuse supported CSA inputs with PyPTO."""
+    base = asc(cfg, a3_csa_reference=True, a3_query_tile=128)
+    if not base.geometry.use_a3_csa_reference:
+        return base
+
+    from .pypto import PyPTOV41SparseAttention
+
+    return derive(base, PyPTOV41SparseAttention.Config)

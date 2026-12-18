@@ -39,6 +39,7 @@ python -m tests.integration_tests.run_tests \
 
 `models` suite 通过 [DeepSeek-V4 配方](ci_recipes.py)和 [DeepSeek-V4.1 配方](../../torchtitan_npu_recipes/tests/ci/deepseek_v4_1.py)
 运行已迁移的原生训练用例。Runner 使用 `--output-dir` 设置输出目录。当前 eager Trainer 不支持整模型编译，默认跳过两个 SMLA 编译用例。
+`models` 和 `deepseek_v4_1` 中的 `dsv41_cp2_pypto` 在 A3 上使用 2 张 NPU、4 层 Flash 和逐文档 CP2，通过 `sparse_attn.pypto` 选择 BF16 PyPTO CSA，检查每个 rank 执行融合前向和反向并完成两步训练（`check_loss=False`）。A5 或无法加载 PyPTO 时跳过此用例。
 可通过 `--test_name dsv4_smla_1rank_aot_eager` 或 `--test_name dsv4_smla_ep2_fsdp2` 单独验证。
 
 > **参数说明**：

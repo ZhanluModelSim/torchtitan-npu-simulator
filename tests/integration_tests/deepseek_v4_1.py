@@ -16,6 +16,26 @@ _VISION_PENDING = "vision migration is outside the current text migration"
 _MUON_PENDING = "Muon LoRA/context-parallel integration migration is pending"
 
 
+def _pypto_skip_reason():
+    from torchtitan_npu.override import _IS_A5
+
+    if _IS_A5:
+        return "PyPTO CSA requires A3"
+    from torchtitan_npu.ops.pypto.compressed_sparse_attention import compressed_sparse_attention as ops
+
+    return None if ops.is_available() else "PyPTO runtime unavailable"
+
+
+def dsv41_cp2_pypto():
+    from tests.integration_tests.deepseek_cp import dsv41_cp2_chunk
+
+    config = dsv41_cp2_chunk()
+    module = "torchtitan_npu.override.deepseek_v4_1.sparse_attn"
+    imports = config.override.imports
+    imports[imports.index((f"{module}.asc", {}))] = f"{module}.pypto"
+    return config
+
+
 def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
     text = OverrideDefinitions(
         test_name="dsv41_lora_engram_ep2_fsdp2",
@@ -49,7 +69,16 @@ def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
             ("dsv41_text_engram_adamw_ep2_fsdp2", "V4.1 Host Engram, virtual AdamW, EP2/FSDP2 and FullAC", 2),
         )
     ]
-    return [text, multimodal, *text_cases]
+    pypto = OverrideDefinitions(
+        test_name="dsv41_cp2_pypto",
+        test_descr="V4.1 Flash A3 BF16 PyPTO CSA with document CP2",
+        env_vars={"MODULE": __name__, "CONFIG": "dsv41_cp2_pypto", "TRAIN_FILE": __name__},
+        expected_steps=((1, 2),),
+        ngpu=2,
+        check_loss=False,
+        skip_reason=_pypto_skip_reason(),
+    )
+    return [text, multimodal, *text_cases, pypto]
 
 
 def build_deepseek_v4_1_hmc_megamoe_test_list() -> list[OverrideDefinitions]:
@@ -241,3 +270,25 @@ def build_deepseek_v4_1_reference_multimodal_test_list() -> list[OverrideDefinit
             },
         ),
     ]
+
+
+if __name__ == "__main__":
+    from unittest.mock import patch
+
+    from torchtitan_npu.ops.pypto.compressed_sparse_attention import compressed_sparse_attention as ops
+    from torchtitan_npu.ops.pypto.compressed_sparse_attention.compressed_sparse_attention import (
+        _get_grad_kernel,
+        _get_value_kernel,
+    )
+    from torchtitan_npu.override.deepseek_v4_1.sparse_attn.a3_csa import A3CompressedAttention
+    from torchtitan_npu.train import main
+
+    # Each worker must run nonempty PyPTO forward and backward without falling back.
+    with (
+        patch.object(A3CompressedAttention, "apply", side_effect=AssertionError("Unexpected tiled CSA")),
+        patch.object(ops, "_get_value_kernel", wraps=_get_value_kernel) as forward,
+        patch.object(ops, "_get_grad_kernel", wraps=_get_grad_kernel) as backward,
+    ):
+        main()
+        forward.assert_called()
+        backward.assert_called()

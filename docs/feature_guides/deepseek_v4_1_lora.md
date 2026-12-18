@@ -96,7 +96,7 @@ bash scripts/run_train_multinodes.sh
 | 模型 | 40 层 Flash 纯文本，384 个 routed experts。BF16 eager，冻结专家 MXFP4，LoRA rank 64 / alpha 128。 |
 | 更新 | 每个 DP rank 每个 microbatch 65,536 token，梯度累积 4 次，全局 batch 8，每次更新 524,288 token。 |
 | 专家分发 | A3 all-to-all，每个 EP rank 拥有 24 个专家；启用副本的层在每个 rank 另设 5 个副本槽位。`min_transfer=512`，`max_active=26`。 |
-| 注意力 | 逐文档 CP，CSA query 分块 128，滑动窗口仅处理有效 query 行。 |
+| 注意力 | 逐文档 CP，CSA 默认按 128 个 query 分块，滑动窗口仅处理有效 query 行。可在模型 override 中[启用 PyPTO CSA](../../torchtitan_npu/override/README.md#a3-pypto-csa)。 |
 | 激活与优化器 | FullAC、CPU 激活卸载、NovaSwap FP32 AdamW。固定学习率 `1e-7`，无学习率预热。 |
 
 - **计算时解码** `TORCHTITAN_NPU_PACKED_EXPERT_DECODER=triton` 选择 NPU Triton，默认 `eager`。[解码实现](../../torchtitan_npu/extensions/experiment/moe_offload/packed_dequant.py)

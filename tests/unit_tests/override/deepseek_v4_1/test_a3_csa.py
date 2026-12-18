@@ -2,13 +2,24 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+import math
+import weakref
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torchtitan.models.deepseek_v4.compressor import SparseIndexerLoss
 
+from torchtitan_npu.ops.pypto.compressed_sparse_attention import compressed_sparse_attention as pypto_ops
+from torchtitan_npu.ops.pypto.compressed_sparse_attention.compressed_sparse_attention import (
+    _prepare_csa_inputs,
+    _run_pypto_compressed_sparse_attention_bwd,
+    _run_pypto_compressed_sparse_attention_fwd,
+)
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn.a3_csa import A3CompressedAttention
+from torchtitan_npu.override.deepseek_v4_1.sparse_attn.pypto import _cached_layout, _PyPTOCompressedAttention
 
 
 def _frame(lengths, visible, residual=None):
@@ -17,6 +28,52 @@ def _frame(lengths, visible, residual=None):
         seqused=torch.tensor(visible),
         residual=None if residual is None else torch.tensor(residual),
     )
+
+
+def _metadata(q=4, window=4, pool=2, *, tile=2, used=None, residual=None):
+    return SimpleNamespace(
+        aicpu_metadata=SimpleNamespace(geometry=SimpleNamespace(a3_query_tile=tile)),
+        q=_frame([q], [q if used is None else used]),
+        swa_k=_frame([window], [window]),
+        cmp_k=_frame([pool], [pool], residual),
+    )
+
+
+def test_layout_separates_ratios_and_replaced_frames():
+    metadata = _metadata(pool=4)
+    layout = _cached_layout(metadata, 4, 2)
+    torch.testing.assert_close(layout[:, 3], torch.tensor([2, 3, 3, 4], dtype=torch.int32))
+    torch.testing.assert_close(_cached_layout(metadata, 4, 1)[:, 3], torch.tensor([1, 2, 3, 4], dtype=torch.int32))
+    assert _cached_layout(metadata, 4, 2) is layout
+    metadata.q = _frame([4], [4])
+    assert _cached_layout(metadata, 4, 2) is not layout
+
+    metadata.cmp_k.residual = torch.tensor([1])
+    torch.testing.assert_close(_cached_layout(metadata, 4, 2)[:, 3], torch.tensor([3, 3, 4, 4], dtype=torch.int32))
+    metadata.swa_k = _frame([6], [6])
+    torch.testing.assert_close(_cached_layout(metadata, 4, 2)[:, 1], torch.tensor([2, 3, 4, 5], dtype=torch.int32))
+
+
+def test_masked_reads_are_spread_without_changing_gradient_destinations():
+    layout = torch.tensor([[0, 1, 0, 2, 1]], dtype=torch.int32)
+    indices = torch.tensor([[[1, 2, 0, -1]]], dtype=torch.int32)
+    window, pool = torch.zeros(4, 1, 8), torch.zeros(3, 1, 8)
+    keys, rows, scatter, valid, _ = _prepare_csa_inputs(layout, indices, 4, window, pool, include_scatter=True)
+    torch.testing.assert_close(valid, torch.tensor([[True, True, False, False, True, False, True, False]]))
+    torch.testing.assert_close(rows[valid], torch.tensor([1, 0, 5, 4], dtype=torch.int32))
+    assert rows[~valid].unique().numel() > 1
+    assert ((rows >= 0) & (rows < keys.size(0))).all()
+    assert scatter is not None
+    torch.testing.assert_close(scatter, torch.tensor([[1, 0, 0, 0, 5, 4, 4, 4]]))
+
+
+def test_layout_expires_with_aliased_query_boundaries():
+    metadata = _metadata(residual=[0])
+    metadata.swa_k = metadata.q
+    layout = weakref.ref(_cached_layout(metadata, 4, 2))
+    assert layout() is not None
+    del metadata
+    assert layout() is None
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
@@ -244,3 +301,181 @@ def test_eight_document_cp_shards_match_unsharded_forward_and_backward(monkeypat
     actual = torch.autograd.grad(sharded, operands, upstream)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize("ratio,is_a5,fused", [(1, False, True), (2, False, True), (0, False, False), (2, True, False)])
+def test_packed_recipe_selects_pypto_only_on_a3_csa(monkeypatch, ratio, is_a5, fused):
+    from torchtitan.config.override import OverrideConfig, apply_overrides
+
+    from torchtitan_npu.models.deepseek_v4_1.attention import CompressedSparseInnerAttention2
+    from torchtitan_npu.override.deepseek_v4.context_parallel import CPAttention
+    from torchtitan_npu.override.deepseek_v4_1.sparse_attn import ascendc
+    from torchtitan_npu_recipes.models.deepseek_v4_1_packed_64k import _MODEL_OVERRIDES
+
+    monkeypatch.setattr(ascendc, "_IS_A5", is_a5)
+    base = CompressedSparseInnerAttention2.Config(window_size=128, compress_ratio=ratio, softmax_scale=0.5)
+    default = CPAttention.Config(kernel=base)
+    candidate = CPAttention.Config(kernel=base)
+    module = "torchtitan_npu.override.deepseek_v4_1.sparse_attn"
+    original = [item for item in _MODEL_OVERRIDES if isinstance(item, tuple) and item[0] == f"{module}.asc"]
+    apply_overrides(OverrideConfig(imports=original), default)
+    apply_overrides(OverrideConfig(imports=[f"{module}.pypto"]), candidate)
+    assert candidate.kernel.geometry == default.kernel.geometry
+    assert (candidate.attention_metadata_key != default.attention_metadata_key) is fused
+    if not fused:
+        assert type(candidate.kernel) is type(default.kernel)
+        return
+
+    meta = _metadata()
+    meta.aicpu_metadata.geometry = candidate.kernel.geometry
+    meta.aicpu_metadata.sparse_attn = SimpleNamespace(window_query_rows=None, window_query=None)
+    meta.a3_workaround = SimpleNamespace(swa_k_gather=None, cmp_k_gather=None)
+    attention = candidate.kernel.build()
+    q = torch.zeros(4, 1, 2)
+    ids = torch.zeros(4, 1, dtype=torch.int32)
+    monkeypatch.setattr(A3CompressedAttention, "apply", lambda *args: (q, None))
+    monkeypatch.setattr(_PyPTOCompressedAttention, "apply", lambda *args: (q + 1, None))
+
+    def run(layer):
+        return layer(q, q[:, 0], torch.zeros(1), meta, cmp_k=q[:2, 0], topk_indices=ids)
+
+    monkeypatch.setattr(pypto_ops, "is_available", lambda: True)
+    torch.testing.assert_close(run(attention), q)
+    meta.q.cu_seqlens = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    torch.testing.assert_close(run(default.kernel.build()), q)
+    torch.testing.assert_close(run(attention), q + 1)
+    monkeypatch.setattr(pypto_ops, "is_available", lambda: False)
+    with pytest.warns(UserWarning, match="PyPTO unavailable"):
+        torch.testing.assert_close(run(attention), q)
+
+
+def test_layout_reuse_tracks_compact_frames_and_microbatch_lifetime():
+    meta = _metadata(2, 2, 1, used=1, residual=[1])
+    layout = _cached_layout(meta, 2, 2)
+    assert layout is _cached_layout(meta, 2, 2)
+    assert layout.tolist() == [[0, 1, 0, 1, 1], [0, 2, 0, 2, 0]]
+    meta.swa_k = _frame([3], [3])
+    assert _cached_layout(meta, 2, 2).tolist() == [[0, 2, 0, 1, 1], [0, 3, 0, 2, 0]]
+    meta.cmp_k.residual = None
+    updated = _cached_layout(meta, 2, 2)
+    assert updated.tolist() == [[0, 2, 0, 1, 1], [0, 3, 0, 1, 0]]
+    ref = weakref.ref(updated)
+    del updated, meta
+    assert ref() is None
+
+
+def _operands(lengths, heads, dim, *, dtype=torch.bfloat16, make=torch.randn, device="cpu"):
+    q, win, pool = (
+        make(n, h, dim, dtype=dtype, device=device, requires_grad=True)
+        for n, h in zip(lengths, (heads, 1, 1), strict=True)
+    )
+    sink = torch.zeros if make is torch.randn else make
+    return q, win, pool, sink(heads, dtype=torch.float32, device=device, requires_grad=True)
+
+
+def _apply(fn, inputs, ids, meta, window, scale, ratio=2, aux=(None, None, None, None)):
+    q, win, pool, sink = inputs
+    return fn.apply(q, win, pool, ids, sink, meta, {"cmp_ratio": ratio, "ori_win_left": window - 1}, scale, *aux)
+
+
+@pytest.fixture
+def supported_pypto(monkeypatch):
+    monkeypatch.setattr(pypto_ops, "supports", lambda *args: True)
+
+
+@pytest.mark.parametrize("score_grad", [True, False, None], ids=["trainable", "frozen", "no_scores"])
+def test_pypto_autograd_logs_kl_and_scales_teacher(supported_pypto, score_grad):
+    with_carrier = score_grad is not None
+    inputs = _operands((2, 2, 2), 2, 4)
+    ids = torch.tensor([[[0, 1, -1]], [[1, 0, -1]]])
+    scores = loss = denominator = padding = None
+    if with_carrier:
+        scores = torch.zeros(2, 1, 3, requires_grad=score_grad)
+        loss = SparseIndexerLoss.Config(
+            coeff=0.5, softmax_scale=0.5, num_heads=2, compress_ratio=1, mass_weighted=True
+        ).build()
+        denominator, padding = torch.tensor(2.0), torch.tensor([False, True])
+
+    expected_out, expected_lse = torch.randn_like(inputs[0]), torch.randn(1, 2, 2, dtype=torch.float32)
+    grads = tuple(torch.randn_like(x) for x in inputs)
+    raw_teacher = torch.tensor([[[0.4, 0.1, 0.2]], [[0.3, 0.2, 0.1]]], dtype=torch.float32)
+
+    def fake_fwd(q, win, pool, ids, sink, layout, window_size, scale, teacher_edge):
+        assert (teacher_edge is not None) == with_carrier
+        assert window_size == 3 and scale == 0.5 and layout.shape == (2, 5)
+        return expected_out.clone(), expected_lse.clone()
+
+    def fake_bwd(grad, q, win, pool, ids, sink, layout, window_size, scale):
+        assert window_size == 3 and scale == 0.5
+        return tuple(x.clone() for x in (*grads, raw_teacher))
+
+    library = torch.library.Library("torchtitan_npu", "IMPL", "CPU")
+    library.impl("pypto_compressed_sparse_attention_fwd", fake_fwd)
+    library.impl("pypto_compressed_sparse_attention_bwd", fake_bwd)
+    aux = scores, loss, denominator, padding
+    out, lse = _apply(_PyPTOCompressedAttention, inputs, ids, _metadata(2, 2, 2, tile=128), 3, 0.5, 1, aux)
+    assert not lse.requires_grad
+    torch.testing.assert_close((out, lse), (expected_out, expected_lse))
+    out.sum().backward()
+    torch.testing.assert_close(tuple(x.grad for x in inputs), grads)
+    if with_carrier:
+        assert scores is not None and loss is not None and denominator is not None and padding is not None
+        # Only row 0 contributes. Its valid teacher mass is 0.5 and the student is uniform.
+        expected_kl = (0.4 * math.log(1.6) + 0.1 * math.log(0.4)) / 2
+        assert loss.instance_acc.item() == pytest.approx(expected_kl)
+        if score_grad:
+            expected_teacher = torch.tensor([[[0.1, 0.025, 0.0]], [[0.0, 0.0, 0.0]]])
+            torch.testing.assert_close(scores.grad, expected_teacher)
+        else:
+            assert scores.grad is None
+
+
+@pytest.mark.parametrize("dtype,h,d,w,k", [(torch.float32, 8, 64, 3, 2), (torch.bfloat16, 64, 512, 16, 0)])
+def test_pypto_autograd_falls_back_to_eager_for_unsupported_inputs(dtype, h, d, w, k):
+    inputs = _operands((4, 4, 2), h, d, dtype=dtype)
+    refs = tuple(x.detach().requires_grad_() for x in inputs)
+    args = torch.zeros(4, 1, k, dtype=torch.int32), _metadata(), w, 0.25
+    ref_out, ref_lse = _apply(A3CompressedAttention, refs, *args)
+    got_out, got_lse = _apply(_PyPTOCompressedAttention, inputs, *args)
+    torch.testing.assert_close((got_out, got_lse), (ref_out, ref_lse))
+    grad = torch.randn_like(inputs[0])
+    ref_out.backward(grad)
+    got_out.backward(grad)
+    torch.testing.assert_close(tuple(x.grad for x in inputs), tuple(x.grad for x in refs))
+
+
+def test_pypto_empty_query_shard_needs_no_device_launch(supported_pypto, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Empty PyPTO shards must not fall back or launch a kernel")
+
+    monkeypatch.setattr(A3CompressedAttention, "apply", unexpected)
+    monkeypatch.setattr(pypto_ops, "_device", unexpected)
+    library = torch.library.Library("torchtitan_npu", "IMPL", "CPU")
+    forward = Mock(wraps=_run_pypto_compressed_sparse_attention_fwd)
+    backward = Mock(wraps=_run_pypto_compressed_sparse_attention_bwd)
+    library.impl("pypto_compressed_sparse_attention_fwd", forward)
+    library.impl("pypto_compressed_sparse_attention_bwd", backward)
+    inputs = _operands((0, 2, 1), 64, 512, make=torch.ones)
+    ids = torch.empty(0, 1, 512, dtype=torch.int32)
+    out, lse = _apply(_PyPTOCompressedAttention, inputs, ids, _metadata(0, 2, 1, tile=128), 128, 0.125)
+    assert out.shape == inputs[0].shape and lse.shape == (1, 0, 64)
+    out.sum().backward()
+    forward.assert_called_once()
+    backward.assert_called_once()
+    for tensor in inputs:
+        torch.testing.assert_close(tensor.grad, torch.zeros_like(tensor))
+
+
+def test_pypto_custom_op_fake_and_autograd():
+    assert hasattr(torch.ops.torchtitan_npu, "pypto_compressed_sparse_attention_fwd")
+    assert "pypto_compressed_sparse_attention_bwd" not in pypto_ops.__all__
+    with FakeTensorMode():
+        q, win, pool, sink = inputs = _operands((4, 4, 2), 64, 512, make=torch.empty, device="meta")
+        ids = torch.empty(4, 1, 512, dtype=torch.int32, device="meta")
+        layout = torch.empty(4, 5, dtype=torch.int32, device="meta")
+        out, lse = pypto_ops.pypto_compressed_sparse_attention_fwd(q, win, pool, ids, sink, layout, 128, 0.04419417)
+        assert out.requires_grad and not lse.requires_grad
+        assert out.shape == (4, 64, 512) and out.dtype == torch.bfloat16
+        assert lse.shape == (1, 4, 64) and lse.dtype == torch.float32
+        grads = torch.autograd.grad(out.float().sum(), inputs)
+        assert all(got.shape == ref.shape and got.dtype == ref.dtype for got, ref in zip(grads, inputs, strict=True))
