@@ -722,7 +722,9 @@ if _register_autograd_function is not None:  # pragma: no branch
         """
 
         @staticmethod
-        def forward(ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore [bad-override]
+        def forward(
+            ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor
+        ) -> torch.Tensor:  # pyrefly: ignore [bad-override]
             ctx.save_for_backward(scaled_aux)
             return carrier
 
@@ -743,7 +745,9 @@ else:  # pragma: no cover
 
     class _ZLossInjection(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore [bad-override]
+        def forward(
+            ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor
+        ) -> torch.Tensor:  # pyrefly: ignore [bad-override]
             ctx.save_for_backward(scaled_aux)
             return carrier
 

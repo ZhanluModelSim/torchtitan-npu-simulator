@@ -80,13 +80,12 @@ def test_glm_flash_attention_fake_registration_is_scoped():
     original = snapshot()
     assert flash_attention._FA_OPS_LIB is None
     for _ in range(2):
-        with pytest.raises(RuntimeError, match="scope-exit"):
-            with PatchScope() as scope:
-                status = flash_attention.install_meta_flash_attention(scope)
-                if status == "native":
-                    pytest.skip("Vendor Meta autograd is already available")
-                assert flash_attention._FA_OPS_LIB is not None
-                assert snapshot() != original
-                raise RuntimeError("scope-exit")
+        with pytest.raises(RuntimeError, match="scope-exit"), PatchScope() as scope:
+            status = flash_attention.install_meta_flash_attention(scope)
+            if status == "native":
+                pytest.skip("Vendor Meta autograd is already available")
+            assert flash_attention._FA_OPS_LIB is not None
+            assert snapshot() != original
+            raise RuntimeError("scope-exit")
         assert flash_attention._FA_OPS_LIB is None
         assert snapshot() == original
