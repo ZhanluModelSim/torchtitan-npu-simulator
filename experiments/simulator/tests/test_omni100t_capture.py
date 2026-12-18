@@ -264,6 +264,44 @@ def test_dsa_bf16_mm_preserves_fp32_master_weights_and_gradients(world, ep):
         assert ann["gradient_validation"][name]["dtype"] == "torch.float32"
 
 
+@pytest.mark.parametrize("mode", ["selective", "full"])
+def test_dsa_checkpoint_input_copy_does_not_consume_decoder_offload_window(mode):
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            seq_len=8,
+            activation_checkpoint_mode=mode,
+            memory_offload_ac_saved_tensors=True,
+        )
+    )
+    nodes = run.step_templates["s0_F"].nodes
+    copy = next(
+        n for n in nodes.values() if n.op_type == "activation_d2h" and n.annotations["module_path"] == "layers.2"
+    )
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert {activation_layer_scope(nodes[key].annotations["module_path"]) for key in wait.successors} == {"layers.4"}
+    plan = run.iteration.schedule.annotations["memory_plan"]
+    lifetimes = {item.tensor_id: item for item in plan.tensor_lifetimes}
+    ple = next(
+        lifetimes[item.tensor_id]
+        for item in plan.checkpoint_tensors
+        if item.role == "input" and item.shape == (1, 8, 8) and activation_layer_scope(item.checkpoint_id) == "layers.2"
+    )
+    assert nodes[ple.producer_op].annotations["raw_op_type"] == "aten.clone.default"
+    (buffer,) = [
+        item
+        for item in plan.activation_buffer_lifetimes
+        if item.storage_key == ple.storage_key and item.birth_seq == ple.birth_seq
+    ]
+    layer_end = max(
+        n.seq_idx
+        for n in nodes.values()
+        if activation_layer_scope(n.annotations.get("module_path", "")) == "layers.3"
+        and n.annotations.get("raw_op_type") == "aten.mm.default"
+    )
+    assert layer_end <= buffer.death_seq < wait.seq_idx
+
+
 def test_dsa_full_checkpoint_offloads_one_ple_slice_per_layer():
     run = simulate(
         SimulationConfig(
