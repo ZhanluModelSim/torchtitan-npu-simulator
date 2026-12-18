@@ -896,15 +896,17 @@ class MemoryLayer(Module):
     # result is independent of how the sequence is split into forward calls.
 
     def _fast_weights(self, x, st, write: bool):
-        c = self.cfg
-        B, T, _ = x.shape
-        f, C = c.fw_dim, c.fw_chunk
         q = self.fw_q(x).float()
         k = F.normalize(self.fw_k(x).float(), dim=-1)
         v = self.fw_v(x).float()
         b = torch.sigmoid(self.fw_b(x).float())
+        return self._fast_weight_recurrence(q, k, v, b, st, write).to(x.dtype)
+
+    def _fast_weight_recurrence(self, q, k, v, b, st, write: bool):
+        B, T, f = q.shape
+        C = self.cfg.fw_chunk
         if "S" not in st:
-            st.update(S=x.new_zeros(B, f, f, dtype=torch.float32), pk=k[:, :0], pu=v[:, :0])
+            st.update(S=q.new_zeros(B, f, f, dtype=torch.float32), pk=k[:, :0], pu=v[:, :0])
         P = st["pk"].shape[1]
         n_tot = P + T
         S = st["S"]
@@ -935,7 +937,7 @@ class MemoryLayer(Module):
             U = torch.cat(Us, 1)
             n_full = (n_tot // C) * C
             st.update(S=S, pk=K[:, n_full:], pu=U[:, n_full:])
-        return o.to(x.dtype)
+        return o
 
     def forward(self, x, ctx: StepCtx, write: bool = True):
         c = self.cfg

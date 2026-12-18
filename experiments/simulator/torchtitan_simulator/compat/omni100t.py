@@ -88,6 +88,7 @@ def install_omni_fusions(scope) -> dict[str, str]:
     from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher
     from torchtitan_simulator.compat.attention import causal_fusion_attention_v3, masked_fusion_attention_v3
     from torchtitan_simulator.compat.norm import install_meta_norm_autograd
+    from torchtitan_simulator.compat.omni_fast_weights import install_fast_weights
     from torchtitan_simulator.compat.omni_mhc import fused_pre
     from torchtitan_simulator.compat.permute import install_meta_permute_autograd
     from torchtitan_simulator.compat.sys2mot_mhc import mhc_expand
@@ -173,6 +174,7 @@ def install_omni_fusions(scope) -> dict[str, str]:
             tables[key] = _rotary_factors(self.pos, half, theta)
         return torch_npu.npu_rotary_mul(x, *tables[key], rotary_mode="half")
 
+    install_fast_weights(scope)
     status = install_meta_norm_autograd(scope)
     permute = install_meta_permute_autograd(scope)
     scope.replace(layers, "ChannelDispatcher", AscChannelDispatcher)
@@ -191,5 +193,6 @@ def install_omni_fusions(scope) -> dict[str, str]:
         "omni100t_ep_schedule": "native forward and backward EP streams with shared expert overlap",
         "omni100t_rotary": "npu_rotary_mul half-mode",
         "token_permute_meta_autograd": permute,
+        "omni100t_fast_weights": "virtual chunked delta rule for complete chunks with fresh state",
         "omni100t_virtual_boundaries": "Omni mHC pre with unclamped Sinkhorn, stream expansion, unclamped SwiGLU",
     }

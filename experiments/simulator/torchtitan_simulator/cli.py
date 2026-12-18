@@ -55,7 +55,7 @@ def main(argv=None):
         "--simulation.enable-omni-fusion",
         dest="enable_omni_fusion",
         action="store_true",
-        help="Capture Omni100T DSA norm, rotary, causal attention, MoE reordering, SwiGLU and stream fusions",
+        help="Capture Omni100T DSA norm, rotary, causal attention, MoE, SwiGLU, streams and fast weights",
     )
     parser.add_argument(
         "--simulation.enable-bsa-fusion",

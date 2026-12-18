@@ -210,7 +210,7 @@ def test_hsdp_gradient_groups_and_checkpoint_replay(replicas, mode, offload):
     replay = [node for node in nodes if node.annotations.get("is_recompute", False)]
     assert bool(replay) == (mode != "none")
     if replay:
-        assert any(node.annotations["raw_op_type"] == "aten.linalg_solve_triangular.default" for node in replay)
+        assert any(node.annotations["raw_op_type"] == "virt.omni_fast_weights.default" for node in replay)
         exchanges = [node for node in replay if node.op_type == "all_to_all"]
         assert bool(exchanges) == (mode == "full")
 
