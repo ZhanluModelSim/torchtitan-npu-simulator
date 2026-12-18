@@ -68,6 +68,7 @@ class ParamSwapSpec:
     swap_config: ParamSwapConfig
     filter: ConfigFilterFn
     scope: str | None = None
+    replacement_kwargs: dict[str, object] = field(default_factory=dict)
 
 
 class FilterSpec(TypedDict):
@@ -76,7 +77,7 @@ class FilterSpec(TypedDict):
     suffixes: tuple[str, ...]
 
 
-_SUPPORTED_RECIPES = ("all_mxfp8", "all_hif8", "mix", "all_block_fp8")
+_SUPPORTED_RECIPES = ("all_mxfp8", "all_hif8", "mix", "all_block_fp8", "W8A8_INT")
 
 
 _npu_quantized_module_cache: dict[type[Module], type[Module]] = {}
@@ -284,6 +285,7 @@ class NpuQuantizeConverter(QuantizationConverter):
                     config,
                     quantized_cls.Config,
                     _torchao_npu_config=node_base_config,
+                    **self.config.replacement_kwargs,
                 )
                 replacement_name = f"{quantized_cls.__qualname__}.Config"
             model_config = _replace_config(model_config, parent, attr, replacement)
@@ -481,6 +483,7 @@ def _recipe_converters(
                 param_swap_spec.swap_config,
                 param_swap_spec.filter,
                 prequantize_fqns=_scope_fqns(param_swap_spec),
+                replacement_kwargs=param_swap_spec.replacement_kwargs,
                 unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
                 specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,
             )

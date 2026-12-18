@@ -68,6 +68,12 @@ def _is_parameter_with_wrapped_data(param: nn.Parameter, fqn: str) -> bool:
     return isinstance(param, nn.Parameter) and isinstance(param.data, BaseTrainingWeightWrapperTensor)
 
 
+def is_weight_parameter(param: nn.Parameter, fqn: str) -> bool:
+    """Match ordinary weight parameters while leaving biases in floating point."""
+
+    return _is_parameter(param, fqn) and (fqn == "weight" or fqn.endswith(".weight"))
+
+
 # ---------------------------------------------------------------------------
 # Filter factories (apply to both module and parameter filters)
 #

@@ -23,6 +23,14 @@ _DYNAMIC_QUANT_MODES = frozenset(("pertoken", "pertensor", "perchannel"))
 
 
 @dataclass
+class Int8QuantizeConfig(FakeQuantizeConfigBase):
+    """W8A8 integer quantization settings used by the BERT QAT path."""
+
+    quant_mode: Literal["pertoken", "perchannel"] = "pertoken"
+    eps: float = 1e-8
+
+
+@dataclass
 class MXQuantizeConfig(FakeQuantizeConfigBase):
     """
     Config for MX quantization on NPU
@@ -217,4 +225,6 @@ class BlockMXQuantizeConfig(MXQuantizeConfig):
 
 
 # Safe-unpickling allowlist: DCP loads checkpoints with torch.load(weights_only=True).
-torch.serialization.add_safe_globals([MXQuantizeConfig, BlockMXQuantizeConfig, HiF8QuantizeConfig, FP8QuantizeConfig])
+torch.serialization.add_safe_globals(
+    [Int8QuantizeConfig, MXQuantizeConfig, BlockMXQuantizeConfig, HiF8QuantizeConfig, FP8QuantizeConfig]
+)

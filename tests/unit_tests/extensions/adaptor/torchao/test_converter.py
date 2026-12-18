@@ -180,6 +180,65 @@ def test_recipe_converters_select_filters_for_model_type(
     assert bool(sparse_attention_converters) is expect_sparse_attention_converter
 
 
+@pytest.mark.parametrize("task", ["classification", "pretraining"])
+def test_bert_w8a8_wraps_only_ffn_weights(converter_module, task):
+    from torchao_npu.wrapper_tensors.int8_wrapper_tensor import Int8TrainingWeightWrapperTensor
+
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.bert import model_registry
+
+    config = model_registry("debugmodel", task=task)
+    before = {fqn: node.inplace_wgrad_accum for fqn, node, _, _ in config.traverse(converter_module.Linear.Config)}
+    with torch.device("meta"):
+        config = converter_module.apply_quantization_converter(
+            config,
+            QuantizationExtensionConfig(enable_quantized_training=True, recipe="W8A8_INT"),
+            model_compile_enabled=False,
+        )
+        model = config.build()
+    quantized = {name for name, param in model.named_parameters() if isinstance(param, Int8TrainingWeightWrapperTensor)}
+    assert quantized == {
+        f"bert.encoder.layer.{layer}.{projection}.weight"
+        for layer in range(2)
+        for projection in ("intermediate.dense", "output.dense")
+    }
+    for fqn, node, _, _ in config.traverse(converter_module.Linear.Config):
+        assert node.inplace_wgrad_accum is before[fqn]
+
+
+def test_bert_bf16_retains_linear_wgrad_policy(converter_module):
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.bert import model_registry
+
+    config = model_registry("debugmodel", task="pretraining")
+    before = [
+        (fqn, type(node), node.inplace_wgrad_accum)
+        for fqn, node, _, _ in config.traverse(converter_module.Linear.Config)
+    ]
+    assert any(enabled for _, _, enabled in before)
+    converted = converter_module.apply_quantization_converter(
+        config, QuantizationExtensionConfig(enable_quantized_training=False), model_compile_enabled=False
+    )
+    after = [
+        (fqn, type(node), node.inplace_wgrad_accum)
+        for fqn, node, _, _ in converted.traverse(converter_module.Linear.Config)
+    ]
+    assert after == before
+
+
+@pytest.mark.parametrize("model_type", ["v4", "v41"])
+def test_deepseek_rejects_bert_w8a8_int_recipe(converter_module, model_type):
+    with pytest.raises(ValueError, match="W8A8_INT"):
+        converter_module._recipe_converters(
+            "W8A8_INT",
+            model_type=converter_module.ModelType(model_type),
+            enable_mxfp4_qat=False,
+            dst_type_max=0.0,
+            enable_fsdp_prequantize=False,
+            model_compile_enabled=False,
+        )
+
+
 def test_v41_li_quantization_alone_is_refused(converter_module):
     """The quantized selector launches the quantized sparse attention's schedules."""
     with pytest.raises(ValueError, match=r"requires .*enable-sparse-attention-quantization"):
@@ -219,7 +278,7 @@ def test_sparse_attention_component_triggers_on_real_v41_filters(converter_modul
 
 
 def test_model_type_rejects_unknown_model_config(converter_module):
-    with pytest.raises(ValueError, match=r"supports DeepSeek V4 and V4\.1 model configs"):
+    with pytest.raises(ValueError, match=r"supports DeepSeek V4, V4\.1 and BERT model configs"):
         converter_module._model_type_for_config(SimpleNamespace())
 
 
@@ -313,7 +372,7 @@ def test_family_configs_are_split_and_registered(converter_module):
 
 
 def test_recipe_converters_reject_unknown_model_type(converter_module):
-    with pytest.raises(ValueError, match="unsupported DeepSeek model type"):
+    with pytest.raises(ValueError, match="unsupported quantized model type 'v3'"):
         converter_module._recipe_converters(
             "mix",
             model_type="v3",  # type: ignore[arg-type]

@@ -19,13 +19,17 @@ from torchao_npu.quantization.filters import ParameterFilterFn, _is_parameter, _
 from torchao_npu.quantization.quant_configs import (
     BlockMXQuantizeConfig,
     HiF8QuantizeConfig,
+    Int8QuantizeConfig,
     MXQuantizeConfig,
 )
 from torchao_npu.quantization.transform import (
-    _PARAM_SWAP_QUANTIZE_CONFIG_HANDLER,
+    _get_parameter_swap_handler,
     _replace_params_with_custom_fn_if_matches_filter,
     unwrap_param,
 )
+
+_ACTIVATION_CONFIG_TYPES = (Float8FakeQuantizeConfig, MXQuantizeConfig, HiF8QuantizeConfig, Int8QuantizeConfig)
+_WEIGHT_CONFIG_TYPES = (*_ACTIVATION_CONFIG_TYPES, BlockMXQuantizeConfig)
 
 
 class ParamSwapConfig(QATConfig):
@@ -55,7 +59,9 @@ class ParamSwapConfig(QATConfig):
     NPU Block MX
     (:class:`~torchao_npu.quantization.quant_configs.BlockMXQuantizeConfig`),
     and NPU HiF8 per-tensor
-    (:class:`~torchao_npu.quantization.quant_configs.HiF8QuantizeConfig`).
+    (:class:`~torchao_npu.quantization.quant_configs.HiF8QuantizeConfig`), or
+    W8A8 integer QAT
+    (:class:`~torchao_npu.quantization.quant_configs.Int8QuantizeConfig`).
     """
 
     def __init__(
@@ -83,25 +89,12 @@ class ParamSwapConfig(QATConfig):
 
     def __post_init__(self):
         torch._C._log_api_usage_once("torchao.prototype.param_swap.ParamSwapConfig")
-        if self.activation_config is not None and type(self.activation_config) not in (
-            Float8FakeQuantizeConfig,
-            MXQuantizeConfig,
-            HiF8QuantizeConfig,
-        ):
+        if self.activation_config is not None and type(self.activation_config) not in _ACTIVATION_CONFIG_TYPES:
             raise ValueError(
-                "Only `Float8FakeQuantizeConfig`, `MXQuantizeConfig`, or `HiF8QuantizeConfig` "
-                "is supported for `activation_config` in ParamSwapConfig yet."
+                f"Unsupported activation_config for ParamSwapConfig: {type(self.activation_config).__name__}"
             )
-        if self.weight_config is not None and type(self.weight_config) not in (
-            Float8FakeQuantizeConfig,
-            MXQuantizeConfig,
-            BlockMXQuantizeConfig,
-            HiF8QuantizeConfig,
-        ):
-            raise ValueError(
-                "Only `Float8FakeQuantizeConfig`, `MXQuantizeConfig`, `BlockMXQuantizeConfig`, or "
-                "`HiF8QuantizeConfig` is supported for `weight_config` in ParamSwapConfig yet."
-            )
+        if self.weight_config is not None and type(self.weight_config) not in _WEIGHT_CONFIG_TYPES:
+            raise ValueError(f"Unsupported weight_config for ParamSwapConfig: {type(self.weight_config).__name__}")
 
         super().__post_init__()
 
@@ -124,9 +117,8 @@ class ParamSwapConfig(QATConfig):
             if self.weight_config is None:
                 raise ValueError("`weight_config` is required for the prepare step of ParamSwapConfig.")
 
-        elif self.step == QATStep.CONVERT:
-            if self.base_config is not None:
-                raise NotImplementedError("Applying PTQ in the convert step is not implemented yet.")
+        elif self.step == QATStep.CONVERT and self.base_config is not None:
+            raise NotImplementedError("Applying PTQ in the convert step is not implemented yet.")
 
 
 @register_quantize_module_handler(ParamSwapConfig)
@@ -136,13 +128,10 @@ def _param_swap_config_transform(
 ) -> nn.Module:
     """Prepare or convert parameter-level wrapping for ParamSwapConfig"""
 
-    # Handlers are registered as an import side effect of the wrapper tensor modules;
-    # importing them here populates the registry `_PARAM_SWAP_QUANTIZE_CONFIG_HANDLER` read below.
-    import torchao_npu.wrapper_tensors  # noqa: F401
-
     if config.step == QATStep.PREPARE:
-        assert config.weight_config is not None
-        params_handler = _PARAM_SWAP_QUANTIZE_CONFIG_HANDLER[type(config.weight_config)]
+        if config.weight_config is None:
+            raise ValueError("ParamSwapConfig requires weight_config for the prepare step")
+        params_handler = _get_parameter_swap_handler(type(config.weight_config))
         _replace_params_with_custom_fn_if_matches_filter(
             module, params_handler, config.params_filter_fn, extra_args=(config,)
         )

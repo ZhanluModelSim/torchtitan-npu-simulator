@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
@@ -41,6 +42,21 @@ def match_config_fqn_suffix(*suffixes: str) -> ConfigFilterFn:
 
     def _filter(config: Module.Config, fqn: str) -> bool:
         return any(fqn == suffix or fqn.endswith(f".{suffix}") for suffix in normalized)
+
+    return _filter
+
+
+def match_config_fqn_glob(*patterns: str) -> ConfigFilterFn:
+    """Match config-tree FQNs using ``*`` for one dotted path component."""
+    regexes = []
+    for pattern in patterns:
+        normalized = pattern.lstrip(".")
+        expression = re.escape(normalized).replace(r"\*", r"[^.]+")
+        regexes.append(re.compile(rf"^{expression}$"))
+
+    def _filter(config: Module.Config, fqn: str) -> bool:
+        del config
+        return any(regex.fullmatch(fqn) is not None for regex in regexes)
 
     return _filter
 

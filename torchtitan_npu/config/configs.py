@@ -16,7 +16,7 @@ from torchtitan.config.parallelism import ParallelismConfig as _BaseParallelismC
 from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout
 from torchtitan.observability.profiler import Profiler as _BaseProfiler
 
-QuantizationRecipe = Literal["all_mxfp8", "all_hif8", "mix", "all_block_fp8"]
+QuantizationRecipe = Literal["all_mxfp8", "all_hif8", "mix", "all_block_fp8", "W8A8_INT"]
 LIQuantization = Literal["mxfp4", "mxfp8", "fp8", "hif8"]
 KVNormQuantization = Literal["mxfp8"]
 AllToAllQuantFormat = Literal["mxfp8"]

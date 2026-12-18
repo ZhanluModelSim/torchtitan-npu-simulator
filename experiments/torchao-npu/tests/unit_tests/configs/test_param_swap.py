@@ -19,42 +19,45 @@ from torchao_npu.quantization.quant_configs import (
 from torchao_npu.wrapper_tensors import HiF8TrainingWeightWrapperTensor
 
 
-def test_prepare_registers_swap_handlers_without_explicit_wrapper_import():
-    """A fresh interpreter that only imports ParamSwapConfig can run a prepare step.
-
-    The swap-handler registry is populated lazily by ``_param_swap_config_transform``
-    (it imports the wrapper tensor modules on first use), so no explicit
-    ``import torchao_npu.wrapper_tensors`` is required of users.
-    This must run in a subprocess: in-process, test collection has long since
-    imported the wrapper modules and pre-filled the registry, which would mask
-    a broken registration trigger.
-    """
-    import os
+@pytest.mark.parametrize(
+    "weight_config, activation_config, expected_wrapper",
+    [
+        ("Float8FakeQuantizeConfig()", "None", "Float8TrainingWeightWrapperTensor"),
+        ("MXQuantizeConfig()", "MXQuantizeConfig()", "MXTrainingWeightWrapperTensor"),
+        ("BlockMXQuantizeConfig()", "MXQuantizeConfig()", "BlockMXTrainingWeightWrapperTensor"),
+        ("HiF8QuantizeConfig()", "HiF8QuantizeConfig()", "HiF8TrainingWeightWrapperTensor"),
+        ("Int8QuantizeConfig(quant_mode='perchannel')", "Int8QuantizeConfig()", "Int8TrainingWeightWrapperTensor"),
+    ],
+)
+def test_prepare_registers_swap_handlers_without_explicit_wrapper_import(
+    weight_config, activation_config, expected_wrapper
+):
+    """Exercise cold registration before any test has imported the wrappers."""
     import subprocess
     import sys
     import textwrap
-    from pathlib import Path
 
-    script = textwrap.dedent("""
+    script = textwrap.dedent(f"""
+        import sys
         import torch
         from torchao.quantization.qat.fake_quantize_config import Float8FakeQuantizeConfig
         from torchao.quantization.quant_api import quantize_
         from torchao_npu.configs import ParamSwapConfig
+        from torchao_npu.quantization.quant_configs import (
+            BlockMXQuantizeConfig, HiF8QuantizeConfig, Int8QuantizeConfig, MXQuantizeConfig,
+        )
 
-        model = torch.nn.Linear(4, 2)
-        config = ParamSwapConfig(weight_config=Float8FakeQuantizeConfig(), step="prepare")
-        quantize_(model, config, filter_fn=lambda m, fqn: isinstance(m, torch.nn.Linear))
-
-        from torchao_npu.wrapper_tensors import Float8TrainingWeightWrapperTensor
-
-        assert isinstance(model.weight.data, Float8TrainingWeightWrapperTensor)
+        model = torch.nn.Linear(32, 32, bias=False)
+        config = ParamSwapConfig(weight_config={weight_config}, activation_config={activation_config})
+        quantize_(model, config)
+        from torchao_npu.wrapper_tensors import {expected_wrapper}
+        assert type(model.weight) is {expected_wrapper}
+        if {expected_wrapper!r} == "Int8TrainingWeightWrapperTensor":
+            assert "torchao_npu.wrapper_tensors.mx_wrapper_tensor" not in sys.modules
+            assert "torchao_npu.wrapper_tensors.block_mx_wrapper_tensor" not in sys.modules
+            assert "cann_ops_nn" not in sys.modules
     """)
-    env = os.environ.copy()
-    experiment_root = str(Path(__file__).resolve().parents[3])
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (experiment_root, env.get("PYTHONPATH"))))
-    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
-    assert result.returncode == 0, f"prepare in a fresh interpreter failed:\n{result.stderr}"
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 # =========================================================================
@@ -118,29 +121,17 @@ def test_config_infer_from_base_config(base_config, expected_weight_config, expe
 
 
 def test_config_rejects_invalid_weight_config():
-    """Invalid (non-FP8, non-NPU-MX, non-HiF8) weight configs should be rejected."""
     intx_config = IntxFakeQuantizeConfig(torch.int8, "per_channel")
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"^Only `Float8FakeQuantizeConfig`, `MXQuantizeConfig`, `BlockMXQuantizeConfig`, or "
-            r"`HiF8QuantizeConfig` is supported for `weight_config` in ParamSwapConfig yet\.$"
-        ),
-    ):
+    with pytest.raises(ValueError, match=r"Unsupported weight_config.*IntxFakeQuantizeConfig"):
         ParamSwapConfig(weight_config=intx_config, step="prepare")
 
 
-def test_config_rejects_invalid_activation_config():
-    """Invalid (non-FP8, non-NPU-MX, non-HiF8) activation configs should be rejected."""
+@pytest.mark.parametrize(
+    "activation_config", [IntxFakeQuantizeConfig(torch.int8, "per_channel"), BlockMXQuantizeConfig()]
+)
+def test_config_rejects_invalid_activation_config(activation_config):
     weight_config = Float8FakeQuantizeConfig(dtype=torch.float8_e4m3fn, granularity=PerRow())
-    activation_config = IntxFakeQuantizeConfig(torch.int8, "per_channel")
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"^Only `Float8FakeQuantizeConfig`, `MXQuantizeConfig`, or `HiF8QuantizeConfig` is supported for "
-            r"`activation_config` in ParamSwapConfig yet\.$"
-        ),
-    ):
+    with pytest.raises(ValueError, match=rf"Unsupported activation_config.*{type(activation_config).__name__}"):
         ParamSwapConfig(
             weight_config=weight_config,
             activation_config=activation_config,

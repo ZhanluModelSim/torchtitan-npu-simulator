@@ -25,6 +25,7 @@ from torchao_npu.quantization.quant_configs import (  # noqa: F401  (re-exported
     BlockMXQuantizeConfig,
     FP8QuantizeConfig,
     HiF8QuantizeConfig,
+    Int8QuantizeConfig,
     MXQuantizeConfig,
 )
 from torchtitan.config import derive  # noqa: F401  (re-exported)
@@ -41,6 +42,7 @@ from .components.deepseek_v4 import (
     _prepare_quant_lightning_indexer_inputs,  # noqa: F401  (re-exported)
 )
 from .configs import (
+    _BERT_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     _DSV4_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     _DSV41_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     ModelType,  # noqa: F401  (re-exported for tests)
@@ -56,6 +58,7 @@ from .filters import (  # noqa: F401
     _match_fqn_suffix,
     _replace_config,
     any_config_filter,
+    match_config_fqn_glob,
     match_config_fqn_suffix,
 )
 from .param_swaps import block_fp8_param_swap, mxfp8_param_swap
@@ -233,6 +236,7 @@ __all__ = [
     "any_config_filter",
     "apply_quantization_converter",
     "block_fp8_param_swap",
+    "match_config_fqn_glob",
     "match_config_fqn_suffix",
     "mxfp8_param_swap",
 ]

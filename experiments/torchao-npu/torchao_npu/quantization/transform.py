@@ -26,6 +26,17 @@ _PARAM_SWAP_QUANTIZE_CONFIG_HANDLER: dict[
 ] = {}
 
 
+def _get_parameter_swap_handler(config_type: type[FakeQuantizeConfigBase]):
+    if config_type not in _PARAM_SWAP_QUANTIZE_CONFIG_HANDLER:
+        from torchao_npu import wrapper_tensors
+
+        # Accessing the public wrapper runs its handler decorator on first use.
+        format_name = config_type.__name__.removesuffix("FakeQuantizeConfig").removesuffix("QuantizeConfig")
+        getattr(wrapper_tensors, f"{format_name}TrainingWeightWrapperTensor")
+
+    return _PARAM_SWAP_QUANTIZE_CONFIG_HANDLER[config_type]
+
+
 def register_parameter_swap_handler(
     config_type: type[FakeQuantizeConfigBase],
 ):
