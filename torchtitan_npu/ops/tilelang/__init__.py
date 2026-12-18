@@ -17,6 +17,7 @@ __all__ = [
     "tilelang_mhc_post",
     "tilelang_mhc_pre",
     "tilelang_mhc_pre_v41",
+    "tilelang_moe_topk_gate",
     "tilelang_swiglu",
     "tilelang_topk_gate",
 ]
@@ -26,5 +27,6 @@ from .head_compute_mix_a5 import tilelang_mhc_head_compute_mix_a5
 from .mhc_post import tilelang_mhc_post
 from .mhc_pre import tilelang_mhc_pre
 from .mhc_pre_v41 import tilelang_mhc_pre_v41
+from .moe_topk_gate import tilelang_moe_topk_gate
 from .swiglu import tilelang_swiglu
 from .topk_gate import tilelang_topk_gate

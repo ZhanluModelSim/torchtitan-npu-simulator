@@ -365,8 +365,26 @@ torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc
 | `mhc.tilelang_hc_head` | `HcHead.Config` | `TilelangHcHead.Config` | 使用 `mhc_head_compute_mix_tilelang` (TileLang 融合 kernel) |
 | `moe.tilelang_swiglu_grouped` | `GroupedExperts.Config` | `TilelangGroupedExperts.Config` | 使用外部 `tile_kernels` SwiGLU forward/backward |
 | `moe.tilelang_swiglu_shared` | `FeedForward.Config` | `TilelangFeedForward.Config` | 使用外部 `tile_kernels` SwiGLU forward/backward |
-| `moe_router.tilelang` | `HashRouter.Config`（精确匹配） | `TilelangHashRouter.Config` | 非 hash 层使用 TileKernels `topk_gate`；hash 层保持原逻辑 |
+| `moe_router.tilelang` | `HashRouter.Config`（精确匹配） | `TilelangHashRouter.Config` | 非 hash 层在满足融合配方时使用 TileKernels `moe_topk_gate`（前向+反向），否则回退 `topk_gate` 并发出 warning；hash 层保持原逻辑；可用 `fused_moe_topk_gate=False` 关闭融合。0.3.0 的 DeepSeek-V4 配方未声明 `sorted_topk=True`，启用后 V4 非 hash 层仅回退并告警，融合当前仅对 V4.1 配方生效；融合路径不计算 `scores` 梯度，依赖其梯度会显式报错 |
 | `chat_dataloader.sft` | `AlignedHuggingfaceDataloader.Config`（`fqns=["dataloader"]`，精确匹配） | `DeepSeekV4ChatDataLoader.Config` | 使用结构化 DeepSeek-V4 chat 数据做 SFT（按文档对齐）；要求 `--dataloader.dataset-path` 指向 JSONL/JSON |
+
+`moe_router.tilelang` 的融合分支要求：非 hash 层、`score_func="sqrtsoftplus"`、`route_norm=True`、
+未配置 `num_expert_groups`、未开启 `_debug_force_load_balance`、显式声明降序选择（`sorted_topk=True`）
+且 `top_k <= 32`。不满足条件的非 hash 层回退到独立 `tilelang_topk_gate`，两条选择路径在同一层一次
+forward 中互斥；`fused_moe_topk_gate=False` 可显式关闭融合且不发出回退 warning。V4 hash 层保持 hash
+查表路由。注意 0.3.0 的 DeepSeek-V4 配方未声明 `sorted_topk=True`，因此当前启用该入口时 V4 的
+非 hash 层全部回退并发出 warning，只有 V4.1 配方会走融合；若后续要让 V4 融合，需要在模型配方中
+显式设置 `sorted_topk=True` 并完成对应数值验证。
+
+融合路径不计算 `scores` 的梯度，反向只根据 `grad_topk_weights` 将梯度回传到 `logits`，choice bias
+同样不接收梯度。`scores` 保留可导输出身份，未参与 loss 时梯度为 `None`；一旦下游对 `scores` 构造
+依赖梯度的 loss，反向会显式抛出 `NotImplementedError`，不会静默丢弃该部分梯度。参考 router 路径的
+`scores` 保持普通可导语义。若后续引入依赖 `scores` 梯度的 aux-loss / load-balance 项，融合路径
+不支持，需要关闭融合走参考路径或扩展算子反向。
+
+该入口只接受 `fused_moe_topk_gate` 一个 keyword-only 参数；`hash`、`score_func`、
+`route_norm`、`sorted_topk`、`vision_enabled`、`top_k` 等 router 字段由模型 recipe 统一配置，
+不支持通过 `override.imports` 的 kwargs 覆写。
 
 `sparse_attn.asc` 支持记录几何参数（`num_heads`/`head_dim`/`index_num_heads`/`index_head_dim`
 默认 `64`/`512`/`64`/`128`，即 V4-Flash 的发布形状；debug/pro 等其它宽度在同一个入口上给出，例如
