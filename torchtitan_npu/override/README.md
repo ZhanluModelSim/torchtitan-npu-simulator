@@ -288,8 +288,12 @@ config.checkpointer.extensions.verify_hash_manifest = True
 `rope.asc_partial` 精确匹配 split-aware 的 `SplitComplexRoPEConfig`，与其他 rope
 入口作用于同一组件，同一站点只能启用其一；其 `cann_ops_transformer` 依赖在首次调用时
 惰性加载，导入 `override.common` 或构造 RoPE 模块不需要 NPU 算子包。
-`AscComplexRoPE` 和 `AscCosSinRoPE` 当前都要求同一 batch 内各行的位置布局一致，
-并使用第一行位置构造 batch 共享的 cosine/sine 表。
+
+`AscComplexRoPE` 和 `AscCosSinRoPE` 接收折叠后的三维输入 `[T, H, D]`，其中 `T` 为总 token 数。
+若提供 `positions`，请将其按相同顺序展平为 `[T]`，为每个 token 指定位置。
+配置 `split` 时，`D = split + dim`，仅对末尾的 `dim` 个通道执行旋转。
+调用 `torch_npu.npu_rotary_mul` 前，模块为待旋转的张量和位置表添加长度为 1 的 batch 轴，
+计算后移除该轴，输出形状与输入一致。
 
 ### Common SwiGLU
 
@@ -402,14 +406,14 @@ extension `CheckpointManager`（`torchtitan_npu/extensions/torchtitan/components
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
 | `common.rms_norm` | `RMSNorm.Config`（`fqns` 限定 compressor 子树之外的 norm 节点，含 `*.kv_norm.norm`） | `AscRMSNorm.Config` | 对 DeepSeek-V4 各 norm 节点（含 `KVNormFakeQuantConverter` 包装节点）统一启用 `common.rms_norm.asc` 的融合实现 |
-| `common.rope` | `ComplexRoPE.Config`（精确匹配，`fqns` 限定 attention / indexer rope） | `AscComplexRoPE.Config` | 对 DeepSeek-V4 的 rope 节点统一启用 `common.rope.asc_complex`；与 `common.rope_partial` 互斥，只能启用其一（两者目标节点与 `fqns` 相同） |
-| `common.rope_partial` | `SplitComplexRoPEConfig`（精确匹配，`fqns` 限定 attention / indexer rope） | `AscPartialComplexRoPE.Config` | 对 DeepSeek-V4 的全宽 attention / indexer rope 节点启用 `common.rope.asc_partial`；避免与 `compressor.asc` 冲突；与 `common.rope` 互斥，只能启用其一（两者目标节点与 `fqns` 相同） |
+| `common.rope` | `ComplexRoPE.Config`（精确匹配） | `AscComplexRoPE.Config` | 配置非零 `split` 时，先切出尾部通道，调用 `torch_npu.npu_rotary_mul` 旋转后再与前缀拼接 |
+| `common.rope_partial` | `SplitComplexRoPEConfig`（精确匹配） | `AscPartialComplexRoPE.Config` | 将全宽张量传给 `inplace_partial_rotary_mul`，只旋转 `split` 之后的尾部通道，省去显式切分和拼接 |
 | `chat_dataloader.sft` | `GrainDataLoader.Config`（`fqns=["dataloader"]`，精确匹配） | `GrainDataLoader.Config` | 使用结构化 DeepSeek-V4 chat 数据做 SFT（`thinking_mode` / `drop_thinking` / `add_default_bos_token` / `reasoning_effort` 可配）；要求 CPT 文本数据 recipe 打底 |
 | `sparse_attn.asc` | `DSV4InnerAttention.Config` | `AscCompressedSparseInnerAttention.Config` | SWA、CSA 和 HCA 的 SMLA 前向与 SMLAG 反向。CSA 使用外层传入的 TopK |
 | `lightning_indexer.asc` | `InnerIndexer.Config`（精确匹配） | `AscInnerIndexer.Config` | CANN LI 选分与 SLIKG 反向，通过 `topk_scores.grad` 接收 teacher |
 | `lightning_indexer.pypto` | `InnerIndexer.Config`（精确匹配） | `PyPTOInnerIndexer.Config` | PyPTO 的 LI 与 SLIKG，需要与 CANN 匹配的 `pypto` runtime |
 | `lightning_indexer.pypto_pro` | `InnerIndexer.Config`（精确匹配） | `PyPTOProInnerIndexer.Config` | PyPTO-Pro 的 LI 与 SLIKG，需要支持原生混合 SIMT 启动与新版 VF API 的 `pypto_pro` 运行时。使用 `pypto==0.2.1` 旧 ABI 的环境需升级运行时。预处理时按几何校验 query/key 的累计边界与有效长度，每个文档均须紧凑 |
-| `compressor.asc` | `Compressor.Config`（含 CP 子类） | `AscCompressor.Config` | 按 upstream 组件契约使用 CANN 压缩；`fused_norm` / `fused_rope` / `fused_pooling` 可分别关闭 |
+| `compressor.asc` | `Compressor.Config`（含 CP 子类） | `AscCompressor.Config` | 使用 CANN 压缩，默认 `fused_rope=True`，内部使用 `AscComplexRoPE`。`fused_norm`、`fused_rope` 和 `fused_pooling` 可分别关闭 |
 | `mhc.asc_hc_pre` | `HcPre.Config` | `AscHcPre.Config` | A3/A5 均使用融合算子 `cann_ops_transformer.mhc_pre_sinkhorn` |
 | `mhc.tilelang_hc_pre` | `HcPre.Config` | `TilelangHcPre.Config` | 使用外部 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` |
 | `mhc.asc_hc_post` | `HcPost.Config` | `AscHcPost.Config` | 使用 `cann_ops_transformer.ops.mhc_post` |
@@ -423,6 +427,20 @@ extension `CheckpointManager`（`torchtitan_npu/extensions/torchtitan/components
 | `moe_router.tilelang` | `TokenChoiceTopKRouter.Config`（精确匹配） | `TilelangRouter.Config` | 动态路由使用 TileKernels `topk_gate` |
 | `moe_router.tilelang_v4` | `DeepSeekV4Router.Config`（精确匹配） | `TilelangV4Router.Config` | V4 非 hash 层使用 TileKernels `topk_gate`；hash 层保持原逻辑 |
 | `moe_router.tilelang_v41` | `DeepSeekV41Router.Config`（精确匹配） | `TilelangV41Router.Config` | V4.1 动态路由使用 TileKernels `topk_gate` |
+
+**DeepSeek-V4 的 RoPE 选择**
+
+`common.rope` 和 `common.rope_partial` 互斥，
+都只替换 `*.attention.rope` 和 `*.attention.indexer.rope`，不影响 compressor 内部的 RoPE。
+两者保留相同的非旋转前缀，区别在于如何处理尾部旋转通道。
+
+例如，`deepseek_v4_flash_cpt_4k_a5` 配方同时启用 `common.rope_partial` 和 `compressor.asc`。
+attention 和 indexer 使用 partial RoPE，compressor 先切出尾部通道，再将三维输入
+`[T, 1, rope_head_dim]` 交给 `AscComplexRoPE`，因此也会用到该模块的三维转四维适配。
+
+如需关闭 compressor 内部的融合 RoPE（`fused_rope=False`），将配方中 `override.imports` 的 `compressor.asc` 条目替换为
+`("torchtitan_npu.override.deepseek_v4.compressor.asc", {"fused_rope": False})`。
+此时 compressor 仍使用原有的 RoPE 实现执行位置旋转，其他融合项保持默认设置。
 
 DeepSeek-V4 的既有 `moe_router.tilelang` 配置需要改为 `moe_router.tilelang_v4`；V4.1 改用 `moe_router.tilelang_v41`，通用动态 router 使用 `moe_router.tilelang`。
 

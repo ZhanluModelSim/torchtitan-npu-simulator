@@ -3,15 +3,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import dataclasses
 
 import pytest
 import torch
-from torchtitan.config import derive
-from torchtitan.models.common.rope import ComplexRoPE
+from torchtitan.config import Configurable, OverrideConfig, apply_overrides, derive
+from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
 
+from torchtitan_npu.override.common import rope as rope_override
 from torchtitan_npu.override.common.rope import (
     AscComplexRoPE,
+    AscCosSinRoPE,
     AscPartialComplexRoPE,
     WorkaroundComplexRoPE,
 )
@@ -218,3 +221,88 @@ def test_split_rope_reference_api():
     assert plain.split == 0
     assert plain._split(y) is y
     assert plain._unsplit(y, y) is y
+
+
+class _RoPEHolder(Configurable):
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        rope: ComplexRoPE.Config | CosSinRoPE.Config
+
+
+def _fake_npu_rotary_mul_4d(calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]]):
+    """Fake ``torch_npu.npu_rotary_mul`` enforcing the 4D shared-batch contract.
+
+    Accepts contiguous 4D ``(1, T, H, D)`` activations with ``(1, T, 1, D)``
+    cos/sin tables (matching ``aclnnRotaryPositionEmbeddingV2``) and computes
+    ``interleave`` or ``half`` rotation on CPU in float32.
+    """
+
+    def _kernel(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, rotary_mode: str) -> torch.Tensor:
+        assert x.ndim == 4, f"npu_rotary_mul requires 4D input, got {x.ndim}D {tuple(x.shape)}"
+        assert cos.ndim == 4 and sin.ndim == 4
+        assert cos.shape[0] == 1 and sin.shape[0] == 1
+        assert x.is_contiguous() and cos.is_contiguous() and sin.is_contiguous()
+        calls.append((x, cos, sin, rotary_mode))
+        x_f, cos_f, sin_f = x.float(), cos.float(), sin.float()
+        if rotary_mode == "interleave":
+            rotated = torch.stack((-x_f[..., 1::2], x_f[..., ::2]), dim=-1).flatten(-2)
+        elif rotary_mode == "half":
+            half = x_f.shape[-1] // 2
+            rotated = torch.cat((-x_f[..., half:], x_f[..., :half]), dim=-1)
+        else:
+            raise AssertionError(f"Unsupported rotary_mode: {rotary_mode}")
+        return x_f * cos_f + rotated * sin_f
+
+    return _kernel
+
+
+@pytest.mark.parametrize(
+    ("base_cls", "override_import", "asc_cls", "rotary_mode", "inverse"),
+    [
+        (ComplexRoPE, "torchtitan_npu.override.common.rope.asc_complex", AscComplexRoPE, "interleave", False),
+        (ComplexRoPE, "torchtitan_npu.override.common.rope.asc_complex", AscComplexRoPE, "interleave", True),
+        (CosSinRoPE, "torchtitan_npu.override.common.rope.asc_cossin", AscCosSinRoPE, "half", False),
+    ],
+    ids=["complex-forward", "complex-inverse", "cossin-forward"],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("split", [0, 4], ids=["full", "split"])
+def test_asc_rope_promotes_folded_3d_inputs_to_4d_and_matches_reference(
+    monkeypatch,
+    base_cls,
+    override_import,
+    asc_cls,
+    rotary_mode,
+    inverse,
+    dtype,
+    split,
+):
+    reference_cfg = base_cls.Config(dim=8, max_context_length=16, split=split)
+    holder = _RoPEHolder.Config(rope=copy.deepcopy(reference_cfg))
+    apply_overrides(OverrideConfig(imports=[override_import]), holder)
+    assert type(holder.rope) is asc_cls.Config
+
+    calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]] = []
+    monkeypatch.setattr(rope_override.torch_npu, "npu_rotary_mul", _fake_npu_rotary_mul_4d(calls))
+    reference = reference_cfg.build()
+    fused = holder.rope.build()
+    generator = torch.Generator().manual_seed(29)
+    query = torch.randn(6, 2, split + 8, generator=generator, dtype=dtype)
+    key = torch.randn(6, 1, split + 8, generator=generator, dtype=dtype)
+    positions = torch.tensor([0, 1, 2, 0, 1, 0])
+
+    out_q, out_k = fused(query, key, positions=positions, inverse=inverse)
+    out_q_only = fused(query, positions=positions, inverse=inverse)
+
+    expected_q, expected_k = reference(query, key, positions=positions, inverse=inverse)
+    assert len(calls) == 3
+    assert all(mode == rotary_mode for _, _, _, mode in calls)
+    assert [tuple(x.shape) for x, _, _, _ in calls] == [(1, 6, 2, 8), (1, 6, 1, 8), (1, 6, 2, 8)]
+    assert all(x.dtype == torch.float32 and cos.dtype == dtype and sin.dtype == dtype for x, cos, sin, _ in calls)
+    assert out_q.shape == query.shape and out_q.dtype == query.dtype
+    assert out_k.shape == key.shape and out_k.dtype == key.dtype
+    # AscComplexRoPE/AscCosSinRoPE cast cos/sin to query.dtype (bf16), whereas upstream keeps fp32 tables.
+    atol, rtol = (2e-3, 2e-2) if dtype == torch.bfloat16 else (None, None)
+    torch.testing.assert_close(out_q, expected_q, atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_k, expected_k, atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_q_only, out_q, rtol=0, atol=0)
