@@ -56,6 +56,10 @@
       "target_module": "torchtitan_npu.override.common.token_dispatcher"
     },
     {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/moonep_token_dispatcher.py",
+      "target_module": "torchtitan_npu.override.common.token_dispatcher"
+    },
+    {
       "source": "torchtitan_npu/extensions/compile/sdc_checksum.py",
       "target_module": "torchtitan_npu.ops.misc.sdc_checksum"
     },

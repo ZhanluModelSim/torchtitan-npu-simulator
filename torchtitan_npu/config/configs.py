@@ -158,7 +158,7 @@ class QuantizationExtensionConfig:
 
     enable_quantized_training: bool = False
     all_to_all_quant_format: Literal["mxfp8"] | None = None
-    """Dispatch forward/combine backward format; the model selects the EP backend."""
+    """Dispatch forward/combine backward format. MoonEP also uses it for expert weight transfer (default BF16)."""
     enable_sparse_attention_quantization: bool = False
     recipe: QuantizationRecipe = "all_block_fp8"
     enable_mxfp4_qat: bool = False

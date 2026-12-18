@@ -46,6 +46,7 @@ SELECTIVE_AC_SAVE_OP_EDITS=(
     +torch.ops.torchtitan_npu.moonep_plan.default
     +torch.ops.torchtitan_npu.moonep_dispatch.default
     +torch.ops.torchtitan_npu.moonep_combine.default
+    +torch.ops.torchtitan_npu.moonep_dispatch_quantized.default
     # -torch.ops.aten.bmm.default
     # -torch.ops.aten.mm.default
 )

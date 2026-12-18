@@ -194,6 +194,67 @@ def _dispatch_fake(x, route_weights, cu_seqlens, experts_to_copy, vtopk, buffer)
     )
 
 
+@torch.library.custom_op("torchtitan_npu::moonep_dispatch_quantized", mutates_args=(), device_types="npu")
+def dispatch_quantized(
+    payload: list[torch.Tensor],
+    route_weights: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    experts_to_copy: torch.Tensor,
+    vtopk: torch.Tensor,
+    buffer: MoonEPBufferHandle,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, MoonEPDispatchHandle]:
+    """Dispatch an MXFP8 payload with MoonEP's virtual route and score ordering."""
+    qdata, scale = payload
+    plan = make_plan(cu_seqlens, experts_to_copy, vtopk)
+    (recv_qdata, recv_scale), recv_weights, _, _ = buffer.value.dispatch(
+        (qdata.contiguous(), scale.contiguous()),
+        route_weights.float().contiguous(),
+        plan=plan,
+        do_cpu_sync=True,
+    )
+    return recv_qdata, recv_scale, recv_weights, MoonEPDispatchHandle(buffer.value._handle_fwd)
+
+
+@dispatch_quantized.register_fake
+def _dispatch_quantized_fake(payload, route_weights, cu_seqlens, experts_to_copy, vtopk, buffer):
+    qdata, scale = payload
+    num_recv = torch.library.get_ctx().new_dynamic_size()
+    return (
+        qdata.new_empty((num_recv, qdata.shape[1])),
+        scale.new_empty((num_recv, scale.shape[1])),
+        route_weights.new_empty((num_recv,), dtype=torch.float32),
+        MoonEPDispatchHandle(),
+    )
+
+
+@torch.library.custom_op("torchtitan_npu::moonep_combine_backward_quantized", mutates_args=(), device_types="npu")
+def combine_backward_quantized(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    experts_to_copy: torch.Tensor,
+    vtopk: torch.Tensor,
+    buffer: MoonEPBufferHandle,
+    num_recv: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Redistribute an MXFP8 combine gradient using the saved MoonEP plan."""
+    moonep_plan = make_plan(cu_seqlens, experts_to_copy, vtopk)
+    received, _, _, _ = buffer.value.dispatch(
+        (qdata.contiguous(), scale.contiguous()),
+        plan=moonep_plan,
+        # The plan fixes the valid receive-row count.  Avoid a host sync and
+        # trim the capacity-backed result below.
+        do_cpu_sync=False,
+    )
+    recv_qdata, recv_scale = received
+    return recv_qdata[:num_recv].contiguous(), recv_scale[:num_recv].contiguous()
+
+
+@combine_backward_quantized.register_fake
+def _combine_backward_quantized_fake(qdata, scale, cu_seqlens, experts_to_copy, vtopk, buffer, num_recv):
+    return qdata.new_empty((num_recv, qdata.shape[1])), scale.new_empty((num_recv, scale.shape[1]))
+
+
 @torch.library.custom_op("torchtitan_npu::moonep_dispatch_backward", mutates_args=(), device_types="npu")
 def dispatch_backward(
     grad_hidden: torch.Tensor,
@@ -399,6 +460,74 @@ def prefetch_weight(
 @prefetch_weight.register_fake
 def _prefetch_fake(gate, up, down, plan_handle, buffer):
     return tuple(weight.new_empty((2 * weight.shape[0], *weight.shape[1:])) for weight in (gate, up, down))
+
+
+def scale_row_bytes(scale_bytes: int) -> int:
+    """Return a 32B-aligned upper bound for one MX scale row."""
+    if scale_bytes <= 0:
+        raise ValueError(f"scale row width must be positive, got {scale_bytes}")
+    return (scale_bytes + 31) // 32 * 32
+
+
+@torch.library.custom_op("torchtitan_npu::moonep_prefetch_weight_quantized", mutates_args=(), device_types="npu")
+def prefetch_weight_quantized(
+    gate_qdata: torch.Tensor,
+    gate_scale: torch.Tensor,
+    up_qdata: torch.Tensor,
+    up_scale: torch.Tensor,
+    down_qdata: torch.Tensor,
+    down_scale: torch.Tensor,
+    plan_handle: MoonEPPlanHandle,
+    buffer: MoonEPBufferHandle,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Push one E4M3 tensor and one packed E8M0 scale row per projection."""
+    moonep_plan = plan_handle.value
+    if moonep_plan is None:
+        raise RuntimeError("moonep_prefetch_weight_quantized requires a live plan handle")
+    scales = (gate_scale, up_scale, down_scale)
+    aligned = []
+    for scale in scales:
+        width = scale_row_bytes(scale.shape[1])
+        if scale.shape[1] < width:
+            scale = torch.nn.functional.pad(scale, (0, width - scale.shape[1]))
+        aligned.append(scale.contiguous().view(torch.float8_e8m0fnu))
+    weight_views, scale_views = buffer.value.prefetch_weight(
+        plan=moonep_plan,
+        local_gate_weight=gate_qdata.contiguous(),
+        local_up_weight=up_qdata.contiguous(),
+        local_down_weight=down_qdata.contiguous(),
+        local_gate_scales=aligned[0],
+        local_up_scales=aligned[1],
+        local_down_scales=aligned[2],
+    )
+    snapshots: list[torch.Tensor] = []
+    for weight, scale, weight_view, scale_view in zip(
+        (gate_qdata, up_qdata, down_qdata),
+        (gate_scale, up_scale, down_scale),
+        weight_views,
+        scale_views,
+        strict=True,
+    ):
+        rows = 2 * weight.shape[0]
+        snapshots.append(weight_view.reshape(rows, *weight.shape[1:]).clone())
+        scale_rows = scale_view.view(torch.uint8).reshape(rows, -1)
+        snapshots.append(scale_rows[:, : scale.shape[1]].clone(memory_format=torch.contiguous_format))
+    return (
+        snapshots[0],
+        snapshots[1],
+        snapshots[2],
+        snapshots[3],
+        snapshots[4],
+        snapshots[5],
+    )
+
+
+@prefetch_weight_quantized.register_fake
+def _prefetch_quantized_fake(gate_qdata, gate_scale, up_qdata, up_scale, down_qdata, down_scale, plan_handle, buffer):
+    return tuple(
+        tensor.new_empty((2 * tensor.shape[0], *tensor.shape[1:]))
+        for tensor in (gate_qdata, gate_scale, up_qdata, up_scale, down_qdata, down_scale)
+    )
 
 
 def _prefetch_setup_context(ctx, inputs, output) -> None:

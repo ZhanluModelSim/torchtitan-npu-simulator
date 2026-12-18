@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from torchao_npu import normalize_dim
@@ -362,7 +363,8 @@ def _(func, types, args, kwargs):
 def _view(func, x: MXTensor, new_shape: tuple[int, ...]) -> MXTensor:
     """Re-shape ``x``, allowing only the changes its quantization axis can follow.
 
-    A re-shape is only supported when
+    An identity view preserves both the quant axis and the component layouts.
+    A change of shape is only supported when
 
     * the quant axis is the last dim -- its block boundaries may not move;
     * that axis is innermost-contiguous in ``qdata`` (``stride == 1``), the layout
@@ -389,6 +391,18 @@ def _view(func, x: MXTensor, new_shape: tuple[int, ...]) -> MXTensor:
         ValueError: If an unsupported re-shape is requested.
     """
     src_shape = x.shape
+    if statically_known_true(sym_eq(new_shape, src_shape)):
+        # Autograd aliases a transposed grouped-GEMM weight on unwrap. An
+        # identity view preserves its contracting axis even when that axis is -2.
+        return MXTensor(
+            func(x.qdata, x.qdata.shape),
+            func(x.scale, x.scale.shape),
+            x.dtype,
+            x.quant_axis,
+            x.quant_config,
+            x.act_quant_config,
+            x.pack_axis,
+        )
     dst_shape = resolve_view_shape(x.numel(), new_shape)  # logical numel; FP4's qdata is halved
 
     if x.quant_axis != x.ndim - 1:

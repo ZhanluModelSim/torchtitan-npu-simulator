@@ -327,11 +327,11 @@ class NpuQuantizeConverter(QuantizationConverter):
 
 
 class NpuAllToAllQuantizeConverter(QuantizationConverter):
-    """Replace only the EP dispatcher; experts consume its quantized tensor."""
+    """Select the EP communication format after the expert recipe has been installed."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(QuantizationConverter.Config):
-        pass
+        use_moonep: Annotated[bool, tyro.conf.Suppress] = False
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -340,80 +340,84 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
         from torchao_npu.quantized_modules.token_dispatcher import mxfp8_quant_params_from_experts
         from torchtitan.models.common.moe import RoutedExperts
 
+        from .moonep_token_dispatcher import is_moonep_dispatcher
+
         routed_configs = list(model_config.traverse(RoutedExperts.Config))
         if not routed_configs:
             raise ValueError(
-                "all_to_all_quant_format requires a standard AllToAllTokenDispatcher or DeepEPTokenDispatcher"
+                "all_to_all_quant_format requires a standard AllToAllTokenDispatcher, "
+                "DeepEPTokenDispatcher, or MoonEP dispatcher"
             )
 
-        # ``moe_comm_backend`` is selected when the model config is created, so
-        # every routed-expert node normally has the same dispatcher family.
-        # Resolve the MXFP8 factory once from the first source config and reuse
-        # it for all nodes below.
-        first_fqn, first_routed_config, _, _ = routed_configs[0]
-        dispatcher_factory, dispatcher_config_type = self._resolve_dispatcher_factory(
-            first_fqn, first_routed_config.token_dispatcher
-        )
+        first_fqn, first_routed, _, _ = routed_configs[0]
+        first_source = first_routed.token_dispatcher
+        dispatcher_factory, dispatcher_config_type = self._resolve_dispatcher_factory(first_fqn, first_source)
+        first_is_moonep = is_moonep_dispatcher(type(first_source)._owner)
         replacements = []
-        for fqn, routed_config, _, _ in routed_configs:
-            dispatcher_config = routed_config.token_dispatcher
-            if not isinstance(dispatcher_config, dispatcher_config_type):
+        for fqn, routed, _, _ in routed_configs:
+            source = routed.token_dispatcher
+            owner = type(source)._owner
+            if not isinstance(source, dispatcher_config_type) or (
+                not self.config.use_moonep and is_moonep_dispatcher(owner) != first_is_moonep
+            ):
                 raise ValueError(
                     "all_to_all_quant_format requires one dispatcher backend per model; "
-                    f"model_spec.model.{fqn}.token_dispatcher has "
-                    f"{type(dispatcher_config).__qualname__}, expected a "
-                    f"{dispatcher_config_type.__qualname__}"
+                    f"model_spec.model.{fqn}.token_dispatcher is {type(source).__qualname__}, "
+                    f"first dispatcher is {type(first_source).__qualname__}"
                 )
+            if owner is None:
+                raise TypeError(f"Dispatcher config at {fqn + '.token_dispatcher'!r} has no owning module class")
+            dispatcher = dispatcher_factory(owner)
+            dispatcher_config = dispatcher.Config  # pyrefly: ignore [missing-attribute]
             try:
-                quant_params = mxfp8_quant_params_from_experts(routed_config.inner_experts)
+                kwargs = {"mxfp8_quant_params": mxfp8_quant_params_from_experts(routed.inner_experts)}
+                if is_moonep_dispatcher(dispatcher):
+                    from .moonep_token_dispatcher import validate_moonep_weight_config
+
+                    validate_moonep_weight_config(routed.inner_experts._torchao_npu_config.weight_config)
             except ValueError as error:
                 raise ValueError(f"model_spec.model.{fqn}.inner_experts: {error}") from error
-            dispatcher_owner = type(dispatcher_config)._owner
-            if dispatcher_owner is None:
-                raise TypeError(f"Dispatcher config at {fqn + '.token_dispatcher'!r} has no owning module class")
-            quantized_dispatcher = dispatcher_factory(dispatcher_owner)
-            replacements.append((fqn, routed_config, dispatcher_config, quantized_dispatcher, quant_params))
+            replacements.append((fqn, routed, derive(source, dispatcher_config, **kwargs)))
 
         replacement_logger = GroupedConverterLogger(self)
-        for fqn, routed_config, dispatcher_config, quantized_dispatcher, quant_params in replacements:
-            routed_config.token_dispatcher = derive(
-                dispatcher_config, quantized_dispatcher.Config, mxfp8_quant_params=quant_params
-            )
+        for fqn, routed, target in replacements:
             replacement_logger.record(
-                f"{type(dispatcher_config).__qualname__} -> {quantized_dispatcher.Config.__qualname__}",
+                f"{type(routed.token_dispatcher).__qualname__} -> {type(target).__qualname__}",
                 f"model_spec.model.{fqn}.token_dispatcher",
             )
-
+            routed.token_dispatcher = target
         replacement_logger.flush()
         logger.info("Installed torchao-npu MXFP8 communication on %d all-to-all dispatcher node(s)", len(replacements))
         return model_config
 
     def _resolve_dispatcher_factory(self, fqn, dispatcher_config):
-        """Resolve the MXFP8 factory and config family selected by the model."""
-        from torchao_npu.quantized_modules.token_dispatcher import get_mxfp8_alltoall_dispatcher_cls
-
-        from torchtitan_npu.extensions.adaptor.torchao.deepep_token_dispatcher import get_mxfp8_deepep_dispatcher_cls
         from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import (
             AllToAllTokenDispatcher,
             DeepEPTokenDispatcher,
         )
 
-        if not isinstance(dispatcher_config, (AllToAllTokenDispatcher.Config, DeepEPTokenDispatcher.Config)):
-            raise ValueError(
-                "all_to_all_quant_format supports only AllToAllTokenDispatcher or DeepEPTokenDispatcher; "
-                f"{type(dispatcher_config).__qualname__} at model_spec.model.{fqn}.token_dispatcher is unsupported"
-            )
-        dispatcher_factory = (
-            get_mxfp8_deepep_dispatcher_cls
-            if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config)
-            else get_mxfp8_alltoall_dispatcher_cls
+        if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config):
+            from .moonep_token_dispatcher import get_mxfp8_moonep_dispatcher_cls, is_moonep_dispatcher
+
+            if self.config.use_moonep or is_moonep_dispatcher(type(dispatcher_config)._owner):
+                return get_mxfp8_moonep_dispatcher_cls, DeepEPTokenDispatcher.Config
+
+            from .deepep_token_dispatcher import get_mxfp8_deepep_dispatcher_cls
+
+            return get_mxfp8_deepep_dispatcher_cls, DeepEPTokenDispatcher.Config
+        if isinstance(dispatcher_config, AllToAllTokenDispatcher.Config):
+            if self.config.use_moonep:
+                raise ValueError(
+                    "all_to_all_quant_format='mxfp8' with MoonEP requires a "
+                    f"DeepEPTokenDispatcher.Config at model_spec.model.{fqn}.token_dispatcher, "
+                    f"got {type(dispatcher_config).__qualname__}"
+                )
+            from torchao_npu.quantized_modules.token_dispatcher import get_mxfp8_alltoall_dispatcher_cls
+
+            return get_mxfp8_alltoall_dispatcher_cls, AllToAllTokenDispatcher.Config
+        raise ValueError(
+            f"Unsupported all-to-all dispatcher at {fqn}.token_dispatcher: {type(dispatcher_config).__name__}"
         )
-        dispatcher_config_type = (
-            DeepEPTokenDispatcher.Config
-            if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config)
-            else AllToAllTokenDispatcher.Config
-        )
-        return dispatcher_factory, dispatcher_config_type
 
 
 def _get_configs(modules_dict):

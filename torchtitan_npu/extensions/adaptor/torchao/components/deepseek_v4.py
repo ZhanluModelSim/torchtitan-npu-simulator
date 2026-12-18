@@ -33,7 +33,7 @@ from torchtitan.tools.logging import logger
 
 from ..configs import ModelType
 from ..configs.deepseek_v4 import V4FilterKeys
-from ..filters import _replace_config, match_config_fqn_suffix
+from ..filters import _override_kwargs, _replace_config, match_config_fqn_suffix
 from ..logging_utils import GroupedConverterLogger
 from . import QuantComponent, component
 
@@ -142,28 +142,6 @@ def _v4_li_quant_mode(li_quantization: LIQuantization, dst_type_max: float) -> s
         li_quantization=li_quantization,
         dst_type_max=dst_type_max,
     ).quant_mode
-
-
-def _override_kwargs(override_config, suffix: str) -> dict[str, object] | None:
-    """The kwargs a recipe states for the override entry ending in ``suffix``.
-
-    Quantization runs before the override pass, so a config-class replacement has to state the
-    arguments the port's own factory would have received (the port entry is listed, but its
-    factory never sees the node).  ``None`` means the recipe did not select that entry.
-    """
-    if override_config is None:
-        return None
-    suffix_parts = suffix.split(".")
-    found: dict[str, object] | None = None
-    for entry in override_config.imports:
-        target, kwargs = entry if isinstance(entry, tuple) else (entry, {})
-        target_parts = str(target).split(".")
-        if len(target_parts) < len(suffix_parts) or target_parts[-len(suffix_parts) :] != suffix_parts:
-            continue
-        if found is not None:
-            raise ValueError(f"multiple override entries end with {suffix!r}: the recipe must select it once.")
-        found = dict(kwargs)
-    return found
 
 
 def _v4_attention_numbers(model_config) -> dict[str, int]:

@@ -582,7 +582,8 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
     class Config(DeepEPTokenDispatcher.Config):
         pass
 
-    _moonep_buffer_cache: ClassVar["moonep.MoonEPBufferHandle | None"] = None
+    _weight_dtype = torch.bfloat16
+    _moonep_buffer_cache: ClassVar[dict[torch.dtype, "moonep.MoonEPBufferHandle"]] = {}
 
     def __init__(self, config: Config):
         # DeepEPTokenDispatcher.__init__ imports the CUDA DeepEP package;
@@ -615,10 +616,12 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
         num_max_tokens_per_rank = self.num_max_tokens_per_rank
         if num_max_tokens_per_rank is None:
             raise ValueError("MoonEP requires num_max_tokens_per_rank to size its communication buffer.")
-        num_max_tokens_per_rank = cast("int", num_max_tokens_per_rank)
-        handle = AscMoonEPTokenDispatcher._moonep_buffer_cache
+        cache = type(self)._moonep_buffer_cache
+        handle = cache.get(self._weight_dtype)
         if handle is None:
             from cann_ops_transformer.ops.mc2 import moonep as cann_moonep
+
+            from torchtitan_npu.ops.ascendc import moonep
 
             buffer = cann_moonep.Buffer(
                 S=num_max_tokens_per_rank,
@@ -628,13 +631,11 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
                 E=self.num_experts,
                 num_ep_ranks=deepep_group.size(),
                 group=deepep_group,
-                weight_dtype="bf16",
+                weight_dtype=self._weight_dtype,
                 grad_dtype="bf16",
             )
-            from torchtitan_npu.ops.ascendc import moonep
-
             handle = moonep.MoonEPBufferHandle(buffer)
-            AscMoonEPTokenDispatcher._moonep_buffer_cache = handle
+            cache[self._weight_dtype] = handle
         self._moonep_buffer = handle
 
     # pyrefly: ignore [bad-override]
@@ -663,13 +664,12 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
                 expert_weights,
                 plan_handle,
             )
-        recv, recv_scores, handle = moonep.dispatch(
+        recv, recv_scores, handle = self._dispatch_planned_tokens(
             x_TD,
             topk_scores_TK,
             cu_seqlens,
             experts_to_copy,
             vtopk,
-            self._moonep_buffer,
         )
         # The grouped experts consume per-slot counts; MoonEP publishes the
         # cumulative offsets used by its own weight window.
@@ -689,6 +689,11 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
             ),
         )
 
+    def _dispatch_planned_tokens(self, x, scores, cu_seqlens, experts_to_copy, vtopk):
+        from torchtitan_npu.ops.ascendc import moonep
+
+        return moonep.dispatch(x, scores, cu_seqlens, experts_to_copy, vtopk, self._moonep_buffer)
+
     # pyrefly: ignore [bad-override]
     def combine(
         self,
@@ -697,21 +702,23 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
         x_TD: torch.Tensor,
     ) -> torch.Tensor:
         """Gather expert outputs through MoonEP's own combine."""
-        from torchtitan_npu.ops.ascendc import moonep
-
-        assert self._moonep_buffer is not None
         weighted_states = routed_output_RD
         if not self.absorb_router_scores:
             weighted_states = routed_output_RD * metadata.recv_scores.to(routed_output_RD.dtype).reshape(-1, 1)
 
+        return self._combine_activation_exchange(weighted_states, metadata, x_TD.shape[0])
+
+    def _combine_activation_exchange(self, routed_output_rd, metadata, num_tokens):
+        from torchtitan_npu.ops.ascendc import moonep
+
         return moonep.combine(
-            weighted_states,
+            routed_output_rd,
             metadata.cu_seqlens,
             metadata.experts_to_copy,
             metadata.vtopk,
             metadata.handle,
             self._moonep_buffer,
-            x_TD.shape[0],
+            num_tokens,
             metadata.recv_scores,
         )
 
@@ -720,13 +727,18 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
         weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         plan_handle: "moonep.MoonEPPlanHandle",
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Prefetch the supplied BF16 local SPMD gate/up/down weights."""
+        """Stage the local gate, up and down weights in the BF16 window."""
         from torch.distributed.tensor import DTensor
 
         from torchtitan_npu.ops.ascendc import moonep
 
         assert self._moonep_buffer is not None
         local_weights = tuple(weight.to_local() if isinstance(weight, DTensor) else weight for weight in weights)
+        # Inspect the class so Dynamo specializes on the TorchAO wrapper during tracing.
+        if hasattr(type(local_weights[0]), "to_tensor"):
+            from torchtitan_npu.extensions.adaptor.torchao.moonep_weights import PrefetchBF16WrappedWeights
+
+            return PrefetchBF16WrappedWeights.apply(*local_weights, plan_handle, self._moonep_buffer)
         return moonep.prefetch_weight(
             local_weights[0].contiguous(),
             local_weights[1].contiguous(),
@@ -770,11 +782,7 @@ def asc_deepep(
     ),
 )
 def asc_moonep(cfg: DeepEPTokenDispatcher.Config) -> AscMoonEPTokenDispatcher.Config:
-    """Select MoonEP transport; the expert implementation is chosen separately.
-
-    MoonEP does not support PP, TP or quantized dispatch/combine.
-    """
-    # TorchAO converts before overrides; derive would discard its quantized transport.
-    if hasattr(cfg, "mxfp8_quant_params"):
-        raise ValueError("MoonEP does not support quantized dispatch/combine; disable all_to_all_quant_format.")
+    """Select MoonEP while preserving the transport format installed by TorchAO."""
+    if isinstance(cfg, AscMoonEPTokenDispatcher.Config):
+        return cfg
     return derive(cfg, AscMoonEPTokenDispatcher.Config)

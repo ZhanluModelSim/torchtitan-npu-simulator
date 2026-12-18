@@ -20,6 +20,24 @@ class ConfigFilterFn(Protocol):
         raise NotImplementedError
 
 
+def _override_kwargs(override_config, suffix: str) -> dict[str, object] | None:
+    """Return kwargs for the unique override entry ending in ``suffix``."""
+    if override_config is None:
+        return None
+    suffix_parts = suffix.split(".")
+    found: dict[str, object] | None = None
+    for entry in override_config.imports:
+        target, kwargs = entry if isinstance(entry, tuple) else (entry, {})
+        target_parts = str(target).split(".")
+        start = -len(suffix_parts)
+        if len(target_parts) < len(suffix_parts) or target_parts[start:] != suffix_parts:
+            continue
+        if found is not None:
+            raise ValueError(f"multiple override entries end with {suffix!r}: the recipe must select it once.")
+        found = dict(kwargs)
+    return found
+
+
 def any_config_filter(*filters: ConfigFilterFn) -> ConfigFilterFn:
     """Combine config-tree filters with logical OR."""
 

@@ -40,9 +40,7 @@ from torchtitan_npu.models.deepseek_v4_1.indexer import (
 )
 from torchtitan_npu.override.common.swiglu_group.ascendc import AscGroupedExperts  # noqa: F401  (re-exported)
 
-from .components.deepseek_v4 import (
-    _prepare_quant_lightning_indexer_inputs,  # noqa: F401  (re-exported)
-)
+from .components.deepseek_v4 import _prepare_quant_lightning_indexer_inputs  # noqa: F401  (re-exported)
 from .configs import (
     _DSV4_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     _DSV41_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
@@ -59,6 +57,7 @@ from .configs.deepseek_v4 import (  # noqa: F401  (re-exported for tests)
 from .filters import (  # noqa: F401
     ConfigFilterFn,
     _match_fqn_suffix,
+    _override_kwargs,
     _replace_config,
     any_config_filter,
     match_config_fqn_suffix,
@@ -263,7 +262,13 @@ def apply_quantization_converter(
         override_config=override_config,
     )
     if quantization_config.all_to_all_quant_format == "mxfp8":
-        converter_configs.append(NpuAllToAllQuantizeConverter.Config(model_compile_enabled=model_compile_enabled))
+        # The startup config selects the dispatcher before Trainer applies overrides.
+        use_moonep = (
+            _override_kwargs(override_config, "torchtitan_npu.override.common.token_dispatcher.asc_moonep") is not None
+        )
+        converter_configs.append(
+            NpuAllToAllQuantizeConverter.Config(model_compile_enabled=model_compile_enabled, use_moonep=use_moonep)
+        )
     validate_converter_order(converter_configs)
 
     built_converters: list[object] = []

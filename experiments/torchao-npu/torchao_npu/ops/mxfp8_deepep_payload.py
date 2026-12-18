@@ -27,6 +27,15 @@ from torchao_npu.ops.mxfp8_all_to_all import (
 from torchao_npu.quantized_tensors.mx_tensor import MXTensor, _mxfp8_dequantize_tensor
 
 
+def _matches_wire_format(tensor: MXTensor, quant_params: MXFP8QuantParams) -> bool:
+    config = tensor.quant_config
+    return (
+        tensor.quant_axis == tensor.ndim - 1
+        and tensor.qdata.dtype == torch.float8_e4m3fn
+        and (config.block_size, config.round_mode, config.scale_alg, config.dst_type_max) == quant_params
+    )
+
+
 def _quantize_payload(activation: torch.Tensor, quant_params: MXFP8QuantParams) -> tuple[torch.Tensor, torch.Tensor]:
     """Use Standard's quantizer, then adapt its scale layout to CANN's ABI."""
     if activation.ndim != 2 or activation.dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -35,7 +44,9 @@ def _quantize_payload(activation: torch.Tensor, quant_params: MXFP8QuantParams) 
     if quant_params[0] != 32:
         raise ValueError("MXFP8 DeepEP requires block_size=32 for ElasticBuffer's MX scale layout")
     if isinstance(activation, MXTensor):
-        activation = _mxfp8_dequantize_tensor(activation)
+        if _matches_wire_format(activation, quant_params):
+            return activation.qdata.contiguous(), activation.scale.view(torch.uint8).flatten(1).contiguous()
+        activation = activation.dequantize()
     qdata, scale = _mxfp8_quantize_or_empty(activation, *quant_params)
     # A byte view preserves E8M0 bits. CANN's C++ adapter tags uint8 scales as ACL_FLOAT8_E8M0.
     # Explicit dimensions also work for zero rows; reshape(0, -1) would be ambiguous.
