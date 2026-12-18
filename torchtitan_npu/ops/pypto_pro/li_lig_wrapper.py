@@ -22,7 +22,6 @@ import torch
 
 @cache
 def _load_operators():
-    # Check the operator's mixed SIMT launch ABI before launching the first LI.
     lig = importlib.import_module(
         "torchtitan_npu.ops.pypto_pro.sparse_lightning_indexer_kl_loss_grad.sparse_lightning_indexer_kl_loss_grad"
     )

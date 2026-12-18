@@ -354,7 +354,7 @@ torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc
 | `compressor.asc` | `CompressorImplementation.Config` | `AscCompressor.Config` | 使用 CANN 融合 DeepSeek-V4 compressor；A5 示例脚本默认启用 |
 | `lightning_indexer.asc` | `InnerIndexer.Config` | `AscInnerIndexer.Config` | 融合 LI 选分与 SLIKG 反向；消费 `topk_scores` 上的 teacher |
 | `lightning_indexer.pypto` | `InnerIndexer.Config` | `PyPTOInnerIndexer.Config` | 与 `lightning_indexer.asc` 同一契约的 PyPTO 实现；需额外安装与当前 CANN 匹配的 `pypto` runtime |
-| `lightning_indexer.pypto_pro` | `InnerIndexer.Config` | `PyPTOProInnerIndexer.Config` | PyPTO-Pro 实现的 LI 选分与 SLIKG 反向；同样需 `pypto` runtime |
+| `lightning_indexer.pypto_pro` | `InnerIndexer.Config` | `PyPTOProInnerIndexer.Config` | PyPTO-Pro 实现的 LI 选分与 SLIKG 反向。需要支持原生混合 SIMT 启动与新版 VF API 的 `pypto_pro` 运行时。使用 `pypto==0.2.1` 旧 ABI 的环境需升级运行时 |
 | `mhc.asc_hc_pre` | `HcPre.Config` | `AscHcPre.Config` | 使用融合算子 `cann_ops_transformer.mhc_pre_sinkhorn`（A3/A5 统一） |
 | `mhc.tilelang_hc_pre` | `HcPre.Config` | `TilelangHcPre.Config` | 使用外部 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` |
 | `mhc.asc_hc_post` | `HcPost.Config` | `AscHcPost.Config` | 使用 `cann_ops_transformer.ops.mhc_post` |

@@ -13,9 +13,9 @@ is loaded only inside the real NPU callbacks in ``ops.pypto_pro.li_lig_wrapper``
 The kernels require BF16 query/key, FP32 weights, 64 indexer heads of width
 128, ratio 4 and right-down causal TND masking. The joint LI/LIG contract
 supports topk 512/1024, at most 8192 query tokens and 262144 compressed keys.
-The runtime ABI and upstream source attribution are recorded in
-the LIG implementation in ``ops/pypto_pro/sparse_lightning_indexer_kl_loss_grad/``
-and ``ops/pypto_pro/LICENSE``.
+The PyPTO-Pro runtime must support native mixed SIMT launches and the updated VF
+APIs. Upstream source attribution is recorded in the LIG implementation in
+``ops/pypto_pro/sparse_lightning_indexer_kl_loss_grad/`` and ``ops/pypto_pro/LICENSE``.
 """
 
 from dataclasses import dataclass

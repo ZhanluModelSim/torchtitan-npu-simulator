@@ -11,8 +11,8 @@ For this Pro component, the corresponding LICENSE is provided in this directory.
 
 PyPTO-Pro Lightning Indexer kernels
 
-The LI/LIG kernels and operator-specific SIMT launch compatibility code are
-derived from cann/pypto-gym (fork lim-jiunnbin/pypto-gym), commit
+The LI/LIG kernels are derived from cann/pypto-gym
+(fork lim-jiunnbin/pypto-gym), commit
 7ce340d64f46c0ef1025772ffb72abb5ca2be232:
 custom/frozen_li_lig_20261018_v1/li/lightning_indexer_pro.py
 custom/frozen_li_lig_20261018_v1/lig/sparse_li_klgrad_pro.py
@@ -22,8 +22,8 @@ These derived files retain the CANN Open Software License Agreement Version 2.0
 provided in LICENSE in this directory. Integration files bearing an explicit
 BSD-style license header retain that license.
 
-Changes: retain the operator-owned SIMT launch registration in the LIG implementation;
-remove inactive development checks; retain the kernel arithmetic and pipeline.
+The integration uses native mixed SIMT launches and updated VF APIs, removes
+inactive development checks, and retains the kernel arithmetic and pipeline.
 
 Applicable license text
 

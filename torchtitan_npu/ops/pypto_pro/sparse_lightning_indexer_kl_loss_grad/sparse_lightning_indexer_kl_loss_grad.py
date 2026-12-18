@@ -15,200 +15,15 @@
 Ported from pypto-gym commit 7ce340d64f46c0ef1025772ffb72abb5ca2be232,
 custom/frozen_li_lig_20261018_v1. Kernel arithmetic and synchronization are
 retained; development-only platform/build inspection helpers are excluded.
-
-Current PyPTO owns the mixed SIMT launch ABI. The legacy ABI shim below is
-restricted to its pinned runtime; it does not certify determinism on that
-runtime.
 """
 
-import hashlib
-import importlib
-import inspect
-import re
-import threading
-from pathlib import Path
 from typing import cast
-
-import torch
-
-# Operator-owned launch configuration for mixed SIMT LIG kernels.
-# Unrelated kernels, including LI, keep the native PyPTO launch path.
-KERNEL_NAMES = frozenset(
-    {
-        "sparse_li_klgrad_pro_kernel_opt20261013finalatomicwide_public",
-        "sparse_li_klgrad_pro_kernel_opt20261013finalatomicwidet_public",
-        "sparse_li_klgrad_pro_kernel_opt20261013finaldwds_public",
-        "sparse_li_klgrad_pro_kernel_opt20261013finaldwdst_public",
-    }
-)
-_QUALIFIED_RUNTIME_COMMIT = "e28aca0837d642333ad8b9fffc1b1e379fab9b1a"
-_QUALIFIED_RUNTIME_BUILD_GUIDE = (
-    f"https://gitcode.com/cann/pypto/blob/{_QUALIFIED_RUNTIME_COMMIT}/docs/zh/install/build_and_install.md"
-)
-_QUALIFIED_JIT_SHA256 = "8584faadd0148c613f251f01fe8aaebb7d8e18e2216751aff7a696bcbe1dacca"
-_QUALIFIED_CALLER_SHA256 = "302bedbf332e61630fd06ff371f6a5fd5d296320e753d28783f2554d1c78eedb"
-_QUALIFIED_COMPILE_SHA256 = "e386d422a183f3edbc271dd339a849ec3c1d52fde86da0ace6e518a3c0150c06"
-_STATE_KEY = "_li_lig_public_final_simt_launch_v1"
-_LOCK_KEY = "_li_lig_public_final_simt_launch_lock_v1"
-
-
-def install_simt_launch():
-    """Install only the four named final-candidate launch configurations, once.
-
-    No tensor values are read and no tensor operation is issued. Installation
-    occurs at operator-module import, before the public wrapper is called.
-    Unknown runtime versions fail before compilation instead of reusing an ABI
-    that has not been verified. Unrelated kernels delegate to the original JIT.
-    """
-    jit = importlib.import_module("pypto_pro.runtime.jit")
-    # Recent runtimes own dynamic UB allocation and the mixed SIMT launch ABI.
-    if "required_dynamic_ub_size" in inspect.signature(jit._generate_caller_cpp).parameters:
-        return
-    lock = jit.__dict__.setdefault(_LOCK_KEY, threading.RLock())
-    with lock:
-        previous = getattr(jit, _STATE_KEY, None)
-        if previous is not None:
-            if (
-                previous["names"] != KERNEL_NAMES
-                or jit._generate_caller_cpp is not previous["caller"]
-                or jit._run_bisheng is not previous["compile"]
-            ):
-                raise RuntimeError("The LI/LIG launch configuration was changed after registration")
-            return
-        jit_file = getattr(jit, "__file__", None)
-        if jit_file is None:
-            raise RuntimeError(
-                "PyPTO JIT source path is unavailable, so the LI/LIG SIMT launch ABI cannot be qualified: "
-                f"jit.__file__={jit_file!r}. "
-                f"Build and install the matching runtime from cann/pypto@{_QUALIFIED_RUNTIME_COMMIT}: "
-                f"{_QUALIFIED_RUNTIME_BUILD_GUIDE}. "
-                "pypto==0.2.1 alone does not guarantee the qualified ABI; use the matching file-backed JIT."
-            )
-        jit_path = Path(jit_file).resolve()
-        actual_jit_sha256 = hashlib.sha256(jit_path.read_bytes()).hexdigest()
-        if actual_jit_sha256 != _QUALIFIED_JIT_SHA256:
-            raise RuntimeError(
-                "PyPTO JIT is not qualified for the LI/LIG SIMT launch ABI: "
-                f"jit={jit_path}, SHA256 actual={actual_jit_sha256}, expected={_QUALIFIED_JIT_SHA256}. "
-                f"Build and install the matching runtime from cann/pypto@{_QUALIFIED_RUNTIME_COMMIT}: "
-                f"{_QUALIFIED_RUNTIME_BUILD_GUIDE}. "
-                "pypto==0.2.1 alone does not guarantee the qualified ABI; check the loaded JIT path."
-            )
-        for hook_name, function, expected in (
-            ("_generate_caller_cpp", jit._generate_caller_cpp, _QUALIFIED_CALLER_SHA256),
-            ("_run_bisheng", jit._run_bisheng, _QUALIFIED_COMPILE_SHA256),
-        ):
-            actual_hook_sha256 = hashlib.sha256(inspect.getsource(function).encode()).hexdigest()
-            if actual_hook_sha256 != expected:
-                raise RuntimeError(
-                    f"PyPTO launch hook {hook_name} differs from the qualified LI/LIG SIMT runtime: "
-                    f"jit={jit_path}, hook SHA256 actual={actual_hook_sha256}, expected={expected}. "
-                    f"Use an unmodified matching runtime from cann/pypto@{_QUALIFIED_RUNTIME_COMMIT}; "
-                    f"build/install guidance: {_QUALIFIED_RUNTIME_BUILD_GUIDE}. "
-                    "pypto==0.2.1 alone does not guarantee the qualified ABI; check for other launch-hook patches."
-                )
-        _install(jit)
-
-
-def _install(jit):
-    shared_ub = 221184
-    original_caller = jit._generate_caller_cpp
-    original_compile = jit._run_bisheng
-    widths = {"int32_t": 4, "uint32_t": 4, "int64_t": 8, "uint64_t": 8, "float": 4, "double": 8, "bool": 1}
-
-    def caller(
-        kernel_params,
-        kernel_cpp_name,
-        kernel_name,
-        has_cross_core_sync=False,
-        enable_print_debug=False,
-        global_entry="",
-    ):
-        text = original_caller(
-            kernel_params, kernel_cpp_name, kernel_name, has_cross_core_sync, enable_print_debug, global_entry
-        )
-        if kernel_name not in KERNEL_NAMES:
-            return text
-        mixed = True
-        # Current mixed candidates implement system event synchronization themselves;
-        # their official compiler-generated caller has no extra FFTS pointer.
-        if has_cross_core_sync:
-            raise ValueError("FFTS argument ABI is not qualified by this operator")
-        fields = []
-        checks = []
-        initializers = []
-        layout = []
-        end = 0
-        for i, (typ, name, ptr) in enumerate(kernel_params):
-            ctype = "void*" if ptr else typ
-            size = 8 if ptr else widths.get(typ)
-            if size is None:
-                raise ValueError("Unverified scalar ABI type: " + typ)
-            offset = (end + size - 1) // size * size
-            fields.append(f"        {ctype} a{i};")
-            checks.append(f'    static_assert(offsetof(SimtArgs,a{i}) == {offset}, "SIMT field offset");')
-            initializers.append(name)
-            layout.append({"name": name, "type": ctype, "offset": offset, "bytes": size})
-            end = offset + size
-        assert fields
-        # Compiler evidence: original LIG=152B; one STATIC extent gives148B, despite
-        # sizeof(SimtArgs)==152. Runtime argsSize excludes final struct padding.
-        # smatomic2 binds dk instead of key; kernel_params preserves actual order.
-        if mixed:
-            assert len(layout) == 24 and end == 148, (kernel_name, layout, end)
-            assert [x["offset"] for x in layout] == list(range(0, 96, 8)) + [96] + list(range(104, 148, 4))  # noqa: RUF005
-        last = len(fields) - 1
-        checks.append(
-            f'    static_assert(offsetof(SimtArgs,a{last}) + sizeof(((SimtArgs*)nullptr)->a{last}) == {end}, "SIMT args size");'
-        )
-        struct = "    struct SimtArgs {\n" + "\n".join(fields) + "\n    };\n"
-        call = struct + "\n".join(checks) + "\n"
-        call += "    SimtArgs simt_args{" + ", ".join(initializers) + "};\n"
-        call += (
-            f"    __cce_rtKernelLaunchWithFlagV2((void*)&{kernel_name}, blockDim, "
-            f'&simt_args, {end}, stream, {shared_ub}, (char*)"{kernel_name}", '
-            f"{len(kernel_name)}, {1 if mixed else 0}, {2 if mixed else 1}, 0);"
-        )
-        lines = text.splitlines()
-        hits = [i for i, line in enumerate(lines) if "<<<blockDim, nullptr, stream>>>" in line]
-        assert len(hits) == 1
-        lines[hits[0]] = call
-        declaration = '#include <cstddef>\nextern "C" void __cce_rtKernelLaunchWithFlagV2(void*,unsigned,void*,unsigned,void*,unsigned,char*,unsigned long,int,int,int);\n'
-        generated = declaration + "\n".join(lines) + "\n"
-        return generated
-
-    def compile_hook(bisheng_path, flags, arch, paths, link_args, compile_timeout, output_path):
-        source = Path(paths.final_kernel).read_text()
-        body_path = Path(paths.final_kernel).parent / "kernel.cpp"
-        body = body_path.read_text() if body_path.exists() else ""
-        selected = any(
-            re.search(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"\s*\(", source + "\n" + body) for name in KERNEL_NAMES
-        )
-        if (
-            selected
-            and "cce::async_invoke" in body
-            and ("SimtArgs simt_args" not in source or f"stream, {shared_ub}," not in source)
-        ):
-            raise RuntimeError(
-                "The LI/LIG SIMT kernel has no qualified launch metadata; check actual global function name"
-            )
-        extra = ["-cce-launch-with-flagv2-impl"] if selected and "SimtArgs simt_args" in source else []
-        return original_compile(bisheng_path, [*flags, *extra], arch, paths, link_args, compile_timeout, output_path)
-
-    jit._generate_caller_cpp = caller
-    jit._run_bisheng = compile_hook
-    setattr(jit, _STATE_KEY, {"names": KERNEL_NAMES, "caller": caller, "compile": compile_hook})
-
-
-# Configure the qualified mixed SIMT launch before importing/decorating kernels.
-install_simt_launch()
 
 # The optional PyPTO-Pro SDK is unavailable in generic type-check CI.
 import pypto_pro.language as pl  # pyrefly: ignore [missing-import]
+import torch
 from pypto_pro.language import Vf as vf  # noqa: N813  # pyrefly: ignore [missing-import]
 from pypto_pro.runtime.tilingkey import TilingKeyField  # pyrefly: ignore [missing-import]
-
-_SIMT_ATOMIC_OFFSET_API = "offset" in inspect.signature(pl.simt.atomic_add).parameters
 
 try:  # delivery-safe: NPU runtime is optional
     import torch_npu  # noqa: F401
@@ -759,9 +574,7 @@ def klg_zero_key_row_vf(kk_tile, off):
 
 
 @pl.vector_function(mode="simt", max_threads=1024)
-def klg_simt_dk_atomic(
-    values, indices, output, base: pl.DT_INT32, real_k: pl.DT_INT32, lim: pl.DT_INT32, ks: pl.DT_INT32
-):
+def klg_simt_dk_atomic(values, indices, output, base, real_k, lim, ks):
     tid = pl.simt.linear_thread_idx()
     live = real_k - base
     if live > TS:
@@ -777,22 +590,11 @@ def klg_simt_dk_atomic(
         if base + s < real_k:
             si = indices[0, s]
             if si >= 0 and si < lim:
-                if _SIMT_ATOMIC_OFFSET_API:
-                    pl.simt.atomic_add(output, [ks + si, 0, d], values[s, d])
-                else:
-                    pl.simt.atomic_add(output[ks + si, 0, d], values[s, d])
+                pl.simt.atomic_add(output, [ks + si, 0, d], values[s, d])
 
 
 @pl.vector_function(mode="simt", max_threads=1024)
-def klg_simt_dk_contribution(
-    values,
-    indices,
-    output,
-    base: pl.DT_INT32,  # pyrefly: ignore [not-a-type]
-    real_k: pl.DT_INT32,  # pyrefly: ignore [not-a-type]
-    lim: pl.DT_INT32,  # pyrefly: ignore [not-a-type]
-    row: pl.DT_INT32,  # pyrefly: ignore [not-a-type]
-):
+def klg_simt_dk_contribution(values, indices, output, base, real_k, lim, row):
     tid = pl.simt.linear_thread_idx()
     for i in pl.range(0, TS * D // 1024):
         off = tid + i * 1024
