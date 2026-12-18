@@ -98,7 +98,6 @@ _SWIGLU_LIMIT = 10.0
 
 def _build_dsv4_layers(*, enable_sp: bool, enable_ep: bool, **kwargs):
     """Construct upstream V4 blocks with the NPU flavor dimensions."""
-    kwargs.pop("moe_comm_backend", None)
     layers = _upstream_build_v4_layers(**kwargs, enable_sp=enable_sp, enable_ep=enable_ep)
     from torchtitan.config import derive
 
@@ -210,7 +209,6 @@ def _make_dsv4_config(
     original_seq_len: int,
     rope_theta: float = 10000.0,
     rope_factor: float = 4.0,
-    moe_comm_backend: str = "standard",
     num_mtp_layers: int = 0,
     enable_sp: bool = False,
     enable_ep: bool = False,
@@ -261,7 +259,6 @@ def _make_dsv4_config(
         route_norm=route_norm,
         route_scale=route_scale,
         load_balance_coeff=load_balance_coeff,
-        moe_comm_backend=moe_comm_backend,
         rope=rope,
         rope_compress=rope_compress,
         hc_mult=hc_mult,
@@ -329,7 +326,6 @@ def _make_dsv4_config(
 
 
 def _debugmodel(
-    moe_comm_backend: str = "standard",
     num_mtp_layers: int = 0,
     *,
     seq_len: int = 16384,
@@ -368,7 +364,6 @@ def _debugmodel(
         original_seq_len=65536,
         rope_theta=10000.0,
         rope_factor=4.0,
-        moe_comm_backend=moe_comm_backend,
         num_mtp_layers=num_mtp_layers,
         enable_sp=enable_sp,
         enable_ep=enable_ep,
@@ -376,7 +371,6 @@ def _debugmodel(
 
 
 def _deepseek_v4_flash(
-    moe_comm_backend: str = "standard",
     *,
     seq_len: int = 4096,
     num_experts: int = 256,
@@ -416,7 +410,6 @@ def _deepseek_v4_flash(
         original_seq_len=65536,
         rope_theta=10000.0,
         rope_factor=16.0,
-        moe_comm_backend=moe_comm_backend,
         num_mtp_layers=num_mtp_layers,
         enable_sp=enable_sp,
         enable_ep=enable_ep,
@@ -424,7 +417,6 @@ def _deepseek_v4_flash(
 
 
 def _deepseek_v4_pro(
-    moe_comm_backend: str = "standard",
     *,
     seq_len: int = 4096,
     num_experts: int = 384,
@@ -464,7 +456,6 @@ def _deepseek_v4_pro(
         original_seq_len=65536,
         rope_theta=10000.0,
         rope_factor=16.0,
-        moe_comm_backend=moe_comm_backend,
         num_mtp_layers=num_mtp_layers,
         enable_sp=enable_sp,
         enable_ep=enable_ep,
@@ -494,7 +485,6 @@ def build_model_config(
     flavor: str,
     *,
     seq_len: int | None = None,
-    moe_comm_backend: str = "standard",
     num_mtp_layers: int = 0,
     converters: list[ModelConfigConverter.Config] | None = None,
     parallelism: ParallelismConfig,
@@ -509,7 +499,6 @@ def build_model_config(
         )
     config = get_config(
         seq_len=context_len,
-        moe_comm_backend=moe_comm_backend,
         num_mtp_layers=num_mtp_layers,
         enable_sp=parallelism.enable_sequence_parallel,
         enable_ep=parallelism.expert_parallel_degree > 1,

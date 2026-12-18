@@ -469,50 +469,6 @@ def _make_v41_attn_config(
     )
 
 
-def _make_v41_token_dispatcher_config(
-    *,
-    num_experts: int,
-    top_k: int,
-    dim: int,
-    moe_comm_backend: str,
-    non_blocking_capacity_factor: float | None,
-):
-    """Build the EP dispatcher the recipe's ``moe_comm_backend`` selects.
-
-    v0.4.0's ``make_routed_experts_config`` hardcodes the all-to-all dispatcher, so the
-    backend knob is selected here. The registry supplies the recipe's capacity
-    through TokenDispatcherTransform before returning the final config.
-    """
-    from torchtitan.models.common.moe.token_dispatcher import (
-        AllToAllTokenDispatcher,
-        DeepEPTokenDispatcher,
-    )
-
-    # The NPU patch adds pre-W2 router-score absorption to the standard and DeepEP
-    # dispatchers; HybridEP retains the pinned upstream schema and is rejected for the
-    # same reason the patch rejects it.
-    if moe_comm_backend == "standard":
-        return AllToAllTokenDispatcher.Config(
-            num_experts=num_experts,
-            top_k=top_k,
-            absorb_router_scores=True,  # pyrefly: ignore [unexpected-keyword]
-        )
-    if moe_comm_backend == "deepep":
-        return DeepEPTokenDispatcher.Config(
-            num_experts=num_experts,
-            top_k=top_k,
-            hidden_dim=dim,
-            absorb_router_scores=True,  # pyrefly: ignore [unexpected-keyword]
-        )
-    if moe_comm_backend == "hybridep":
-        raise ValueError(
-            "Pre-W2 router scores are unsupported by dispatcher HybridEPTokenDispatcher; "
-            "DeepSeek-V4.1 requires them, so use 'standard' or 'deepep' "
-            f"(non_blocking_capacity_factor={non_blocking_capacity_factor!r})."
-        )
-    raise ValueError(f"Unknown moe_comm_backend: {moe_comm_backend!r}. Must be one of 'standard' or 'deepep'.")
-
-
 def _make_v41_moe_config(
     *,
     layer_id: int,
@@ -524,8 +480,6 @@ def _make_v41_moe_config(
     route_scale: float,
     route_norm: bool,
     load_balance_coeff: float,
-    moe_comm_backend: str,
-    non_blocking_capacity_factor: float | None = None,
     vision_enabled: bool,
 ) -> MoE.Config:
     # Every block carries the same MoE stack, so one config serves them all; the common
@@ -555,16 +509,6 @@ def _make_v41_moe_config(
         param_init=_depth_experts_init(layer_id),
         enable_ep=False,
         swiglu_limit=_SWIGLU_LIMIT,  # pyrefly: ignore [unexpected-keyword]
-    )
-    routed_experts = dataclasses.replace(
-        routed_experts,
-        token_dispatcher=_make_v41_token_dispatcher_config(
-            num_experts=num_experts,
-            top_k=top_k,
-            dim=dim,
-            moe_comm_backend=moe_comm_backend,
-            non_blocking_capacity_factor=non_blocking_capacity_factor,
-        ),
     )
     moe = make_moe_config(
         num_experts=num_experts,
@@ -616,8 +560,6 @@ def _make_v41_config(
     kv_source_layers: tuple[int, ...],
     index_source_layers: tuple[int, ...],
     candidate_source_layer: int,
-    moe_comm_backend: str,
-    non_blocking_capacity_factor: float | None,
     vision: bool,
     num_experts: int,
     dim: int,
@@ -742,8 +684,6 @@ def _make_v41_config(
             route_scale=route_scale,
             route_norm=route_norm,
             load_balance_coeff=load_balance_coeff,
-            moe_comm_backend=moe_comm_backend,
-            non_blocking_capacity_factor=non_blocking_capacity_factor,
             vision_enabled=vision,
         )
         layers.append(
@@ -832,8 +772,6 @@ def _make_v41_config(
 
 
 def _debugmodel(
-    moe_comm_backend: str = "standard",
-    non_blocking_capacity_factor: float | None = None,
     *,
     num_experts: int = 16,
     vision: bool = True,
@@ -880,15 +818,11 @@ def _debugmodel(
         candidate_source_layer=V41_CANDIDATE_SOURCE_LAYER,
         num_experts=num_experts,
         vision=vision,
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
     )
     return _attach_engram(config, _ENGRAM_DEBUG_GEOMETRY)
 
 
 def _deepseek_v4_1_flash(
-    moe_comm_backend: str = "standard",
-    non_blocking_capacity_factor: float | None = None,
     *,
     num_experts: int = 384,
     engram: EngramArgs = _ENGRAM_V41_FLASH_GEOMETRY,
@@ -937,8 +871,6 @@ def _deepseek_v4_1_flash(
         candidate_source_layer=V41_CANDIDATE_SOURCE_LAYER,
         num_experts=num_experts,
         vision=vision,
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
     )
     return _attach_engram(config, engram)
 
@@ -992,14 +924,11 @@ MODEL_FLAVORS = {
 def build_model_config(
     flavor: str,
     *,
-    moe_comm_backend: str = "standard",
-    non_blocking_capacity_factor: float | None = None,
     converters: list[ModelConfigConverter.Config] | None = None,
     parallelism: ParallelismConfig | None = None,
     seq_len: int | None = None,
     tokenizer_path: str | None = None,
     engram: EngramArgs | None = None,
-    num_max_tokens_per_rank: int | None = None,
 ) -> DeepSeekV41Model.Config | DeepSeekV41MultimodalModel.Config:
     """Build an independent V4.1 model config with layouts for the requested parallelism."""
     if flavor not in MODEL_FLAVORS:
@@ -1007,10 +936,7 @@ def build_model_config(
     if seq_len is not None and seq_len <= 0:
         raise ValueError(f"Requested seq_len {seq_len} must be positive for flavor {flavor}")
     parallelism = parallelism or ParallelismConfig()
-    config = MODEL_FLAVORS[flavor](
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
-    )
+    config = MODEL_FLAVORS[flavor]()
     if engram is not None:
         _attach_engram(config, engram)
     context_len = config.max_context_length if seq_len is None else seq_len
@@ -1030,22 +956,6 @@ def build_model_config(
             raise ValueError("Engram physical table size must be divisible by EP degree")
         if table.require_token_id_map and table.token_id_map_path is None and table.tokenizer_path is None:
             table.tokenizer_path = tokenizer_path
-    if moe_comm_backend == "deepep":
-        from torchtitan.config.transform import TokenDispatcherTransform, transform_model_config_
-        from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
-
-        if parallelism.expert_parallel_degree <= 1:
-            raise ValueError("DeepEP token dispatch requires expert_parallel_degree > 1")
-        transform_model_config_(
-            config,
-            [
-                TokenDispatcherTransform(
-                    dispatcher=DeepEPTokenDispatcher,
-                    num_max_tokens_per_rank=num_max_tokens_per_rank,
-                    kwargs={"absorb_router_scores": True},
-                )
-            ],
-        )
     set_deepseek_v4_1_sharding_config(
         config,
         enable_sp=parallelism.enable_sequence_parallel,

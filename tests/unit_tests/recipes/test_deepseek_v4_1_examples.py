@@ -70,6 +70,71 @@ def recipe():
     assert config.dataloader.dataset.processor.dataset_path == str(dataset_path.resolve())
 
 
+@pytest.fixture
+def cpu_override_environment(example_environment):
+    # CPU recipe validation exercises factories and conflict detection, not
+    # the CANN JIT loader; device execution belongs to NPU smoke/ST.
+    example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+    # The CPU mock registers the legacy nine-argument mHC operator, so the
+    # premix factory's schema probe is stubbed here as well.
+    example_environment.setattr("torchtitan_npu.override.deepseek_v4_1.mhc._require_premix_operator", lambda: None)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "variant,dispatcher",
+    [
+        ("bf16", "asc_deepep"),
+        ("bf16_moonep", "asc_moonep"),
+        ("bf16_moonep_compile", "asc_moonep"),
+        ("sft", "asc_deepep"),
+        ("block_fp8", "asc_deepep"),
+        ("block_fp8_compile", "asc_deepep"),
+    ],
+)
+def test_24expert_recipe_selects_one_dispatcher(cpu_override_environment, variant, dispatcher):
+    from torchtitan.config import apply_overrides
+    from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
+
+    from torchtitan_npu.override.common.moonep import MoonEPRoutedExperts
+    from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
+    from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher, AscMoonEPTokenDispatcher
+
+    module = "torchtitan_npu_recipes.tests.models.deepseek_v4_1"
+    name = f"deepseek_v4_1_flash_40layers_24experts_multimodal_{variant}"
+    config = ConfigLoader().load(["--module", module, "--config", name])
+    prefix = "torchtitan_npu.override.common.token_dispatcher."
+    paths = [entry if isinstance(entry, str) else entry[0] for entry in config.override.imports]
+    assert [path for path in paths if path.startswith(prefix)] == [prefix + dispatcher]
+
+    is_moonep = dispatcher == "asc_moonep"
+    if is_moonep:
+        assert not config.extension.quantization.enable_quantized_training
+        assert (config.model.block_compile is not None) == variant.endswith("_compile")
+    if variant == "bf16_moonep_compile":
+        assert config.model.block_compile.backend == "inductor"
+        assert config.training.steps == 10
+        assert not config.extension.quantization.enable_mxfp4_qat
+        assert config.extension.quantization.all_to_all_quant_format is None
+    assert len(config.model.layers) == 40
+    for layer in config.model.layers:
+        experts = layer.feed_forward.routed_experts
+        cfg = experts.token_dispatcher
+        assert type(cfg) is DeepEPTokenDispatcher.Config
+        assert cfg.hidden_dim == experts.w13.in_features
+        assert cfg.absorb_router_scores
+
+    apply_overrides(config.override, config)
+    expected = AscMoonEPTokenDispatcher if dispatcher == "asc_moonep" else AscDeepEPTokenDispatcher
+    for layer in config.model.layers:
+        experts = layer.feed_forward.routed_experts
+        assert isinstance(experts, MoonEPRoutedExperts.Config) == is_moonep
+        assert type(experts.activation_fn) is AscSwiGLU.Config
+        cfg = experts.token_dispatcher
+        assert type(cfg) is expected.Config
+        assert cfg.num_max_tokens_per_rank == config.training.num_tokens_per_microbatch_per_dp_rank
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize("precision", ["bf16", "block_fp8"])
 def test_a5_flash_text_recipe_limits_muon_to_four_layers(example_environment, precision):
@@ -247,7 +312,9 @@ def test_long_context_recipe_uses_document_cp_and_full_recomputation():
     [(False, False), (False, True), (True, False), (True, True)],
     ids=["a3-text", "a3-multimodal", "a5-text", "a5-multimodal"],
 )
-def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrides(example_environment, a5, multimodal):
+def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrides(
+    cpu_override_environment, a5, multimodal
+):
     from torchtitan.config import apply_overrides
 
     from torchtitan_npu.models.deepseek_v4_1.model import (
@@ -257,13 +324,6 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41GraphTrainer
     from torchtitan_npu.override.common.rope import AscComplexRoPE, AscPartialComplexRoPE
     from torchtitan_npu.override.deepseek_v4_1.vision import AscUnmaskedVisionSDPA
-
-    # CPU recipe validation exercises factories and conflict detection, not
-    # the CANN JIT loader; device execution belongs to NPU smoke/ST.
-    example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
-    # The CPU mock registers the legacy nine-argument mHC operator, so the
-    # premix factory's schema probe is stubbed here as well.
-    example_environment.setattr("torchtitan_npu.override.deepseek_v4_1.mhc._require_premix_operator", lambda: None)
 
     name = f"graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_{'a5' if a5 else 'a3'}" + ("_multimodal" if multimodal else "")
     config = ConfigLoader().load(["--module", _GRAPH_MODULE, "--config", name])

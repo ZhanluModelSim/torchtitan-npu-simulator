@@ -270,7 +270,7 @@ def _flash_overrides(
     *,
     a5: bool,
     fused_attention: bool,
-    moe_comm_backend: Literal["standard", "deepep"] = "standard",
+    dispatcher: Literal["asc", "asc_deepep", "asc_moonep"] = "asc",
     swap_optimizer: bool = True,
     qat: bool = False,
     vision_rope: bool = True,
@@ -295,9 +295,37 @@ def _flash_overrides(
         )
     if a5 and not qat:
         result.append("torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_premix")
-    dispatcher = "asc_deepep" if moe_comm_backend == "deepep" else "asc"
     result.append(f"torchtitan_npu.override.common.token_dispatcher.{dispatcher}")
     return result
+
+
+def _apply_dispatcher_transforms(
+    config: TrainerEx.Config,
+    *,
+    dispatcher: Literal["asc", "asc_deepep", "asc_moonep"],
+) -> TrainerEx.Config:
+    """Apply the selected EP dispatcher and, for MoonEP, the experts config."""
+    if dispatcher == "asc":
+        return config
+    from torchtitan.config.transform import ModelConfigTransform, TokenDispatcherTransform, apply_transforms
+    from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
+
+    capacity = dispatcher_capacity(
+        num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
+        parallelism=config.parallelism,
+    )
+    transforms: list[ModelConfigTransform] = [
+        TokenDispatcherTransform(
+            dispatcher=DeepEPTokenDispatcher,
+            num_max_tokens_per_rank=capacity,
+            kwargs={"absorb_router_scores": True},
+        )
+    ]
+    if dispatcher == "asc_moonep":
+        from torchtitan_npu.override.common.moonep import MoonEPExpertsTransform
+
+        transforms.append(MoonEPExpertsTransform())
+    return apply_transforms(config, transforms)
 
 
 def _make_trainer_config(
@@ -307,9 +335,7 @@ def _make_trainer_config(
     converters=None,
     parallelism: ParallelismConfig | None = None,
     hf_assets_path: str | None = None,
-    moe_comm_backend: str = "standard",
     num_tokens_per_microbatch: int | None = None,
-    num_max_tokens_per_rank: int | None = None,
     engram: EngramArgs | None = None,
     engram_enabled: bool = True,
 ) -> DeepSeekV41Trainer.Config:
@@ -319,20 +345,12 @@ def _make_trainer_config(
     parallelism = parallelism or ParallelismConfig()
     hf_assets_path = hf_assets_path or os.environ.get("HF_ASSETS_PATH") or _DEFAULT_HF_ASSETS_PATH
     num_tokens = num_tokens_per_microbatch if num_tokens_per_microbatch is not None else seq_len
-    if moe_comm_backend == "deepep":
-        required = dispatcher_capacity(num_tokens=num_tokens, parallelism=parallelism)
-        if num_max_tokens_per_rank is None:
-            num_max_tokens_per_rank = required
-        elif num_max_tokens_per_rank < required:
-            raise ValueError(f"num_max_tokens_per_rank must be at least {required}")
     model = build_model_config(
         flavor,
         converters=converters,
         parallelism=parallelism,
         seq_len=seq_len,
         tokenizer_path=f"{hf_assets_path.rstrip('/')}/tokenizer.json",
-        moe_comm_backend=moe_comm_backend,
-        num_max_tokens_per_rank=num_max_tokens_per_rank,
         engram=engram,
     )
     model = derive(
@@ -424,13 +442,13 @@ def deepseek_v4_1_flash_4layers_24experts_text_a5(
         seq_len=512,
         parallelism=parallelism,
         hf_assets_path="tests/assets/deepseek_v3",
-        moe_comm_backend="deepep",
         engram_enabled=False,
     )
     # Retain the V4.1 A5 Muon swap path in both precisions, without the vision tower.
     config.override.imports = _flash_overrides(
-        a5=True, fused_attention=True, moe_comm_backend="deepep", vision_rope=False, swap_optimizer=True
+        a5=True, fused_attention=True, dispatcher="asc_deepep", vision_rope=False, swap_optimizer=True
     )
+    config = _apply_dispatcher_transforms(config, dispatcher="asc_deepep")
     model = config.model
     model.layers = model.layers[:4]
     model.n_layers = len(model.layers)
@@ -582,36 +600,50 @@ def deepseek_v4_1_flash_40layers_16experts_text_lora() -> TrainerEx.Config:
     return config
 
 
+def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16() -> TrainerEx.Config:
+    """Build the 24-expert multimodal BF16 recipe with the DeepEP dispatcher."""
+    return _flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher="asc_deepep")
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep() -> TrainerEx.Config:
+    """Build the 24-expert multimodal BF16 recipe with the MoonEP dispatcher."""
+    return _flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher="asc_moonep")
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep_compile() -> TrainerEx.Config:
+    """Compile the 8-rank BF16 MoonEP recipe using transformer block compilation."""
+    config = deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep()
+    assert isinstance(config.model, DeepSeekV41Model.Config)
+    config.model.block_compile = ModelCompileConfig()
+    config.training.steps = 10
+    config.optim.lr_scheduler.warmup_steps = 2
+    return config
+
+
 def _flash_40layers_24experts_bf16_a5(
-    *, multimodal: bool, moe_comm_backend: Literal["standard", "deepep"] = "deepep"
+    *, multimodal: bool, dispatcher: Literal["asc", "asc_deepep", "asc_moonep"] = "asc_deepep"
 ) -> TrainerEx.Config:
     flavor = "deepseek_v4_1_flash_40layers_24experts_" + ("multimodal" if multimodal else "text")
     config = _make_trainer_config(
         flavor,
-        moe_comm_backend=moe_comm_backend,
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=8,
             expert_parallel_degree=8,
             fsdp_reshard_after_forward="always",
         ),
     )
-    config.override.imports = _flash_overrides(a5=True, fused_attention=True, moe_comm_backend=moe_comm_backend)
-    return config
-
-
-def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16() -> TrainerEx.Config:
-    """Build the 24-expert multimodal BF16 pretraining recipe for eight A5 ranks."""
-    return _flash_40layers_24experts_bf16_a5(multimodal=True)
+    config.override.imports = _flash_overrides(a5=True, fused_attention=True, dispatcher=dispatcher)
+    return _apply_dispatcher_transforms(config, dispatcher=dispatcher)
 
 
 def deepseek_v4_1_flash_40layers_24experts_text_bf16_a5_hmc_megamoe() -> TrainerEx.Config:
     """Build the eight-rank A5 text eager recipe with BF16 MegaMoE."""
-    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=False, moe_comm_backend="standard"))
+    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=False, dispatcher="asc"))
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_a5_hmc_megamoe() -> TrainerEx.Config:
     """Build the eight-rank A5 multimodal eager recipe with BF16 MegaMoE."""
-    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=True, moe_comm_backend="standard"))
+    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher="asc"))
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.Config:
@@ -651,7 +683,7 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> Tra
 def deepseek_v4_1_flash_40layers_24experts_multimodal_qat() -> TrainerEx.Config:
     """Build the 8-rank A5 multimodal QAT case with MXFP4 and quantized sparse attention."""
     config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8()
-    config.override.imports = _flash_overrides(a5=True, fused_attention=True, moe_comm_backend="deepep", qat=True)
+    config.override.imports = _flash_overrides(a5=True, fused_attention=True, dispatcher="asc_deepep", qat=True)
     quantization = config.extension.quantization
     quantization.enable_mxfp4_qat = True
     quantization.li_quantization = "mxfp4"
@@ -661,18 +693,9 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_qat() -> TrainerEx.Config:
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_sft() -> TrainerEx.Config:
     """Build the 24-expert multimodal SFT recipe for eight A5 ranks with DeepEP."""
-    config = _make_trainer_config(
-        "deepseek_v4_1_flash_40layers_24experts_multimodal",
-        moe_comm_backend="deepep",
-        parallelism=ParallelismConfig(
-            data_parallel_shard_degree=8,
-            expert_parallel_degree=8,
-            fsdp_reshard_after_forward="always",
-        ),
-    )
+    config = deepseek_v4_1_flash_40layers_24experts_multimodal_bf16()
     assert isinstance(config.model, DeepSeekV41Model.Config)
     config.dataloader = _vision_sft_dataloader_config(config.model)
-    config.override.imports = _flash_overrides(a5=True, fused_attention=True, moe_comm_backend="deepep")
     return config
 
 

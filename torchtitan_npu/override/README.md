@@ -36,16 +36,6 @@ python -m torchtitan_npu.train \
   'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":128}'
 ```
 
-NPU DeepEP dispatcher 与上游 `moe_comm_backend="deepep"` 配置绑定。模型配置选择
-`deepep` 后，显式启用以下 override 即可；`hidden_dim` 和
-`num_max_tokens_per_rank` 由 recipe 根据最终 token budget 和 CP×TP 确定，再通过上游
-`TokenDispatcherTransform` 在构造阶段填入；容量不足时明确报错。
-
-```bash
---override \
-  torchtitan_npu.override.common.token_dispatcher.asc_deepep
-```
-
 也可以直接设置配置：
 
 ```python
@@ -277,7 +267,8 @@ config.checkpointer.extensions.verify_hash_manifest = True
 | `rope.asc_partial` | `SplitComplexRoPEConfig`（精确匹配） | `AscPartialComplexRoPE.Config` | 整宽（prefix + rotary）partial-RoPE 站点的 query/key 各收敛为一次 `cann_ops_transformer` 融合原地旋转；CANN 依赖在首次调用时惰性加载 |
 | `rope.asc_half_rotation` | `HalfRotation.Config`（精确匹配） | `AscHalfRotation.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul` 处理 external half-width cos/sin 表（拼接为整宽后一次旋转）；V4.1 视觉侧 RoPE 使用 |
 | `token_dispatcher.asc` | `AllToAllTokenDispatcher.Config` | `AscAllToAllTokenDispatcher.Config` | 使用 `torch_npu.npu_moe_token_permute` `npu_moe_token_unpermute` 融合 MoE dispatch/combine |
-| `token_dispatcher.asc_deepep` | `DeepEPTokenDispatcher.Config` | `AscDeepEPTokenDispatcher.Config` | 使用 `cann_ops_transformer.ElasticBuffer` 实现训练路径的 MoE DeepEP dispatch/combine；当前要求 `expert_parallel_degree > 1` |
+| `token_dispatcher.asc_deepep` | `DeepEPTokenDispatcher.Config` | `AscDeepEPTokenDispatcher.Config` | 使用 `cann_ops_transformer.ElasticBuffer` 实现训练路径的 MoE DeepEP dispatch/combine；当前要求 `expert_parallel_degree > 1`；详见 [DeepEP](../../docs/feature_guides/deepep.md) |
+| `token_dispatcher.asc_moonep` | `DeepEPTokenDispatcher.Config` | `AscMoonEPTokenDispatcher.Config` | 使用 CANN MoonEP Buffer 实现专家副本规划、权重预取和 MoonEP 自有 dispatch/combine；需与 `MoonEPExpertsTransform` 配对、要求 `expert_parallel_degree > 1`；仅支持普通 BF16 专家权重（拒绝量化专家配置、量化张量子类及非 BF16 权重），并拒绝 MXFP8 通信配置 |
 | `mega_moe.asc` | `MoE.Config` | `MegaMoE.Config` | 将 routed + shared experts 的 dispatch、专家 FFN 与 combine 融合为一次 `torchtitan_npu::npu_mega_moe` 调用；需要 `num_max_tokens_per_rank`，要求 `expert_parallel_degree > 1` 且 `tensor_parallel_degree == 1` |
 | `hmc_megamoe.bf16` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 在 eager 中以 HyperMulticore 融合 `routed_experts` 的 token 分发、BF16 专家计算和结果合并。与同节点内的 `token_dispatcher.*`、`swiglu_group.*` 互斥。见 [HyperMulticore MegaMoE 安装说明](../../docs/feature_guides/hmc_megamoe.md) |
 | `hmc_megamoe.bf16_graph` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 在 GraphTrainer 中以 HyperMulticore FX 算子融合 `routed_experts`，前向将激活和路由状态传给反向。与同节点内的 `token_dispatcher.*`、`swiglu_group.*` 互斥。见 [HyperMulticore MegaMoE 安装说明](../../docs/feature_guides/hmc_megamoe.md) |

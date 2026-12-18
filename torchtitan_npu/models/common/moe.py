@@ -37,5 +37,9 @@ def validate_dispatcher_capacity(
             required = dispatcher_capacity(
                 num_tokens=training.num_tokens_per_microbatch_per_dp_rank, parallelism=parallelism
             )
-            if dispatcher.num_max_tokens_per_rank is None or dispatcher.num_max_tokens_per_rank < required:
+            capacity = dispatcher.num_max_tokens_per_rank
+            if getattr(dispatcher, "requires_exact_token_count", False):
+                if capacity != required:
+                    raise ValueError(f"{name}.num_max_tokens_per_rank must equal {required}, got {capacity}")
+            elif capacity is None or capacity < required:
                 raise ValueError(f"{name}.num_max_tokens_per_rank must be at least {required}")

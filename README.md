@@ -107,7 +107,7 @@ TorchTitan-NPU 定位为 CANN 社区基于 TorchTitan 在昇腾（Huawei Ascend�
     </tr>
     <!-- 并行能力 -->
     <tr>
-      <td rowspan="4">并行能力</td>
+      <td rowspan="5">并行能力</td>
       <td>4D 并行 (FSDP2/TP/CP/PP)</td>
       <td>✅</td>
       <td>✅</td>
@@ -123,9 +123,14 @@ TorchTitan-NPU 定位为 CANN 社区基于 TorchTitan 在昇腾（Huawei Ascend�
       <td>✅</td>
     </tr>
     <tr>
-      <td>DeepEP（MoE dispatch/combine）</td>
+      <td><a href="docs/feature_guides/deepep.md">DeepEP</a></td>
       <td>✅</td>
-      <td>✅</td>
+      <td>✅（Ascend 950）</td>
+    </tr>
+    <tr>
+      <td><a href="docs/feature_guides/moonep.md">MoonEP</a></td>
+      <td>❌</td>
+      <td>✅（Ascend 950）</td>
     </tr>
     <!-- 图编译能力 -->
     <tr>
