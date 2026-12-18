@@ -236,6 +236,15 @@ def _simulate(simulation, timings: HostTimings):
             original_shapes = {name: tuple(parameter.shape) for name, parameter in logical_named_parameters(model)}
             from torchtitan_simulator.compat.meta_initialization import meta_initialization
 
+            bind_cp_permutation = None
+            if (
+                config.model_spec.name in {"deepseek_v4", "deepseek_v4_1"}
+                and dims.get_optional_mesh("cp") is not None
+            ):
+                from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
+
+                bind_cp_permutation = observe_deepseek_v4_cp_exchange(runtime.patches)
+
             teacher = None
             teacher_shapes = {}
             if getattr(config.loss, "distill", False):
@@ -362,13 +371,6 @@ def _simulate(simulation, timings: HostTimings):
             cp_mesh = dims.get_optional_mesh("cp")
             family = config.model_spec.name
             if family in {"deepseek_v4", "deepseek_v4_1"}:
-                if cp_mesh is not None:
-                    if family == "deepseek_v4_1":
-                        raise NotImplementedError("DeepSeek-V4.1 simulator capture does not support context parallel")
-                    from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
-
-                    # Migrate native CP exchange facts before capturing CP training.
-                    observe_deepseek_v4_cp_exchange(runtime.patches)
                 # The native backend builds metadata from concrete positions.
                 # Capture uses plain Meta tensors after host preprocessing.
                 host_parallelism = replace(config.parallelism, spmd_backend="partial_dtensor")
@@ -379,6 +381,14 @@ def _simulate(simulation, timings: HostTimings):
                     device=tokens.device,
                     parallelism=host_parallelism,
                 )
+                if cp_mesh is not None:
+                    permutation = getattr(model, "_cp_permutation", None)
+                    if permutation is None:
+                        raise RuntimeError(
+                            "Native CP preprocessing did not retain its token permutation"
+                        )
+                    assert bind_cp_permutation is not None
+                    bind_cp_permutation(permutation)
             else:
                 if cp_mesh is not None:
                     from torch.distributed.device_mesh import DeviceMesh

@@ -88,7 +88,7 @@ Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域�
 
 缺实际组、归约或完整 split 通过 `unresolved_fields` 表示，下游据此保留预测缺口。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)。这些测试验证捕获契约，设备数值与通信性能需在真实硬件上独立验证。
 
-DeepSeek V4 和 V4.1 的 CP>1 当前显式拒绝。新版按文档分片的交换尚未接入捕获，历史 CP 路由回归保留，待迁移完成后恢复。
+DeepSeek V4 和 V4.1 的 CP>1 沿用原生 `preprocess_inputs`、`context_parallel.py` 和文档布局 planner。观察器在并行化前安装，在原生 permutation 生成后绑定；从 permutation 和文档区间计算全组 A2A 收发事实，并用本 rank 的原生 split 校验。前向、重算和反向均保留事实，异常退出恢复原生方法。分片计数按排列和边界缓存，不为每个 rank 重跑完整 planner。Meta 结果不证明真实设备数值或 HCCL 性能。
 
 ### Omni100T 主机记忆表
 

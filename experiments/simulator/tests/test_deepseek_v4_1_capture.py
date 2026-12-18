@@ -889,3 +889,43 @@ def test_optimizer_step_wrapper_is_scoped_and_restored():
         assert OptimizersContainer.step is wrapped
     finally:
         OptimizersContainer.step = original
+
+
+@pytest.mark.parametrize(
+    "world,rank,ep",
+    [(2, 1, 1), (4, 1, 2)],
+    ids=["cp-last-rank", "cp-ep"],
+)
+def test_deepseek_v4_1_cp_capture_retains_native_exchange_facts(world, rank, ep):
+    workload = simulate(
+        SimulationConfig(
+            config="deepseek_v4_1_debugmodel_text",
+            seq_len=128,
+            world_size=world,
+            logical_rank=rank,
+            context_parallel_degree=2,
+            expert_parallel_degree=ep,
+            mixed_precision_param="bfloat16",
+            activation_checkpoint_mode="full",
+        )
+    )
+    result = validate_workload(workload)
+    assert result["graph_acyclic"] and result["peak_storage_unique"]
+    assert (
+        len(workload.iteration.schedule.annotations["gradient_validation"])
+        == _DENSE_GRADIENT_TENSORS
+    )
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    counts = Counter(node.annotations["raw_op_type"] for node in nodes)
+    _assert_v41_a5_fused_op_counts(workload, counts, full_ac=True)
+    cp_nodes = [
+        node
+        for node in nodes
+        if node.attrs.get("collective_facts", {}).get("source") == "deepseek_v4_cp_routing_geometry_v2"
+    ]
+    assert cp_nodes
+    assert all("unresolved_fields" not in node.attrs["collective_facts"] for node in cp_nodes)
+    assert all(
+        node.attrs["collective_facts"]["ordered_group"] == [0, 1]
+        for node in cp_nodes
+    )

@@ -185,6 +185,27 @@ def test_native_dsv4_mtp_capture_has_gradients_closed_graph_and_memory(kwargs):
         ]
         assert pending_buffers
         assert all(lifetime.death_seq > lifetime.birth_seq and lifetime.num_bytes > 0 for lifetime in pending_buffers)
+    if kwargs.get("context_parallel_degree", 1) > 1:
+        cp_nodes = [
+            node
+            for node in nodes.values()
+            if node.attrs.get("collective_facts", {}).get("source") == "deepseek_v4_cp_routing_geometry_v2"
+        ]
+        assert cp_nodes
+        assert all("unresolved_fields" not in node.attrs["collective_facts"] for node in cp_nodes)
+        carry = [
+            node
+            for node in cp_nodes
+            if node.annotations.get("module_path", "").endswith(".attention.compressor")
+            and node.annotations.get("execution_kind") == "original_forward"
+            and node.inputs[0].shape == (4, 256)
+        ]
+        assert carry
+        assert all(list(node.attrs["collective_facts"]["recv_rows"][0]) == [0, 0] for node in carry)
+        assert all(
+            list(node.attrs["collective_facts"]["rank_output_shapes"][0]) == [0, 256]
+            for node in carry
+        )
 
 
 @pytest.mark.parametrize("logical_rank", [1, 8, 15])

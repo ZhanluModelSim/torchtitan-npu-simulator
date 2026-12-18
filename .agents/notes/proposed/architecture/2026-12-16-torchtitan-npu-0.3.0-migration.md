@@ -2,7 +2,7 @@
 
 Status: proposed（分阶段迁移中，尚未发布）\
 Created: 2026-12-16\
-Last updated: 2026-12-17\
+Last updated: 2026-12-18\
 Tracking: `feat/torchtitan-npu-0.3.0-migration`（迁移 PR 待建，起点为 [#55](https://github.com/ZhanluModelSim/torchtitan-npu-simulator/pull/55) 合入后版本）
 
 建议先固定旧版对照，恢复全仓导入和 Qwen 冒烟，再分开验收 metadata、Indexer、优化器与 CP。以 V4 复原已有 CP，以 V4.1 和 Qwen 系列扩展 CP。**不新增模型**。原始 A5 任务跑通是中间里程碑，最终交付还需通过存量模型回归和平台预测核对。
@@ -86,7 +86,7 @@ Host Engram 从 `_pending_sparse_grad` 改为 `_pending_grad_blocks`、`_has_pen
 | [x] M2 | P0 / 高 | M1 | 先验证 V4、V4.1 metadata，再接 Indexer、辅助损失与 mHC。两族 CP=1 小配置完成预热、前反向和全重算，连续两次任务及异常后重试无状态泄漏 |
 | [x] M3 | P0 / 高 | M2 | 接通 Host Engram、量化、优化器。原始 A5 配置完成一次平台闭环，图、更新、内存及覆盖差异逐项解释 |
 | [x] M4 | P1 / 中 | M1，可与 M2–M3 并行 | 恢复 Qwen 两族与其他存量模型的已支持配置和拒绝边界，验证 dispatcher、卸载和 Muon。依赖 M3 的组合在其完成后复验 |
-| [ ] M5 | P1 / 高 | M2、M3 | 先恢复 V4 已有 CP，再做 V4.1 CP=2。各自通过下述分片、交换、metadata、Indexer 和重算检查 |
+| [x] M5 | P1 / 高 | M2、M3 | 先恢复 V4 已有 CP，再做 V4.1 CP=2。各自通过下述分片、交换、metadata、Indexer 和重算检查 |
 | [ ] M6 | P1 / 高 | M4、M5 | Qwen3、Qwen3.5 分别建立 CP=2 正向用例。若原生路径缺失，记录需补的算法和验证依据，保持未完成，禁止以拒绝测试替代 |
 | [ ] M7 | P0 发布门槛 / 中 | M0–M6 | 精确候选组合全量回归、平台逐图核对、旧版回退演练。更新当前态文档和能力矩阵，按组件到平台顺序通过 PR 交付 |
 
@@ -98,7 +98,7 @@ Host Engram 从 `_pending_sparse_grad` 改为 `_pending_grad_blocks`、`_has_pen
 - M3 在 `84dd4f46` 恢复 MX 子类实际调用与 code/scale 保存值。上游 [预量化输入支持](https://gitcode.com/cann/torchtitan-npu/commit/e69c0a20f7dbd8523ca7509c6fb1cb17f4e2fd1d) 将训练矩阵乘改为张量子类分发。普通 dispatch 观察者只能看到外层 ATen 调用。独立核对新旧 MM、BMM 和分组矩阵乘的厂商接口调用，每项均为前向一次、反向两次。[WKV 量化](https://gitcode.com/cann/torchtitan-npu/commit/384ad753dcc8f35cf245b81a832c5fc1ebb908ec) 使两个 Engram 投影计入量化矩阵乘，反向峰值应计入实际保留的量化数据和 scale。
 - M3 对照使用平台 `f153ffe` 与算子仓 `d506f1f`。原始 A5 任务的 token 倒数和分组偏移量转换均已建模。Host Engram 按请求数估计，两个表各有三个 32,768 行的 SparseAdam 分块。其主机更新仍是零耗时占位，保留依赖和覆盖不完整标记。CPU 对照验证原生重复行合并与分块更新，Meta 不推断实际重复率或远端副本的主机工作。
 - M4 在 `c8aa24a2` 对 Kimi K3 的现有专家层显式选择 MXFP8，复用原生转换器，保留 SiTU 与原生模型名。Qwen3、Qwen3.5、Kimi、Omni、GLM、Multi-Head-MoE、Sys2Mot、system3、Muon 和卸载分别回归。Omni 参考以 `test_omni_reference_parity.py` 指定的文件哈希为准。未扩大模型及预设清单。跨模型全量发布验证仍归 M7。
-- M5 前 V4 的旧 CP 观察器已失效，CP>1 显式拒绝。保留原回归用例，恢复分片及通信事实后才可重新声明支持。
+- M5 直接复用原生 `context_parallel.py` 和文档布局，不修改框架模型算法。观察器在并行化前安装，预处理后用原生 permutation 绑定窗口、压缩输入和 ratio-4 carry 的全组 A2A 事实；分片计数按排列和边界缓存。V4 的 CP=2、EP/TP 组合与 V4.1 的 CP=2、EP=2、非零 rank、full AC 均通过；前向、重算、反向和异常恢复均有回归，最终 39 项相关测试通过。固定平台 `f153ffe` 的 V4 CP=2 为 2,523 个成功预测、miss=0、fail=0，V4.1 CP=2 为 22,933 个成功预测、miss=0、fail=0，保留 Host Engram 的 2 个既有占位。原始 CP=1 A5 任务保持 2.668987 秒/步、miss=0、fail=0。Qwen CP 仍归 M6。
 
 ### 对照环境与任务
 
