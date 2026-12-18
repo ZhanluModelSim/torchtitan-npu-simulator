@@ -324,6 +324,41 @@ def test_native_a2a_backward_uses_transpose_of_exact_forward_proof(sparse_group)
     assert facts["a2a_proof"]["direction"] == "dispatch"
 
 
+def test_dtensor_shard_exchange_delivers_native_full_group_in_both_directions(sparse_group):
+    source = torch.empty(2, 4, 8, device="meta")
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        result = torch.ops._dtensor.shard_dim_alltoall.default(source, 1, 2, sparse_group.group_name)
+        reverse = torch.ops._dtensor.shard_dim_alltoall.default(result, 2, 1, sparse_group.group_name)
+
+    forward, backward = _communication_nodes(capture)
+    assert result.shape == (2, 8, 4)
+    assert reverse.shape == source.shape
+    for node in (forward, backward):
+        facts = node.attrs["collective_facts"]
+        assert facts["source"] == "native_dtensor_shard_dim_alltoall_v1"
+        assert facts["capture_rank"] == 3
+        assert facts["ordered_group"] == [1, 3]
+        assert facts["tensor_contract"]["uniform_across_ranks"] is True
+        assert facts["send_rows"] == facts["recv_rows"] == ((32, 32), (32, 32))
+        assert facts["rank_input_shapes"] == [tuple(node.inputs[0].shape)] * 2
+        assert facts["rank_output_shapes"] == [tuple(node.outputs[0].shape)] * 2
+        assert "unresolved_fields" not in facts
+
+
+def test_dtensor_exchange_rejects_out_of_range_native_axis(sparse_group):
+    op = torch.ops._dtensor.shard_dim_alltoall.default
+    args = (torch.empty(2, 4, 8, device="meta"), 4, 2, sparse_group.group_name)
+    with pytest.raises(ValueError, match="outside the tensor rank"):
+        native_collective_facts(
+            op,
+            args,
+            {},
+            transport_operands(op, args),
+            torch.empty(2, 8, 4, device="meta"),
+        )
+
+
 def test_native_a2a_backward_swaps_full_group_tensor_shapes_with_transposed_rows(sparse_group):
     facts = {
         "source": "explicit_full_group_splits_v1",

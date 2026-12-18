@@ -48,7 +48,7 @@
 - `test_qwen3_5_capture.py` 增加双 rank、full AC 验收：八层各有 2 次原始前向、2 次重算和 2 次反向 `_dtensor.shard_dim_alltoall`，CP ranks 均为 `[0,1]`；逐层检查交换→融合核→返回交换及反向依赖。两个全注意力层使用原生 A5 TND forward/grad，六个 GDN 层沿用既有虚拟边界，133 个梯度及独立 FSDP 内存公式保持不变。
 - host 用例以长度 3、5 的跨 rank packed documents 检查 tokens、labels、positions 的同步切片；最终 `QwenCPMetadata` 保持全局 `cu_seqlens=[0,3,8]` 和累计结束 offsets `[3,8]`。
 - 生产 reset all-gather 属于输入 metadata 规划，当前在 host 上由全局 VarlenMetadata 等价构造，不计入设备工作负载；首版仅覆盖 contiguous 布局。A5 TND Meta 桥保留真实输出、softmax 统计和原生梯度算子，但不证明真机数值或 HCCL 性能。
-- 固定平台 `f153ffe` 复测完成任务，但预测覆盖不完整：CP=1 full AC 有 14 个既有 miss；CP=2 有 68 个 miss、0 个 fail。新增 54 个 miss 为 48 次 `_dtensor.shard_dim_alltoall` 和 6 次 A5 TND forward/grad，留待算子与平台支持，不用零耗时占位结果声称性能完成。
+- 固定平台 `f153ffe` 的 CP=1 full AC 有 14 个既有 miss。补齐 DTensor 传输事实、A5 TND sparse7 解析和现有 FA roofline 复用后，CP=2 也保持 14 个 miss、0 个 fail；新增 48 次 `_dtensor` 与 6 次 A5 TND 均有模型结果。DTensor 仍仅计 transport，TND 使用显式累计 offsets 和右下因果配对，均不宣称真机校准。
 - 已注册 `qwen3_5_debugmodel_cp2`，由现有 `qwen3_5` integration suite 选择，覆盖 varlen、A5 TND 与 GDN 的 2 卡 full-AC 训练。当前环境未提供 NPU，只完成静态收集；默认 CI 与既有 GDN 用例一样等待 C++ 工具链修复，未宣称真机通过。
 
 ## 未覆盖与交接
