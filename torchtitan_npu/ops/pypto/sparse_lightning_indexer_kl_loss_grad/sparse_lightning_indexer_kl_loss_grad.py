@@ -46,8 +46,47 @@ import torch_npu  # noqa: F401  required for NPU device init
 
 # Memoize the per-call device->host max-kv .item() sync (serializes a bench loop:
 # each call would wait behind the prior kernel). Keyed by id(cu_seqlens_k) with a
-# weakref finalizer so a GC'd/reused tensor cannot return a stale value.
-_MAXKV_CACHE = {}
+# weakref finalizer and (version, data_ptr, shape, stride, dtype) signature so GC
+# reuse and in-place updates invalidate in O(1) entries/finalizers per live tensor.
+_MAXKV_CACHE: dict[int, tuple[weakref.ref, tuple, int]] = {}
+
+
+def _evict_maxkv_cache(obj_id: int, ref: weakref.ref) -> None:
+    entry = _MAXKV_CACHE.get(obj_id)
+    if entry is not None and entry[0] is ref:
+        _MAXKV_CACHE.pop(obj_id, None)
+
+
+def _get_max_kv_len(cu_seqlens_k: torch.Tensor, cu_kv_i: torch.Tensor) -> int:
+    if cu_kv_i.numel() < 2:
+        return 0
+    # Inference tensors do not track _version and still allow in-place copy_().
+    if cu_seqlens_k.is_inference():
+        return int((cu_kv_i[1:] - cu_kv_i[:-1]).max().item())
+
+    obj_id = id(cu_seqlens_k)
+    sig = (
+        cu_seqlens_k._version,
+        cu_seqlens_k.data_ptr(),
+        cu_seqlens_k.shape,
+        cu_seqlens_k.stride(),
+        cu_seqlens_k.dtype,
+    )
+    entry = _MAXKV_CACHE.get(obj_id)
+    if entry is not None and entry[0]() is cu_seqlens_k and entry[1] == sig:
+        return entry[2]
+
+    max_kv_len = int((cu_kv_i[1:] - cu_kv_i[:-1]).max().item())
+    if entry is not None and entry[0]() is cu_seqlens_k:
+        ref = entry[0]
+    else:
+        try:
+            ref = weakref.ref(cu_seqlens_k)
+            weakref.finalize(cu_seqlens_k, _evict_maxkv_cache, obj_id, ref)
+        except TypeError:
+            return max_kv_len
+    _MAXKV_CACHE[obj_id] = (ref, sig, max_kv_len)
+    return max_kv_len
 
 # --- compile-time constants (only those used by this op) ---
 _NQI = 64          # Nqi / N1  (indexer query heads; num_heads_q — 64 only)
@@ -494,7 +533,7 @@ def sparse_lightning_indexer_kl_loss_grad(
                         f"(the deployment / test value); got {N1}")
     assert k.shape[-2] == 1, "N2 (key heads) must be 1"
 
-    if T2 == 0:
+    def _zeros_out():
         return (
             torch.zeros_like(q),
             torch.zeros_like(k),
@@ -502,11 +541,20 @@ def sparse_lightning_indexer_kl_loss_grad(
             torch.zeros_like(attn_softmax_l1_norm, dtype=torch.float32),
         )
 
+    if T1 == 0 or T2 == 0 or topk == 0:
+        return _zeros_out()
+
     assert cu_seqlens_q is not None and cu_seqlens_k is not None, \
         "cu_seqlens_q / cu_seqlens_k required (TND)"
     cu_q_i = cu_seqlens_q.contiguous().to(torch.int32)          # [B+1]
     cu_kv_i = cu_seqlens_k.contiguous().to(torch.int32)         # [B+1]
+    assert cu_q_i.ndim == 1 and cu_kv_i.ndim == 1, \
+        f"cu_seqlens_q / cu_seqlens_k must be 1D; got {cu_q_i.shape} and {cu_kv_i.shape}"
+    assert cu_q_i.numel() == cu_kv_i.numel(), \
+        f"cu_seqlens_q and cu_seqlens_k length mismatch: {cu_q_i.numel()} vs {cu_kv_i.numel()}"
     B = cu_q_i.numel() - 1
+    if B <= 0:
+        return _zeros_out()
 
     # cmp_residual_k -> [B] int32 tensor (0 when not provided / not needed).
     if cmp_residual_k is None:
@@ -521,17 +569,8 @@ def sparse_lightning_indexer_kl_loss_grad(
     # Compile-time int; bucketed to a multiple of _KEFF_BUCKET so recompiles stay bounded. ----
     if max_seqlen_k is not None and int(max_seqlen_k) > 0:
         max_kv_len = int(max_seqlen_k)
-    elif T2 > 0:
-        _kkey = id(cu_seqlens_k)
-        _cached = _MAXKV_CACHE.get(_kkey)
-        if _cached is not None:
-            max_kv_len = _cached                       # cache hit: no device->host sync
-        else:
-            max_kv_len = int((cu_kv_i[1:] - cu_kv_i[:-1]).max().item())
-            _MAXKV_CACHE[_kkey] = max_kv_len
-            weakref.finalize(cu_seqlens_k, _MAXKV_CACHE.pop, _kkey, None)
     else:
-        max_kv_len = 0
+        max_kv_len = _get_max_kv_len(cu_seqlens_k, cu_kv_i)
     max_real_k = max_kv_len + int(mask_mode == 3)
     k_min = max(1, min(max_real_k, topk))
     # k_eff >= 128: the gather stage tile M is 128, so the per-token gather buffer
