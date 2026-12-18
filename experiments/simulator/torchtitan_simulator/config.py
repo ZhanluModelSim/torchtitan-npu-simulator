@@ -410,6 +410,7 @@ PRESET_FACTORIES = {
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
+    "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "deepseek_v4_1_flash_text": "torchtitan_simulator.presets.deepseek_v4_1_flash_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",

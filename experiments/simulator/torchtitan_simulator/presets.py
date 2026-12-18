@@ -68,6 +68,11 @@ def qwen3_5_27b_full(*, num_mtp_layers: int = 0):
     return config
 
 
+def qwen3_5_397b_full(*, num_mtp_layers: int = 0):
+    """The full 397B-A17B multimodal geometry through text-only NPU capture."""
+    return _qwen3_5_trainer_config("qwen35_397b_a17b", num_mtp_layers=num_mtp_layers)
+
+
 def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
     return _qwen3_5_trainer_config("qwen35_debugmodel_moe", num_mtp_layers=num_mtp_layers)
 
