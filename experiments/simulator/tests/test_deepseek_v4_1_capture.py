@@ -132,6 +132,63 @@ def _assert_v41_a5_fused_op_counts(workload, counts: Counter, *, full_ac: bool) 
     assert counts["torchtitan_npu.host_engram_lookup_backward.default"] == 0
 
 
+def _assert_v41_cp_key_aggregation(nodes):
+    nodes_by_id = {node.op_id: node for node in nodes}
+    source_layers = (2, 8, 14, 20)
+    gathers = [
+        node
+        for node in nodes
+        if node.annotations["raw_op_type"] == "c10d._allgather_base_.default"
+        and any(
+            f".attention.{component}" in node.annotations.get("module_path", "")
+            for component in ("compressor", "indexer")
+        )
+    ]
+    assert Counter(
+        (
+            "cmp_k" if ".attention.compressor" in node.annotations["module_path"] else "idx_k",
+            node.annotations["execution_kind"],
+        )
+        for node in gathers
+    ) == {
+        ("cmp_k", "original_forward"): 4,
+        ("cmp_k", "recompute"): 4,
+        ("idx_k", "original_forward"): 4,
+        ("idx_k", "recompute"): 4,
+    }
+    for gather in gathers:
+        shard, full = gather.inputs[1], gather.outputs[0]
+        facts = gather.attrs["collective_facts"]
+        assert facts["ordered_group"] == [0, 1]
+        assert "unresolved_fields" not in facts
+        assert full.shape == (2 * shard.shape[0], *shard.shape[1:])
+
+    for layer in source_layers:
+        for component in ("compressor", "indexer"):
+            prefix = f"layers.{layer}._checkpoint_wrapped_module.attention.{component}"
+            layer_gathers = [
+                node for node in gathers if node.annotations["module_path"].startswith(prefix)
+            ]
+            reductions = [
+                node
+                for node in nodes
+                if node.annotations["raw_op_type"] == "c10d._reduce_scatter_base_.default"
+                and node.annotations.get("module_path", "").startswith(prefix)
+                and node.annotations["execution_kind"] == "backward"
+            ]
+            assert len(layer_gathers) == 2
+            assert len(reductions) == 1
+            recompute = [
+                node for node in layer_gathers if node.annotations["execution_kind"] == "recompute"
+            ]
+            assert len(recompute) == 1
+            reduction = reductions[0]
+            local, full = reduction.outputs[0], reduction.inputs[1]
+            assert full.shape == (2 * local.shape[0], *local.shape[1:])
+            assert reduction.attrs["collective_facts"]["reduction"]["operation"] == "SUM"
+            assert recompute[0].op_id in _ancestors(nodes_by_id, reduction.op_id)
+
+
 @pytest.mark.parametrize(
     "world,replicate,rank,ac,ga",
     [
@@ -929,3 +986,14 @@ def test_deepseek_v4_1_cp_capture_retains_native_exchange_facts(world, rank, ep)
         node.attrs["collective_facts"]["ordered_group"] == [0, 1]
         for node in cp_nodes
     )
+    assert Counter(node.annotations["execution_kind"] for node in cp_nodes) == {
+        "original_forward": 40,
+        "recompute": 40,
+        "backward": 40,
+    }
+    for node in cp_nodes:
+        facts = node.attrs["collective_facts"]
+        local = facts["ordered_group"].index(facts["capture_rank"])
+        assert list(facts["rank_input_shapes"][local]) == list(node.inputs[0].shape)
+        assert list(facts["rank_output_shapes"][local]) == list(node.outputs[0].shape)
+    _assert_v41_cp_key_aggregation(nodes)

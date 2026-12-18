@@ -208,6 +208,36 @@ def test_native_dsv4_mtp_capture_has_gradients_closed_graph_and_memory(kwargs):
         )
 
 
+def test_native_dsv4_cp_full_ac_captures_every_native_exchange():
+    workload = simulate(
+        SimulationConfig(
+            world_size=4,
+            context_parallel_degree=2,
+            seq_len=256,
+            num_mtp_modules=1,
+            activation_checkpoint_mode="full",
+        )
+    )
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    cp_nodes = [
+        node
+        for node in nodes
+        if node.attrs.get("collective_facts", {}).get("source") == "deepseek_v4_cp_routing_geometry_v2"
+    ]
+
+    assert Counter(node.annotations["execution_kind"] for node in cp_nodes) == {
+        "original_forward": 10,
+        "recompute": 9,
+        "backward": 8,
+    }
+    for node in cp_nodes:
+        facts = node.attrs["collective_facts"]
+        local = facts["ordered_group"].index(facts["capture_rank"])
+        assert "unresolved_fields" not in facts
+        assert list(facts["rank_input_shapes"][local]) == list(node.inputs[0].shape)
+        assert list(facts["rank_output_shapes"][local]) == list(node.outputs[0].shape)
+
+
 @pytest.mark.parametrize("logical_rank", [1, 8, 15])
 def test_nonzero_rank_keeps_logical_coordinates_separate_from_pipeline_stage(logical_rank):
     workload = simulate(

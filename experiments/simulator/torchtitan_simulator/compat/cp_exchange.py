@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 
@@ -18,8 +19,30 @@ from torchtitan_simulator.capture.collective_facts import (
     collective_fact_scope,
     retain_backward_facts,
 )
+from torchtitan_simulator.capture.dispatch_capture import host_only_work
 
-_PERMUTATION: ContextVar[torch.Tensor | None] = ContextVar("simulator_cp_permutation", default=None)
+
+@dataclass(frozen=True)
+class _ExchangeGeometry:
+    """Immutable full-group matrices and their already-computed row totals."""
+
+    group_size: int
+    send_rows: tuple[tuple[int, ...], ...]
+    recv_rows: tuple[tuple[int, ...], ...]
+    send_totals: tuple[int, ...]
+    recv_totals: tuple[int, ...]
+
+
+@dataclass
+class _PermutationState:
+    """Caches belong to one native preprocessing result, not just its CP degree."""
+
+    permutation: torch.Tensor
+    flatten: dict[int, _ExchangeGeometry] = field(default_factory=dict)
+    window: dict[tuple[Any, ...], _ExchangeGeometry] = field(default_factory=dict)
+
+
+_PERMUTATION: ContextVar[_PermutationState | None] = ContextVar("simulator_cp_permutation", default=None)
 _WINDOW_FACTS: ContextVar[dict[str, Any] | None] = ContextVar(
     "simulator_cp_window_facts", default=None
 )
@@ -47,11 +70,11 @@ def _locations(permutation: torch.Tensor) -> torch.Tensor:
     return locations
 
 
-def _permutation() -> torch.Tensor:
-    permutation = _PERMUTATION.get()
-    if permutation is None:
+def _permutation() -> _PermutationState:
+    state = _PERMUTATION.get()
+    if state is None:
         raise RuntimeError("CP exchange ran before native preprocessing bound its permutation")
-    return permutation
+    return state
 
 
 def _flatten_counts(permutation: torch.Tensor, cp_size: int) -> torch.Tensor:
@@ -109,29 +132,41 @@ def _window_counts(
     return torch.stack(counts)
 
 
+def _geometry(counts: torch.Tensor) -> _ExchangeGeometry:
+    if counts.ndim != 2 or counts.shape[0] != counts.shape[1]:
+        raise ValueError("CP exchange counts must be a square receiver-by-sender matrix")
+    sends = tuple(tuple(int(value) for value in row) for row in counts.t().tolist())
+    receives = tuple(tuple(int(value) for value in row) for row in counts.tolist())
+    return _ExchangeGeometry(
+        group_size=counts.shape[0],
+        send_rows=sends,
+        recv_rows=receives,
+        send_totals=tuple(sum(row) for row in sends),
+        recv_totals=tuple(sum(row) for row in receives),
+    )
+
+
 def _facts(
-    counts: torch.Tensor,
+    geometry: _ExchangeGeometry,
     *,
     tail: tuple[int, ...],
     ranks: list[int],
     local: int,
-    plan: Any,
+    plan: Any | None,
 ) -> dict[str, Any]:
-    if counts.shape != (len(ranks), len(ranks)):
+    if geometry.group_size != len(ranks):
         raise ValueError("CP exchange facts do not cover the ordered process group")
-    sends = tuple(tuple(int(value) for value in row) for row in counts.t().tolist())
-    receives = tuple(tuple(int(value) for value in row) for row in counts.tolist())
-    if (
-        tuple(plan.send_split_sizes()) != sends[local]
-        or tuple(plan.recv_split_sizes()) != receives[local]
+    if plan is not None and (
+        tuple(plan.send_split_sizes()) != geometry.send_rows[local]
+        or tuple(plan.recv_split_sizes()) != geometry.recv_rows[local]
     ):
         raise ValueError("CP exchange contradicts the native planner's split sizes")
     return {
         "source": _SOURCE,
-        "send_rows": sends,
-        "recv_rows": receives,
-        "rank_input_shapes": [(sum(row), *tail) for row in sends],
-        "rank_output_shapes": [(sum(row), *tail) for row in receives],
+        "send_rows": geometry.send_rows,
+        "recv_rows": geometry.recv_rows,
+        "rank_input_shapes": [(total, *tail) for total in geometry.send_totals],
+        "rank_output_shapes": [(total, *tail) for total in geometry.recv_totals],
     }
 
 
@@ -154,15 +189,16 @@ def observe_deepseek_v4_cp_exchange(scope):
     def bind_permutation(permutation: torch.Tensor) -> None:
         if permutation.device.type != "cpu" or permutation.is_meta:
             raise RuntimeError("CP capture requires the native host permutation")
-        token = _PERMUTATION.set(permutation.detach())
+        with host_only_work():
+            state = _PermutationState(permutation.detach())
+        token = _PERMUTATION.set(state)
         scope.defer(lambda: _PERMUTATION.reset(token))
 
     original_attention = CPAttention.forward
     original_window = CPAttention._exchange_window
     original_flatten = ContextParallelCompressorMixin._restore_flat_input
     original_carry = ContextParallelCompressor._prepend_carry
-    flatten_cache: dict[int, torch.Tensor] = {}
-    window_cache: dict[tuple[Any, ...], torch.Tensor] = {}
+    carry_cache: dict[tuple[int, int], _ExchangeGeometry] = {}
 
     @wraps(original_attention)
     def observe_attention(self, q, swa_k, attn_sink, attention_metadata, **kwargs):
@@ -174,34 +210,35 @@ def observe_deepseek_v4_cp_exchange(scope):
             or attention_metadata.xchg is None
         ):
             return original_attention(self, q, swa_k, attn_sink, attention_metadata, **kwargs)
-        ranks = _group_ranks(group)
-        local = ranks.index(dist.get_rank())
-        window_size = self.inner.window_size
-        key = (
-            len(ranks),
-            window_size,
-            attention_metadata.head is not None,
-            tuple(_host_values(attention_metadata.cu_seqlens).tolist()),
-        )
-        counts = window_cache.get(key)
-        if counts is None:
-            counts = _window_counts(
-                _permutation(), attention_metadata, window_size=window_size, cp_size=len(ranks)
+        with host_only_work():
+            state = _permutation()
+            ranks = _group_ranks(group)
+            local = ranks.index(dist.get_rank())
+            window_size = self.inner.window_size
+            key = (
+                len(ranks),
+                window_size,
+                attention_metadata.head is not None,
+                tuple(_host_values(attention_metadata.cu_seqlens).tolist()),
             )
-            window_cache[key] = counts
-        facts = _facts(
-            counts,
-            tail=swa_k.shape[2:],
-            ranks=ranks,
-            local=local,
-            plan=attention_metadata.xchg.swa,
-        )
+            geometry = state.window.get(key)
+            if geometry is None:
+                counts = _window_counts(
+                    state.permutation, attention_metadata, window_size=window_size, cp_size=len(ranks)
+                )
+                geometry = state.window[key] = _geometry(counts)
+            facts = _facts(
+                geometry,
+                tail=swa_k.shape[2:],
+                ranks=ranks,
+                local=local,
+                plan=attention_metadata.xchg.swa,
+            )
         window_token = _WINDOW_FACTS.set(facts)
-        with collective_fact_scope(facts):
-            try:
-                return original_attention(self, q, swa_k, attn_sink, attention_metadata, **kwargs)
-            finally:
-                _WINDOW_FACTS.reset(window_token)
+        try:
+            return original_attention(self, q, swa_k, attn_sink, attention_metadata, **kwargs)
+        finally:
+            _WINDOW_FACTS.reset(window_token)
 
     @wraps(original_window)
     def observe_window(self, win_k, metadata):
@@ -210,9 +247,10 @@ def observe_deepseek_v4_cp_exchange(scope):
             return original_window(self, win_k, metadata)
         with collective_fact_scope(facts):
             result = original_window(self, win_k, metadata)
-        for value in result:
-            if value is not None:
-                _retain(value, facts, win_k)
+        with host_only_work():
+            for value in result:
+                if value is not None:
+                    _retain(value, facts, win_k)
         return result
 
     @wraps(original_flatten)
@@ -220,16 +258,19 @@ def observe_deepseek_v4_cp_exchange(scope):
         group = self.group
         if metadata is None or x.device.type != "meta" or group is None or group.size() <= 1:
             return original_flatten(self, x, metadata)
-        ranks = _group_ranks(group)
-        local = ranks.index(dist.get_rank())
-        counts = flatten_cache.get(len(ranks))
-        if counts is None:
-            counts = _flatten_counts(_permutation(), len(ranks))
-            flatten_cache[len(ranks)] = counts
-        facts = _facts(counts, tail=x.shape[2:], ranks=ranks, local=local, plan=metadata)
+        with host_only_work():
+            state = _permutation()
+            ranks = _group_ranks(group)
+            local = ranks.index(dist.get_rank())
+            geometry = state.flatten.get(len(ranks))
+            if geometry is None:
+                counts = _flatten_counts(state.permutation, len(ranks))
+                geometry = state.flatten[len(ranks)] = _geometry(counts)
+            facts = _facts(geometry, tail=x.shape[2:], ranks=ranks, local=local, plan=metadata)
         with collective_fact_scope(facts):
             result = original_flatten(self, x, metadata)
-        _retain(result, facts, x)
+        with host_only_work():
+            _retain(result, facts, x)
         return result
 
     @wraps(original_carry)
@@ -242,23 +283,24 @@ def observe_deepseek_v4_cp_exchange(scope):
             or self.compress_ratio != 4
         ):
             return original_carry(self, x, positions)
-        ranks = _group_ranks(group)
-        block = self.compress_ratio
-        counts = torch.zeros((len(ranks), len(ranks)), dtype=torch.int64)
-        for peer in range(len(ranks)):
-            if peer + 1 < len(ranks):
-                # Native rank zero has no predecessor and the last rank has no successor.
-                counts[peer, peer + 1] = block
-        facts = {
-            "source": _SOURCE,
-            "send_rows": tuple(tuple(int(value) for value in row) for row in counts.tolist()),
-            "recv_rows": tuple(tuple(int(value) for value in row) for row in counts.t().tolist()),
-            "rank_input_shapes": [(sum(row), *x.shape[2:]) for row in counts.tolist()],
-            "rank_output_shapes": [(sum(row), *x.shape[2:]) for row in counts.t().tolist()],
-        }
+        with host_only_work():
+            ranks = _group_ranks(group)
+            block = self.compress_ratio
+            key = (len(ranks), block)
+            geometry = carry_cache.get(key)
+            if geometry is None:
+                counts = torch.zeros((len(ranks), len(ranks)), dtype=torch.int64)
+                for sender in range(len(ranks) - 1):
+                    # Native rank zero has no predecessor and the last rank has no successor.
+                    counts[sender + 1, sender] = block
+                geometry = carry_cache[key] = _geometry(counts)
+            facts = _facts(
+                geometry, tail=x.shape[2:], ranks=ranks, local=ranks.index(dist.get_rank()), plan=None
+            )
         with collective_fact_scope(facts):
             result = original_carry(self, x, positions)
-        _retain(result[0], facts, x)
+        with host_only_work():
+            _retain(result[0], facts, x)
         return result
 
     scope.replace(CPAttention, "forward", observe_attention)
