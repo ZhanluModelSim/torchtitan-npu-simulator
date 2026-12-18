@@ -17,6 +17,7 @@ below supplies text-only synthetic inputs (no vision tower in the graph).
 """
 
 from functools import partial
+from itertools import pairwise
 
 import torch
 
@@ -33,16 +34,14 @@ _TEXT_SPECIAL_TOKENS = {"image_id": -1, "video_id": -1}
 def _build_sequence_metadata_meta(varlen, mesh, batch, length, *, original):
     """Run the native reset AG while replacing only Meta-unreadable data reads."""
     from torch.distributed.tensor import DTensor, Replicate, Shard
-    from torchtitan_npu.override.qwen3_5.parallelize import (
-        QwenCPMetadata,
-    )
+    from torchtitan_npu.override.qwen3_5.parallelize import QwenCPMetadata
 
     expected = getattr(varlen, "_sim_qwen_cp_offsets", None)
     if expected is None or varlen.cu_seq_q.device.type != "meta":
         return original(varlen, mesh, batch, length)
     expected = tuple(int(value) for value in expected)
     if not expected or expected[0] != 0 or any(
-        right <= left for left, right in zip(expected, expected[1:])
+        right <= left for left, right in pairwise(expected)
     ):
         raise ValueError("Qwen CP expected offsets must start at zero and strictly increase")
     if expected[-1] != batch * length * mesh.size():
@@ -56,9 +55,11 @@ def _build_sequence_metadata_meta(varlen, mesh, batch, length, *, original):
     # Replace the boolean advanced indexing (which would trigger Meta nonzero)
     # with the equivalent integer index_put, keeping the native AG below.
     reset = torch.zeros(batch * length, dtype=torch.bool, device=varlen.cu_seq_q.device)
-    q_diff = [right - left for left, right in zip(q_host, q_host[1:])]
-    k_diff = [right - left for left, right in zip(k_host, k_host[1:])]
-    selected = [start for start, q, k in zip(q_host[:-1], q_diff, k_diff) if q == k]
+    selected = [
+        q_start
+        for (q_start, q_end), (k_start, k_end) in zip(pairwise(q_host), pairwise(k_host), strict=True)
+        if q_end - q_start == k_end - k_start
+    ]
     with host_only_work():
         selected_tensor = torch.tensor(selected, dtype=torch.int64, device="meta")
     record_host_boundary((varlen.cu_seq_q, varlen.cu_seq_k), selected_tensor)
@@ -74,9 +75,9 @@ def _build_sequence_metadata_meta(varlen, mesh, batch, length, *, original):
         starts = torch.tensor(expected[1:-1], dtype=torch.int64, device="meta")
     record_host_boundary((reset,), starts)
     cu = torch.cat((starts.new_zeros(1), starts, starts.new_tensor([reset.numel()])))
-    cu = cu.to(torch.int64)
-    cu_cpu = torch.tensor(expected, dtype=torch.int64)
-    actual_seq_qlen = cu_cpu[1:]
+    with host_only_work():
+        cu_cpu = torch.tensor(expected, dtype=torch.int64, device="cpu")
+        actual_seq_qlen = cu_cpu[1:]
     return QwenCPMetadata(cu, cu_cpu, actual_seq_qlen, actual_seq_qlen.tolist())
 
 # Axis names mirror the production kernel boundaries: the Triton-Ascend GDN
@@ -510,8 +511,8 @@ def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, 
     """Text-only synthetic input path for the runner's transitional seam.
 
     Upstream Qwen35Model owns ``get_attention_masks`` (per-consumer dict for
-    the hybrid stack); the fixed-length capture has a single document, so no
-    CP sharding or load balancer is involved.
+    the hybrid stack); the CP path shards tokens and preserves global
+    document offsets for the native metadata pre-hook.
     """
     extra = dict(extra_inputs)
     extra.setdefault("special_tokens", dict(_TEXT_SPECIAL_TOKENS))

@@ -5,6 +5,7 @@
 
 """Nonzero-rank CP interactions with full-world FSDP and DP replication."""
 
+from collections import Counter
 from math import prod
 
 import pytest
@@ -39,8 +40,12 @@ def test_qwen_cp_preserves_actual_mixed_parallel_process_groups(config, replicat
     }
 
     cp = [event for event in events if event["comm_dim"] == "cp"]
-    assert cp
-    assert any(event["comm_primitive"] == "all_to_all" for event in cp)
+    expected = (
+        {"all_to_all": 48, "allgather": 10, "reduce_scatter": 4}
+        if config == "qwen3_5_debugmodel"
+        else {"all_to_all": 24, "allgather": 16, "reduce_scatter": 8}
+    )
+    assert Counter(event["comm_primitive"] for event in cp) == expected
     for event in cp:
         assert event["comm_ranks"] == [[2, 3]]
         assert event["world_size"] == 2

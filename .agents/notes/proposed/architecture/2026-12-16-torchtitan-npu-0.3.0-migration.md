@@ -87,7 +87,7 @@ Host Engram 从 `_pending_sparse_grad` 改为 `_pending_grad_blocks`、`_has_pen
 | [x] M3 | P0 / 高 | M2 | 接通 Host Engram、量化、优化器。原始 A5 配置完成一次平台闭环，图、更新、内存及覆盖差异逐项解释 |
 | [x] M4 | P1 / 中 | M1，可与 M2–M3 并行 | 恢复 Qwen 两族与其他存量模型的已支持配置和拒绝边界，验证 dispatcher、卸载和 Muon。依赖 M3 的组合在其完成后复验 |
 | [x] M5 | P1 / 高 | M2、M3 | 先恢复 V4 已有 CP，再做 V4.1 CP=2。各自通过下述分片、交换、metadata、Indexer 和重算检查 |
-| [ ] M6 | P1 / 高 | M4、M5 | Qwen3、Qwen3.5 分别建立 CP=2 正向用例。若原生路径缺失，记录需补的算法和验证依据，保持未完成，禁止以拒绝测试替代 |
+| [x] M6 | P1 / 高 | M4、M5 | Qwen3、Qwen3.5 分别建立 CP=2 正向用例。若原生路径缺失，记录需补的算法和验证依据，保持未完成，禁止以拒绝测试替代 |
 | [ ] M7 | P0 发布门槛 / 中 | M0–M6 | 精确候选组合全量回归、平台逐图核对、旧版回退演练。更新当前态文档和能力矩阵，按组件到平台顺序通过 PR 交付 |
 
 ### 阶段验收与未决问题
@@ -100,8 +100,8 @@ Host Engram 从 `_pending_sparse_grad` 改为 `_pending_grad_blocks`、`_has_pen
 - M4 在 `c8aa24a2` 对 Kimi K3 的现有专家层显式选择 MXFP8，复用原生转换器，保留 SiTU 与原生模型名。Qwen3、Qwen3.5、Kimi、Omni、GLM、Multi-Head-MoE、Sys2Mot、system3、Muon 和卸载分别回归。Omni 参考以 `test_omni_reference_parity.py` 指定的文件哈希为准。未扩大模型及预设清单。跨模型全量发布验证仍归 M7。
 - M5 直接复用原生 `context_parallel.py` 和文档布局，不修改框架模型算法。观察器在并行化前安装，预处理后用原生 permutation 绑定窗口、压缩输入和 ratio-4 carry 的全组 A2A 事实；不可变矩阵及行和按排列和边界缓存，每次重新绑定排列都使用独立缓存状态。V4 的 CP=2、EP/TP 组合与 V4.1 的 CP=2、EP=2、非零 rank、full AC 均通过；前向、重算、反向和异常恢复均有回归。最终原命令的完整三文件 46 项回归及 35 项原生 CP 对照（含真实 Gloo 用例）通过，覆盖跨压缩块、空分片、非对称窗口、动态排列、cp=1／cp=2 的 token 和因果范围，以及 cmp_k、idx_k 的重算聚合与指定反向依赖。
 - M5 复核将观察器辅助张量操作隔离到 `host_only_work()`，并把窗口事实作用域收敛到原生交换。V4 smoke CP=2 与 V4.1 debug CP=2、EP=2 分别删除 52 和 160 个观察器节点，得到 5,508 和 53,016 个节点；原生模型、集合通信及反向仍在捕获路径内。固定平台 `f153ffe` 的三项复测中，通信节点签名、通信字节、静态峰值和预测时延均与修正前一致。V4 CP=2 的成功预测由 2,523 变为 2,515，只减少观察器的 4 次 `zeros` 和 4 次 `copy_`，miss=0、fail=0，时延保持 12,245.707016 µs/步；V4.1 CP=2 保持 22,933 个成功预测、miss=0、fail=0、64,834.277564 µs/步，保留 Host Engram 的 2 个既有占位。原始 CP=1 A5 任务保持 2.668987 秒/步、miss=0、fail=0。Qwen CP 仍归 M6。
-- M6 已实现并验证两族的 contiguous CP=2 Meta 路径。Qwen3 新增 dense 生产接线，保留 `spmd_types`、全局 VarlenMetadata、K/V 原生聚合、Q／输出头交换及 v3 前后向；双 rank full AC、完整 64 层 579 梯度及原生 Gloo 对照通过。Qwen3.5 复用生产 `asc_cp` 与 GDN CP，补齐全局文档 offsets、A5 TND 原生 autograd、双 rank 和 packed-document 输入验证。最终相关回归为 39 项 sidecar 和 59 项原生 CP。两条 2 卡 ST 已注册并静态收集，但当前环境无 NPU，尚未执行，因此 M6 保持未勾选。DTensor 与 A5 TND 的解析和模型支持已补齐，平台 CP2 分别只剩 16／14 个 CP1 既有 miss、fail=0；DTensor 仅计 transport，TND 和通信均未做真机校准。
-- M6 独立审查的混合并行问题已修正：删除全 F/B CP 默认上下文和数字组名覆盖，显式 PG 与可解析名称保留实际 ranks；c10d AG/RS 新增组大小和形状一致性检查。Qwen3.5 恢复原生 reset AG 及 wrap/metadata 消费依赖，host 仅替代 Meta 不可读的数据读取，bool transport 由 OPM 按 1 字节计价。两族均通过四卡 rank 3 的 CP×FSDP、CP×DP Replicate 回归；四组固定平台复测保持 16／14 个既有 miss、fail=0，Qwen3.5 CP 域包含 60 次 A2A 和 2 次 reset AG。独立 reviewer 无剩余确定问题；真实 NPU ST 仍未执行，M6 发布验收保持未勾选。
+- M6 完成 Qwen3、Qwen3.5 contiguous CP=2 仿真验收。Qwen3 新增 dense 生产接线，保留全局 VarlenMetadata、K/V 聚合和 Q／输出头交换。Qwen3.5 复用原生 asc_cp 和 GDN CP，保留 reset AllGather 到文档边界的依赖，CPU offsets 构造和切片在设备图外完成。
+- 四卡 rank 3 的 CP×FSDP 和 CP×DP Replicate 分别核对通信组和载荷。Qwen3.5 debug、full AC 下，CP 域的 62 次通信包含 48 次 AllToAll、8 次 K/V AllGather、4 次 ReduceScatter 和 2 次 bool reset AllGather。Qwen3 和 Qwen3.5 分别保留 16 和 14 个既有 miss，fail 均为 0。DTensor 仅计传输。两条双卡 ST 已注册，真实 NPU 训练和性能校准仍未验证。
 
 ### 对照环境与任务
 

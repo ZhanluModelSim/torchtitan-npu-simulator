@@ -132,9 +132,12 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
             assert result.cu_seqlens_cpu.tolist() == [0, 3, 8]
             assert result.actual_seq_qlen.tolist() == [3, 8]
             assert result.actual_seq_qlen_host == [3, 8]
+            nodes = capture.build_nodes().values()
+            # Host offsets are returned to consumers without adding CPU work to the device graph.
+            assert all(output.device != "cpu" for node in nodes for output in node.outputs)
             ag = next(
                 node
-                for node in capture.build_nodes().values()
+                for node in nodes
                 if node.annotations["raw_op_type"]
                 == "_c10d_functional.all_gather_into_tensor.default"
             )

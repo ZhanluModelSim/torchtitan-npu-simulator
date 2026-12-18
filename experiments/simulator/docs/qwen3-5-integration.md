@@ -49,7 +49,7 @@
 - host 用例以长度 3、5 的跨 rank packed documents 检查 tokens、labels、positions 的同步切片，并直接执行 Meta pre-hook；最终 `QwenCPMetadata` 保持全局 `cu_seqlens=[0,3,8]` 和累计结束 offsets `[3,8]`。
 - 生产 reset all-gather 已恢复到设备图：两个 consumer 各有一个 original-forward bool functional AG，输出从 8 个本地 bool 聚合为 16 个全局 bool，实际 CP ranks、uniform/dense/distinct 事实完整；原生 `_wrap_tensor_autograd` 和后续 metadata `cat` 保留完成与消费依赖，recompute/backward 不重复规划。host 派生索引通过 `record_host_boundary` 接回数据流，不用 synthetic 通信或无消费者节点冒充对齐。首版仍仅覆盖 contiguous 布局。A5 TND Meta 桥保留真实输出、softmax 统计和原生梯度算子，但不证明真机数值或 HCCL 性能。
 - 固定平台 `f153ffe` 的 CP=1 full AC 有 14 个既有 miss。补齐 DTensor 传输事实、A5 TND sparse7 解析和现有 FA roofline 复用后，CP=2 也保持 14 个 miss、0 个 fail；新增 48 次 `_dtensor` 与 6 次 A5 TND 均有模型结果。DTensor 仍仅计 transport，TND 使用显式累计 offsets 和右下因果配对，均不宣称真机校准。
-- 四卡 rank 3 的 CP×FSDP／CP×DP Replicate 回归分别核对 FSDP `[0,1,2,3]`／`[2,3]`、DP `[1,3]` 和 CP `[2,3]`，并验证 AG/RS 的组大小与载荷一致。两个平台组合的 CP 域均包含 60 次 A2A 和 2 次 bool reset AG，miss 回到 14 个既有项、fail=0；bool AG 按实际字节有非零 transport 预测。
+- 四卡 rank 3 的 CP×FSDP／CP×DP Replicate 回归分别核对 FSDP `[0,1,2,3]`／`[2,3]`、DP `[1,3]` 和 CP `[2,3]`，并验证 AG/RS 的组大小与载荷一致。debug 模型开启 full AC 时，两个组合的 CP 域均包含 48 次 A2A、8 次 K/V AG、4 次 RS 和 2 次 bool reset AG，miss 回到 14 个既有项、fail=0；bool AG 按实际字节有非零 transport 预测。
 - 已注册 `qwen3_5_debugmodel_cp2`，由现有 `qwen3_5` integration suite 选择，覆盖 varlen、A5 TND 与 GDN 的 2 卡 full-AC 训练。当前环境未提供 NPU，只完成静态收集；默认 CI 与既有 GDN 用例一样等待 C++ 工具链修复，未宣称真机通过。
 
 ## 未覆盖与交接
