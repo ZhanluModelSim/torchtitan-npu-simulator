@@ -89,7 +89,9 @@ def test_deepseek_v4_native_smla_captures_original_and_compressed_lengths():
     ("logical_rank", "expected_kv", "expected_cmp"),
     [
         (0, (128,), [(1,), (32,)]),
-        (1, (256,), [(2,), (64,)]),
+        # Native SWA materializes only the local sliding window; compressed
+        # banks still retain the full causal reach.
+        (1, (255,), [(2,), (64,)]),
     ],
     ids=["cp-rank0", "cp-rank1"],
 )

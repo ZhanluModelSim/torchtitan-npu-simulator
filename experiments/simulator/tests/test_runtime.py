@@ -64,3 +64,16 @@ def test_runtime_restores_bindings_and_autograd_tls_after_exception():
     assert meta_env._fsdp_state == original_fsdp
     assert meta_env._comm_layer == original_layer
     assert meta_env._in_metadata_inference == original_inference
+
+
+def test_glm_flash_attention_fake_registration_is_scoped():
+    from torchtitan_simulator.compat import flash_attention
+    from torchtitan_simulator.compat.patches import PatchScope
+
+    assert flash_attention._FA_OPS_LIB is None
+    with PatchScope() as scope:
+        status = flash_attention.install_meta_flash_attention(scope)
+        if status == "native":
+            pytest.skip("Vendor Meta autograd is already available")
+        assert flash_attention._FA_OPS_LIB is not None
+    assert flash_attention._FA_OPS_LIB is None

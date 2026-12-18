@@ -12,7 +12,11 @@ from torchtitan_npu.models.glm5_next.state_dict_adapter import Glm5NextStateDict
 
 
 def _text_model() -> Glm5NextModel:
-    return Glm5NextModel(model_registry("debugmodel_text"))
+    model = Glm5NextModel(model_registry("debugmodel_text"))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model.init_states()
+    return model
 
 
 def _expert_entries(state_dict: dict) -> dict:

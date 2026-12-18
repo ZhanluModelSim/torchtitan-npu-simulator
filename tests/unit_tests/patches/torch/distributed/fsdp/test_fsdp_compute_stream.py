@@ -68,7 +68,9 @@ def _run_two_rank_native_ag_worker(rank: int, rendezvous: str, enabled: bool) ->
         ref_x = full_x.clone().requires_grad_()
         expected = reference(ref_x)
         actual = model(local_x)
-        torch.testing.assert_close(actual, expected[rank * 2 : (rank + 1) * 2], rtol=0, atol=0)
+        # Collective reduction order differs across ranks; use the same
+        # floating-point tolerance as the gradient checks below.
+        torch.testing.assert_close(actual, expected[rank * 2 : (rank + 1) * 2], rtol=1e-6, atol=1e-6)
 
         actual.square().sum().backward()
         expected.square().sum().backward()
