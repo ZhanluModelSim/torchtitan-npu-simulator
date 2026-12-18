@@ -67,6 +67,21 @@ def test_native_ag_rs_ar_keep_actual_sparse_rank_group_and_named_reduction(spars
     assert ar.attrs["collective_facts"]["buffer_relation"] == "inplace"
 
 
+def test_c10d_gather_scatter_marks_group_shape_contradictions_unresolved(sparse_group):
+    allgather = torch.ops.c10d._allgather_base_.default
+    reduce_scatter = torch.ops.c10d._reduce_scatter_base_.default
+    shard = torch.empty(3, 3, device="meta")
+    full = torch.empty(5, 3, device="meta")
+    cases = (
+        (allgather, (full, shard, sparse_group)),
+        (reduce_scatter, (shard, full, sparse_group, dist.ReduceOp.SUM)),
+    )
+    for op, args in cases:
+        facts = native_collective_facts(op, args, {}, transport_operands(op, args), args[0])
+        assert facts["unresolved_fields"] == ["tensor_contract.uniform_across_ranks"]
+        assert facts["tensor_contract"]["uniform_across_ranks"] is False
+
+
 @pytest.mark.parametrize("operation", ["sum", "max", "min", "avg", "product", "band", "bor", "bxor", "unused"])
 def test_functional_allreduce_delivers_native_literal_out_of_place(sparse_group, operation):
     capture = OpDispatchCapture(record_memory=False)

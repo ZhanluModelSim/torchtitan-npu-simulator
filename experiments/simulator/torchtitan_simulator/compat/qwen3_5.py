@@ -16,8 +16,11 @@ transitional runner contract expects ``build_attention_masks``; the adapter
 below supplies text-only synthetic inputs (no vision tower in the graph).
 """
 
+from functools import partial
+
 import torch
 
+from torchtitan_simulator.capture.dispatch_capture import host_only_work, record_host_boundary
 from torchtitan_simulator.capture.tensor_semantics import (
     OperatorTensorSemantics,
     TensorMeaning,
@@ -25,6 +28,56 @@ from torchtitan_simulator.capture.tensor_semantics import (
 )
 
 _TEXT_SPECIAL_TOKENS = {"image_id": -1, "video_id": -1}
+
+
+def _build_sequence_metadata_meta(varlen, mesh, batch, length, *, original):
+    """Run the native reset AG while replacing only Meta-unreadable data reads."""
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+    from torchtitan_npu.override.qwen3_5.parallelize import (
+        QwenCPMetadata,
+    )
+
+    expected = getattr(varlen, "_sim_qwen_cp_offsets", None)
+    if expected is None or varlen.cu_seq_q.device.type != "meta":
+        return original(varlen, mesh, batch, length)
+    expected = tuple(int(value) for value in expected)
+    if not expected or expected[0] != 0 or any(
+        right <= left for left, right in zip(expected, expected[1:])
+    ):
+        raise ValueError("Qwen CP expected offsets must start at zero and strictly increase")
+    if expected[-1] != batch * length * mesh.size():
+        raise ValueError("Qwen CP expected offsets must cover the gathered global sequence")
+    q_host = getattr(varlen.cu_seq_q, "_sim_host_attention_values", None)
+    k_host = getattr(varlen.cu_seq_k, "_sim_host_attention_values", None)
+    if q_host is None or k_host is None:
+        raise ValueError("Qwen CP metadata lost its host document offsets")
+
+    # Production selects document starts from per-rank q/k length equality.
+    # Replace the boolean advanced indexing (which would trigger Meta nonzero)
+    # with the equivalent integer index_put, keeping the native AG below.
+    reset = torch.zeros(batch * length, dtype=torch.bool, device=varlen.cu_seq_q.device)
+    q_diff = [right - left for left, right in zip(q_host, q_host[1:])]
+    k_diff = [right - left for left, right in zip(k_host, k_host[1:])]
+    selected = [start for start, q, k in zip(q_host[:-1], q_diff, k_diff) if q == k]
+    with host_only_work():
+        selected_tensor = torch.tensor(selected, dtype=torch.int64, device="meta")
+    record_host_boundary((varlen.cu_seq_q, varlen.cu_seq_k), selected_tensor)
+    reset[selected_tensor] = True
+
+    # This is the production Shard(1) -> Replicate operation: functional AG and
+    # its wait are captured natively, including dtype/shape and CP group facts.
+    reset = DTensor.from_local(reset.view(batch, length), mesh, (Shard(1),), run_check=False)
+    reset = reset.redistribute(placements=(Replicate(),)).to_local()
+
+    # expected = [0, doc starts..., total]; production then filters nonzero.
+    with host_only_work():
+        starts = torch.tensor(expected[1:-1], dtype=torch.int64, device="meta")
+    record_host_boundary((reset,), starts)
+    cu = torch.cat((starts.new_zeros(1), starts, starts.new_tensor([reset.numel()])))
+    cu = cu.to(torch.int64)
+    cu_cpu = torch.tensor(expected, dtype=torch.int64)
+    actual_seq_qlen = cu_cpu[1:]
+    return QwenCPMetadata(cu, cu_cpu, actual_seq_qlen, actual_seq_qlen.tolist())
 
 # Axis names mirror the production kernel boundaries: the Triton-Ascend GDN
 # contracts (batch, sequence, head, dim) per torchtitan_npu.ops.triton.gdn,
@@ -467,19 +520,11 @@ def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, 
         if load_balancer_type is not None:
             raise NotImplementedError("Qwen3.5 Meta CP currently requires the contiguous layout")
         from torchtitan.config import ParallelismConfig
-        from torchtitan_npu.override.qwen3_5.parallelize import build_sequence_metadata
 
-        # Contiguous CP keeps the global document offsets. Build the final
-        # native QwenCPMetadata from the pre-shard global values, avoiding a
-        # host-side collective through the simulator's fake process group.
-        final_masks = {
-            key: (
-                None
-                if value is None
-                else build_sequence_metadata(value, cp_mesh, tokens.size(0), tokens.size(1))
-            )
-            for key, value in masks.items()
-        }
+        # Preserve the native CPVarlenMetadata and let the forward pre-hook
+        # execute the real reset AG on Meta. Expected offsets are derived from
+        # the global document layout and attached per consumer key.
+        extra["attention_masks"] = masks
         tokens, labels, extra = self._cp_shard(
             tokens,
             labels,
@@ -490,7 +535,11 @@ def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, 
                 context_parallel_load_balancer=load_balancer_type,
             ),
         )
-        extra["attention_masks"] = final_masks
+        for key, metadata in extra["attention_masks"].items():
+            if metadata is not None:
+                global_cu = masks[key].cu_seq_q
+                expected = tuple(int(value) for value in global_cu.tolist())
+                object.__setattr__(metadata, "_sim_qwen_cp_offsets", expected)
         return tokens, labels, extra
     # The synthetic runner supplies arange positions and one document per sample.
     # Mark only the exact Flex masks built by this text capture input adapter.
@@ -512,6 +561,7 @@ def install_qwen3_5_meta_support(scope):
     from torch_npu.op_plugin.meta import _meta_registrations as native_meta
 
     from torchtitan_npu.override.qwen3_5 import gated_delta as gdn_owner
+    from torchtitan_npu.override.qwen3_5 import parallelize as qwen_parallel
     from torchtitan_npu.override.qwen3_5 import varlen_attention as qwen_cp
 
     spmd_types.register_local_autograd_function(_QwenCPAttentionMetaAutograd)
@@ -522,6 +572,11 @@ def install_qwen3_5_meta_support(scope):
     # probes the physical SoC even in a device-less Meta process.
     scope.replace(native_meta, "_warn_npu_fusion_attention_compile_once", lambda: None)
     scope.replace(qwen_cp, "_call_fusion_attention", _call_qwen_cp_fusion)
+    scope.replace(
+        qwen_parallel,
+        "build_sequence_metadata",
+        partial(_build_sequence_metadata_meta, original=qwen_parallel.build_sequence_metadata),
+    )
 
 
 __all__ = [

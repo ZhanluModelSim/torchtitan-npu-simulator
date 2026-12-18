@@ -18,7 +18,7 @@
 | causal conv | override 的纯 torch 实现（F.pad/conv1d/silu） | 原生 dispatch，无桥接 |
 | MoE dispatcher | `token_dispatcher.asc`（npu permute/unpermute） | 与 DSV4/Kimi 共用 `_COMMON_OVERRIDES` 与 permute 兼容层；语义声明复用主包包装算子表 |
 | vision tower | VL 训练参与，text-only 配方 detach | preset 的 `_parallelize_text_capture` 按 `qwen35_27b_long_text_sft` 同款方式置 None；文本捕获图不含 vision 算子 |
-| 输入路径 | runner 过渡契约 `build_attention_masks`；生产 CP 的 `_cp_shard` 与 metadata hook | `compat/qwen3_5.py` 适配器：调上游 `Qwen35Model.get_attention_masks` 构造混合栈 per-consumer mask dict，注入 text-only `special_tokens`；contiguous CP=2 在 host 上完成原生输入分片和全局文档 offsets 规划 |
+| 输入路径 | runner 过渡契约 `build_attention_masks`；生产 CP 的 `_cp_shard` 与 metadata hook | `compat/qwen3_5.py` 适配器：调上游 `Qwen35Model.get_attention_masks` 构造混合栈 per-consumer mask dict，注入 text-only `special_tokens`；contiguous CP=2 保留原生 CPVarlenMetadata、reset AG 和 pre-hook，host 只提供 Meta 不可读的索引与文档 offsets |
 
 两个虚拟融合按工作流 §4 完成注册顺序：`custom_op` schema → `register_fake` → `register_autograd(setup_context)` → `register_tensor_semantics`（GDN 为 B/S/H/D 边界布局，flex 为 B/H/S/D；GDN `reset` 为可选 B/S bool 掩码——固定长度路径由 cu_seqlens 物化成真实张量，直接调用可为 None，语义按 optional 声明；flex 边界额外收纳 causal BlockMask 的 8 个块结构张量（kv/q counts/indices 与 full_* documentary 计数）为 optional 依赖输入，`score_mod` 程序、aux 输出请求及 varlen `seq_lengths`/`dq_*` 字段显式拒绝）。真实设备调用显式 RuntimeError。语义表见[自定义语义](custom-tensor-semantics.md)。
 
@@ -46,9 +46,10 @@
 
 - 复用生产 long-text 的 `varlen_attention.asc_cp` 与 `gated_delta.context_parallel`。sequence shard 经原生 DTensor 换成「全序列 × 本 rank 头片」，计算后恢复 sequence shard；不是 ring-KV。GDN 的 recurrent/convolution 状态只在本 rank 的全序列头片内计算，没有跨 rank state carry。
 - `test_qwen3_5_capture.py` 增加双 rank、full AC 验收：八层各有 2 次原始前向、2 次重算和 2 次反向 `_dtensor.shard_dim_alltoall`，CP ranks 均为 `[0,1]`；逐层检查交换→融合核→返回交换及反向依赖。两个全注意力层使用原生 A5 TND forward/grad，六个 GDN 层沿用既有虚拟边界，133 个梯度及独立 FSDP 内存公式保持不变。
-- host 用例以长度 3、5 的跨 rank packed documents 检查 tokens、labels、positions 的同步切片；最终 `QwenCPMetadata` 保持全局 `cu_seqlens=[0,3,8]` 和累计结束 offsets `[3,8]`。
-- 生产 reset all-gather 属于输入 metadata 规划，当前在 host 上由全局 VarlenMetadata 等价构造，不计入设备工作负载；首版仅覆盖 contiguous 布局。A5 TND Meta 桥保留真实输出、softmax 统计和原生梯度算子，但不证明真机数值或 HCCL 性能。
+- host 用例以长度 3、5 的跨 rank packed documents 检查 tokens、labels、positions 的同步切片，并直接执行 Meta pre-hook；最终 `QwenCPMetadata` 保持全局 `cu_seqlens=[0,3,8]` 和累计结束 offsets `[3,8]`。
+- 生产 reset all-gather 已恢复到设备图：两个 consumer 各有一个 original-forward bool functional AG，输出从 8 个本地 bool 聚合为 16 个全局 bool，实际 CP ranks、uniform/dense/distinct 事实完整；原生 `_wrap_tensor_autograd` 和后续 metadata `cat` 保留完成与消费依赖，recompute/backward 不重复规划。host 派生索引通过 `record_host_boundary` 接回数据流，不用 synthetic 通信或无消费者节点冒充对齐。首版仍仅覆盖 contiguous 布局。A5 TND Meta 桥保留真实输出、softmax 统计和原生梯度算子，但不证明真机数值或 HCCL 性能。
 - 固定平台 `f153ffe` 的 CP=1 full AC 有 14 个既有 miss。补齐 DTensor 传输事实、A5 TND sparse7 解析和现有 FA roofline 复用后，CP=2 也保持 14 个 miss、0 个 fail；新增 48 次 `_dtensor` 与 6 次 A5 TND 均有模型结果。DTensor 仍仅计 transport，TND 使用显式累计 offsets 和右下因果配对，均不宣称真机校准。
+- 四卡 rank 3 的 CP×FSDP／CP×DP Replicate 回归分别核对 FSDP `[0,1,2,3]`／`[2,3]`、DP `[1,3]` 和 CP `[2,3]`，并验证 AG/RS 的组大小与载荷一致。两个平台组合的 CP 域均包含 60 次 A2A 和 2 次 bool reset AG，miss 回到 14 个既有项、fail=0；bool AG 按实际字节有非零 transport 预测。
 - 已注册 `qwen3_5_debugmodel_cp2`，由现有 `qwen3_5` integration suite 选择，覆盖 varlen、A5 TND 与 GDN 的 2 卡 full-AC 训练。当前环境未提供 NPU，只完成静态收集；默认 CI 与既有 GDN 用例一样等待 C++ 工具链修复，未宣称真机通过。
 
 ## 未覆盖与交接

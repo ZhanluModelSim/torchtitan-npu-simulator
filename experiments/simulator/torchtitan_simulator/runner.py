@@ -436,11 +436,7 @@ def _simulate(simulation, timings: HostTimings):
             execution = "warmup"
 
             def forward_backward(*, input_dict, labels, global_valid_tokens):
-                with (
-                    default_collective_context("cp", cp_mesh)
-                    if family in {"qwen3", "qwen3_5"} and cp_mesh is not None
-                    else nullcontext()
-                ), train_context():
+                with train_context():
                     with timings.measure(f"{execution}.forward"), compute_block("F"):
                         if family == "qwen3_5" and cp_mesh is not None:
                             # Native CP's forward pre-hook reads the positional

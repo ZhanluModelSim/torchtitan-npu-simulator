@@ -536,8 +536,8 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         trainer.parallelism.context_parallel_load_balancer = None
         adaptations.append("Qwen3.5 native varlen CP attention and GDN head exchanges")
         adaptations.append(
-            "Qwen3.5 CP metadata planning uses host global document offsets; "
-            "the production reset AG is outside the device workload"
+            "Qwen3.5 CP preserves the native reset AG; host-derived indices and "
+            "document offsets replace only Meta-unreadable data reads"
         )
     if trainer.model_spec.name == "qwen3" and simulation.context_parallel_degree > 1:
         adaptations.append("Qwen3 dense CP uses native K/V gathering and Q/output head exchanges")

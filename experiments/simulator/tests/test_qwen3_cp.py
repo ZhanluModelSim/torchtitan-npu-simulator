@@ -35,7 +35,13 @@ def _assert_layer_contract(nodes, events_by_op):
         exchanges = [
             node
             for node in nodes
-            if _model_path(node) == path and events_by_op.get(node.op_id, {}).get("comm_dim") == "cp"
+            if _model_path(node) == path
+            and node.annotations["raw_op_type"]
+            in {
+                "_dtensor.shard_dim_alltoall.default",
+                "c10d._allgather_base_.default",
+                "c10d._reduce_scatter_base_.default",
+            }
         ]
         assert Counter(
             (node.annotations["raw_op_type"], node.annotations["execution_kind"]) for node in exchanges
@@ -48,6 +54,7 @@ def _assert_layer_contract(nodes, events_by_op):
             ("c10d._reduce_scatter_base_.default", "backward"): 2,
         }
         assert all(events_by_op[node.op_id]["comm_ranks"] == [[0, 1]] for node in exchanges)
+        assert all(events_by_op[node.op_id]["world_size"] == 2 for node in exchanges)
         for execution in ("original_forward", "recompute"):
             kernel = next(
                 node

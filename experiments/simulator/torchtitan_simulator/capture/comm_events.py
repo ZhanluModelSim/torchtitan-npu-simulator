@@ -55,14 +55,7 @@ _default_collective_context: contextvars.ContextVar[tuple[str, object] | None] =
 
 
 def _uses_default_group(group, group_name) -> bool:
-    return (
-        group is None
-        or group is dist.group.WORLD
-        or str(group) == "default"
-        or str(group_name) == "default"
-        or str(group).isdigit()
-        or str(group_name).isdigit()
-    )
+    return group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
 
 
 @contextmanager

@@ -73,6 +73,7 @@ python -m pytest -q tests/test_qwen3_capture.py
 - 另以完整 `qwen3_32b` 64 层、rank 1、full AC 运行：24,569 个节点无环，579 个梯度完整；CP 域有 384 次 A2A、256 次 K/V AllGather 和 128 次反向 ReduceScatter。该结果仍是 Meta 结构与静态存储验证。
 - 首版只覆盖 contiguous、`spmd_types`、TP=EP=1。CP 保留全局 VarlenMetadata 和 host offsets，不把每个 CP 分片误当成独立因果文档；headtail、非均匀 head 尾片、真机数值和 HCCL 性能未验证。
 - 固定平台 `f153ffe` 的 CP=1 full-AC 对照有 16 个既有 miss（`aten.all`／`_assert_async.msg`）。补齐 DTensor 原生事实与通信 adaptor 后，CP=2 也保持 16 个 miss、0 个 fail，新增的 24 次 `_dtensor` 均有传输预测。该入口仅覆盖 A2A transport，不是已校准的完整原生算子时延。
+- 四卡 rank 3 复核覆盖 CP×FSDP 与 CP×DP Replicate：CP 始终为 `[2,3]`；前者的 FSDP AG/RS 为 `[0,1,2,3]` 且首尾参数载荷满足 4 倍关系，后者的 DP AllReduce 为 `[1,3]`。捕获不再用数字组名或全 F/B 默认上下文覆盖原生 ProcessGroup，双卡 CP/FSDP 同组且语义有歧义时保留 raw 名。两种平台组合均保持 16 个既有 miss、fail=0。
 - 已在现有 integration runner 注册 `qwen3_smoketest_cp2`（2 卡、contiguous、`spmd_types`、full AC），可用 `qwen3` suite 选择。当前开发环境没有可见 NPU，只完成静态收集，真实训练尚未执行，不能据此关闭真机验收。
 
 **未验证/后续工作**（不因本文声称已支持）：

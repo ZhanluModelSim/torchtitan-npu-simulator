@@ -61,12 +61,17 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
     from torch.distributed.device_mesh import DeviceMesh
     from torchtitan.models.common.attention import VarlenMetadata
     from torchtitan.models.common.decoder import Decoder
+    from torchtitan_npu.patches.torchtitan.distributed.varlen_cp import CPVarlenMetadata
 
     from torchtitan_npu.override.qwen3_5.parallelize import (
-        QwenCPMetadata,
         _install_qwen_cp_shard,
+        build_sequence_metadata,
     )
-    from torchtitan_simulator.compat.qwen3_5 import _build_attention_masks
+    from torchtitan_simulator.compat.qwen3_5 import (
+        _build_attention_masks,
+        _build_sequence_metadata_meta,
+    )
+    from torchtitan_simulator.metadata import to_meta_metadata
 
     class HostModel:
         config = SimpleNamespace(first_attention=None)
@@ -106,13 +111,52 @@ def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path)
         assert tokens.equal(original[0]) and labels.equal(original[1]) and positions.equal(original[2])
         assert set(extra["attention_masks"]) == {"quadratic_attention", "deltanet"}
         for metadata in extra["attention_masks"].values():
-            assert isinstance(metadata, QwenCPMetadata)
-            assert metadata.cu_seqlens.tolist() == [0, 3, 8]
-            assert metadata.cu_seqlens_cpu.tolist() == [0, 3, 8]
-            assert metadata.actual_seq_qlen.tolist() == [3, 8]
-            assert metadata.actual_seq_qlen_host == [3, 8]
+            assert isinstance(metadata, CPVarlenMetadata)
+            assert metadata._sim_qwen_cp_offsets == (0, 3, 8)
+            assert metadata.cu_seq_q.tolist() == ([0, 3, 4] if rank == 0 else [0, 4])
+            assert metadata.cu_seq_k.tolist() == ([0, 3, 4] if rank == 0 else [0, 5])
+            lifted = to_meta_metadata(metadata)
+            assert lifted._sim_qwen_cp_offsets == (0, 3, 8)
+            assert lifted.cu_seq_q.device.type == "meta"
+            assert lifted.cu_seq_q._sim_host_attention_values == tuple(metadata.cu_seq_q.tolist())
+            assert lifted.cu_seq_k._sim_host_attention_values == tuple(metadata.cu_seq_k.tolist())
+
+            meta_mesh = DeviceMesh.from_group(dist.group.WORLD, "meta")
+            capture = OpDispatchCapture(record_memory=False)
+            with capture:
+                result = _build_sequence_metadata_meta(
+                    lifted, meta_mesh, 1, 4, original=build_sequence_metadata
+                )
+            assert result.cu_seqlens.device.type == "meta"
+            assert result.cu_seqlens.shape == (3,)
+            assert result.cu_seqlens_cpu.tolist() == [0, 3, 8]
+            assert result.actual_seq_qlen.tolist() == [3, 8]
+            assert result.actual_seq_qlen_host == [3, 8]
+            ag = next(
+                node
+                for node in capture.build_nodes().values()
+                if node.annotations["raw_op_type"]
+                == "_c10d_functional.all_gather_into_tensor.default"
+            )
+            assert [tuple(value.shape) for value in ag.inputs] == [(1, 4)]
+            assert [tuple(value.shape) for value in ag.outputs] == [(2, 4)]
+            assert ag.attrs["collective_facts"]["ordered_group"] == [0, 1]
     finally:
         dist.destroy_process_group()
+
+
+def test_qwen3_5_meta_builder_delegates_non_meta_to_explicit_original():
+    from types import SimpleNamespace
+
+    from torchtitan_simulator.compat.qwen3_5 import _build_sequence_metadata_meta
+
+    expected = object()
+
+    def original(*args):
+        return expected
+
+    varlen = SimpleNamespace(cu_seq_q=torch.tensor([0, 1]))
+    assert _build_sequence_metadata_meta(varlen, None, 1, 1, original=original) is expected
 
 
 @pytest.mark.parametrize(
@@ -240,8 +284,9 @@ def _assert_qwen35_cp_layer_dependencies(nodes, events_by_op):
         }
         for exchange in exchanges:
             event = events_by_op[exchange.op_id]
-            assert event["comm_dim"] == "cp"
             assert event["comm_ranks"] == [[0, 1]]
+            assert event["world_size"] == 2
+            assert event["raw_group_name"]
         for execution in ("original_forward", "recompute"):
             kernel = next(
                 node
@@ -306,6 +351,48 @@ def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependenc
         event["op_id"]: event for event in annotations["communication_events"]
     }
     _assert_qwen35_cp_layer_dependencies(nodes, events_by_op)
+    nodes_by_id = {node.op_id: node for node in nodes}
+    reset_ag = [
+        node
+        for node in nodes
+        if node.annotations["raw_op_type"] == "_c10d_functional.all_gather_into_tensor.default"
+        and node.inputs[0].dtype == "bool"
+    ]
+    assert Counter(node.annotations["execution_kind"] for node in reset_ag) == {
+        "original_forward": 2
+    }
+    for node in reset_ag:
+        assert [tuple(value.shape) for value in node.inputs] == [(1, 8)]
+        assert [tuple(value.shape) for value in node.outputs] == [(2, 8)]
+        event = events_by_op[node.op_id]
+        assert event["comm_ranks"] == [[0, 1]]
+        assert event["world_size"] == 2
+        assert event["raw_group_name"]
+        facts = node.attrs["collective_facts"]
+        assert facts["ordered_group"] == [0, 1]
+        assert facts["tensor_contract"] == {
+            "dense": True,
+            "uniform_across_ranks": True,
+            "source": "native_collective_contract_v1",
+        }
+        assert facts["buffer_relation"] == "distinct"
+        assert "unresolved_fields" not in facts
+        # Native DTensor completion is the wrap/consumer chain, not a synthetic
+        # stream_wait or an orphan host-only metadata value.
+        wraps = [
+            candidate
+            for candidate in nodes
+            if candidate.annotations["raw_op_type"]
+            == "_c10d_functional._wrap_tensor_autograd.default"
+            and node.op_id in candidate.predecessors
+        ]
+        assert len(wraps) == 1
+        assert any(
+            candidate.annotations["raw_op_type"] == "aten.cat.default"
+            and tuple(candidate.outputs[0].shape) == (2,)
+            and wraps[0].op_id in _ancestors(nodes_by_id, candidate)
+            for candidate in nodes
+        )
 
     attention = [
         node

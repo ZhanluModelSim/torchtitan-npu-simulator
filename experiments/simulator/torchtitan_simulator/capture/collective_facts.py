@@ -365,6 +365,13 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
         elif shard.ndim < 1 or full.shape != (shard.shape[0] * group_size, *shard.shape[1:]):
             missing.append("tensor_contract.uniform_across_ranks")
         facts["tensor_contract"]["uniform_across_ranks"] = not missing
+    if primitive in {"c10d._allgather_base_.default", "c10d._reduce_scatter_base_.default"} and group is not None:
+        # The c10d overload returns a work object; the buffers are the native operands.
+        source, target = operands.inputs[0], outputs[0]
+        shard, full = (source, target) if primitive == "c10d._allgather_base_.default" else (target, source)
+        if shard.ndim < 1 or full.shape != (shard.shape[0] * len(group), *shard.shape[1:]):
+            missing.append("tensor_contract.uniform_across_ranks")
+            facts["tensor_contract"]["uniform_across_ranks"] = False
     if primitive in {
         "c10d.allreduce_.default",
         "_c10d_functional.all_reduce.default",
