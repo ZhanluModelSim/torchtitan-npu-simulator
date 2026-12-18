@@ -76,6 +76,8 @@ python -m tests.integration_tests.run_tests \
 | **`dsv3_2_dsa_1rank`** | DeepSeek-V3.2 | 1 Rank，DSA 算子 | 1 | **是** | 校验 DSA attention override 并在 1-rank 下做数值 Loss 比对 |
 | **`dsv3_2_dsa_ep2_fsdp2`** | DeepSeek-V3.2 | DSA + EP2/FSDP2 | 2 | **是** | 校验分布式 DSA 算子 30-step 精度对齐 |
 | **`dsv3_2_dsa_cp2`** | DeepSeek-V3.2 | DSA + CP2 | 2 | 否 | 校验 DSA 在 CP2 模式下的训练触发与通信 |
+| **`qwen3_smoketest_cp2`** | Qwen3-32B smoke | contiguous CP2、`spmd_types`、full AC | 2 | 否 | 完成原生 K/V 聚合、Q／输出头交换及一次 F/B/O；也可由 `qwen3` suite 单独选择 |
+| **`qwen3_5_debugmodel_cp2`** | Qwen3.5 debug varlen | contiguous CP2、`spmd_types`、full AC | 2 | 否 | 覆盖 A5 TND forward/grad 与 GDN 头交换；由 `qwen3_5` suite 选择，默认 CI 与既有 GDN 用例一样等待 C++ 工具链修复 |
 | **`dsv4_ema_ep2_fsdp2`** | DeepSeek-V4 | Golden + EP2/FSDP2 + EMA CPU Offload | 2 | 否 | 校验 DCP Checkpoint Metadata 完整包含 `ema_optimizer.*` |
 
 ---

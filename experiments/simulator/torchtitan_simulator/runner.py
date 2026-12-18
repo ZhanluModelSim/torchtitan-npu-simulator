@@ -370,10 +370,14 @@ def _simulate(simulation, timings: HostTimings):
             positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
             cp_mesh = dims.get_optional_mesh("cp")
             family = config.model_spec.name
-            if family in {"deepseek_v4", "deepseek_v4_1"}:
+            if family in {"deepseek_v4", "deepseek_v4_1"} or (family == "qwen3" and cp_mesh is not None):
                 # The native backend builds metadata from concrete positions.
                 # Capture uses plain Meta tensors after host preprocessing.
-                host_parallelism = replace(config.parallelism, spmd_backend="partial_dtensor")
+                host_parallelism = (
+                    config.parallelism
+                    if family == "qwen3"
+                    else replace(config.parallelism, spmd_backend="partial_dtensor")
+                )
                 tokens, labels, kwargs = model.preprocess_inputs(
                     {"input": tokens, "positions": positions},
                     labels,
@@ -381,7 +385,7 @@ def _simulate(simulation, timings: HostTimings):
                     device=tokens.device,
                     parallelism=host_parallelism,
                 )
-                if cp_mesh is not None:
+                if cp_mesh is not None and family in {"deepseek_v4", "deepseek_v4_1"}:
                     permutation = getattr(model, "_cp_permutation", None)
                     if permutation is None:
                         raise RuntimeError(
@@ -432,9 +436,21 @@ def _simulate(simulation, timings: HostTimings):
             execution = "warmup"
 
             def forward_backward(*, input_dict, labels, global_valid_tokens):
-                with train_context():
+                with (
+                    default_collective_context("cp", cp_mesh)
+                    if family in {"qwen3", "qwen3_5"} and cp_mesh is not None
+                    else nullcontext()
+                ), train_context():
                     with timings.measure(f"{execution}.forward"), compute_block("F"):
-                        predictions = model(**input_dict)
+                        if family == "qwen3_5" and cp_mesh is not None:
+                            # Native CP's forward pre-hook reads the positional
+                            # token row, matching Trainer's model(tokens, ...) call.
+                            predictions = model(
+                                input_dict["tokens"],
+                                **{key: value for key, value in input_dict.items() if key != "tokens"},
+                            )
+                        else:
+                            predictions = model(**input_dict)
                         loss, _ = loss_fn(
                             predictions,
                             labels,

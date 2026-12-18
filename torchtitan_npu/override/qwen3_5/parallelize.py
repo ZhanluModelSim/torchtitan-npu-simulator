@@ -19,6 +19,10 @@ from torchtitan.distributed.full_dtensor import (
     resolve_sparse_fsdp_mesh,
 )
 
+from torchtitan_npu.override.common.context_parallel import exchange_sequence_heads as exchange_sequence_heads
+from torchtitan_npu.override.common.context_parallel import head_to_sequence_shard as head_to_sequence_shard
+from torchtitan_npu.override.common.context_parallel import sequence_to_head_shard as sequence_to_head_shard
+
 
 @contextmanager
 def _qwen_aot_eager_compile_options(backend: str):
@@ -165,24 +169,6 @@ def shard_local_heads(tensor, mesh):
     return tensor.chunk(mesh.size(), 0)[mesh.get_local_rank()].contiguous()
 
 
-def sequence_to_head_shard(tensor, mesh, head_dim):
-    tensor = DTensor.from_local(tensor, mesh, (Shard(1),), run_check=False)
-    return tensor.redistribute(placements=(Shard(head_dim),)).to_local()
-
-
-def head_to_sequence_shard(tensor, mesh, head_dim):
-    tensor = DTensor.from_local(tensor, mesh, (Shard(head_dim),), run_check=False)
-    return tensor.redistribute(placements=(Shard(1),)).to_local()
-
-
-def exchange_sequence_heads(tensors, mesh, head_dim):
-    degree = mesh.size()
-    shards = [tensor.chunk(degree, head_dim) for tensor in tensors]
-    packed = torch.cat([part[rank] for rank in range(degree) for part in shards], head_dim)
-    packed = sequence_to_head_shard(packed, mesh, head_dim)
-    return packed.split([part[0].size(head_dim) for part in shards], head_dim)
-
-
 def build_sequence_metadata(varlen, mesh, batch, length):
     cu = varlen.cu_seq_q
     if hasattr(varlen, "k_global_gather_indices"):
@@ -262,6 +248,9 @@ def _install_qwen_cp_shard(model):
 
 
 def parallelize_qwen3_5_cp(model, *, parallel_dims, **kwargs):
+    # The upstream sharding module may be imported after this adapter. Retry the
+    # idempotent annotation patch at the actual CP activation point.
+    _patch_spmd_type_annotation()
     # Keep this guard here as well as in the public dispatcher: recipes may
     # call the CP helper directly, and VL's mixed multimodal mask path is not
     # compatible with the sequence-metadata adapter yet.

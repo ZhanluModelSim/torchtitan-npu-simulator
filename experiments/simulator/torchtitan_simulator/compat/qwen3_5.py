@@ -363,6 +363,96 @@ def _gdn_bridge(xq_BLNK, xk_BLNK, xv_BLNV, g_BLN, beta_BLN, *, reset=None):
     return gated_delta_rule(xq_BLNK, xk_BLNK, xv_BLNV, g_BLN, beta_BLN, reset)
 
 
+class _QwenCPAttentionMetaAutograd(torch.autograd.Function):
+    """Preserve the selected native TND operator and its matching backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        query,
+        key,
+        value,
+        atten_mask,
+        host_actual_seq,
+        head_num,
+        scale,
+        pre_tockens,
+        next_tockens,
+        forward_op,
+        backward_op,
+    ):
+        if not isinstance(host_actual_seq, (list, tuple)) or not host_actual_seq:
+            raise ValueError("Qwen CP Meta attention requires host cumulative sequence offsets")
+        result = forward_op(
+            query=query,
+            key=key,
+            value=value,
+            head_num=head_num,
+            input_layout="TND",
+            atten_mask=atten_mask,
+            scale=scale,
+            keep_prob=1.0,
+            pre_tockens=pre_tockens,
+            next_tockens=next_tockens,
+            actual_seq_qlen=host_actual_seq,
+            actual_seq_kvlen=host_actual_seq,
+            sparse_mode=7,
+        )
+        output = result[0]
+        ctx.save_for_backward(query, key, value, atten_mask, result[1], result[2], output)
+        ctx.actual_seq = tuple(host_actual_seq)
+        ctx.head_num = head_num
+        ctx.scale = scale
+        ctx.pre_tockens = pre_tockens
+        ctx.next_tockens = next_tockens
+        ctx.backward_op = backward_op
+        return output
+
+    @staticmethod
+    def backward(ctx, dy):
+        query, key, value, atten_mask, softmax_max, softmax_sum, output = ctx.saved_tensors
+        gradients = ctx.backward_op(
+            query=query,
+            key=key,
+            value=value,
+            dy=dy.contiguous(),
+            head_num=ctx.head_num,
+            input_layout="TND",
+            atten_mask=atten_mask,
+            softmax_max=softmax_max,
+            softmax_sum=softmax_sum,
+            attention_in=output,
+            scale_value=ctx.scale,
+            keep_prob=1.0,
+            pre_tockens=ctx.pre_tockens,
+            next_tockens=ctx.next_tockens,
+            actual_seq_qlen=ctx.actual_seq,
+            actual_seq_kvlen=ctx.actual_seq,
+            sparse_mode=7,
+        )
+        # Host offsets, scalar options and the native callables do not receive gradients.
+        return (*gradients[:3], *((None,) * 8))
+
+
+def _call_qwen_cp_fusion(fusion_attention, *, backward_op, host_actual_seq, **kwargs):
+    if kwargs["query"].device.type != "meta":
+        return fusion_attention(**kwargs)
+    output = _QwenCPAttentionMetaAutograd.apply(
+        kwargs["query"],
+        kwargs["key"],
+        kwargs["value"],
+        kwargs["atten_mask"],
+        host_actual_seq,
+        kwargs["head_num"],
+        kwargs["scale"],
+        kwargs["pre_tockens"],
+        kwargs["next_tockens"],
+        fusion_attention.default,
+        backward_op.default,
+    )
+    return (output,)
+
+
 def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, load_balancer_type=None):
     """Text-only synthetic input path for the runner's transitional seam.
 
@@ -370,15 +460,38 @@ def _build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, 
     the hybrid stack); the fixed-length capture has a single document, so no
     CP sharding or load balancer is involved.
     """
-    if cp_mesh is not None:
-        # CP requires the varlen/asc_cp recipes and rank-local QwenCPMetadata,
-        # which are outside the fixed-length text capture scope.
-        if load_balancer_type is not None:
-            raise NotImplementedError("Qwen3.5 simulator capture does not use a CP load balancer")
-        raise NotImplementedError("Qwen3.5 simulator capture does not support context parallel")
     extra = dict(extra_inputs)
     extra.setdefault("special_tokens", dict(_TEXT_SPECIAL_TOKENS))
     masks = self.get_attention_masks(extra["positions"])
+    if cp_mesh is not None:
+        if load_balancer_type is not None:
+            raise NotImplementedError("Qwen3.5 Meta CP currently requires the contiguous layout")
+        from torchtitan.config import ParallelismConfig
+        from torchtitan_npu.override.qwen3_5.parallelize import build_sequence_metadata
+
+        # Contiguous CP keeps the global document offsets. Build the final
+        # native QwenCPMetadata from the pre-shard global values, avoiding a
+        # host-side collective through the simulator's fake process group.
+        final_masks = {
+            key: (
+                None
+                if value is None
+                else build_sequence_metadata(value, cp_mesh, tokens.size(0), tokens.size(1))
+            )
+            for key, value in masks.items()
+        }
+        tokens, labels, extra = self._cp_shard(
+            tokens,
+            labels,
+            extra,
+            cp_mesh=cp_mesh,
+            parallelism=ParallelismConfig(
+                context_parallel_degree=cp_mesh.size(),
+                context_parallel_load_balancer=load_balancer_type,
+            ),
+        )
+        extra["attention_masks"] = final_masks
+        return tokens, labels, extra
     # The synthetic runner supplies arange positions and one document per sample.
     # Mark only the exact Flex masks built by this text capture input adapter.
     from torch.nn.attention.flex_attention import BlockMask
@@ -395,11 +508,20 @@ def install_qwen3_5_meta_support(scope):
     from torchtitan.models.common.attention import FlexAttention
     from torchtitan.models.qwen3_5.model import Qwen35Model
 
-    from torchtitan_npu.override.qwen3_5 import gated_delta as gdn_owner
+    import spmd_types
+    from torch_npu.op_plugin.meta import _meta_registrations as native_meta
 
+    from torchtitan_npu.override.qwen3_5 import gated_delta as gdn_owner
+    from torchtitan_npu.override.qwen3_5 import varlen_attention as qwen_cp
+
+    spmd_types.register_local_autograd_function(_QwenCPAttentionMetaAutograd)
     scope.replace(gdn_owner, "run_gdn", _gdn_bridge)
     scope.replace(FlexAttention, "compiled_flex_attn", _flex_bridge)
     scope.replace(Qwen35Model, "build_attention_masks", _build_attention_masks)
+    # The native Meta forward is correct; its compile-only warning otherwise
+    # probes the physical SoC even in a device-less Meta process.
+    scope.replace(native_meta, "_warn_npu_fusion_attention_compile_once", lambda: None)
+    scope.replace(qwen_cp, "_call_fusion_attention", _call_qwen_cp_fusion)
 
 
 __all__ = [

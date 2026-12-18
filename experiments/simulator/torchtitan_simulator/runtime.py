@@ -55,7 +55,14 @@ class RuntimeSession:
         if (
             prepared.simulation.enable_omni_fusion
             or prepared.trainer.model_spec.name in {"kimi_k3", "kimi_k3_1", "qwen3_5"}
-            or "torchtitan_npu.override.common.varlen_attention.asc" in import_targets
+            or any(
+                target
+                in {
+                    "torchtitan_npu.override.common.varlen_attention.asc",
+                    "torchtitan_npu.override.common.varlen_attention.asc_cp",
+                }
+                for target in import_targets
+            )
         ):
             import spmd_types
 
@@ -110,6 +117,11 @@ class RuntimeSession:
             self.capabilities["qwen3_5_gdn_meta_bridge"] = (
                 "dispatcher Meta/autograd; Triton GDN fusion boundary and text input adapter"
             )
+            if prepared.simulation.context_parallel_degree > 1:
+                self.capabilities["qwen3_5_cp_capture"] = (
+                    "contiguous native head exchanges; host-planned global document offsets; "
+                    "native TND attention autograd"
+                )
         if prepared.trainer.model_spec.name == "multi_head_moe" and prepared.trainer.model_spec.model.head_parallel:
             from torchtitan_simulator.compat.routing import observe_head_parallel_exchange
 
@@ -186,7 +198,14 @@ class RuntimeSession:
             self.capabilities["npu_fusion_attention_meta_autograd"] = install_npu_fusion_attention_autograd(
                 self.patches
             )
-        if "torchtitan_npu.override.common.varlen_attention.asc" in import_targets:
+        if any(
+            target
+            in {
+                "torchtitan_npu.override.common.varlen_attention.asc",
+                "torchtitan_npu.override.common.varlen_attention.asc_cp",
+            }
+            for target in import_targets
+        ):
             from torchtitan_simulator.compat.attention import install_meta_fusion_attention_autograd
 
             self.capabilities["fusion_attention_meta_autograd"] = install_meta_fusion_attention_autograd(self.patches)

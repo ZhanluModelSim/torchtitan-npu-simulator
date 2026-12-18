@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -253,6 +253,10 @@ _QWEN3_OVERRIDES = [
     # its autograd on Meta (see compat/attention.py).
     "torchtitan_npu.override.common.varlen_attention.asc",
 ]
+_QWEN3_CP_OVERRIDES = [
+    "torchtitan_npu.override.common.rms_norm.asc",
+    "torchtitan_npu.override.common.varlen_attention.asc_cp",
+]
 
 _DSV4_OVERRIDES = [
     *_COMMON_OVERRIDES,
@@ -288,6 +292,11 @@ def _dsv4_overrides(model: Any) -> list[str | tuple[str, dict[str, Any]]]:
 _QWEN3_5_OVERRIDES = [
     *_COMMON_OVERRIDES,
     "torchtitan_npu.override.qwen3_5.gated_delta.npu",
+]
+_QWEN3_5_CP_OVERRIDES = [
+    *_COMMON_OVERRIDES,
+    "torchtitan_npu.override.qwen3_5.varlen_attention.asc_cp",
+    "torchtitan_npu.override.qwen3_5.gated_delta.context_parallel",
 ]
 
 # BSA uses the fused interleave RoPE like the DSV4 families; the ASC MoE
@@ -514,6 +523,24 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "expert_parallel_degree",
     ):
         setattr(trainer.parallelism, name, getattr(simulation, name))
+    if trainer.model_spec.name == "qwen3_5" and simulation.context_parallel_degree > 1:
+        # The production CP recipe uses the varlen consumer for both hybrid
+        # branches. Keep the existing reduced geometry and text parallelizer.
+        from torchtitan_npu.models.qwen3_5 import model_registry
+
+        trainer.model_spec = replace(
+            trainer.model_spec,
+            model=model_registry(trainer.model_spec.flavor, attn_backend="varlen").model,
+        )
+        model = trainer.model_spec.model
+        trainer.parallelism.context_parallel_load_balancer = None
+        adaptations.append("Qwen3.5 native varlen CP attention and GDN head exchanges")
+        adaptations.append(
+            "Qwen3.5 CP metadata planning uses host global document offsets; "
+            "the production reset AG is outside the device workload"
+        )
+    if trainer.model_spec.name == "qwen3" and simulation.context_parallel_degree > 1:
+        adaptations.append("Qwen3 dense CP uses native K/V gathering and Q/output head exchanges")
     from torchtitan.distributed.activation_checkpoint import FullAC
 
     from torchtitan_simulator.selective_ac import SimulatorSelectiveAC
@@ -602,8 +629,12 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "kimi_k3": _COMMON_OVERRIDES,
                 "kimi_k3_1": _COMMON_OVERRIDES,
                 "multi_head_moe": _MULTI_HEAD_MOE_OVERRIDES,
-                "qwen3": _QWEN3_OVERRIDES,
-                "qwen3_5": _QWEN3_5_OVERRIDES,
+                "qwen3": _QWEN3_CP_OVERRIDES if simulation.context_parallel_degree > 1 else _QWEN3_OVERRIDES,
+                "qwen3_5": (
+                    _QWEN3_5_CP_OVERRIDES
+                    if simulation.context_parallel_degree > 1
+                    else _QWEN3_5_OVERRIDES
+                ),
                 "system3": _SYSTEM3_OVERRIDES,
                 # sys2mot reproduces the reference's own RMSNorm math (the
                 # compat module bridges its own classes), so the shared

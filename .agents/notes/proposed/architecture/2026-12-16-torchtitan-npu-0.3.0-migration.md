@@ -100,6 +100,7 @@ Host Engram 从 `_pending_sparse_grad` 改为 `_pending_grad_blocks`、`_has_pen
 - M4 在 `c8aa24a2` 对 Kimi K3 的现有专家层显式选择 MXFP8，复用原生转换器，保留 SiTU 与原生模型名。Qwen3、Qwen3.5、Kimi、Omni、GLM、Multi-Head-MoE、Sys2Mot、system3、Muon 和卸载分别回归。Omni 参考以 `test_omni_reference_parity.py` 指定的文件哈希为准。未扩大模型及预设清单。跨模型全量发布验证仍归 M7。
 - M5 直接复用原生 `context_parallel.py` 和文档布局，不修改框架模型算法。观察器在并行化前安装，预处理后用原生 permutation 绑定窗口、压缩输入和 ratio-4 carry 的全组 A2A 事实；不可变矩阵及行和按排列和边界缓存，每次重新绑定排列都使用独立缓存状态。V4 的 CP=2、EP/TP 组合与 V4.1 的 CP=2、EP=2、非零 rank、full AC 均通过；前向、重算、反向和异常恢复均有回归。最终原命令的完整三文件 46 项回归及 35 项原生 CP 对照（含真实 Gloo 用例）通过，覆盖跨压缩块、空分片、非对称窗口、动态排列、cp=1／cp=2 的 token 和因果范围，以及 cmp_k、idx_k 的重算聚合与指定反向依赖。
 - M5 复核将观察器辅助张量操作隔离到 `host_only_work()`，并把窗口事实作用域收敛到原生交换。V4 smoke CP=2 与 V4.1 debug CP=2、EP=2 分别删除 52 和 160 个观察器节点，得到 5,508 和 53,016 个节点；原生模型、集合通信及反向仍在捕获路径内。固定平台 `f153ffe` 的三项复测中，通信节点签名、通信字节、静态峰值和预测时延均与修正前一致。V4 CP=2 的成功预测由 2,523 变为 2,515，只减少观察器的 4 次 `zeros` 和 4 次 `copy_`，miss=0、fail=0，时延保持 12,245.707016 µs/步；V4.1 CP=2 保持 22,933 个成功预测、miss=0、fail=0、64,834.277564 µs/步，保留 Host Engram 的 2 个既有占位。原始 CP=1 A5 任务保持 2.668987 秒/步、miss=0、fail=0。Qwen CP 仍归 M6。
+- M6 已实现并验证两族的 contiguous CP=2 Meta 路径。Qwen3 新增 dense 生产接线，保留 `spmd_types`、全局 VarlenMetadata、K/V 原生聚合、Q／输出头交换及 v3 前后向；双 rank full AC、完整 64 层 579 梯度及原生 Gloo 对照通过。Qwen3.5 复用生产 `asc_cp` 与 GDN CP，补齐全局文档 offsets、A5 TND 原生 autograd、双 rank 和 packed-document 输入验证。最终相关回归为 39 项 sidecar 和 59 项原生 CP。两条 2 卡 ST 已注册并静态收集，但当前环境无 NPU，尚未执行，因此 M6 保持未勾选。固定平台新增 `_dtensor` 与 A5 TND 预测缺口也留待后续支持，不把零耗时继续执行当成性能验收。
 
 ### 对照环境与任务
 

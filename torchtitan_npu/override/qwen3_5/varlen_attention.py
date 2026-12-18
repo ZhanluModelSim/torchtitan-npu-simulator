@@ -23,6 +23,12 @@ _CAUSAL_MASK = torch.triu(torch.ones(2048, 2048, dtype=torch.bool), diagonal=1)
 _IS_A5 = is_a5()
 
 
+def _call_fusion_attention(fusion_attention, *, backward_op, host_actual_seq, **kwargs):
+    """A capture seam; production keeps the selected native op unchanged."""
+    del backward_op, host_actual_seq
+    return fusion_attention(**kwargs)
+
+
 class AscVarlenAttention(VarlenAttention):
     context_parallel_mesh: DeviceMesh
 
@@ -47,6 +53,9 @@ class AscVarlenAttention(VarlenAttention):
                 actual_seq = actual_seq.tolist()
         else:
             fusion_attention = torch.ops.npu.npu_fusion_attention_v3
+        backward_op = (
+            torch.ops.npu.npu_fusion_attention_grad if _IS_A5 else torch.ops.npu.npu_fusion_attention_grad_v3
+        )
         if k_BLNH.size(1) == q_BLNH.size(1):
             q_BLNH, k_BLNH, v_BLNH = exchange_sequence_heads((q_BLNH, k_BLNH, v_BLNH), mesh, 2)
         else:
@@ -67,7 +76,10 @@ class AscVarlenAttention(VarlenAttention):
         if causal_mask is None or causal_mask.device != query.device:
             self._causal_mask = causal_mask = _CAUSAL_MASK.to(query.device)
         output = (
-            fusion_attention(
+            _call_fusion_attention(
+                fusion_attention,
+                backward_op=backward_op,
+                host_actual_seq=attention_masks.actual_seq_qlen_host,
                 query=query,
                 key=key,
                 value=value,
