@@ -28,6 +28,10 @@ from torchtitan_simulator.step import run_simulation_step
 from torchtitan_simulator.warmup import warmup_training_iteration
 
 
+def _uses_sparse_gradient(parameter) -> bool:
+    return bool(getattr(parameter, "_engram_host_offload", False) or getattr(parameter, "_engram_device_sparse", False))
+
+
 def _gradient_manifest(model, inactive_parameters=()):
     manifest = {}
     exemptions = []
@@ -40,8 +44,8 @@ def _gradient_manifest(model, inactive_parameters=()):
     for name, parameter in logical_named_parameters(model):
         if not parameter.requires_grad:
             continue
-        if getattr(parameter, "_engram_host_offload", False):
-            # Host-offload sparse table: gradients reach SparseAdam through
+        if _uses_sparse_gradient(parameter):
+            # On both host and device, table gradients reach SparseAdam through
             # the pending sparse-grad path, never as a dense parameter grad.
             # The exemption is only valid with captured sparse work behind
             # it (PR #19 review): every table must hold a pending sparse
@@ -133,7 +137,7 @@ def _sparse_optimizer_validation(optimizers, model):
     }
     validation = {}
     for name, parameter in logical_named_parameters(model):
-        if not getattr(parameter, "_engram_host_offload", False):
+        if not _uses_sparse_gradient(parameter):
             continue
         table = host_tables.get(id(parameter))
         record = {

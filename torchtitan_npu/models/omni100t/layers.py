@@ -138,6 +138,7 @@ class Omni100TDsaGeometry(TinyGeometry):
     dsa_index_dim: int = 8
     dsa_tie_eps: float = 1e-4
     host_engram: bool = False
+    absorb_router_scores: bool = False
 
     @classmethod
     def reference(cls) -> "Omni100TDsaGeometry":
@@ -551,7 +552,11 @@ class MoE(Module):
             raise ValueError("Omni expert count must be divisible by EP")
         self._debug_force_load_balance = True
         self.token_dispatcher = ChannelDispatcher(
-            ChannelDispatcher.Config(num_experts=self.cfg.n_experts, top_k=round(self.cfg.k_avg))
+            ChannelDispatcher.Config(
+                num_experts=self.cfg.n_experts,
+                top_k=round(self.cfg.k_avg),
+                absorb_router_scores=self.cfg.absorb_router_scores,
+            )
         )
         self.token_dispatcher.wire_meshes(ep_mesh=mesh)
         for name in ("w_gate", "w_up", "w_down"):
@@ -561,7 +566,7 @@ class MoE(Module):
             flat = weight.detach().flatten(0, 1)
             setattr(self, name, nn.Parameter(distribute_tensor(flat, mesh, [Shard(0)])))
 
-    def _grouped_experts(self, payload, counts):
+    def _grouped_experts(self, payload, counts, *, routed_scores: torch.Tensor | None = None):
         c = self.cfg
         # A zero/one-row narrow can be contiguous with a D+1 row stride.
         # The grouped matmul ABI requires an aligned row even on empty owners.
@@ -585,6 +590,10 @@ class MoE(Module):
         up = project(tokens, self.w_up, c.expert_ff, c.d_model)
         mask = torch.arange(active, device=tokens.device) < widths
         hidden = gated_activation(up, gate) * mask
+        if routed_scores is not None:
+            # Apply each route once, after masking and before the bias-free down projection.
+            # A non-scalar FP32 score promotes the multiply without saving an FP32 copy of hidden.
+            hidden = (hidden * routed_scores.float().reshape(-1, 1)).to(hidden.dtype)
         return project(hidden, self.w_down, c.d_model, c.expert_ff).to(payload.dtype)
 
     def _dispatch_balanced(self, x, keep, weights):
@@ -602,7 +611,7 @@ class MoE(Module):
 
     def _ep_experts(self, x, packed, weights, ids, counts):
         payload, local_counts, metadata = self.token_dispatcher.dispatch(packed, weights, ids, counts)
-        output = self._grouped_experts(payload, local_counts)
+        output = self._grouped_experts(payload, local_counts, routed_scores=metadata.routed_scores_R)
         return self.token_dispatcher.combine(output, metadata, x), None
 
     def _route(self, scores, later: bool = False, *, routing=None):
@@ -832,6 +841,7 @@ class MemoryLayer(Module):
     def __init__(self, cfg: TinyGeometry, idx: int):
         super().__init__()
         self.cfg, self.idx = cfg, idx
+        self.lookup_stream = None
         O, Hm, Dm, R = len(cfg.ngram_orders), cfg.mem_heads, cfg.mem_dim, cfg.mem_rows
         if isinstance(cfg, Omni100TDsaGeometry) and cfg.host_engram:
             from .host_engram import OmniHostTable
@@ -896,15 +906,17 @@ class MemoryLayer(Module):
     # result is independent of how the sequence is split into forward calls.
 
     def _fast_weights(self, x, st, write: bool):
-        c = self.cfg
-        B, T, _ = x.shape
-        f, C = c.fw_dim, c.fw_chunk
         q = self.fw_q(x).float()
         k = F.normalize(self.fw_k(x).float(), dim=-1)
         v = self.fw_v(x).float()
         b = torch.sigmoid(self.fw_b(x).float())
+        return self._fast_weight_recurrence(q, k, v, b, st, write).to(x.dtype)
+
+    def _fast_weight_recurrence(self, q, k, v, b, st, write: bool):
+        B, T, f = q.shape
+        C = self.cfg.fw_chunk
         if "S" not in st:
-            st.update(S=x.new_zeros(B, f, f, dtype=torch.float32), pk=k[:, :0], pu=v[:, :0])
+            st.update(S=q.new_zeros(B, f, f, dtype=torch.float32), pk=k[:, :0], pu=v[:, :0])
         P = st["pk"].shape[1]
         n_tot = P + T
         S = st["S"]
@@ -935,12 +947,29 @@ class MemoryLayer(Module):
             U = torch.cat(Us, 1)
             n_full = (n_tot // C) * C
             st.update(S=S, pk=K[:, n_full:], pu=U[:, n_full:])
-        return o.to(x.dtype)
+        return o
 
-    def forward(self, x, ctx: StepCtx, write: bool = True):
+    def prefetch(self, ctx: StepCtx, length: int) -> torch.Tensor | None:
+        if self.lookup_stream is None:
+            return None
+        device = torch.get_device_module(ctx.ids_ctx.device)
+        self.lookup_stream.wait_stream(device.current_stream())
+        with device.stream(self.lookup_stream):
+            return self._lookup(ctx.ids_ctx, length)
+
+    def forward(self, x, ctx: StepCtx, write: bool = True, prefetched: torch.Tensor | None = None):
         c = self.cfg
         T = x.shape[1]
-        m = self._lookup(ctx.ids_ctx, T)
+        if prefetched is None:
+            m = self._lookup(ctx.ids_ctx, T)
+        else:
+            # Only the table projections need the rows. The residual and attention
+            # paths can run while requests and replies are in flight.
+            main = torch.get_device_module(x.device).current_stream()
+            main.wait_stream(self.lookup_stream)
+            if not prefetched.is_meta:
+                prefetched.record_stream(main)
+            m = prefetched
         kx, vx = self.wk(m), self.wv(m)
         g = torch.sigmoid((self.gate_nx(x) * self.gate_nk(kx)).sum(-1, keepdim=True) / math.sqrt(c.d_model))
         out = g * vx
@@ -1053,6 +1082,8 @@ class DecoderLayer(Module):
                 ctx.cache.dsa_selection[writer] = selection
         else:
             ple = ctx.ple[:, :, self.idx]
+        # Keep the result local to this call so checkpoint replay cannot reuse stale rows.
+        rows = self.mem.prefetch(ctx, x.shape[1]) if self.mem is not None and first_pass else None
         x = self.attn_mix(
             x,
             lambda y: self.attn(
@@ -1062,7 +1093,7 @@ class DecoderLayer(Module):
             ),
         )
         if self.mem is not None and first_pass:
-            x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), ctx, True))
+            x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), ctx, True, prefetched=rows))
         if isinstance(self.ffn, MoE) and run_ffn:
             x = self.ffn_mix(
                 x, lambda y: self.ffn(self.ffn_norm(y), later=not first_pass, replay=replay, cp_mesh=ctx.cp_mesh)

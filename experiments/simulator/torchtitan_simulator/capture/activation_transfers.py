@@ -52,7 +52,9 @@ def _is_host_metadata(node: OpNode) -> bool:
     )
 
 
-def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
+def _blocks(
+    nodes: dict[int, OpNode], phase: str, *, input_producers: dict[str, set[int]] | None = None
+) -> list[ExecutionBlock]:
     groups: list[tuple[str, list[OpNode]]] = []
     for node in sorted(nodes.values(), key=lambda item: item.seq_idx):
         expected_comp = "F" if phase == "forward" else "B"
@@ -69,14 +71,29 @@ def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
         if not groups or groups[-1][0] != layer:
             groups.append((layer, []))
         groups[-1][1].append(node)
-    # Root-scoped views and profiler markers between FSDP layers do not
-    # provide a compute window for D2H. Keep their original DAG edges and
-    # retain real non-layer work (e.g. the head before MTP) as a window.
-    return [
-        ExecutionBlock(layer, tuple(n.op_id for n in members), members[0].seq_idx, members[-1].seq_idx)
-        for layer, members in groups
-        if phase != "forward" or layer or not all(_is_host_metadata(node) for node in members)
-    ]
+    blocks = []
+    for index, (layer, members) in enumerate(groups):
+        if phase == "forward" and not layer:
+            work = [node for node in members if not _is_host_metadata(node)]
+            if not work:
+                continue
+            # Checkpoint input copies (e.g. Omni PLE) between decoder layers
+            # must not consume the next layer's D2H overlap window. Keep the
+            # copies in the DAG and count their real producers and readers.
+            if (
+                0 < index < len(groups) - 1
+                and groups[index - 1][0].startswith("layers.")
+                and groups[index + 1][0].startswith("layers.")
+                and input_producers is not None
+                and all(
+                    node.annotations.get("raw_op_type") == "aten.clone.default"
+                    and node.op_id in input_producers.get(groups[index + 1][0], set())
+                    for node in work
+                )
+            ):
+                continue
+        blocks.append(ExecutionBlock(layer, tuple(n.op_id for n in members), members[0].seq_idx, members[-1].seq_idx))
+    return blocks
 
 
 def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
@@ -85,8 +102,7 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
         return []
     source = workload.captured_workload or workload
     nodes = {key: node for step in source.step_templates.values() for key, node in step.nodes.items()}
-    forward = _blocks(nodes, "forward")
-    backward = _blocks(nodes, "backward")
+    input_producers: dict[str, set[int]] = {}
     lifetimes = {item.tensor_id: item for item in memory.tensor_lifetimes}
     payloads: dict[str, dict[str, int]] = {}
     producers: dict[str, set[int]] = {}
@@ -105,6 +121,10 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
             raise ValueError(f"Activation payload producer is absent from the captured graph: {lifetime.producer_op}")
         if lifetime.producer_op in nodes:
             producers.setdefault(layer, set()).add(lifetime.producer_op)
+            if record.role == "input":
+                input_producers.setdefault(layer, set()).add(lifetime.producer_op)
+    forward = _blocks(nodes, "forward", input_producers=input_producers)
+    backward = _blocks(nodes, "backward")
     # The last forward write suffices for the copy-after-write check. Do
     # not rescan every memory event and graph node for every payload.
     last_write: dict[str, int] = {}

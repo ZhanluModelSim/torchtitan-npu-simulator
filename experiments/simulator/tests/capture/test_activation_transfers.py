@@ -184,6 +184,35 @@ def test_forward_offload_window_requires_more_than_root_metadata(raw_op, stream,
     assert all(step.is_acyclic for step in result.step_templates.values())
 
 
+@pytest.mark.parametrize(("input_layer", "wait_target", "release_seq"), [(1, 5, 4), (2, 4, 3)])
+def test_only_next_decoder_input_clone_extends_offload_window(input_layer, wait_target, release_seq):
+    raw = _workload()
+    memory = raw.iteration.schedule.annotations["memory_plan"]
+    clone = _nodes(raw)[3]
+    clone.op_type = "clone"
+    clone.annotations.update(module_path="model", raw_op_type="aten.clone.default")
+    memory.raw_events[2] = replace(
+        memory.raw_events[2], module_path="model", raw_op_type="aten.clone.default", op_type="clone"
+    )
+    # The clone is either the next decoder's input or a later layer's input.
+    index = input_layer + 1
+    memory.tensor_lifetimes[index] = replace(memory.tensor_lifetimes[index], birth_seq=3, producer_op=3)
+
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    nodes = _nodes(result)
+    copies = _copies(result)
+    copy = copies["d2h", "layers.0"]
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert wait.successors == [wait_target]
+    assert nodes[3].annotations["raw_op_type"] == "aten.clone.default"
+    assert 3 in nodes[4].predecessors
+    assert 3 in copies["d2h", f"layers.{input_layer}"].predecessors
+    buffers = result.iteration.schedule.annotations["memory_plan"].activation_buffer_lifetimes
+    (saved,) = [item for item in buffers if item.storage_key == "a0" and item.birth_seq == 1]
+    assert saved.death_seq == release_seq
+    assert all(step.is_acyclic for step in result.step_templates.values())
+
+
 def test_first_backward_consumer_without_head_has_explicit_entry_copy():
     result = insert_activation_transfers(project_fsdp_communication_view(_workload(backward_head=False)))
     nodes, copies = _nodes(result), _copies(result)

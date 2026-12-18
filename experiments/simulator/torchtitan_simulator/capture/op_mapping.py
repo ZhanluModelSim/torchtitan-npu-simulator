@@ -68,6 +68,8 @@ OP_MAPPING: dict[str, str] = {
     "virt.isa_sparse_attention_grad.default": "isa_sparse_attention",
     "virt.bsa_attention.default": "bsa_attention",
     "virt.bsa_attention_grad.default": "bsa_attention",
+    "virt.omni_fast_weights.default": "omni_fast_weights",
+    "virt.omni_fast_weights_backward.default": "omni_fast_weights",
     "virt.gated_delta_rule.default": "gated_delta_rule",
     "virt.gated_delta_rule_grad.default": "gated_delta_rule",
     "situ_glu_backward": "situ_glu",

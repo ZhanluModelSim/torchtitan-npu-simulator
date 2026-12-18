@@ -210,7 +210,7 @@ def test_hsdp_gradient_groups_and_checkpoint_replay(replicas, mode, offload):
     replay = [node for node in nodes if node.annotations.get("is_recompute", False)]
     assert bool(replay) == (mode != "none")
     if replay:
-        assert any(node.annotations["raw_op_type"] == "aten.linalg_solve_triangular.default" for node in replay)
+        assert any(node.annotations["raw_op_type"] == "virt.omni_fast_weights.default" for node in replay)
         exchanges = [node for node in replay if node.op_type == "all_to_all"]
         assert bool(exchanges) == (mode == "full")
 
@@ -261,3 +261,161 @@ def test_context_sharding_rejects_unsupported_partitions(cp, seq):
                 context_parallel_degree=cp,
             )
         )
+
+
+@pytest.mark.parametrize("placement", ["host", "npu"])
+@pytest.mark.parametrize("fusion", [True, False])
+def test_omni_memory_layer_prefetch_preserves_fast_weight_choice(placement, fusion):
+    from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
+    from torchtitan_simulator.runner import logical_world
+    from torchtitan_simulator.runtime import meta_runtime
+
+    from torchtitan_npu.models.omni100t.layers import SequenceState, StepCtx
+
+    prepared = prepare_config(
+        SimulationConfig(
+            config="omni100t_dsa_tiny",
+            seq_len=8,
+            omni_engram_residency=placement,
+            enable_omni_engram_prefetch=True,
+            enable_omni_fusion=fusion,
+        )
+    )
+    with meta_runtime() as runtime:
+        runtime.configure_model(prepared)
+        with logical_world(prepared, runtime, rank=0):
+            model = build_meta_model(prepared)
+            layer = next(module for module in model.modules() if isinstance(module, MemoryLayer))
+            cfg = layer.cfg
+            with torch.device("meta"):
+                ids = torch.empty(1, 8 + cfg.max_order - 1, dtype=torch.long)
+                ctx = StepCtx(torch.arange(8), SequenceState(), ids, torch.empty(1, 8, cfg.ple_dim))
+                x = torch.empty(1, 8, cfg.d_model, requires_grad=True)
+            capture = OpDispatchCapture()
+            with capture:
+                rows = layer.prefetch(ctx, 8)
+                assert rows is not None
+                layer(x, ctx, prefetched=rows).sum().backward()
+            assert layer.table.pending_sparse_grad() is not None
+            assert layer.fw_o.weight.grad.shape == layer.fw_o.weight.shape
+            nodes = list(capture.build_nodes().values())
+
+    transfers = Counter(copy["direction"] for node in nodes if (copy := node.attrs.get("engram_transfer")))
+    assert transfers == ({"d2h": 2, "h2d": 1} if placement == "host" else {})
+    operations = Counter(n.annotations["raw_op_type"] for n in nodes)
+    assert operations["virt.omni_fast_weights.default"] == int(fusion)
+    assert operations["virt.omni_fast_weights_backward.default"] == int(fusion)
+    assert operations["aten.linalg_solve_triangular.default"] == (0 if fusion else 4)
+
+
+@pytest.mark.parametrize("placement", ["host", "npu"])
+def test_omni_prefetch_branches_before_attention_and_joins_at_projection(placement):
+    run = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny",
+            seq_len=8,
+            world_size=8,
+            expert_parallel_degree=2,
+            omni_engram_residency=placement,
+            enable_omni_engram_prefetch=True,
+            enable_omni_fusion=True,
+            memory_offload_ac_saved_tensors=True,
+            memory_offload_optimizer_states=True,
+        )
+    )
+    ann = run.iteration.schedule.annotations
+    tables = {k: v for k, v in ann["parameter_layouts"].items() if k.endswith(".mem.table.weight")}
+    assert len(tables) == 4
+    assert all(t["local_shape"] == (499, 16) for t in tables.values())
+    assert set(ann["sparse_optimizer_validation"]) == set(tables)
+    assert all(v["pending_consumed"] for v in ann["sparse_optimizer_validation"].values())
+    memory = ann["memory_plan"]
+    host = placement == "host"
+    assert {t["residency"] for t in tables.values()} == {"host" if host else "device"}
+    shard_bytes = 4 * 499 * 16 * 4
+    assert memory.host_param_bytes == (shard_bytes if host else 0)
+    assert memory.host_optimizer_state_bytes == 2 * memory.host_param_bytes
+    assert ann["optimizer_transfer_plan"]["transfer_bytes_per_direction"] == memory.optimizer_state_bytes
+    nodes = [node for step in run.step_templates.values() for node in step.nodes.values()]
+    updates = Counter(n.annotations["raw_op_type"] for n in run.step_templates["s0_OPTIMIZER"].nodes.values())
+    assert updates["virt.sparse_adam_update.default"] == (4 if host else 0)
+    if not host:
+        assert updates["aten.index_copy_.default"] >= 8
+        assert updates["aten.index_add_.default"] >= 4
+    copies = Counter(
+        (node.annotations["phase"], copy["direction"], copy["bytes"])
+        for node in nodes
+        if (copy := node.attrs.get("engram_transfer"))
+    )
+    assert copies == (
+        {("forward", "d2h", 32 * 8): 4, ("forward", "h2d", 32 * 64): 4, ("backward", "d2h", 32 * 64): 4} if host else {}
+    )
+    fwd = run.step_templates["s0_F"].nodes
+    routed = [
+        n for n in fwd.values() if n.attrs.get("collective_facts", {}).get("source") == "omni_engram_balanced_lookup_v1"
+    ]
+    assert len(routed) == 4 * 6
+    operations = Counter(n.annotations["raw_op_type"] for n in nodes)
+    assert operations["virt.omni_fast_weights.default"] == 4
+    assert operations["virt.omni_fast_weights_backward.default"] == 4
+    assert not operations["aten.linalg_solve_triangular.default"]
+    reads = [
+        n
+        for n in fwd.values()
+        if n.annotations.get("module_path", "").endswith(".mem.table")
+        and n.annotations["raw_op_type"] == "aten.index_select.default"
+        and n.inputs[0].shape == (499, 16)
+    ]
+    assert len(reads) == (0 if host else 4)
+
+    def ancestors(node):
+        seen = set()
+        pending = list(node.predecessors)
+        while pending:
+            key = pending.pop()
+            if key not in seen and key in fwd:
+                seen.add(key)
+                pending.extend(fwd[key].predecessors)
+        return seen
+
+    for index in (3, 7, 11, 15):
+        prefix = f"model.layers.{index}."
+        mm = {
+            n.annotations.get("module_path"): n
+            for n in fwd.values()
+            if n.annotations["raw_op_type"] == "aten.mm.default"
+        }
+        attn, projection = mm[prefix + "attn.wq"], mm[prefix + "mem.wk"]
+        replies = [n for n in routed if n.annotations.get("module_path") == prefix + "mem.table"]
+        assert len(replies) == 6
+        assert replies[-1].annotations["stream_id"] != attn.annotations["stream_id"]
+        assert replies[-1].op_id not in ancestors(attn)
+        assert attn.op_id not in ancestors(replies[-1])
+        assert {replies[-1].op_id, attn.op_id} <= ancestors(projection)
+
+
+def test_omni_prefetch_requires_sharded_table():
+    with pytest.raises(ValueError, match="sharded Engram"):
+        prepare_config(SimulationConfig(config="omni100t_dsa_tiny", enable_omni_engram_prefetch=True))
+    with pytest.raises(ValueError, match="require Omni100T DSA"):
+        prepare_config(SimulationConfig(config="omni100t_v3_tiny", omni_engram_residency="npu"))
+    with pytest.raises(ValueError, match="omni_engram_residency"):
+        SimulationConfig(omni_engram_residency="invalid").validate()
+
+
+def test_device_sparse_adam_touches_only_coalesced_rows():
+    from torchtitan_simulator.compat.system3_engram import _device_sparse_adam_rows
+
+    weight = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    reference = torch.nn.Parameter(weight.clone())
+    optimizer = torch.optim.SparseAdam([reference], lr=8e-4)
+    first, second = torch.zeros_like(weight), torch.zeros_like(weight)
+    for step, ids in enumerate(([3, 0, 3], [1, 3, 1]), start=1):
+        grad = torch.sparse_coo_tensor([ids], torch.arange(9).reshape(3, 3).float(), weight.shape)
+        reference.grad = grad
+        optimizer.step()
+        merged = grad.coalesce()
+        _device_sparse_adam_rows(weight, merged.indices(), merged.values(), first, second, step, 8e-4, 0.9, 0.999, 1e-8)
+        torch.testing.assert_close(weight, reference)
+        torch.testing.assert_close(first, optimizer.state[reference]["exp_avg"])
+        torch.testing.assert_close(second, optimizer.state[reference]["exp_avg_sq"])

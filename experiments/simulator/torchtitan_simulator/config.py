@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -72,6 +72,9 @@ class SimulationConfig:
     # Default off per the fusion switch policy; delivered tomls opt in.
     enable_sys2mot_fusion: bool = False
     enable_omni_fusion: bool = False
+    omni_absorb_router_scores: bool = False
+    omni_engram_residency: Literal["host", "npu"] | None = None
+    enable_omni_engram_prefetch: bool = False
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
@@ -97,6 +100,12 @@ class SimulationConfig:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.enable_bsa_fusion) is not bool:
             raise ValueError("enable_bsa_fusion must be boolean")
+        if self.omni_engram_residency not in (None, "host", "npu"):
+            raise ValueError("omni_engram_residency must be host or npu")
+        if type(self.enable_omni_engram_prefetch) is not bool:
+            raise ValueError("enable_omni_engram_prefetch must be boolean")
+        if type(self.omni_absorb_router_scores) is not bool:
+            raise ValueError("omni_absorb_router_scores must be boolean")
         if type(self.enable_omni_fusion) is not bool:
             raise ValueError("enable_omni_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
@@ -453,6 +462,16 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     module_name, factory_name = target.rsplit(".", 1)
     factory = getattr(import_module(module_name), factory_name)
     trainer = factory(num_mtp_layers=simulation.num_mtp_modules)
+    if simulation.omni_engram_residency or simulation.enable_omni_engram_prefetch:
+        if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
+            raise ValueError("Engram residency and prefetch require Omni100T DSA")
+        if not trainer.model_spec.model.geometry.host_engram:
+            if simulation.omni_engram_residency is None:
+                raise ValueError("Choose host or npu residency to prefetch a sharded Engram table")
+            from torchtitan_simulator.presets import _omni_host_trainer
+
+            # Both placements need cyclic ownership and the same sparse optimizer.
+            trainer = _omni_host_trainer(trainer)
     if simulation.model_overrides is not None:
         from torchtitan_simulator.model_overrides import apply_model_overrides
 
@@ -524,12 +543,22 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.activation_checkpoint_mode == "selective":
         trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
+    if simulation.omni_absorb_router_scores:
+        if (
+            trainer.model_spec.name != "omni100t"
+            or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}
+            or simulation.expert_parallel_degree <= 1
+            or simulation.world_size <= 1
+        ):
+            raise ValueError("omni_absorb_router_scores requires Omni100T DSA with EP > 1")
+        model.geometry = replace(model.geometry, absorb_router_scores=True)
+        adaptations.append("Omni EP: dispatch FP32 router scores and weight masked activations before down projection")
     if simulation.enable_omni_fusion:
         if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
             raise ValueError("enable_omni_fusion requires Omni100T DSA")
         adaptations.append(
             "Omni100T Meta: fused RMSNorm, rotary and causal attention; masked paths use SDPA."
-            " Virtual unclamped SwiGLU, Sinkhorn and stream mixing."
+            " Virtual unclamped SwiGLU, Sinkhorn, stream mixing and complete fast-weight chunks."
         )
     trainer.debug.moe_force_load_balance = trainer.model_spec.name != "omni100t"
     if trainer.debug.moe_force_load_balance:
@@ -583,7 +612,8 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
             adaptations.append("Omni100T DSA uses static depth with balanced Meta expert rows and channel widths")
             if model.geometry.host_engram:
                 adaptations.append(
-                    "Omni Engram: host SparseAdam, unique row ownership across EP, expert FSDP and DP replicas, "
+                    f"Omni Engram: {simulation.omni_engram_residency or 'host'} SparseAdam, "
+                    "unique row ownership across EP, expert FSDP and DP replicas, "
                     "balanced pre-deduplication requests on each routing axis"
                 )
         else:
@@ -713,4 +743,16 @@ def build_meta_model(prepared: PreparedConfig):
     with utils.set_default_dtype(TORCH_DTYPE_MAP[prepared.trainer.training.dtype]), torch.device("meta"):
         model = prepared.trainer.model_spec.model.build()
         model.init_states(buffer_device=torch.device("meta"))
+        sim = prepared.simulation
+        if sim.omni_engram_residency == "npu" or sim.enable_omni_engram_prefetch:
+            from torchtitan_npu.models.omni100t.layers import MemoryLayer
+            from torchtitan_simulator.compat.device import MetaDeviceModule
+
+            # Build-only callers have no active logical world or registered Meta device.
+            stream = MetaDeviceModule.Stream() if sim.enable_omni_engram_prefetch else None
+            for module in model.modules():
+                if isinstance(module, MemoryLayer):
+                    module.lookup_stream = stream
+                    if sim.omni_engram_residency == "npu":
+                        module.table.use_device_rows()
     return model
