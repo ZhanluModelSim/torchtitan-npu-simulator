@@ -13,6 +13,7 @@ from pathlib import Path
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 VISIBLE_ESCAPE_RE = re.compile(r"␛\[[0-?]*[ -/]*[@-~]")
+RELATIVE_ERROR_FLOOR = 1e-4
 
 # Numeric extractor supporting comma separators, scientific notation, and
 # non-finite values. Keep all inner groups non-capturing because callers read
@@ -192,7 +193,12 @@ def align_by_common_steps(records_a: list[dict], records_b: list[dict]) -> Align
 def compute_errors(
     values_a: list[float], values_b: list[float], baseline: str = "a"
 ) -> tuple[list[float], list[float]]:
-    """Return absolute errors and signed relative errors against the baseline."""
+    """Return unsigned absolute errors and unsigned relative errors against the baseline.
+
+    Non-finite baseline or comparison values produce ``math.inf`` for both error
+    series. Relative errors use ``max(abs(baseline), RELATIVE_ERROR_FLOOR)`` as
+    the denominator.
+    """
     if len(values_a) != len(values_b):
         raise ValueError("values_a and values_b must have the same length")
     if baseline not in {"a", "b"}:
@@ -202,23 +208,21 @@ def compute_errors(
     rel_errors: list[float] = []
 
     for a_val, b_val in zip(values_a, values_b, strict=True):
-        if math.isnan(a_val) or math.isnan(b_val):
-            absolute_errors.append(math.nan)
-            rel_errors.append(math.nan)
-            continue
         if baseline == "a":
-            diff = b_val - a_val
-            denom = abs(a_val)
+            baseline_val = a_val
+            comparison_val = b_val
         else:
-            diff = a_val - b_val
-            denom = abs(b_val)
-        absolute_errors.append(abs(diff))
-        if denom > 0:
-            rel_errors.append(diff / denom)
-        elif diff == 0:
-            rel_errors.append(0.0)
-        else:
-            rel_errors.append(math.copysign(math.inf, diff))
+            baseline_val = b_val
+            comparison_val = a_val
+        finite = math.isfinite(baseline_val) and math.isfinite(comparison_val)
+        absolute_error = abs(comparison_val - baseline_val) if finite else math.inf
+        denominator = (
+            max(abs(baseline_val), RELATIVE_ERROR_FLOOR)
+            if math.isfinite(baseline_val)
+            else RELATIVE_ERROR_FLOOR
+        )
+        absolute_errors.append(absolute_error)
+        rel_errors.append(absolute_error / denominator)
 
     return absolute_errors, rel_errors
 

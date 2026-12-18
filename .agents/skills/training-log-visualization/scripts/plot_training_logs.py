@@ -364,7 +364,7 @@ def _plot_compare(
     required_metrics = ["loss", "grad_norm"]
     optional_metrics = [m for m in metrics if m not in required_metrics]
 
-    # Compute absolute errors and signed relative errors for loss and grad_norm
+    # Compute unsigned absolute errors and unsigned relative errors for loss and grad_norm
     losses_a = [float(r["loss"]) for r in aligned.records_a]
     losses_b = [float(r["loss"]) for r in aligned.records_b]
     loss_abs_err, loss_rel_err = module.compute_errors(losses_a, losses_b, baseline=baseline)
@@ -498,10 +498,9 @@ def _plot_compare(
         color="green",
         linewidth=1.0,
     )
-    ax_loss_rel.axhline(y=0.02, color="red", linestyle="--", linewidth=1.5, label="threshold ±0.02")
-    ax_loss_rel.axhline(y=-0.02, color="red", linestyle="--", linewidth=1.5)
+    ax_loss_rel.axhline(y=0.02, color="red", linestyle="--", linewidth=1.5, label="threshold 0.02")
     ax_loss_rel.axhline(y=0, color="gray", linestyle="-", linewidth=0.8, alpha=0.5)
-    ax_loss_rel.set_ylabel("loss relative error")
+    ax_loss_rel.set_ylabel("loss relative error (|comparison-baseline|/max(|baseline|,1e-4))")
     ax_loss_rel.grid(True, linestyle="--", alpha=0.4)
     ax_loss_rel.legend(loc="best", fontsize=8)
     _apply_integer_xaxis(ax_loss_rel)
@@ -530,10 +529,9 @@ def _plot_compare(
         color="green",
         linewidth=1.0,
     )
-    ax_grad_rel.axhline(y=0.02, color="red", linestyle="--", linewidth=1.5, label="threshold ±0.02")
-    ax_grad_rel.axhline(y=-0.02, color="red", linestyle="--", linewidth=1.5)
+    ax_grad_rel.axhline(y=0.02, color="red", linestyle="--", linewidth=1.5, label="threshold 0.02")
     ax_grad_rel.axhline(y=0, color="gray", linestyle="-", linewidth=0.8, alpha=0.5)
-    ax_grad_rel.set_ylabel("grad_norm relative error")
+    ax_grad_rel.set_ylabel("grad_norm relative error (|comparison-baseline|/max(|baseline|,1e-4))")
     ax_grad_rel.grid(True, linestyle="--", alpha=0.4)
     ax_grad_rel.legend(loc="best", fontsize=8)
     _apply_integer_xaxis(ax_grad_rel)
@@ -652,7 +650,7 @@ def main() -> int:
         "--baseline",
         choices=["a", "b"],
         default="a",
-        help="baseline for relative error (default: a, i.e., log-a)",
+        help="baseline for unsigned relative error (default: a, i.e., log-a)",
     )
     parser.add_argument("--format", choices=["png", "pdf"], default="png", help="output format")
     parser.add_argument("--no-show", action="store_true", help="disable interactive display")
