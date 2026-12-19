@@ -26,8 +26,13 @@ if TYPE_CHECKING:
 class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     """Applies real per-tensor HiF8 quantized matmul on NPU."""
 
-    weight_config: HiF8QuantizeConfig
-    activation_config: HiF8QuantizeConfig
+    @property
+    def _hif8_weight_config(self) -> HiF8QuantizeConfig:
+        return cast("HiF8QuantizeConfig", self.weight_config)
+
+    @property
+    def _hif8_activation_config(self) -> HiF8QuantizeConfig:
+        return cast("HiF8QuantizeConfig", self.activation_config)
 
     # Persistent per-parameter HiF8 scale state, present only under delayed
     # scaling (DTS) -- ``None`` is current scaling, and then nothing here is
@@ -193,8 +198,8 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     def __deepcopy__(self, memo):
         result = type(self)(
             self._data.clone(),  # pyrefly: ignore [missing-attribute]
-            activation_config=copy.deepcopy(self.activation_config),
-            weight_config=copy.deepcopy(self.weight_config),
+            activation_config=copy.deepcopy(self._hif8_activation_config),
+            weight_config=copy.deepcopy(self._hif8_weight_config),
         )
         # Cloned, not shared: a deep copy is taken for things like an EMA or a
         # checkpoint snapshot, which must not write through to the live
@@ -330,8 +335,8 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             return to_hif8_then_mm(  # type: ignore
                 A,
                 B_data,
-                B.activation_config,
-                B.weight_config,
+                B._hif8_activation_config,
+                B._hif8_weight_config,
                 act_state=act_state,
                 weight_state=weight_state,
             )
@@ -349,8 +354,8 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             return to_hif8_then_bmm(  # type: ignore
                 A,
                 B_data,
-                B.activation_config,
-                B.weight_config,
+                B._hif8_activation_config,
+                B._hif8_weight_config,
                 act_state=act_state,
                 weight_state=weight_state,
             )
@@ -371,8 +376,8 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                 A,
                 B_data,
                 group_list,
-                B.activation_config,  # type: ignore
-                B.weight_config,  # type: ignore
+                B._hif8_activation_config,  # type: ignore
+                B._hif8_weight_config,  # type: ignore
                 act_state=act_state,
                 weight_state=weight_state,
             )
@@ -391,8 +396,8 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             result = to_hif8_then_mm(  # type: ignore
                 A,
                 B_data.T,
-                B.activation_config,
-                B.weight_config,
+                B._hif8_activation_config,
+                B._hif8_weight_config,
                 act_state=act_state,
                 weight_state=weight_state,
             )
@@ -416,8 +421,8 @@ class HiF8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             matmul = to_hif8_then_mm(  # type: ignore
                 A,
                 B_data,
-                B.activation_config,
-                B.weight_config,
+                B._hif8_activation_config,
+                B._hif8_weight_config,
                 act_state=act_state,
                 weight_state=weight_state,
             )

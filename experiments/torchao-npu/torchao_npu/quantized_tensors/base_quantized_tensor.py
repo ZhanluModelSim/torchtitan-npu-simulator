@@ -5,11 +5,16 @@
 
 """Common base for the frozen, quantized NPU tensor subclasses."""
 
+from typing import TYPE_CHECKING, Any
+
 import torch
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from torchao_npu import TorchAONpuBaseTensor
 from torchao_npu.quantization import _SUPPORTED_HP_DTYPES
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 aten = torch.ops.aten
 
@@ -31,7 +36,20 @@ class BaseQuantizedTensor(TorchAONpuBaseTensor):
             - aten.as_strided.default
     """
 
-    __torch_function__ = torch._C._disabled_torch_function_impl
+    if TYPE_CHECKING:
+        # Static signature of the C sentinel, whose identity PyTorch checks to
+        # bypass the Python function layer. The runtime assignment below must
+        # keep that exact object rather than wrapping it in a Python method.
+        @classmethod
+        def __torch_function__(
+            cls,
+            func: Callable,
+            types: Iterable[type],
+            args: tuple = (),
+            kwargs: dict | None = None,
+        ) -> Any: ...
+    else:
+        __torch_function__ = torch._C._disabled_torch_function_impl
 
     def __init_subclass__(cls, **kwargs):
         """``dtype`` is enforced in ``tensor_attribute_names``"""

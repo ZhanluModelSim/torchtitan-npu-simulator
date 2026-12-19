@@ -132,7 +132,7 @@ def _quant_deepseek_v4_lightning_indexer(
     )
 
 
-def _v4_li_quant_mode(li_quantization: LIQuantization, dst_type_max: float) -> str:
+def _v4_li_quant_mode(li_quantization: LIQuantization, dst_type_max: float) -> int:
     """The quant-mode the quantized V4 selector and its sparse-attention backend share.
 
     Kept as one pure derivation so the ``lightning_indexer`` and
@@ -296,12 +296,13 @@ class KVNormComponent(QuantComponent):
 
     def should_trigger(self, filters: dict, ctx: RecipeContext) -> bool:
         k = ctx.kv_norm_quantization
-        return k is not None and getattr(k, "format", None) is not None
+        return k is not None and k.format is not None
 
     def build_converters(self, filters: dict, ctx: RecipeContext):
         k = ctx.kv_norm_quantization
-        block_size = getattr(k, "block_size", None)
-        fqns = tuple(getattr(k, "fqns", ()) or ())
+        assert k is not None
+        block_size = k.block_size
+        fqns = tuple(k.fqns)
         logger.info("[Component] KVNorm: fake-quantizing %d norm(s), block_size=%s", len(fqns), block_size)
         return [
             KVNormFakeQuantConverter.Config(

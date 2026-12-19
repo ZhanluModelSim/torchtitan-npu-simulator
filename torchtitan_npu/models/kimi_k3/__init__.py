@@ -5,10 +5,12 @@
 
 """Kimi K3 text decoder configurations for TorchTitan v0.3.0."""
 
+from collections.abc import Callable
 from dataclasses import fields
 from functools import partial
 from typing import Any, cast
 
+import torch
 from torch import nn
 from torchtitan.models.common.config_utils import make_ffn_config, make_routed_experts_config
 from torchtitan.models.common.embedding import Embedding
@@ -21,7 +23,7 @@ from .feed_forward import KimiGroupedExperts, KimiLatentMoE, KimiMLP
 from .model import KimiAttentionResidual, KimiK3Model, KimiK3TransformerBlock, KimiResidualScoreNorm
 
 _WEIGHT_INIT = partial(nn.init.normal_, mean=0.0, std=0.02)
-_LINEAR_INIT = {"weight": _WEIGHT_INIT}
+_LINEAR_INIT: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {"weight": _WEIGHT_INIT}
 
 
 def _linear_config(in_features, out_features):

@@ -17,15 +17,15 @@ class OmniHostTable(System3HostHashTable):
 
     routing_meshes: tuple[DeviceMesh, ...] = ()
 
-    def forward(self, flat_ids: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    def forward(self, hash_indices: torch.Tensor, valid: torch.Tensor | None = None) -> torch.Tensor:
         # MemoryLayer already applied the per-order and per-head offsets.
-        if flat_ids.is_meta:
+        if valid is None or hash_indices.is_meta:
             # The balanced capture charges all requests before masking or deduplication.
-            return self._lookup_rows(flat_ids)
+            return self._lookup_rows(hash_indices)
         # Masked positions must not enter SparseAdam's support: even a zero
         # gradient would decay the moments of an earlier hit on the same row.
-        hits = self._lookup_rows(flat_ids[valid])
-        rows = hits.new_zeros((*flat_ids.shape, self.per_head_dim))
+        hits = self._lookup_rows(hash_indices[valid])
+        rows = hits.new_zeros((*hash_indices.shape, self.per_head_dim))
         rows[valid] = hits
         return rows
 

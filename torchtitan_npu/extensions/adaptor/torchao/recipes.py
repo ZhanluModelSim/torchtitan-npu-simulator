@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, cast
 import tyro
 from torchao.core.config import AOBaseConfig  # noqa: TC002
 from torchao.quantization.quant_api import quantize_
+from torchao_npu.configs import ParamSwapConfig
 from torchtitan.components.quantization import QuantizationConverter
 from torchtitan.config import derive
 from torchtitan.tools.logging import logger
@@ -30,7 +31,6 @@ from .logging_utils import GroupedConverterLogger
 from .param_swaps import _is_prequantizing_block_mx, _param_swap_without_prequantize
 
 if TYPE_CHECKING:
-    from torchao_npu.configs import ParamSwapConfig
     from torchtitan.protocols.module import Module
 
     from torchtitan_npu.config.configs import KVNormQuantizationConfig, LIQuantization
@@ -53,7 +53,7 @@ class RecipeContext:
     hif8_amax_history_len: int = 16
     enable_sparse_attention_quantization: bool = False
     li_quantization: LIQuantization | None = None
-    kv_norm_quantization: object | None = None
+    kv_norm_quantization: KVNormQuantizationConfig | None = None
     w4a8_fqns: tuple[str, ...] | None = None
     w8a8_fqns: tuple[str, ...] | None = None
     unified_npu_quant_modules: Annotated[tuple[type, ...] | None, tyro.conf.Suppress] = None
@@ -228,6 +228,7 @@ class NpuQuantizeConverter(QuantizationConverter):
         weight_config = getattr(base_config, "weight_config", None)
         if not _is_prequantizing_block_mx(weight_config):
             return base_config
+        assert isinstance(base_config, ParamSwapConfig)
 
         patterns = self.config.prequantize_fqns
         matched = [pattern for pattern in patterns if _match_fqn_suffix(fqn, pattern)]

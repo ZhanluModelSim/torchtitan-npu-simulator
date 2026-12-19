@@ -20,6 +20,7 @@ Meta capture (``torchtitan_simulator.compat.multi_head_moe``).
 
 import dataclasses
 from dataclasses import dataclass
+from typing import cast
 
 import spmd_types as spmd
 import torch
@@ -544,7 +545,7 @@ class MultiHeadMoEModel(Decoder):
     def precompute_freqs_cis(self, seq_len: int, device):
         # Reference ``precompute_freqs_cis``; geometry comes from the (shared)
         # BSA attention config.
-        attn = next(iter(self.layers.values())).attention
+        attn = cast("BSAAttention", next(iter(self.layers.values())).attention)
         dim = attn.head_dim
         theta = attn.rope_theta
         freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))

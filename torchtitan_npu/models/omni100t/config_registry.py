@@ -7,6 +7,7 @@
 
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -111,13 +112,13 @@ def _dp_mesh(dims, axis):
 
 
 def _shard_moe_layer(layer, dims, options):
-    from torch.distributed.fsdp._fully_shard._fsdp_common import ShardPlacementResult
+    from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo, ShardPlacementResult
     from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
 
     layer.ffn.shard_experts(dims.get_mesh("ep"))
     experts = {layer.ffn.w_gate, layer.ffn.w_up, layer.ffn.w_down}
-    expert_mesh = _get_mesh_info(_dp_mesh(dims, "efsdp"), None)
-    dense_mesh = _get_mesh_info(options["mesh"], None)
+    expert_mesh = cast("FSDPMeshInfo", _get_mesh_info(_dp_mesh(dims, "efsdp"), None))
+    dense_mesh = cast("FSDPMeshInfo", _get_mesh_info(options["mesh"], None))
 
     def placement(param):
         return ShardPlacementResult(placement=Shard(0), mesh_info=expert_mesh if param in experts else dense_mesh)
@@ -180,7 +181,7 @@ def _parallelize_omni(
         cast_forward_inputs=False,
     )
     reshard = get_fsdp_reshard_after_forward_policy(parallelism.fsdp_reshard_after_forward, False)
-    options = dict(mesh=mesh, mp_policy=policy, reshard_after_forward=reshard)
+    options: dict[str, Any] = dict(mesh=mesh, mp_policy=policy, reshard_after_forward=reshard)
     if is_dsa and model.config.geometry.host_engram:
         from .host_engram import OmniHostTable
 
