@@ -14,6 +14,7 @@ expert pool, and the shared expert.
 
 from dataclasses import dataclass
 from functools import partial
+from typing import Any, cast
 
 import torch.nn as nn
 from torchtitan.components.checkpoint import CheckpointManager
@@ -28,7 +29,6 @@ from torchtitan.models.common.embedding import Embedding
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import GroupedExperts, LocalTokenDispatcher, RoutedExperts
-from torchtitan.models.common.nn_modules import RMSNorm as CommonRMSNorm
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
@@ -263,7 +263,7 @@ def _make_model_config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
         ),
-        norm=CommonRMSNorm.Config(normalized_shape=dim, eps=norm_eps),
+        norm=cast("Any", RMSNorm.Config(dim=dim, eps=norm_eps)),
         lm_head=_LIN(in_features=dim, out_features=vocab_size, bias=False),
         layers=[
             _layer_config(

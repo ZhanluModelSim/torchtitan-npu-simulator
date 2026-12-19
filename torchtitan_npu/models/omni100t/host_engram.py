@@ -17,7 +17,18 @@ class OmniHostTable(System3HostHashTable):
 
     routing_meshes: tuple[DeviceMesh, ...] = ()
 
-    def forward(self, hash_indices: torch.Tensor, valid: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        hash_indices: torch.Tensor | None = None,
+        valid: torch.Tensor | None = None,
+        *,
+        flat_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (hash_indices is None) == (flat_ids is None):
+            raise TypeError("forward requires exactly one of hash_indices or flat_ids")
+        if hash_indices is None:
+            hash_indices = flat_ids
+        assert hash_indices is not None
         # MemoryLayer already applied the per-order and per-head offsets.
         if valid is None or hash_indices.is_meta:
             # The balanced capture charges all requests before masking or deduplication.

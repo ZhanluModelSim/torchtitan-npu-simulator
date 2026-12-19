@@ -5,6 +5,7 @@
 
 """GLM-5.3-Flash state-dict adapter round trips for the MoE expert weights."""
 
+import pytest
 import torch
 
 from torchtitan_npu.models.glm5_next import Glm5NextModel, model_registry
@@ -67,3 +68,10 @@ def test_to_hf_fuses_gate_up_and_round_trips() -> None:
     assert gate_up.shape == (w1.shape[0], w1.shape[1] + w3.shape[1], w1.shape[2])
     assert torch.equal(gate_up[:, : w1.shape[1], :], w1)
     assert torch.equal(gate_up[:, w1.shape[1] :, :], w3)
+
+
+def test_from_hf_accepts_base_and_legacy_keyword_names() -> None:
+    assert Glm5NextStateDictAdapter.from_hf(hf_state_dict={}) == {}
+    assert Glm5NextStateDictAdapter.from_hf(state_dict={}) == {}
+    with pytest.raises(TypeError):
+        Glm5NextStateDictAdapter.from_hf()
