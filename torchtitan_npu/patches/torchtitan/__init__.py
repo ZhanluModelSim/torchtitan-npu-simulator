@@ -6,7 +6,7 @@
 from .components import checkpoint  # noqa: F401, I001
 from . import trainer  # noqa: F401
 from .components import metrics, optimizer, validate  # noqa: F401
-from .distributed import context_parallel, full_dtensor  # noqa: F401
+from .distributed import context_parallel  # noqa: F401
 import torchtitan_npu.patches.torchtitan.distributed.checkpoint.filesystem  # noqa: F401
 from .distributed.flex_shard import dist_muon  # noqa: F401
 from .experiments.graph_trainer import (  # noqa: F401
@@ -16,6 +16,7 @@ from .experiments.graph_trainer import (  # noqa: F401
     ep_ready_nodes_dedup,
     ep_shape_live_out,
     fsdp_passes,
+    inductor_passes,
 )
 
 # ``attention_metadata`` carries the backend-owned metadata contract and must

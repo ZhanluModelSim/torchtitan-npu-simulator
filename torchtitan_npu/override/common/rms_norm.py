@@ -33,7 +33,10 @@ class AscRMSNorm(RMSNorm):
         # operator always consumes it with device-resident activations.
         del buffer_device
         if not self.elementwise_affine:
-            device = torch_npu.npu.current_device()
+            # ``current_device()`` is a bare index: wrap it so the guard can
+            # compare against it and ``to`` does not rely on PyTorch's
+            # implicit integer-device mapping.
+            device = torch.device("npu", torch_npu.npu.current_device())
             if self.weight.device != device:
                 self._buffers["weight"] = self.weight.to(device)
             self.weight.fill_(1)

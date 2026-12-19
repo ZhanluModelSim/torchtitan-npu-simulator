@@ -138,8 +138,8 @@ def save_hf_safetensors(
 
     normalized = _normalize_state_dict(state_dict)
 
-    # MXTensor -> qdata/scale + metadata; plain tensors pass through.
-    tensors_data, metadata = flatten_tensor_state_dict(normalized)
+    # TorchAO 0.17 annotates a nested dict but iterates over tensor values.
+    tensors_data, metadata = flatten_tensor_state_dict(normalized)  # pyrefly: ignore [bad-argument-type]
     # transformers <5 rejects a non-empty __metadata__ (flatten always fills it)
     # lacking a "format" tag; save_pretrained stamps it, so we mirror that here.
     metadata["format"] = "pt"

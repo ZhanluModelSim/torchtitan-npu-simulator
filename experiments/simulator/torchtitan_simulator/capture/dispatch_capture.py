@@ -28,6 +28,7 @@ from torchtitan_simulator.capture.op_mapping import is_metadata_view_op, to_cano
 from torchtitan_simulator.capture.operator_arguments import operator_attributes
 from torchtitan_simulator.capture.tensor_semantics import attach_tensor_semantics
 from torchtitan_simulator.capture.tensor_utils import dtype_to_str, tensor_volume_bytes, to_tensor_meta
+from torchtitan_simulator.compat.torchao_capture import mx_matmul_types
 from torchtitan_simulator.ir.op_node import OpNode
 from torchtitan_simulator.memory.records import (
     AutogradSavedTensorEvent,
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
     from torchtitan_simulator.capture.comm_events import CommEvent
     from torchtitan_simulator.capture.module_path import ModulePathTracker
     from torchtitan_simulator.ir.tensor_meta import TensorMeta
+
+_MX_MATMUL_OPS = frozenset((torch.ops.aten.mm.default, torch.ops.aten.bmm.default, torch.ops.aten._grouped_mm.default))
 
 _id_counter = itertools.count(1)
 _seq_counter = itertools.count()
@@ -497,6 +500,16 @@ class OpDispatchCapture(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args: tuple[Any, ...] = (), kwargs=None):
         kwargs = kwargs or {}
+        if not _host_only_work.get() and func in _MX_MATMUL_OPS and types:
+            for tensor_type in types:
+                if issubclass(tensor_type, mx_matmul_types()):
+                    # The subclass dispatches the real NPU kernel, so capture only that inner operation.
+                    # Calling self.__enter__ would reset active capture and close storage tracking on exit.
+                    TorchDispatchMode.__enter__(self)
+                    try:
+                        return tensor_type.__torch_dispatch__(func, types, args, kwargs)
+                    finally:
+                        TorchDispatchMode.__exit__(self, None, None, None)
         if _host_only_work.get():
             # Host-side bookkeeping executes structurally but never enters
             # the captured device graph (see host_only_work).

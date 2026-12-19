@@ -24,11 +24,10 @@ numbering -- the indexer emits it document-local, which is also what the fused k
 read -- so nothing is translated here.  ``positions`` is a per-forward argument, not
 metadata, and only drives RoPE.
 
-The indexer's teacher belongs to a port, not to this core.  It is the operator's per-head
-log-sum-exp of the full softmax (window, selected compressed entries and sink), turned
-into the raw marginal mass ``p`` and emitted on ``topk_scores``' gradient, which the
-indexer's SLIKG backward consumes to train the indexer.  A query row with no reachable
-compressed entry contributes nothing.  Nothing in this file holds a loss.
+The indexer's teacher is this operator's per-head log-sum-exp of the full softmax (window,
+selected compressed entries and sink), turned into the mass ``p`` over the selection and
+distilled into the indexer through ``aux_loss``.  A query row with no reachable compressed
+entry contributes nothing.
 
 The projections use the rope module with the site's un-rotated prefix width.
 The reference forward owns Attention Gym attention; fused ports replace the complete
@@ -38,20 +37,20 @@ inner-attention forward.
 from dataclasses import dataclass
 
 import torch
-from attn_gym.sparse import gather_attn
+from attn_gym.sparse import AuxRequest, gather_attn
 from torch import nn
-from torchtitan.models.common.attention import BaseAttention, create_varlen_metadata_for_document
+from torchtitan.models.common.attention import BaseAttention
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.protocols.module import Module
 
-from torchtitan_npu.models.deepseek_v4.cp_attention import restore_key_stream
+from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from .compressor import Compressor
-from .indexer import HierarchicalIndexer
-from .model import DeepSeekV41Metadata, build_v41_frames
+from .indexer import Indexer
+from .model import DeepSeekV41Metadata
 
 
 class CompressedSparseInnerAttention2(Module):
@@ -65,10 +64,9 @@ class CompressedSparseInnerAttention2(Module):
     sparse pool is addressed on -- a fused port also needs it to translate the metadata's
     document boundaries into its kernel layout -- so it is never guessed from shapes.
 
-    A port that can produce the indexer's teacher replaces this forward wholesale and
-    emits it on ``topk_scores``' gradient; this core has no kernel to make one.  Which port
-    is in place is read off the requested overrides, one stage earlier, by
-    :func:`torchtitan_npu.models.deepseek_v4_1.model._check_indexer_teacher_pair`.
+    The indexer's teacher comes from this core's own log-sum-exp, which already carries the
+    window, the selection and the sink, so the core distils it directly (``aux_loss``).  A
+    backend that can produce the same quantity further down replaces this forward wholesale.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -79,12 +77,18 @@ class CompressedSparseInnerAttention2(Module):
         # Carried explicitly rather than guessed from shapes, and the one piece of *this*
         # layer's geometry at which the row's boundaries are read.
         compress_ratio: int
+        aux_loss: IndexerLoss.Config | None = None
+        """The indexer's distillation objective, on the geometries that consume a selection.
+
+        ``None`` on a window-only layer: it addresses no pooled axis, so it selects nothing and
+        there is no teacher to distil.
+        """
 
         @property
         def attention_metadata_key(self):
             """This geometry's entry: the backend's class plus its compression ratio.
 
-            One entry per ratio, because ``cu_seq_k`` is ratio-dependent: the builder folds the
+            One entry per ratio, because the pool grid is ratio-dependent: the builder folds the
             row's boundaries there once, instead of every layer dividing them at call time.  A
             stack that pools at two ratios therefore costs two entries, not a ratio table on
             every layer's config.
@@ -101,32 +105,20 @@ class CompressedSparseInnerAttention2(Module):
         ) -> DeepSeekV41Metadata:
             """The packed row and this geometry's pool grid, built once per microbatch (#4897).
 
-            Upstream's ``create_varlen_metadata_for_document`` supplies the row's boundaries --
-            the "a document starts where ``positions`` resets to 0" convention, with the
-            padding-aware and fixed-shape modes this stack does not use yet -- and this backend
-            adds the key grid its own ratio implies, so the core never divides a boundary set it
-            was handed.  A fused port starts from the same two grids and adds the frames and the
-            records only it reads.
+            The row's boundaries come from the positions themselves -- "a document starts where
+            ``positions`` resets to 0" -- and this backend adds the frames its own ratio implies,
+            so the core never folds a boundary set it was handed.  A fused port starts from the
+            same row and adds the records only it reads.
             """
             del padding_mask, max_num_documents, max_context_length
-            bounds = create_varlen_metadata_for_document(positions).cu_seq_q
-            pooled = bounds if self.compress_ratio <= 1 else (bounds // self.compress_ratio).to(torch.int32)
-            q, swa_k, cmp_k = build_v41_frames(bounds, pooled, self.compress_ratio)
-            return DeepSeekV41Metadata(
-                cu_seq_q=bounds,
-                cu_seq_k=pooled,
-                position_k=positions,
-                ratio=self.compress_ratio,
-                q=q,
-                swa_k=swa_k,
-                cmp_k=cmp_k,
-            )
+            return DeepSeekV41Metadata.from_positions(positions, self.compress_ratio)
 
     def __init__(self, config: Config):
         super().__init__()
         self.window_size = config.window_size
         self.softmax_scale = config.softmax_scale
         self.compress_ratio = config.compress_ratio
+        self.aux_loss = config.aux_loss.build() if config.aux_loss is not None else None
 
     def forward(
         self,
@@ -150,23 +142,22 @@ class CompressedSparseInnerAttention2(Module):
             topk_indices: Selected compressed entries ``[B, L, K]``, ``-1`` for unused
                 slots.  The indexer emits them document-local, which is the numbering the
                 operator reads, so they are passed through untouched.
-            topk_scores: Accepted for the forward contract and unused here; it exists so
-                a port that produces the indexer's teacher has somewhere to carry it.
+            topk_scores: The indexer's own scores at the picks ``[B, L, K]``; the objective
+                compares its teacher against them.  Unused when no loss is configured.
 
         Returns:
             Attention output of shape ``[B, L, H, Dk]``.
 
-        This core is the plain reference: it computes attention and nothing else.  The
-        indexer's distillation objective is not here -- it needs this operator's softmax
-        denominator, and a port that can produce it emits the teacher on ``topk_scores``'
-        gradient instead of returning it.
+        This core computes attention and, when ``aux_loss`` is configured, its own
+        distillation objective: the teacher is the compressed slots' share of this operator's
+        softmax denominator, so it needs no second pass over the row.
         """
         if (cmp_k is None) != (topk_indices is None):
             raise ValueError("cmp_k and topk_indices must be provided together.")
 
         batch, num_tokens, _, head_dim = q.size()
         local_kv_B1LD = swa_k.reshape(batch, 1, num_tokens, head_dim)
-        cu_seqlens = attention_metadata.cu_seq_q
+        cu_seqlens = attention_metadata.q.cu_seqlens
         if cmp_k is not None:
             # ``forward`` pairs the two inputs, so ``topk_indices`` is present here.
             assert topk_indices is not None
@@ -184,8 +175,12 @@ class CompressedSparseInnerAttention2(Module):
             kv_indices_BLK = torch.empty(batch, num_tokens, 0, dtype=torch.long, device=q.device)
         # The key grid is the metadata's, not this layer's arithmetic: the backend that built the
         # entry folded its ratio there, so the core and the fused port read one set of boundaries.
-        cu_seqlens_k = attention_metadata.cu_seq_k
+        # A window-only geometry has no compressed axis, so its key grid is the row's own.
+        cu_seqlens_k = cu_seqlens if attention_metadata.cmp_k is None else attention_metadata.cmp_k.cu_seqlens
 
+        # Bound to a local so the guard below can narrow it.
+        aux_loss = self.aux_loss
+        aux = AuxRequest(lse=True) if aux_loss is not None and self.training else None
         result = gather_attn(
             q.transpose(1, 2),
             local_kv_B1LD,
@@ -199,9 +194,30 @@ class CompressedSparseInnerAttention2(Module):
             # TODO: run the fused kernels once they validate this path; ``impl`` is the
             # pinned attn-gym 0.0.16 argument, ``"reference"`` its eager PyTorch path.
             impl="reference",
+            return_aux=aux,
         )
-        assert isinstance(result, torch.Tensor)
-        return result.transpose(1, 2)
+        if aux is None:
+            assert isinstance(result, torch.Tensor)
+            return result.transpose(1, 2)
+        output, gathered = result
+        out_BLHD = output.transpose(1, 2)
+        if aux_loss is None or topk_indices is None or topk_scores is None or cmp_k is None:
+            return out_BLHD
+        # This layer's own distribution over the entries it read, whichever mode produced the
+        # selection: a Reuse Mode layer distils the shared picks it was handed.  A packed row is
+        # one batch element, so the objective takes the row, not a batch.
+        assert batch == 1, "the reference indexer objective takes one packed row"
+        return aux_loss(
+            q.squeeze(0),
+            cmp_k.squeeze(0),
+            topk_indices.squeeze(0),
+            topk_scores.squeeze(0),
+            gathered.lse.squeeze(0).transpose(0, 1),  # pyrefly: ignore [missing-attribute]
+            cu_seqlens,
+            cu_seqlens_k,
+            softmax_scale=self.softmax_scale,
+            carrier=out_BLHD,
+        )
 
 
 class Attention(BaseAttention):
@@ -225,7 +241,7 @@ class Attention(BaseAttention):
         inner_attention: CompressedSparseInnerAttention2.Config  # pyrefly: ignore [bad-override]
         rope: RoPE.Config
         compressor: Compressor.Config
-        indexer: HierarchicalIndexer.Config
+        indexer: Indexer.Config
         wq_a: Linear.Config
         q_norm: RMSNorm.Config
         wq_b: Linear.Config
@@ -253,14 +269,6 @@ class Attention(BaseAttention):
         self.compressor = cfg.compressor.build()
         self.indexer = cfg.indexer.build()
         self.inner_attention = cfg.inner_attention.build()
-        # The CP mesh this layer restores its key side on, wired by ``parallelize``; ``None`` at
-        # one degree, where the metadata carries no plan and nothing moves.
-        self.cp_group = None
-
-    def parallelize(self, parallel_dims) -> None:
-        """Take the CP mesh the layer restores its key side on, then recurse."""
-        self.cp_group = parallel_dims.get_optional_mesh("cp")
-        super().parallelize(parallel_dims)
 
     def forward(
         self,
@@ -287,23 +295,13 @@ class Attention(BaseAttention):
         computed where the layer is a source, otherwise the inputs unchanged.
         """
         bsz, seqlen, _ = x.size()
-        # The input layout already put these rows on **chunk ``r`` of every document**, so the
-        # query side projects them as they arrive and never moves.  The key side projects and
-        # rotates the same rows -- every step is per token, so it commutes with the layout -- and
-        # each consumer restores what it reads on its own: the compressor its pooling window, the
-        # core this rank's swa window, whose sharding gathers the whole row at its boundary.
-        # The key stream's own positions are the entry's: the input's at one degree, this rank's
-        # window under CP.  The queries rotate at the positions the input carried.
         position_k = attention_metadata.position_k
 
         qr = self.q_norm(self.wq_a(x))
         q = self.wq_b(qr).view(bsz, seqlen, -1, self.head_dim)
         swa_k = self.kv_norm(self.wkv(x))
 
-        # Every layer compresses and indexes: a source publishes new tensors, a reusing
-        # layer hands back the ones in flight (asserted inside those modules).  A source restores
-        # the stream onto this rank's window inside the compressor, so the layer hands over the
-        # chunks it holds rather than a pre-restored copy.
+        # Sources publish new KV; reusing layers return the tensors already in flight.
         cmp_k, latent = self.compressor(x, position_k, cmp_k, attention_metadata=attention_metadata)
         # The indexer is trained by distillation alone, so it reads the trunk as
         # constants.  The shared index keys are the exception: a Reindex Mode layer keeps
@@ -329,7 +327,6 @@ class Attention(BaseAttention):
         # rows' own positions -- per token, so it commutes with the movement -- and the restore
         # then hands the core this rank's window for its own gather.
         swa_k = self.rope(swa_k.unsqueeze(2), positions=positions).squeeze(2)
-        swa_k = restore_key_stream(attention_metadata.cp, swa_k, group=self.cp_group)
 
         uses_cmp = self.compress_ratio > 0
         o = self.inner_attention(
@@ -349,7 +346,7 @@ class Attention(BaseAttention):
         # The output projection is grouped: wo_a projects each query-head group on its
         # own, wo_b mixes the per-group results back to the model dimension.  The group
         # count comes from the module so a group-wise sharding can narrow it later.
-        o = self.wo_a(o.reshape(bsz * seqlen, self.wo_a.n_batches, -1))
+        o = self.wo_a(o.reshape(bsz, seqlen, self.wo_a.n_batches, -1))
         o = self.wo_b(o.flatten(-2))
         # The rows stay this rank's chunks: the window the layer was handed is the window the
         # layer above is handed, so nothing is un-permuted on the way out.

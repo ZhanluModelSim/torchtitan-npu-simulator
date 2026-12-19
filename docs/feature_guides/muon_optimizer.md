@@ -102,6 +102,12 @@ swap 是显式 opt-in override，不存在 `swap_optimizer=true` 配置字段。
 torchtitan_npu.override.common.optimizer.swap_optimizer
 ```
 
+如需调优 `DistMuon` 的分组粒度与常驻字节预算，可在 `override.imports` 中传参（如 `torchtitan_npu.override.common.optimizer.swap_optimizer={"muon_swap_resident_groups":6,"muon_swap_group_max_mb":512}`）：
+
+- `muon_swap_resident_groups`（默认 `2`，须 `>= 2`）：双缓冲预取的常驻字节预算倍数，总预算为 `2 * muon_swap_resident_groups * muon_swap_group_max_mb`（覆盖 state 与等大 H2D staging）。该参数约束的是**常驻字节预算**而非小分组个数上限；当所有常驻组均处于活跃态且预算不足时，预取会自动延后到当前组进入 D2H 后恢复。
+- `muon_swap_group_max_mb`（默认 `512`，须 `> 0`）：单个 Muon swap 分组的字节上限（MiB）。
+- 若同时开启 `--training.enable-cpu-offload`，`swap_optimizer` 会路由至 CPU-offload 容器并打印告警忽略上述两个 Muon swap 参数。
+
 `swap_optimizer` 与
 `torchtitan_npu.override.common.optimizer.virtual`（Virtual Optimizer）都替换
 `OptimizersContainer.Config`，不能同时启用。使用 Muon state swap 时，

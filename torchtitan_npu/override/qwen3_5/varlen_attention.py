@@ -16,8 +16,17 @@ from torchtitan_npu.override.qwen3_5.parallelize import (
     exchange_sequence_heads,
     head_to_sequence_shard,
 )
+from torchtitan_npu.patches.torch_npu.device import is_a5
 
 _CAUSAL_MASK = torch.triu(torch.ones(2048, 2048, dtype=torch.bool), diagonal=1)
+# Trainer binds the rank's NPU before loading this override.
+_IS_A5 = is_a5()
+
+
+def _call_fusion_attention(fusion_attention, *, backward_op, host_actual_seq, **kwargs):
+    """A capture seam; production keeps the selected native op unchanged."""
+    del backward_op, host_actual_seq
+    return fusion_attention(**kwargs)
 
 
 class AscVarlenAttention(VarlenAttention):
@@ -34,6 +43,17 @@ class AscVarlenAttention(VarlenAttention):
             repeats = q_BLNH.size(2) // k_BLNH.size(2)
             k_BLNH, v_BLNH = (tensor.repeat_interleave(repeats, 2) for tensor in (k_BLNH, v_BLNH))
         actual_seq = attention_masks.actual_seq_qlen
+        if _IS_A5:
+            # Ascend950 uses the TND operator that accepts host sequence lengths.
+            fusion_attention = torch.ops.npu.npu_fusion_attention
+            host_seq = getattr(attention_masks, "actual_seq_qlen_host", None)
+            if host_seq is not None:
+                actual_seq = host_seq
+            elif actual_seq is not None:
+                actual_seq = actual_seq.tolist()
+        else:
+            fusion_attention = torch.ops.npu.npu_fusion_attention_v3
+        backward_op = torch.ops.npu.npu_fusion_attention_grad if _IS_A5 else torch.ops.npu.npu_fusion_attention_grad_v3
         if k_BLNH.size(1) == q_BLNH.size(1):
             q_BLNH, k_BLNH, v_BLNH = exchange_sequence_heads((q_BLNH, k_BLNH, v_BLNH), mesh, 2)
         else:
@@ -54,7 +74,10 @@ class AscVarlenAttention(VarlenAttention):
         if causal_mask is None or causal_mask.device != query.device:
             self._causal_mask = causal_mask = _CAUSAL_MASK.to(query.device)
         output = (
-            torch.ops.npu.npu_fusion_attention_v3(
+            _call_fusion_attention(
+                fusion_attention,
+                backward_op=backward_op,
+                host_actual_seq=attention_masks.actual_seq_qlen_host,
                 query=query,
                 key=key,
                 value=value,

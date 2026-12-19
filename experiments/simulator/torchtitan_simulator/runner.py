@@ -7,7 +7,8 @@
 
 import json
 import logging
-from contextlib import nullcontext
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import Literal
 
@@ -26,6 +27,12 @@ from torchtitan_simulator.metadata import to_meta_metadata
 from torchtitan_simulator.runtime import meta_runtime
 from torchtitan_simulator.step import run_simulation_step
 from torchtitan_simulator.warmup import warmup_training_iteration
+
+
+def _has_pending_host_gradient(table):
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import _table_has_pending_grad
+
+    return _table_has_pending_grad(table)
 
 
 def _gradient_manifest(model, inactive_parameters=()):
@@ -49,7 +56,7 @@ def _gradient_manifest(model, inactive_parameters=()):
             table = host_tables.get(id(parameter))
             if table is None:
                 raise RuntimeError(f"Host-offload parameter {name} has no owning Engram table module")
-            if table.pending_sparse_grad() is None:
+            if not _has_pending_host_gradient(table):
                 raise RuntimeError(
                     f"Host-offload table {name} produced no pending sparse gradient; the dense "
                     "gradient-contract exemption requires captured sparse work"
@@ -138,7 +145,7 @@ def _sparse_optimizer_validation(optimizers, model):
         table = host_tables.get(id(parameter))
         record = {
             "state_keys": state_keys_by_param.get(id(parameter), []),
-            "pending_consumed": table.pending_sparse_grad() is None if table is not None else False,
+            "pending_consumed": table is not None and not _has_pending_host_gradient(table),
         }
         if not record["state_keys"]:
             raise RuntimeError(
@@ -172,6 +179,35 @@ def simulate(simulation):
         )
 
 
+@contextmanager
+def _isolated_aux_loss_state():
+    """Scope framework-wide auxiliary-loss registers to one simulation."""
+    from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+
+    previous_state = (AuxLoss._step_denominator, AuxLoss._group_counts, AuxLoss.group_acc)
+    AuxLoss._step_denominator = None
+    AuxLoss._group_counts = defaultdict(int)
+    AuxLoss.group_acc = {}
+    try:
+        yield AuxLoss
+    finally:
+        AuxLoss._step_denominator, AuxLoss._group_counts, AuxLoss.group_acc = previous_state
+
+
+@contextmanager
+def _isolated_optimizer_step():
+    """Prevent PyTorch's class-level step wrapper from nesting across sessions."""
+    from torchtitan.components.optimizer import OptimizersContainer
+
+    original = OptimizersContainer.step
+    if getattr(original, "hooked", False):
+        OptimizersContainer.step = original.__wrapped__
+    try:
+        yield
+    finally:
+        OptimizersContainer.step = original
+
+
 def _simulate(simulation, timings: HostTimings):
     with timings.measure("configuration"):
         prepared = prepare_capture_config(simulation)
@@ -179,7 +215,11 @@ def _simulate(simulation, timings: HostTimings):
     config = prepared.trainer
     with meta_runtime() as runtime:
         runtime.configure_model(prepared)
-        with logical_world(prepared, runtime, rank=simulation.logical_rank) as dims:
+        with (
+            logical_world(prepared, runtime, rank=simulation.logical_rank) as dims,
+            _isolated_aux_loss_state() as aux_loss,
+            _isolated_optimizer_step(),
+        ):
             with timings.measure("model_build"):
                 model = build_meta_model(prepared)
             quantized_parameters = []
@@ -195,6 +235,12 @@ def _simulate(simulation, timings: HostTimings):
                     raise RuntimeError("Native all_mxfp8 recipe selected no MX training weights")
             original_shapes = {name: tuple(parameter.shape) for name, parameter in logical_named_parameters(model)}
             from torchtitan_simulator.compat.meta_initialization import meta_initialization
+
+            bind_cp_permutation = None
+            if config.model_spec.name in {"deepseek_v4", "deepseek_v4_1"} and dims.get_optional_mesh("cp") is not None:
+                from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
+
+                bind_cp_permutation = observe_deepseek_v4_cp_exchange(runtime.patches)
 
             teacher = None
             teacher_shapes = {}
@@ -320,29 +366,43 @@ def _simulate(simulation, timings: HostTimings):
             valid_tokens = int((labels != -100).sum().item())
             positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
             cp_mesh = dims.get_optional_mesh("cp")
-            host_splits = []
-            if cp_mesh is not None:
-                from torch.distributed.device_mesh import DeviceMesh
-
-                if config.model_spec.name == "deepseek_v4":
-                    from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
-
-                    host_splits = observe_deepseek_v4_cp_exchange(runtime.patches)
-
-                # Plan construction is pure host math. Retain the same group,
-                # coordinates and native CP planner while keeping its scalar
-                # geometry readable before transferring metadata to Meta.
-                cp_mesh = DeviceMesh.from_group(
-                    cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+            family = config.model_spec.name
+            if family in {"deepseek_v4", "deepseek_v4_1"} or (family == "qwen3" and cp_mesh is not None):
+                # The native backend builds metadata from concrete positions.
+                # Capture uses plain Meta tensors after host preprocessing.
+                host_parallelism = (
+                    config.parallelism
+                    if family == "qwen3"
+                    else replace(config.parallelism, spmd_backend="partial_dtensor")
                 )
-            tokens, labels, kwargs = model.build_attention_masks(
-                tokens,
-                labels,
-                {"positions": positions},
-                cp_mesh=cp_mesh,
-                load_balancer_type=config.parallelism.context_parallel_load_balancer,
-            )
-            inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs, host_splits=host_splits)}
+                tokens, labels, kwargs = model.preprocess_inputs(
+                    {"input": tokens, "positions": positions},
+                    labels,
+                    parallel_dims=dims,
+                    device=tokens.device,
+                    parallelism=host_parallelism,
+                )
+                if cp_mesh is not None and family in {"deepseek_v4", "deepseek_v4_1"}:
+                    permutation = getattr(model, "_cp_permutation", None)
+                    if permutation is None:
+                        raise RuntimeError("Native CP preprocessing did not retain its token permutation")
+                    assert bind_cp_permutation is not None
+                    bind_cp_permutation(permutation)
+            else:
+                if cp_mesh is not None:
+                    from torch.distributed.device_mesh import DeviceMesh
+
+                    cp_mesh = DeviceMesh.from_group(
+                        cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                    )
+                tokens, labels, kwargs = model.build_attention_masks(
+                    tokens,
+                    labels,
+                    {"positions": positions},
+                    cp_mesh=cp_mesh,
+                    load_balancer_type=config.parallelism.context_parallel_load_balancer,
+                )
+            inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs)}
             labels = labels.to("meta")
             # Offline distillation consumes the teacher's precomputed outputs as
             # explicit loss inputs. The runner supplies deterministic stand-ins
@@ -373,7 +433,15 @@ def _simulate(simulation, timings: HostTimings):
             def forward_backward(*, input_dict, labels, global_valid_tokens):
                 with train_context():
                     with timings.measure(f"{execution}.forward"), compute_block("F"):
-                        predictions = model(**input_dict)
+                        if family == "qwen3_5" and cp_mesh is not None:
+                            # Native CP's forward pre-hook reads the positional
+                            # token row, matching Trainer's model(tokens, ...) call.
+                            predictions = model(
+                                input_dict["tokens"],
+                                **{key: value for key, value in input_dict.items() if key != "tokens"},
+                            )
+                        else:
+                            predictions = model(**input_dict)
                         loss, _ = loss_fn(
                             predictions,
                             labels,
@@ -412,19 +480,16 @@ def _simulate(simulation, timings: HostTimings):
                     ep_enabled=dims.ep_enabled,
                 )
 
-            global_valid_tokens = float(valid_tokens * batch_degree * gradient_accumulation)
-            extra_initial_tensors: list[torch.Tensor] = []
-            if config.model_spec.name == "deepseek_v4_1":
-                from torchtitan_simulator.compat.deepseek_v4_1 import (
-                    configure_deepseek_v4_1_indexer_denominator,
-                )
-
-                fused_selectors, indexer_denominator = configure_deepseek_v4_1_indexer_denominator(model)
-                if fused_selectors and indexer_denominator is not None:
-                    extra_initial_tensors.append(indexer_denominator)
-                    runtime.capabilities["deepseek_v4_1_indexer_denominator"] = (
-                        f"attached float32 Meta step query denominator to {fused_selectors} fused selectors"
-                    )
+            num_global_valid_tokens = valid_tokens * batch_degree * gradient_accumulation
+            if num_global_valid_tokens <= 0:
+                raise ValueError("A simulation step requires at least one valid target token")
+            token_count: torch.Tensor | None = None
+            global_valid_tokens: float | torch.Tensor = float(num_global_valid_tokens)
+            if aux_loss._group_counts:
+                # Synthetic DP ranks and microbatches have identical label geometry.
+                # The native trainer uses an on-device integer token count.
+                token_count = torch.scalar_tensor(num_global_valid_tokens, dtype=torch.int64, device=labels.device)
+                global_valid_tokens = token_count
             tp_mesh = dims.get_optional_mesh("tp")
 
             def warmup_microbatch():
@@ -432,6 +497,8 @@ def _simulate(simulation, timings: HostTimings):
                     forward_backward(input_dict=inputs, labels=labels, global_valid_tokens=global_valid_tokens)
 
             logging.getLogger(__name__).info("Warming training state with %d microbatches", gradient_accumulation)
+            if token_count is not None:
+                aux_loss.set_step_denominator(token_count)
             with timings.measure("warmup"):
                 warmup_training_iteration(
                     gradient_accumulation=gradient_accumulation,
@@ -466,6 +533,9 @@ def _simulate(simulation, timings: HostTimings):
             install_fsdp_residency_hooks(runtime.patches, model)
             buffers_before = _buffer_signature(model)
             execution = "capture"
+            if token_count is not None:
+                aux_loss.set_step_denominator(token_count)
+            aux_denominator = aux_loss._step_denominator
             with timings.measure("capture_step"):
                 workload = run_simulation_step(
                     model_parts=[model, teacher] if teacher is not None else [model],
@@ -474,7 +544,7 @@ def _simulate(simulation, timings: HostTimings):
                     input_dict=inputs,
                     labels=labels,
                     extra_loss_inputs=teacher_loss_inputs or None,
-                    extra_initial_tensors=extra_initial_tensors or None,
+                    extra_initial_tensors=[aux_denominator] if aux_denominator is not None else None,
                     optimizer_step=optimizers.step,
                     optimizer_zero_grad=optimizers.zero_grad,
                     lr_scheduler_step=scheduler.step,
@@ -529,7 +599,7 @@ def _simulate(simulation, timings: HostTimings):
             annotations["batch_configuration"] = {
                 **prepared.batch_configuration,
                 "captured_microbatches": 1,
-                "global_valid_tokens": valid_tokens * batch_degree * gradient_accumulation,
+                "global_valid_tokens": num_global_valid_tokens,
                 "memory_scope": (
                     "post-warmup single microbatch and optimizer update; static storage budget, not GA replay"
                 ),
@@ -568,7 +638,11 @@ def _simulate(simulation, timings: HostTimings):
             annotations["quantization_configuration"] = {
                 "enabled": simulation.enable_quantized_training,
                 "recipe": simulation.quantization_recipe if simulation.enable_quantized_training else None,
-                "selection_source": "native TorchAO-NPU recipe; simulator FQN overrides unavailable",
+                "selection_source": (
+                    "simulator Kimi K3 expert selection using native TorchAO-NPU converter"
+                    if config.model_spec.name == "kimi_k3" and simulation.enable_quantized_training
+                    else "native TorchAO-NPU recipe; simulator FQN overrides unavailable"
+                ),
                 "quantized_parameters": quantized_parameters,
             }
             annotations["gradient_validation"] = gradient_manifest

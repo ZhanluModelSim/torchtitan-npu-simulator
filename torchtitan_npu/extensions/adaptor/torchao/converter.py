@@ -21,7 +21,6 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-import torch
 from torchao_npu.quantization.quant_configs import (  # noqa: F401  (re-exported)
     BlockMXQuantizeConfig,
     FP8QuantizeConfig,
@@ -36,7 +35,9 @@ from torchtitan.protocols.module import Module  # noqa: F401  (re-exported for t
 from torchtitan.tools.logging import logger
 
 import torchtitan_npu  # noqa: F401  (apply moe/GroupedExperts patch before we bind it below)
-from torchtitan_npu.models.deepseek_v4_1.indexer import Selector as DeepSeekV41Selector  # noqa: F401  (re-exported)
+from torchtitan_npu.models.deepseek_v4_1.indexer import (
+    InnerIndexer as DeepSeekV41InnerIndexer,  # noqa: F401  (re-exported)
+)
 from torchtitan_npu.override.common.swiglu_group.ascendc import AscGroupedExperts  # noqa: F401  (re-exported)
 
 from .components.deepseek_v4 import (
@@ -62,8 +63,9 @@ from .filters import (  # noqa: F401
     any_config_filter,
     match_config_fqn_suffix,
 )
-from .param_swaps import block_fp8_param_swap, mxfp8_param_swap
+from .param_swaps import _patch_selective_ac_save_ops, block_fp8_param_swap, mxfp8_param_swap
 from .recipes import (
+    NpuAllToAllQuantizeConverter,
     NpuQuantizeConverter,
     _npu_quantized_module_cache,  # noqa: F401  (re-exported for tests)
     _recipe_converters,
@@ -81,31 +83,20 @@ _AC_BLOCK_OPS_PATCHED = [False]
 
 # extension.quantization.save-block-ops-level levels -> the transformer-block ops
 # added to the selective-AC save list, grouped by the module they belong to
-# and ordered by critical-path ms per saved GiB (best first).
+# and ordered best first.
 _BLOCK_SAVE_OPS = (
-    # 1: attention
-    (1, "cann_ops_transformer.sparse_flash_mla.default"),
-    (1, "cann_ops_transformer.lightning_indexer.default"),
-    # 2: mHC
-    (2, "npu.npu_mhc_pre.default"),
-    (2, "cann_ops_transformer.mhc_post.default"),
-    (2, "npu.npu_mhc_sinkhorn.default"),
-    # 3: MoE routing
-    (3, "npu.npu_moe_token_permute.default"),
-    (3, "torchtitan_npu.npu_moe_re_routing.default"),
-    (3, "torchtitan_npu.npu_moe_token_unpermute.default"),
+    # 1: MoE routing
+    (1, "npu.npu_moe_token_permute.default"),
+    (1, "torchtitan_npu.npu_moe_re_routing.default"),
+    (1, "torchtitan_npu.npu_moe_token_unpermute.default"),
+    # 2: attention
+    (2, "cann_ops_transformer.sparse_flash_mla.default"),
+    (2, "cann_ops_transformer.lightning_indexer.default"),
+    # 3: mHC
+    (3, "cann_ops_transformer.mhc_pre_sinkhorn.default"),
+    (3, "cann_ops_transformer.mhc_post.default"),
+    (3, "npu.npu_mhc_sinkhorn.default"),
 )
-
-
-def _resolve_torch_op(path: str):
-    """``torch.ops`` lookup by dotted path, or None if not registered yet."""
-    obj = torch.ops
-    try:
-        for part in path.split("."):
-            obj = getattr(obj, part)
-    except (AttributeError, RuntimeError):
-        return None
-    return obj
 
 
 def _save_block_ops_under_selective_ac(level: int) -> None:
@@ -126,40 +117,35 @@ def _save_block_ops_under_selective_ac(level: int) -> None:
     at patch time) because some ops register only once model modules have
     imported ``cann_ops_transformer``.
     """
-    if level <= 0 or _AC_BLOCK_OPS_PATCHED[0]:
-        return
-    try:
-        from torchtitan.distributed import activation_checkpoint as ac
-    except ImportError:
+    if level <= 0:
         return
     wanted = tuple(path for lvl, path in _BLOCK_SAVE_OPS if lvl <= level)
-    if not wanted:
+    _patch_selective_ac_save_ops(_AC_BLOCK_OPS_PATCHED, wanted, f"save_block_ops_level={level}")
+
+
+def _check_recipe_fqn_coverage(
+    built_converters: list[object],
+    recipe_fqns: tuple[str, ...],
+) -> None:
+    """Fail fast when a user ``w4a8_fqns``/``w8a8_fqns`` pattern selected nothing.
+
+    These lists are a per-weight promise, unlike the recipe-default scopes, so a
+    pattern that matches no real config-tree node is a typo or stale name. The
+    converter's ``require_match`` only proves the *union* matched, which hides
+    one broken pattern next to a working one.
+    """
+    if not recipe_fqns:
         return
-    _AC_BLOCK_OPS_PATCHED[0] = True
-    orig = ac._get_default_save_ops
-
-    def _get_default_save_ops():
-        ops = orig()
-        added, missing = [], []
-        for path in wanted:
-            op = _resolve_torch_op(path)
-            if op is None:
-                # Not registered in this build/config (e.g. the lightning
-                # indexer is off for this model). A miss is a lost
-                # optimization, never a correctness problem.
-                missing.append(path)
-            else:
-                ops.add(op)
-                added.append(path)
-        logger.info(
-            "save_block_ops_level=%d: added %s to the selective-AC save list%s",
-            level,
-            ", ".join(added) or "nothing",
-            f" (not registered: {', '.join(missing)})" if missing else "",
+    matched: set[str] = set()
+    for converter in built_converters:
+        matched |= getattr(converter, "matched_quantized_fqns", set())
+    unmatched = [pattern for pattern in recipe_fqns if not any(_match_fqn_suffix(fqn, pattern) for fqn in matched)]
+    if unmatched:
+        raise ValueError(
+            f"w4a8_fqns/w8a8_fqns patterns matched no quantized projection: {unmatched}. "
+            f"Check the spelling against the model's dense projection FQNs "
+            f"(matched projections: {sorted(matched)[:8]}{'...' if len(matched) > 8 else ''})."
         )
-        return ops
-
-    ac._get_default_save_ops = _get_default_save_ops
 
 
 def _check_prequantize_policy(
@@ -224,7 +210,8 @@ def _validate_fsdp_prequantize_policy(
     if enable_fsdp_prequantize and not effective_fqns:
         raise ValueError(
             f"enable_fsdp_prequantize=True but recipe {recipe!r} pre-quantizes no "
-            "weight scope; use all_block_fp8, W4A8_MXFP/W8A8_MXFP8 (Qwen3.5 dense weights only), "
+            "weight scope; use all_block_fp8, "
+            "W4A8_MXFP/W8A8_MXFP8/W4A8_W8A8_MIX (Qwen3.5 dense weights only), "
             "or mix (routed experts only), "
             "or disable enable_fsdp_prequantize."
         )
@@ -242,15 +229,16 @@ def apply_quantization_converter(
 
     if model_spec is None:
         raise ValueError("TorchAO-NPU quantization requires model_spec to be configured")
+    if quantization_config.enable_quantized_training or quantization_config.all_to_all_quant_format is not None:
+        quantization_config.validate()
     # Recipe-independent, so it is installed here rather than in
     # _hif8_param_swap: these are block ops, not quantized ops, and MXFP8 wants
-    # them saved just as much as HiF8 does. Off by default -- at level 0
-    # nothing is patched and the partition is the one we ship today.
+    # them saved just as much as HiF8 does. Off by default at level 0.
+    # Both DeepEP payload formats use the upstream default dispatch save entry.
     _save_block_ops_under_selective_ac(quantization_config.save_block_ops_level)
     if not quantization_config.enable_quantized_training:
         logger.info("enable_quantized_training=False; skipping TorchAO-NPU quantization")
         return model_spec
-    quantization_config.validate()
 
     model_config = model_spec.model
     model_type = _model_type_for_spec(model_spec)
@@ -266,10 +254,16 @@ def apply_quantization_converter(
         li_quantization=quantization_config.li_quantization,
         kv_norm_quantization=quantization_config.kv_norm_quantization,
         fsdp_prequantize_fqns=quantization_config.fsdp_prequantize_fqns,
-        enable_hif8_save_quant_codes=quantization_config.enable_hif8_save_quant_codes,
+        enable_save_quant_codes=quantization_config.enable_save_quant_codes,
+        hif8_scale_interval=quantization_config.hif8_scale_interval,
+        hif8_amax_history_len=quantization_config.hif8_amax_history_len,
+        w4a8_fqns=quantization_config.w4a8_fqns,
+        w8a8_fqns=quantization_config.w8a8_fqns,
         model_config=model_config,
         override_config=override_config,
     )
+    if quantization_config.all_to_all_quant_format == "mxfp8":
+        converter_configs.append(NpuAllToAllQuantizeConverter.Config(model_compile_enabled=model_compile_enabled))
     validate_converter_order(converter_configs)
 
     built_converters: list[object] = []
@@ -277,6 +271,12 @@ def apply_quantization_converter(
         converter = converter_config.build()
         built_converters.append(converter)
         model_config = converter.convert(model_config)
+
+    if quantization_config.recipe == "W4A8_W8A8_MIX":
+        _check_recipe_fqn_coverage(
+            built_converters,
+            tuple(quantization_config.w4a8_fqns or ()) + tuple(quantization_config.w8a8_fqns or ()),
+        )
 
     # Aggregate the per-node whitelist decisions. Only patterns actually handed
     # to a pre-quantizing scope participate (e.g. "mix" runs dense as plain MX,
@@ -292,26 +292,30 @@ def apply_quantization_converter(
         recipe=quantization_config.recipe,
         strict=quantization_config.fsdp_prequantize_fqns is not None,
     )
-
     logger.info(
-        "Applied TorchAO-NPU recipe=%s, sparse_attention_quantization=%s, mxfp4_qat=%s, "
-        "li_quantization=%s, kv_norm_quantization=%s, kv_norm_block_size=%s, "
-        "dst_type_max=%s, enable_fsdp_prequantize=%s, fsdp_prequantize_dtype=%s",
-        quantization_config.recipe,
-        quantization_config.enable_sparse_attention_quantization,
-        quantization_config.enable_mxfp4_qat,
-        quantization_config.li_quantization,
-        quantization_config.kv_norm_quantization.format,
-        quantization_config.kv_norm_quantization.block_size,
-        quantization_config.dst_type_max,
-        quantization_config.enable_fsdp_prequantize,
-        quantization_config.fsdp_prequantize_dtype,
+        "Applied TorchAO-NPU quantization summary: %s",
+        {
+            "compute_quantization": quantization_config.enable_quantized_training,
+            "recipe": quantization_config.recipe,
+            "sparse_attention_quantization": quantization_config.enable_sparse_attention_quantization,
+            "mxfp4_qat": quantization_config.enable_mxfp4_qat,
+            "li_quantization": quantization_config.li_quantization,
+            "kv_norm_format": quantization_config.kv_norm_quantization.format,
+            "kv_norm_block_size": quantization_config.kv_norm_quantization.block_size,
+            "dst_type_max": quantization_config.dst_type_max,
+            "enable_fsdp_prequantize": quantization_config.enable_fsdp_prequantize,
+            "fsdp_prequantize_dtype": quantization_config.fsdp_prequantize_dtype,
+            "all_to_all_quant_format": quantization_config.all_to_all_quant_format,
+            "w4a8_fqns": quantization_config.w4a8_fqns,
+            "w8a8_fqns": quantization_config.w8a8_fqns,
+        },
     )
     return replace(model_spec, model=model_config)
 
 
 __all__ = [
     "ConfigFilterFn",
+    "NpuAllToAllQuantizeConverter",
     "NpuQuantizeConverter",
     "NpuQuantizedAscGroupedExpertsModule",
     "any_config_filter",

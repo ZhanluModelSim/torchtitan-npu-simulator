@@ -1,5 +1,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # Source: https://gitcode.com/ascend-nova/novaswap
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
 
 """Global swap API keyed by globally unique tensor names."""
 
@@ -11,7 +14,7 @@ import torch
 # Remove when: this backend is moved to a shared upstream swap package.
 from .swap_engine import SwapEngine
 from .swap_ir import ActionManager, SwapAction
-from .swap_registry import SwapRegistry
+from .swap_registry import SwapGroupRegistration, SwapRegistry
 
 metainfo = {}
 
@@ -20,8 +23,37 @@ def register_tensor(tensor: torch.Tensor | Sequence[torch.Tensor], tensor_name: 
     SwapRegistry.register_tensor(tensor, tensor_name)
 
 
-def pop_tensor_by_name(tensor_name: str):
-    SwapEngine.remove(tensor_name)
+def offload_many(names: list[str]) -> None:
+    SwapEngine.offload_many(names)
+
+
+def restore_many(names: list[str]) -> None:
+    SwapEngine.restore_many(names)
+
+
+def offload_snapshot_many(names: list[str], tensors: list[torch.Tensor]) -> None:
+    SwapEngine.offload_snapshot_many(names, tensors)
+
+
+def offload_snapshot(name: str, tensor: torch.Tensor) -> None:
+    """Start D2H with an independent restore target for a checkpoint cache entry."""
+    SwapEngine.offload_snapshot(name, tensor)
+
+
+def register_group(
+    tensors: Sequence[torch.Tensor],
+    tensor_name: str,
+) -> SwapGroupRegistration:
+    """Register a packed multi-tensor payload and return its byte layout."""
+    return SwapRegistry.register_group(tuple(tensors), tensor_name)
+
+
+def pop_tensor_by_name(tensor_name: str, *, device_waited: bool = False):
+    """Return a payload, optionally retiring its WAIT_DEVICE-protected H2D asynchronously."""
+    if device_waited:
+        SwapEngine.remove_device_waited(tensor_name)
+    else:
+        SwapEngine.remove(tensor_name)
     entry = SwapRegistry.pop_entry_by_name(tensor_name)
     return None if entry is None else entry.payload
 
@@ -60,6 +92,21 @@ def get_hook_registry():
 
 def execute(tensor_name: str, action_type: str) -> None:
     SwapEngine.execute(SwapAction(tensor_name, "", action_type))
+
+
+def restore(tensor_name: str) -> None:
+    """Submit an idempotent restore of a previously offloaded payload."""
+    execute(tensor_name, "H2D")
+
+
+def wait_device_if_needed(tensor_name: str) -> None:
+    """Make a restored payload visible to the current stream exactly once."""
+    execute(tensor_name, "WAIT_DEVICE")
+
+
+def offload(tensor_name: str) -> None:
+    """Submit D2H for one payload."""
+    execute(tensor_name, "D2H")
 
 
 def submit(tensor_name: str, action_type: str, hook_name: str) -> None:

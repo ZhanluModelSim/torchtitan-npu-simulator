@@ -58,7 +58,7 @@ ported onto this seam:
 from collections.abc import Hashable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -138,22 +138,63 @@ class CPShardContext:
     """What a backend's CP transform reads here (upstream: ``ParallelismContext``).
 
     Upstream's ``prepare_cp_metadata`` takes the permutation alone because the
-    mesh and the load balancer are ambient in the ``ParallelismContext`` its
-    model is called with.  0.3.0 has neither, so ``Decoder._cp_shard`` publishes
-    the three things its pinned CP entry cannot recover -- the mesh it sharded
-    with, the load-balancer type it sharded by, and the *pre-shard* positions
-    the rank-local copy is derived from -- for the duration of the transform.
+    mesh is ambient in the ``ParallelismContext`` its model is called with.
+    0.3.0 has no such context, so ``Decoder._cp_shard`` publishes the mesh and selected
+    load-balancer policy for the duration of the transform. The policy distinguishes
+    per-document layouts without inferring one from a tensor's incidental values.
     """
 
     cp_mesh: Any
-    load_balancer_type: str | None
-    positions: torch.Tensor | None
+    load_balancer: str | None = None
 
 
 _CP_SHARD_CONTEXT: ContextVar[CPShardContext | None] = ContextVar(
     "torchtitan_npu_cp_shard_context",
     default=None,
 )
+
+
+@dataclass(slots=True)
+class AttentionMetadataBuildContext:
+    """Per-microbatch context shared across ratio entries in ``Decoder._get_attention_metadata``."""
+
+    use_cpu_doc_boundaries: bool = False
+    doc_boundaries_cache: dict[
+        tuple[int, int, tuple[int, ...], torch.dtype, torch.device],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ] = field(default_factory=dict)
+
+
+_ATTENTION_METADATA_BUILD_CONTEXT: ContextVar[AttentionMetadataBuildContext | None] = ContextVar(
+    "torchtitan_npu_attention_metadata_build_context",
+    default=None,
+)
+_CP_EXCHANGE_CACHE: ContextVar[dict[Any, Any] | None] = ContextVar(
+    "torchtitan_npu_cp_exchange_cache",
+    default=None,
+)
+
+
+def attention_metadata_build_context() -> AttentionMetadataBuildContext | None:
+    """Return the active per-microbatch metadata build context, if any."""
+    return _ATTENTION_METADATA_BUILD_CONTEXT.get()
+
+
+@contextmanager
+def attention_metadata_build_context_set(*, use_cpu_doc_boundaries: bool):
+    """Publish a fresh per-microbatch build context and drop its cache on exit."""
+    ctx = AttentionMetadataBuildContext(use_cpu_doc_boundaries=use_cpu_doc_boundaries)
+    token = _ATTENTION_METADATA_BUILD_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        ctx.doc_boundaries_cache.clear()
+        _ATTENTION_METADATA_BUILD_CONTEXT.reset(token)
+
+
+def cp_exchange_cache() -> dict[Any, Any] | None:
+    """Per-microbatch scratch cache shared across ratio entries in prepare_cp_metadata_map."""
+    return _CP_EXCHANGE_CACHE.get()
 
 
 def cp_shard_context() -> CPShardContext:
@@ -165,14 +206,9 @@ def cp_shard_context() -> CPShardContext:
 
 
 @contextmanager
-def cp_shard_context_set(
-    *,
-    cp_mesh: Any,
-    load_balancer_type: str | None,
-    positions: torch.Tensor | None,
-):
+def cp_shard_context_set(*, cp_mesh: Any, load_balancer: str | None = None):
     """Publish the pinned shard context around one metadata transform."""
-    token = _CP_SHARD_CONTEXT.set(CPShardContext(cp_mesh, load_balancer_type, positions))
+    token = _CP_SHARD_CONTEXT.set(CPShardContext(cp_mesh, load_balancer))
     try:
         yield
     finally:
@@ -186,9 +222,9 @@ def prepare_cp_metadata_map(
 ) -> dict[Hashable, Any]:
     """Rank-local metadata for context parallel (upstream #4617's CP half).
 
-    One rule, per map entry: a metadata that carries ``prepare_cp_metadata`` is rebuilt by
-    it, and every entry that does not passes through unchanged (the Ulysses case, where the
-    metadata stays global).  A backend that cannot be sharded raises from its own metadata's
+    One rule, per map value: a metadata that carries ``prepare_cp_metadata`` is rebuilt by it,
+    and every one that does not passes through unchanged (the Ulysses case, where the metadata
+    stays global).  A backend that cannot be sharded raises from its own metadata's
     transform rather than letting a layer read a layout its rank does not hold.
 
     Upstream hosts the hook on the backend class and finds it through the map key.  Here it
@@ -197,15 +233,18 @@ def prepare_cp_metadata_map(
     anything hashable may address an entry, and no key has to look like a class.
 
     The transform is handed the permutation alone, as upstream does; the pinned
-    version has no ambient parallelism context, so the mesh, the load-balancer
-    type and the pre-shard positions come from :func:`cp_shard_context`, which
-    ``Decoder._cp_shard`` publishes around this call.
+    version has no ambient parallelism context, so the mesh comes from
+    :func:`cp_shard_context`, which ``Decoder._cp_shard`` publishes around this call.
     """
-    prepared: dict[Hashable, Any] = {}
-    for key, metadata in attention_metadata.items():
-        hook = getattr(type(metadata), "prepare_cp_metadata", None)
-        prepared[key] = metadata if hook is None else hook(metadata, permutation=permutation)
-    return prepared
+    token = _CP_EXCHANGE_CACHE.set({})
+    try:
+        prepared: dict[Hashable, Any] = {}
+        for key, metadata in attention_metadata.items():
+            hook = getattr(type(metadata), "prepare_cp_metadata", None)
+            prepared[key] = metadata if hook is None else hook(metadata, permutation=permutation)
+        return prepared
+    finally:
+        _CP_EXCHANGE_CACHE.reset(token)
 
 
 def apply() -> None:
@@ -251,7 +290,7 @@ def apply() -> None:
         # such ``__init__``, and GraphTrainer's SimpleFSDP rewrites the ``__class__`` of every
         # module it wraps, parameter-free ones included.  A build-time type test would skip
         # the default key, so the getter below would read the rewritten runtime class, miss
-        # the entry the config built the map with and hand the layer ``None`` metadata.
+        # the key the config built the map with and hand the layer ``None`` metadata.
         instance = original_build(self, **kwargs)
         instance._attention_metadata_key = self.attention_metadata_key
         return instance

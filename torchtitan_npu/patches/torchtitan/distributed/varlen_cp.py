@@ -9,6 +9,7 @@
 """Context-parallel metadata for variable-length attention.
 
 This mirrors ``torchtitan/distributed/varlen_cp.py`` from upstream PR #3430.
+Remove this backport when the pinned TorchTitan provides native varlen CP metadata.
 """
 
 from dataclasses import dataclass
@@ -93,9 +94,10 @@ class CPVarlenMetadata:
                 raise ValueError(
                     "load_balancer._generate_indices() returned None; a load balancer must return a tensor."
                 )
-            if rearrange_indices.ndim != 2 or rearrange_indices.shape[0] not in (
-                1,
-                batch_size,
+            if (
+                rearrange_indices.ndim != 2
+                or rearrange_indices.shape[0] not in (1, batch_size)
+                or rearrange_indices.shape[1] != seq_length
             ):
                 raise ValueError(
                     "load balancer indices must have shape (1, seq_length) "

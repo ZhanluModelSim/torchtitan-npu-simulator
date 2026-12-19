@@ -10,11 +10,9 @@ convention, with Engram's sparse lookup table removed from the dense-matmul
 term. The attention half replaces the helper's dense-attention estimate with
 V4.1's model topology:
 
-* sliding-window attention on every layer;
-* selected compressed entries on every layer with ``compress_ratio > 0``;
-* Full indexers scoring their complete compressed container;
-* hierarchical Reindex layers scoring at most the candidate pool;
-* Reuse indexers doing no scoring.
+* causal sliding-window attention and selected entries within each document;
+* Full indexers scoring the visible prefix and Reindex scoring the candidate pool;
+* selected scores driving backward at the selector that produced them.
 
 The tests use parameter-free stand-ins where only the attention terms are
 under test. This keeps the full 1M geometry cheap enough for CPU CI.
@@ -24,6 +22,7 @@ import pytest
 import torch
 
 from torchtitan_npu.models.deepseek_v4_1 import model_registry
+from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
 
 
 class _NoParameters:
@@ -43,38 +42,29 @@ class _NoEngramLayer:
 @pytest.mark.parametrize(
     ("flavor", "seq_len", "expected"),
     (
-        # 40 x window(6*8*64*2*128) + 38 x selected(6*8*64*2*32)
-        #   + 3 x Full(6*8*32*256)
-        #   + candidate-source Full(6*8*32*512)
-        #   + 4 x Reindex(6*8*32*32), where 4 blocks x 8 entries = 32.
         (
             "deepseek_v4_1_debugmodel",
             512,
-            31_457_280 + 7_471_104 + 2_162_688,
+            35_329_248,
         ),
         # Same debug topology at 4K. Reindex remains capped at 32 entries.
         (
             "deepseek_v4_1_debugmodel",
             4096,
-            31_457_280 + 7_471_104 + 15_925_248,
+            41_345_916,
         ),
         # At 4K the published Flash candidate pool (2048 x 8) is wider than
         # the sequence, so hierarchical Reindex has not reached its cap yet.
         (
             "deepseek_v4_1_flash_40layers_24experts_text",
             4096,
-            2_013_265_920 + 7_650_410_496 + 654_311_424,
+            9_098_732_544,
         ),
-        # At 1M the four Reindex layers are bounded by 16,384 candidates:
-        #   window:   40 * 6*64*1024*128
-        #   selected: 38 * 6*64*1024*512
-        #   indexer:  3 * 6*32*128*(1M/2)
-        #           + 1 * 6*32*128*1M
-        #           + 4 * 6*32*128*(2048*8)
+        # At 1M the four Reindex layers reach the 16,384-entry candidate cap.
         (
             "deepseek_v4_1_flash",
             1_048_576,
-            2_013_265_920 + 7_650_410_496 + 66_035_122_176,
+            20_997_989_460,
         ),
     ),
 )
@@ -84,6 +74,7 @@ def test_flops_are_window_plus_compressed_plus_hierarchical_indexer(
     expected,
 ):
     config = model_registry(flavor).model
+    assert isinstance(config, DeepSeekV41Model.Config)
 
     nparams, flops = config.get_nparams_and_flops(
         _NoParameters(config.n_layers),
@@ -94,10 +85,45 @@ def test_flops_are_window_plus_compressed_plus_hierarchical_indexer(
     assert flops == expected
 
 
+def test_packed_attention_flops_reset_at_document_boundaries():
+    config = model_registry("deepseek_v4_1_flash_text").model
+    assert isinstance(config, DeepSeekV41Model.Config)
+
+    # Independent per-query reference for a 2K Flash document. At this
+    # length the Reindex candidate cap exceeds every visible prefix.
+    expected = 0
+    for position in range(1, 2049):
+        selected_ratio_two = min(position // 2, 512)
+        selected_ratio_one = min(position, 512)
+        attention_pairs = 40 * min(position, 128) + 18 * selected_ratio_two + 20 * selected_ratio_one
+        candidate_pairs = 3 * (position // 2) + 5 * position
+        selected_score_pairs = 3 * selected_ratio_two + 5 * selected_ratio_one
+        expected += 12 * 64 * 512 * attention_pairs + 32 * 128 * (2 * candidate_pairs + 4 * selected_score_pairs)
+
+    assert config.attention_flops_for_documents([2048, 2048]) == 2 * expected
+    assert config.attention_flops_for_documents([4096]) > 2 * expected
+
+
+def test_reuse_aux_loss_counts_backward_at_the_score_producer():
+    config = model_registry("deepseek_v4_1_debugmodel").model
+    assert isinstance(config, DeepSeekV41Model.Config)
+    reuse_attention = config.layers[3].attention.inner_attention
+    reuse_aux_loss = reuse_attention.aux_loss
+    for layer in config.layers:
+        layer.attention.inner_attention.aux_loss = None
+
+    flops_without_aux_loss = config.attention_flops_for_documents([8, 8])
+    reuse_attention.aux_loss = reuse_aux_loss
+    # Layer 3 reuses layer 2's ratio-2 selection. Each document sees
+    # 0 + 1 + 1 + 2 + 2 + 3 + 3 + 4 = 16 selected entries across its queries.
+    assert config.attention_flops_for_documents([8, 8]) - flops_without_aux_loss == 4 * 8 * 32 * 32
+
+
 def test_flash_4k_full_model_flops_keep_engram_as_lookup_storage():
     """Real model coverage: Engram tables count toward size, not dense 6P."""
 
     config = model_registry("deepseek_v4_1_flash").model
+    assert isinstance(config, DeepSeekV41Model.Config)
     with torch.device("meta"):
         model = config.build()
 
@@ -108,4 +134,4 @@ def test_flash_4k_full_model_flops_keep_engram_as_lookup_storage():
 
     assert engram_table_nparams == 196_614_815_744
     assert nparams == sum(parameter.numel() for parameter in model.parameters())
-    assert flops == 107_101_428_384
+    assert flops == 105_882_173_088

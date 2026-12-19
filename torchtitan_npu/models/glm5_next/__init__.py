@@ -6,15 +6,17 @@
 """GLM-5.3-Flash model package: mHC + hybrid KDA/DSA fine-grained MoE VLM."""
 
 from functools import partial
+from typing import overload
 
 import torch.nn as nn
 from torchtitan.models.common.embedding import Embedding
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 
-from .model import Glm5NextModel, Glm5NextMultimodalModel
+from .model import Glm5NextBlock, Glm5NextModel, Glm5NextMultimodalModel
 from .parallelize import parallelize_glm5_next
 from .state_dict_adapter import Glm5NextStateDictAdapter
+from .vision import GlmVisionTower
 
 __all__ = [
     "Glm5NextModel",
@@ -113,9 +115,7 @@ def _build_layers(
     dsa_kwargs: dict,
     moe_kwargs: dict,
     hc_mult: int,
-) -> list["Glm5NextBlock.Config"]:
-    from .model import Glm5NextBlock
-
+) -> list[Glm5NextBlock.Config]:
     layers = []
     for layer_id in range(n_layers):
         mixer = _kda_config(dim, **kda_kwargs) if (layer_id % 4) != 3 else _dsa_config(dim, **dsa_kwargs)
@@ -137,9 +137,7 @@ def _build_layers(
     return layers
 
 
-def _vision_config(image_size: int = 448, depth: int = 24, hidden_size: int = 1024):
-    from .vision import GlmVisionTower
-
+def _vision_config(image_size: int = 448, depth: int = 24, hidden_size: int = 1024) -> GlmVisionTower.Config:
     return GlmVisionTower.Config(
         hidden_size=hidden_size,
         depth=depth,
@@ -152,13 +150,33 @@ def _vision_config(image_size: int = 448, depth: int = 24, hidden_size: int = 10
     )
 
 
+@overload
 def _model_config(
     *,
     dim: int,
     vocab_size: int,
-    layers: list,
-    vision=None,
-) -> "Glm5NextModel.Config":
+    layers: list[Glm5NextBlock.Config],
+    vision: None = None,
+) -> Glm5NextModel.Config: ...
+
+
+@overload
+def _model_config(
+    *,
+    dim: int,
+    vocab_size: int,
+    layers: list[Glm5NextBlock.Config],
+    vision: GlmVisionTower.Config,
+) -> Glm5NextMultimodalModel.Config: ...
+
+
+def _model_config(
+    *,
+    dim: int,
+    vocab_size: int,
+    layers: list[Glm5NextBlock.Config],
+    vision: GlmVisionTower.Config | None = None,
+) -> Glm5NextModel.Config | Glm5NextMultimodalModel.Config:
     model_cls = Glm5NextMultimodalModel if vision is not None else Glm5NextModel
     return model_cls.Config(
         vocab_size=vocab_size,
@@ -242,13 +260,33 @@ def _reduced_2l() -> Glm5NextModel.Config:
     return _full(trim_layers=4)
 
 
+@overload
 def _full(
     trim_layers: int | None = None,
     *,
     num_experts: int = 288,
     index_kpool: int = 16,
-    vision=None,
-) -> Glm5NextModel.Config:
+    vision: None = None,
+) -> Glm5NextModel.Config: ...
+
+
+@overload
+def _full(
+    trim_layers: int | None = None,
+    *,
+    num_experts: int = 288,
+    index_kpool: int = 16,
+    vision: GlmVisionTower.Config,
+) -> Glm5NextMultimodalModel.Config: ...
+
+
+def _full(
+    trim_layers: int | None = None,
+    *,
+    num_experts: int = 288,
+    index_kpool: int = 16,
+    vision: GlmVisionTower.Config | None = None,
+) -> Glm5NextModel.Config | Glm5NextMultimodalModel.Config:
     """GLM-5.3-Flash production dims (GLM-5.3-Flash-BF16 HF config).
 
     text: 45 layers (34 KDA + 11 DSA), hidden 4096, vocab 154880, NoPE,
@@ -256,8 +294,6 @@ def _full(
     first 3 dense MLP (inter 12288), 42 MoE layers (288 experts top-8 +
     1 shared, moe_inter 2048, sigmoid routing, scaling 2.5, clamp 10).
     """
-    from .model import Glm5NextModel, Glm5NextMultimodalModel  # noqa: F401
-
     n_layers = 45 if trim_layers is None else trim_layers
     dim = 4096
     return _model_config(

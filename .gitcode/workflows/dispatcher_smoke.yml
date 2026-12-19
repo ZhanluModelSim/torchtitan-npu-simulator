@@ -1,0 +1,58 @@
+name: lite-ci-dispatcher-smoke
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Smoke profile to run'
+        type: choice
+        options: ['dispatch_smoke']
+        default: 'dispatch_smoke'
+        required: false
+      target_test_id:
+        description: 'Optional test worker suffix id<run_id> or id<run_id>a<attempt>'
+        type: string
+        default: ''
+        required: false
+permissions:
+  repository: read
+  note: read
+  action: read
+  project: read
+jobs:
+  smoke:
+    name: Dispatcher Smoke
+    runs-on: [ubuntu-latest, x64, small]
+    timeout-minutes: 180
+    env:
+      CI_SMOKE_PROFILE: ${{ inputs.profile }}
+      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
+      CI_TARGET_TEST_ID: ${{ inputs.target_test_id }}
+      CI_SOURCE_SHA: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
+    steps:
+      - name: Checkout
+        identifier: source
+        uses: checkout
+        with:
+          ref: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
+      - name: Set up Python
+        uses: setup-python
+        with:
+          python-version: '3.12'
+      # 在云端一次性 runner 上运行仓内入口脚本，按当前提交与 profile 动态生成本次 Lite Actions 执行清单（ci-request.json）。
+      - name: Emit Lite Actions request
+        identifier: request
+        env:
+          CI_GITCODE_TOKEN: ${{ atomgit.token }}
+        run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" emit "${{ steps.source.outputs.path }}"
+      # 将生成的 ci-request.json 作为本次运行的 artifact 上传，供内网 Lite Actions Worker 拉取并下发 NPU 冒烟任务。
+      - name: Publish Lite Actions request
+        uses: upload-artifact
+        with:
+          name: lite-ci-request-${{ steps.request.outputs.attempt }}
+          path: ${{ steps.request.outputs.path }}
+          if-no-files-found: error
+      - name: Wait for Lite Actions
+        env:
+          CI_GITCODE_TOKEN: ${{ atomgit.token }}
+          CI_REQUEST_ATTEMPT: ${{ steps.request.outputs.attempt }}
+        run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" wait "${{ steps.source.outputs.path }}"

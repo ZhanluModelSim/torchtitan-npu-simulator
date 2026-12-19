@@ -22,6 +22,7 @@ which maps 1:1 onto the reference ``gate_up_proj [E, 2*I, H]`` /
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import spmd_types as spmd
 import torch
@@ -60,24 +61,34 @@ class GlmMLP(FeedForward):
     clamps explicitly.
     """
 
-    @dataclass(kw_only=True, slots=True)
+    @dataclass(kw_only=True, slots=True, init=False)
     class Config(FeedForward.Config):
         dim: int = 4096
         hidden_dim: int = 12288
         swiglu_limit: float = 10.0
-        w1: Linear.Config | None = None
-        w2: Linear.Config | None = None
-        w3: Linear.Config | None = None
 
-        def __post_init__(self) -> None:
-            # Guard on None: build() re-runs __post_init__ on dataclasses.replace(self),
-            # which would swap in fresh configs and drop sharding stamps set on them.
-            if self.w1 is None:
-                self.w1 = linear_config(self.dim, self.hidden_dim)
-            if self.w2 is None:
-                self.w2 = linear_config(self.hidden_dim, self.dim)
-            if self.w3 is None:
-                self.w3 = linear_config(self.dim, self.hidden_dim)
+        def __init__(
+            self,
+            *,
+            dim: int = 4096,
+            hidden_dim: int = 12288,
+            swiglu_limit: float = 10.0,
+            w1: Linear.Config | None = None,
+            w2: Linear.Config | None = None,
+            w3: Linear.Config | None = None,
+            **kwargs: Any,
+        ) -> None:
+            # Supply derived defaults without redeclaring the parent's required fields as optional.
+            FeedForward.Config.__init__(
+                self,
+                w1=w1 if w1 is not None else linear_config(dim, hidden_dim),
+                w2=w2 if w2 is not None else linear_config(hidden_dim, dim),
+                w3=w3 if w3 is not None else linear_config(dim, hidden_dim),
+                **kwargs,
+            )
+            self.dim = dim
+            self.hidden_dim = hidden_dim
+            self.swiglu_limit = swiglu_limit
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -100,7 +111,7 @@ class TopkRouter(TokenChoiceTopKRouter):
     argument is ignored and ``GlmMoE`` disables the aux-free hook
     (``load_balance_coeff=None``)."""
 
-    @dataclass(kw_only=True, slots=True)
+    @dataclass(kw_only=True, slots=True, init=False)
     class Config(TokenChoiceTopKRouter.Config):
         dim: int = 4096
         n_group: int = 1
@@ -108,20 +119,47 @@ class TopkRouter(TokenChoiceTopKRouter):
         routed_scaling_factor: float = 2.5
         norm_topk_prob: bool = True
         debug_force_load_balance: bool = False
-        gate: Linear.Config | None = None
 
-        def __post_init__(self) -> None:
-            if self.gate is None:
-                self.gate = Linear.Config(
-                    in_features=self.dim,
-                    out_features=self.num_experts,
+        def __init__(
+            self,
+            *,
+            num_experts: int,
+            dim: int = 4096,
+            n_group: int = 1,
+            topk_group: int = 1,
+            routed_scaling_factor: float = 2.5,
+            norm_topk_prob: bool = True,
+            debug_force_load_balance: bool = False,
+            top_k: int = 1,
+            gate: Linear.Config | None = None,
+            **kwargs: Any,
+        ) -> None:
+            if gate is None:
+                gate = Linear.Config(
+                    in_features=dim,
+                    out_features=num_experts,
                     bias=False,
                     param_init={"weight": nn.init.zeros_},
                 )
-            self.score_func = "sigmoid"
-            self.route_norm = self.norm_topk_prob
-            self.route_scale = self.routed_scaling_factor
-            self._debug_force_load_balance = self.debug_force_load_balance
+            kwargs.update(
+                score_func="sigmoid",
+                route_norm=norm_topk_prob,
+                route_scale=routed_scaling_factor,
+                _debug_force_load_balance=debug_force_load_balance,
+            )
+            TokenChoiceTopKRouter.Config.__init__(
+                self,
+                num_experts=num_experts,
+                gate=gate,
+                top_k=top_k,
+                **kwargs,
+            )
+            self.dim = dim
+            self.n_group = n_group
+            self.topk_group = topk_group
+            self.routed_scaling_factor = routed_scaling_factor
+            self.norm_topk_prob = norm_topk_prob
+            self.debug_force_load_balance = debug_force_load_balance
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -252,7 +290,7 @@ class GlmMoE(MoE):
     ``MoE`` wrapper. The aux-free load-balancing hook stays off: GLM routing
     uses the static ``e_score_correction_bias``."""
 
-    @dataclass(kw_only=True, slots=True)
+    @dataclass(kw_only=True, slots=True, init=False)
     class Config(MoE.Config):
         dim: int = 4096
         top_k: int = 8
@@ -264,40 +302,73 @@ class GlmMoE(MoE):
         n_group: int = 1
         topk_group: int = 1
         debug_force_load_balance: bool = False
-        routed_experts: RoutedExperts.Config | None = None
-        router: TopkRouter.Config | None = None
-        shared_experts: GlmMLP.Config | None = None
 
-        def __post_init__(self) -> None:
-            if self.routed_experts is None:
-                self.routed_experts = RoutedExperts.Config(
+        def __init__(
+            self,
+            *,
+            dim: int = 4096,
+            num_experts: int = 8,
+            top_k: int = 8,
+            moe_intermediate_size: int = 2048,
+            n_shared_experts: int = 1,
+            swiglu_limit: float = 10.0,
+            routed_scaling_factor: float = 2.5,
+            norm_topk_prob: bool = True,
+            n_group: int = 1,
+            topk_group: int = 1,
+            debug_force_load_balance: bool = False,
+            routed_experts: RoutedExperts.Config | None = None,
+            router: TokenChoiceTopKRouter.Config | None = None,
+            shared_experts: FeedForward.Config | None = None,
+            **kwargs: Any,
+        ) -> None:
+            if routed_experts is None:
+                routed_experts = RoutedExperts.Config(
                     inner_experts=GlmExperts.Config(
-                        dim=self.dim,
-                        hidden_dim=self.moe_intermediate_size,
-                        num_experts=self.num_experts,
-                        swiglu_limit=self.swiglu_limit,
+                        dim=dim,
+                        hidden_dim=moe_intermediate_size,
+                        num_experts=num_experts,
+                        swiglu_limit=swiglu_limit,
                     ),
                     token_dispatcher=make_token_dispatcher_config(
-                        num_experts=self.num_experts,
-                        top_k=self.top_k,
+                        num_experts=num_experts,
+                        top_k=top_k,
                         comm_backend="standard",
                     ),
                 )
-            if self.router is None:
-                self.router = TopkRouter.Config(
-                    dim=self.dim,
-                    num_experts=self.num_experts,
-                    top_k=self.top_k,
-                    n_group=self.n_group,
-                    topk_group=self.topk_group,
-                    routed_scaling_factor=self.routed_scaling_factor,
-                    norm_topk_prob=self.norm_topk_prob,
-                    debug_force_load_balance=self.debug_force_load_balance,
+            if router is None:
+                router = TopkRouter.Config(
+                    dim=dim,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    n_group=n_group,
+                    topk_group=topk_group,
+                    routed_scaling_factor=routed_scaling_factor,
+                    norm_topk_prob=norm_topk_prob,
+                    debug_force_load_balance=debug_force_load_balance,
                 )
-            if self.shared_experts is None:
-                self.shared_experts = GlmMLP.Config(
-                    dim=self.dim,
-                    hidden_dim=self.moe_intermediate_size * self.n_shared_experts,
-                    swiglu_limit=self.swiglu_limit,
+            if shared_experts is None:
+                shared_experts = GlmMLP.Config(
+                    dim=dim,
+                    hidden_dim=moe_intermediate_size * n_shared_experts,
+                    swiglu_limit=swiglu_limit,
                 )
-            self.load_balance_coeff = None
+            kwargs["load_balance_coeff"] = None
+            MoE.Config.__init__(
+                self,
+                num_experts=num_experts,
+                routed_experts=routed_experts,
+                router=router,
+                shared_experts=shared_experts,
+                **kwargs,
+            )
+            self.dim = dim
+            self.top_k = top_k
+            self.moe_intermediate_size = moe_intermediate_size
+            self.n_shared_experts = n_shared_experts
+            self.swiglu_limit = swiglu_limit
+            self.routed_scaling_factor = routed_scaling_factor
+            self.norm_topk_prob = norm_topk_prob
+            self.n_group = n_group
+            self.topk_group = topk_group
+            self.debug_force_load_balance = debug_force_load_balance

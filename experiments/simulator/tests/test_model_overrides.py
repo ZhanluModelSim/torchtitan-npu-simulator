@@ -9,7 +9,6 @@ from dataclasses import fields, is_dataclass
 
 import pytest
 from torchtitan_simulator.cli import main
-from torchtitan_simulator.compat.torchao_capture import mx_capture_routes_to_quant_matmul
 from torchtitan_simulator.config import SimulationConfig, prepare_config
 from torchtitan_simulator.model_overrides import ModelOverrides, MoEOverrides
 
@@ -47,8 +46,6 @@ def test_empty_override_preserves_the_native_config_tree(preset):
 
 @pytest.mark.parametrize("mode", ["none", "full", "selective"])
 def test_typed_cli_geometry_reaches_quantization_loss_backward_and_optimizer(mode, tmp_path):
-    if not mx_capture_routes_to_quant_matmul():
-        pytest.skip("torchao-npu build degrades the meta-capture MX matmul to aten.mm")
     workload = main(
         [
             "--extension.quantization.enable-quantized-training",
@@ -100,7 +97,10 @@ def test_typed_cli_geometry_reaches_quantization_loss_backward_and_optimizer(mod
     assert geometry["dim"] == 128 and geometry["vocab_size"] == 512
     assert geometry["num_layers"] == 3 and geometry["num_mtp_layers"] == 1
     assert geometry["overrides"]["moe_args"]["top_k"] == 2
-    assert len(annotations["quantization_configuration"]["quantized_parameters"]) == 45
+    selected = annotations["quantization_configuration"]["quantized_parameters"]
+    assert len(selected) == 47
+    assert "mtp_layers.0.e_proj.weight" in selected
+    assert "mtp_layers.0.h_proj.weight" in selected
     raw = annotations["memory_plan"].raw_events
     assert any(event.raw_op_type == "npu.npu_quant_matmul.default" for event in raw)
     assert any(event.raw_op_type == "aten._fused_adamw_.default" for event in raw)
@@ -149,9 +149,7 @@ def test_legacy_boolean_cli_alias_preserves_explicit_false(monkeypatch):
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8"])
-def test_legacy_zero_compression_runs_as_native_window_attention(quantized):
-    if quantized and not mx_capture_routes_to_quant_matmul():
-        pytest.skip("torchao-npu build degrades the meta-capture MX matmul to aten.mm")
+def test_legacy_ratio_one_runs_as_native_window_attention(quantized):
     from torchtitan_simulator.runner import simulate
 
     common = dict(
@@ -162,12 +160,12 @@ def test_legacy_zero_compression_runs_as_native_window_attention(quantized):
         enable_quantized_training=quantized,
     )
     runs = []
-    for plain_ratio in (0, 1):
+    for plain_ratio in (1, 0):
         overrides = ModelOverrides(n_layers=3, dim=128, vocab_size=512, compress_ratios=(plain_ratio, 4, 128))
         prepared = prepare_config(SimulationConfig(**common, model_overrides=overrides))
         model = prepared.trainer.model_spec.model
-        assert model.compress_ratios == (1, 4, 128)
-        assert model.layers[0].attention.compress_ratio == 1
+        assert model.compress_ratios == (0, 4, 128)
+        assert model.layers[0].attention.compress_ratio == 0
         assert model.layers[0].attention.compressor is None
         assert model.layers[0].attention.indexer is None
         runs.append(simulate(SimulationConfig(**common, model_overrides=overrides)).iteration.schedule.annotations)
@@ -184,6 +182,6 @@ def test_20t_preset_retains_plain_last_layer_with_native_ratio():
     prepared = prepare_config(SimulationConfig(config="deepseek_v4_pro_20t", num_mtp_modules=1))
     model = prepared.trainer.model_spec.model
     assert model.n_layers == 96
-    assert model.compress_ratios == (128, 4) * 47 + (128, 1)
-    assert model.layers[-1].attention.compress_ratio == 1
+    assert model.compress_ratios == (128, 4) * 47 + (128, 0)
+    assert model.layers[-1].attention.compress_ratio == 0
     assert model.layers[-1].attention.compressor is None

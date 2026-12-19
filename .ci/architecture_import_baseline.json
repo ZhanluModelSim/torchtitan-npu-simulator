@@ -11,28 +11,89 @@
     ]
   },
   "import": [
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/converter.py", "target_module": "torchtitan_npu.models.deepseek_v4_1.indexer"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/converter.py", "target_module": "torchtitan_npu.override.common.swiglu_group.ascendc"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py", "target_module": "torchtitan_npu.models.deepseek_v4_1.attention"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py", "target_module": "torchtitan_npu.models.deepseek_v4_1.compressor"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py", "target_module": "torchtitan_npu.models.deepseek_v4_1.indexer"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py", "target_module": "torchtitan_npu.override.common.swiglu_group.ascendc"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/components/deepseek_v4_1.py", "target_module": "torchtitan_npu.models.deepseek_v4_1.attention"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py", "target_module": "torchtitan_npu.models.deepseek_v4.compressor"},
-    {"source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py", "target_module": "torchtitan_npu.override.common.swiglu_group.ascendc"},
-    {"source": "torchtitan_npu/extensions/compile/sdc_checksum.py", "target_module": "torchtitan_npu.ops.misc.sdc_checksum"},
-    {"source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_metadata.py", "target_module": "torchtitan_npu.models.deepseek_v4.metadata"},
-    {"source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_metadata.py", "target_module": "torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc"},
-    {"source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_token_dispatcher.py", "target_module": "torchtitan_npu.ops.ascendc.moe_token_permute"},
-    {"source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_token_dispatcher.py", "target_module": "torchtitan_npu.override.common.token_dispatcher"},
-    {"source": "torchtitan_npu/extensions/torchtitan/experiments/torchft/trainer.py", "target_module": "torchtitan_npu.models.deepseek_v4.model"},
-    {"source": "torchtitan_npu/extensions/torchtitan/trainer.py", "target_module": "torchtitan_npu.override.common.optimizer"},
-    {"source": "torchtitan_npu/patches/torchtitan/models/qwen3_5/vision_encoder.py", "target_module": "torchtitan_npu.extensions.torchtitan.eager_flex"}
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/converter.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4_1.indexer"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/converter.py",
+      "target_module": "torchtitan_npu.override.common.swiglu_group.ascendc"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4_1.attention"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4_1.compressor"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4_1.indexer"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4_1.py",
+      "target_module": "torchtitan_npu.override.common.swiglu_group.ascendc"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/components/deepseek_v4_1.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4_1.attention"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4.compressor"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/configs/deepseek_v4.py",
+      "target_module": "torchtitan_npu.override.common.swiglu_group.ascendc"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/deepep_token_dispatcher.py",
+      "target_module": "torchtitan_npu.ops.ascendc.deepep"
+    },
+    {
+      "source": "torchtitan_npu/extensions/adaptor/torchao/deepep_token_dispatcher.py",
+      "target_module": "torchtitan_npu.override.common.token_dispatcher"
+    },
+    {
+      "source": "torchtitan_npu/extensions/compile/sdc_checksum.py",
+      "target_module": "torchtitan_npu.ops.misc.sdc_checksum"
+    },
+    {
+      "source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_metadata.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4.metadata"
+    },
+    {
+      "source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_metadata.py",
+      "target_module": "torchtitan_npu.override.deepseek_v4.asc_metadata"
+    },
+    {
+      "source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_token_dispatcher.py",
+      "target_module": "torchtitan_npu.ops.ascendc.moe_token_permute"
+    },
+    {
+      "source": "torchtitan_npu/extensions/experiment/cv_parallel/batch_chunk_token_dispatcher.py",
+      "target_module": "torchtitan_npu.override.common.token_dispatcher"
+    },
+    {
+      "source": "torchtitan_npu/extensions/torchtitan/experiments/torchft/trainer.py",
+      "target_module": "torchtitan_npu.models.deepseek_v4.model"
+    },
+    {
+      "source": "torchtitan_npu/extensions/torchtitan/trainer.py",
+      "target_module": "torchtitan_npu.override.common.optimizer"
+    },
+    {
+      "source": "torchtitan_npu/patches/torchtitan/models/qwen3_5/vision_encoder.py",
+      "target_module": "torchtitan_npu.extensions.torchtitan.eager_flex"
+    }
   ],
   "activation_order": {
     "torchtitan_npu/extensions/__init__.py": [
       ".torchtitan.distributed.flex_shard.optimizer_reshard",
       ".torchtitan.ep_process_group",
+      ".torchtitan.cp_process_group",
+      ".torchtitan.config.override",
       ".torchtitan.trainer",
       ".torchtitan.components.metrics",
       ".torchtitan.experiments.graph_trainer",
@@ -47,7 +108,6 @@
       ".components.optimizer",
       ".components.validate",
       ".distributed.context_parallel",
-      ".distributed.full_dtensor",
       ".distributed.flex_shard.dist_muon",
       ".experiments.graph_trainer.chunked_loss",
       ".experiments.graph_trainer.ep_chunk_concretization",
@@ -55,6 +115,7 @@
       ".experiments.graph_trainer.ep_ready_nodes_dedup",
       ".experiments.graph_trainer.ep_shape_live_out",
       ".experiments.graph_trainer.fsdp_passes",
+      ".experiments.graph_trainer.inductor_passes",
       ".models.common.attention_metadata",
       ".models.common.decoder",
       ".models.common.moe",

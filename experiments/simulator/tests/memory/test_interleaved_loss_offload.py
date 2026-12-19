@@ -154,7 +154,13 @@ def test_native_chunked_loss_storages_are_kept_in_device_timeline_and_excluded_f
         )
     )
     plan = workload.iteration.schedule.annotations["memory_plan"]
-    loss_storages = [item for item in plan.tensor_lifetimes if item.producer_raw_op == "aten._log_softmax.default"]
+    loss_storages = [
+        item
+        for item in plan.tensor_lifetimes
+        if item.producer_raw_op == "aten._log_softmax.default"
+        and item.producer_phase == "forward"
+        and item.shape == (16, vocab)
+    ]
     # Sequence=128 is split into eight 16-token chunks by the native loss.
     assert len(loss_storages) == 8
     for item in loss_storages:

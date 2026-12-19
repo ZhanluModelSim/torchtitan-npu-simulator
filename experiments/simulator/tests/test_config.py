@@ -76,43 +76,36 @@ def test_invalid_capture_target_is_rejected_before_native_preparation(monkeypatc
 def test_logical_device_selection_does_not_inherit_host_a5_flags(monkeypatch):
     from importlib import import_module
 
-    from torchtitan_simulator.config import build_meta_model, prepare_config
+    import torch
+    from torchtitan_simulator.config import prepare_config
     from torchtitan_simulator.runtime import meta_runtime
 
-    prepared_non_a5 = prepare_config(SimulationConfig(num_mtp_modules=1, target_npu_device_type="non_a5"))
-    prepared_a5 = prepare_config(SimulationConfig(num_mtp_modules=1, target_npu_device_type="a5"))
     owners = [
         import_module(name)
         for name in (
             "torchtitan_npu.override",
-            "torchtitan_npu.override.deepseek_v4.mhc.ascendc",
+            "torchtitan_npu.override.deepseek_v4.asc_metadata",
             "torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc",
             "torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc",
         )
     ]
-    for owner in owners:
-        monkeypatch.setattr(owner, "_IS_A5", True)
-    with meta_runtime() as runtime:
-        runtime.configure_model(prepared_non_a5)
-        assert all(owner._IS_A5 is False for owner in owners)
-        model = build_meta_model(prepared_non_a5)
-        fused_pre = [module for module in model.modules() if hasattr(module, "_use_split_backend")]
-        assert fused_pre and all(not module._use_split_backend for module in fused_pre)
-        assert runtime.capabilities["target_npu_device_type"] == "non_a5"
-    assert all(owner._IS_A5 is True for owner in owners)
-
-    for owner in owners:
-        monkeypatch.setattr(owner, "_IS_A5", False)
-    with meta_runtime() as runtime:
-        runtime.configure_model(prepared_a5)
-        assert all(owner._IS_A5 is True for owner in owners)
-        model = build_meta_model(prepared_a5)
-        fused_pre = [module for module in model.modules() if hasattr(module, "_use_split_backend")]
-        assert fused_pre and all(module._use_split_backend for module in fused_pre)
-        assert runtime.capabilities["target_npu_device_type"] == "a5"
-        assert runtime.capabilities["mhc_pre_meta_autograd"] in {"bridge", "native"}
-        assert runtime.capabilities["mhc_sinkhorn_meta_autograd"] in {"bridge", "native"}
-    assert all(owner._IS_A5 is False for owner in owners)
+    for target, is_a5 in (("non_a5", False), ("a5", True)):
+        prepared = prepare_config(SimulationConfig(target_npu_device_type=target))
+        for owner in owners:
+            monkeypatch.setattr(owner, "_IS_A5", not is_a5)
+        attention = next(
+            layer.attention.inner_attention
+            for layer in prepared.trainer.model_spec.model.layers
+            if layer.attention.compress_ratio == 4
+        )
+        with meta_runtime() as runtime:
+            runtime.configure_model(prepared)
+            assert all(owner._IS_A5 is is_a5 for owner in owners)
+            metadata = attention.build_attention_metadata(torch.arange(128).unsqueeze(0))
+            assert (metadata.a3_workaround is None) is is_a5
+            assert (metadata.aicpu_metadata.lightning_indexer.fwd is not None) is is_a5
+            assert runtime.capabilities["target_npu_device_type"] == target
+        assert all(owner._IS_A5 is (not is_a5) for owner in owners)
 
 
 @pytest.mark.parametrize("preset", ["flash", "pro", "pro_20t"])
@@ -194,7 +187,7 @@ def test_dsv4_default_overrides_apply_registered_fused_geometry(
     from torchtitan_simulator.config import prepare_config
     from torchtitan_simulator.model_overrides import ModelOverrides
 
-    from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import AscLightningIndexer
+    from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import AscInnerIndexer
     from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import AscCompressedSparseInnerAttention
 
     simulation = SimulationConfig(
@@ -216,4 +209,9 @@ def test_dsv4_default_overrides_apply_registered_fused_geometry(
         assert inner.index_head_dim == 128
     ratio4_layers = [layer for layer in all_layers if layer.attention.compress_ratio == 4]
     assert ratio4_layers
-    assert all(isinstance(layer.attention.lightning_indexer, AscLightningIndexer.Config) for layer in ratio4_layers)
+    for layer in ratio4_layers:
+        indexer = layer.attention.indexer
+        assert indexer is not None
+        assert isinstance(indexer.inner_indexer, AscInnerIndexer.Config)
+        assert indexer.num_index_heads == expected_index_heads
+        assert indexer.index_head_dim == 128

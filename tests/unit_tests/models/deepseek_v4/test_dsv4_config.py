@@ -11,7 +11,8 @@ def test_debugmodel_uses_the_documented_per_layer_compression_ratios():
 
     model_spec = model_registry("debugmodel")
 
-    assert model_spec.model.compress_ratios == (1, 1, 4, 128)
+    # Window-only layers state ratio 0: they own no compressed axis at all.
+    assert model_spec.model.compress_ratios == (0, 0, 4, 128)
     assert len(model_spec.model.layers) == len(model_spec.model.compress_ratios)
 
 
@@ -28,8 +29,27 @@ def test_flash_mtp_4k_model_flops():
 
     assert model_config.get_nparams_and_flops(model, seq_len=4096) == (
         290_942_278_866,
-        92_762_352_876,
+        90_923_588_844,
     )
+
+
+def test_flash_packed_attention_flops_reset_at_document_boundaries():
+    from torchtitan_npu.models.deepseek_v4 import model_registry
+
+    config = model_registry("deepseek_v4_flash").model
+    # Evaluate independently from each query position: two 2K documents have
+    # identical work and the last query in each has only 16 HCA blocks.
+    window = hca = selected = candidates = 0
+    for position in range(1, 2049):
+        window += min(position, 128)
+        hca += position // 128
+        selected += min(position // 4, 512)
+        candidates += position // 4
+    per_document = 12 * 64 * 512 * (43 * window + 20 * hca + 21 * selected) + 21 * 64 * 128 * (
+        2 * candidates + 4 * selected
+    )
+    assert config.attention_flops_for_documents([2048, 2048]) == 2 * per_document
+    assert config.attention_flops_for_documents([4096]) > 2 * per_document
 
 
 def test_debugmodel_uses_cann_profiler_extension():
@@ -110,6 +130,7 @@ def test_aligned_dataloader_only_inserts_pads():
     import torch
     from torchtitan.components.loss import IGNORE_INDEX
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
+
     from torchtitan_npu.patches.torchtitan.hf_datasets.text_datasets import AlignedTextDataset
 
     tokenizer = HuggingFaceTokenizer(tokenizer_path="tests/assets/deepseek_v3")

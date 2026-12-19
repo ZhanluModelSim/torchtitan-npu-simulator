@@ -80,9 +80,11 @@ def set_glm5_next_sharding_config(config, *, enable_sp: bool = False, enable_ep:
     for layer in config.layers:
         attention = layer.attention
         if isinstance(attention, KDALinearAttention.Config):
+            assert attention.forget_gate is not None
             attention.forget_gate.sharding_config = ShardingConfig(
                 state_shardings={"A_log": replicated, "dt_bias": replicated}
             )
+            assert attention.o_norm is not None
             attention.o_norm.sharding_config = ShardingConfig(state_shardings={"weight": replicated})
         else:
             assert isinstance(attention, DSAAttention.Config)

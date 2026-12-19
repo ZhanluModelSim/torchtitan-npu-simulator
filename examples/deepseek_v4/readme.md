@@ -16,7 +16,7 @@ deepseek_v4_flash_cpt_4k_a3.sh
 - `deepseek_v4_flash_cpt_4k_a5.sh`：增加 A5 运行环境和默认 block-FP8 量化，其他配置复用 A3 基线。
 - `deepseek_v4_flash_cpt_1024k_a5.sh`：继续复用 A5 4K 入口，只通过 CLI 覆盖 1M 所需的 CP、DP、序列长度和 global batch size，量化默认随 A5 4K 入口继承。
 - 用户普通 CLI 参数位于默认选项之后，因此可以覆盖默认值（A5 的 activation-checkpoint 子命令仍在末尾），包括使用 `--extension.quantization.no-enable-quantized-training` 切换到 BF16。
-- MoE 强制负载均衡（`--debug.moe-force-load-balance`）仅用于调试；脚本默认不配置，需要时在命令末尾显式追加。
+- MoE 强制负载均衡（`--debug.moe-force-load-balance`）仅用于调试；完整 Pro A5 4K 入口默认启用，其他入口需要时在命令末尾显式追加。
 
 ## 编译配置
 
@@ -113,7 +113,8 @@ A5 脚本默认启用 block-FP8；如需 BF16，请在命令末尾追加后文�
 
 ```sh
 bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
-  --checkpoint.folder ./export_ckpt \
+  --dump-folder "$PWD/export_ckpt" \
+  --checkpoint.folder checkpoint \
   --checkpoint.enable \
   --checkpoint.no-load-only \
   --checkpoint.last-save-in-hf \
@@ -122,13 +123,14 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
   --debug.deterministic
 ```
 
-从导出的 HF checkpoint 冷启动时，使用新的或空的 `checkpoint.folder`，避免已有 step checkpoint 优先触发 resume：
+导出结果位于 `$PWD/export_ckpt/checkpoint/step-1`。从该 HF checkpoint 冷启动时，使用新的或空的输出目录，避免已有 step checkpoint 优先触发 resume：
 
 ```sh
 bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
-  --checkpoint.folder ./load_ckpt \
+  --dump-folder "$PWD/load_ckpt" \
+  --checkpoint.folder checkpoint \
   --checkpoint.enable \
-  --checkpoint.initial-load-path ./export_ckpt/checkpoint/step-1 \
+  --checkpoint.initial-load-path "$PWD/export_ckpt/checkpoint/step-1" \
   --checkpoint.initial-load-in-hf \
   --training.steps 1 \
   --debug.seed 42 \
@@ -155,6 +157,31 @@ bash examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a5.sh \
   --compile.backend inductor \
   --training.steps 20
 ```
+
+### A5 Pro 4K
+
+`deepseek_v4_pro_cpt_4k_a5.sh` 使用完整 61 层、384 专家的
+`deepseek_v4_pro_deepep` recipe。默认 64 节点 × 8 设备，FSDP=512、EP=128、
+GBS=4096、MBS=1；融合、golden 及不同 CP 配置统一使用该默认 MBS，降低显存需求。
+训练参数仍可通过末尾 CLI 显式覆盖。
+
+```sh
+NODE_IPS="${NODE_IPS}" \
+bash examples/deepseek_v4/deepseek_v4_pro_cpt_4k_a5.sh --training.steps 5
+```
+
+该入口默认启用 model/inductor 编译、selective AC、MoE 强制负载均衡和 block-FP8，
+并关闭 swap optimizer。selective AC 从保存列表移除 mm/bmm，以重计算降低激活保存量。
+默认路由是性能调试配置，不代表自然路由的精度或性能结果。
+`USE_GOLDEN=1` 选择标准 dispatcher/reference 算子并不传入量化参数，默认 MBS=1；
+强制负载均衡和 AC 设置仍保留。完整 64 节点 A5 训练、精度及性能尚未实机验收，
+已完成的 launcher/配置检查和 CI A3 smoke 不替代该验收。
+
+Pro FSDP512 下显式开启 FSDP 预量化，但白名单仅含 `.attention.wq_b`：其本地
+权重为 `[128,1536]`，满足 64 对齐；`wo_a` 与 `indexer.wq_b` 分别仅 32/16 行，
+必须排除。384 专家在 FSDP512/EP128 下采用 `Shard(1)`，不在当前预量化支持范围内，
+因此 routed experts 也被排除。另显式配置 LI FP8、KV norm MXFP8（block size 64）；
+这些量化配置仅用于非 golden 路径。
 
 ### A5 64K
 
@@ -266,6 +293,6 @@ bash examples/deepseek_v4/deepseek_v4_flash_lora_4k_a3.sh \
   --checkpoint.interval 100
 ```
 
-该入口使用 `deepseek_v4_flash_lora` recipe（dense/expert rank 16、alpha 32），并开启 checkpoint 保存。优化器沿用 CPT 默认值，传入 `--optimizer.name` 可覆盖。周期 checkpoint 用于续跑，最后一步导出 PEFT adapter。模型规模、并行配置和其余默认参数继承 A3 公共入口，命令末尾的 CLI 参数仍可覆盖默认值。A5 使用 `CONFIG=deepseek_v4_flash_lora bash examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a5.sh --checkpoint.no-load-only --checkpoint.save-training-state`，继承 A5 CPT 的 block-FP8 默认配置。
+该入口使用 `deepseek_v4_flash_lora` recipe（dense/expert rank 16、alpha 32），并开启 checkpoint 保存。优化器沿用 CPT 默认值，传入 `--optimizer.name` 可覆盖。周期 checkpoint 用于续跑，最后一步导出 PEFT adapter。模型规模、并行配置和其余默认参数继承 A3 公共入口，命令末尾的 CLI 参数仍可覆盖默认值。A5 可用 `CONFIG=deepseek_v4_flash_lora_deepep bash examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a5.sh --checkpoint.no-load-only --checkpoint.save-training-state` 复用 A5 CPT 的 block-FP8 默认配置和 deepep override。
 
 配置、部分参数训练、native checkpoint 恢复、PEFT 导出和离线合并见 [LoRA 功能指南](../../docs/feature_guides/deepseek_v4_lora.md)。

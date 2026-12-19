@@ -83,15 +83,18 @@ class AscGroupedExperts(GroupedExperts):
                 spmd.mutate_type(offsets, axis, src=spmd.P, dst=spmd.V)
 
         # Production recipe (MindSpeed ep dispatcher): one fused gate+up GMM
-        # over the concatenated [E, 2I, D] weight, then per-half scalar
-        # clamps (gate upper-only, up symmetric) feeding the swiglu op.
-        w13 = torch.cat((w1, w3), dim=1)
-        gate_up = _grouped_mm(
-            x_RD.bfloat16(),
-            w13.bfloat16().transpose(-2, -1),
-            offs=offsets,
-        )
-        gate, up = gate_up.chunk(2, dim=-1)
+        # over the concatenated [E, 2I, D] weight when plain tensors preserve
+        # that fusion. torch.cat drops TorchAO wrapper dispatch, so quantized
+        # wrappers must keep separate w1/w3 calls instead of silently using
+        # the unquantized fallback.
+        x_bf16 = x_RD.bfloat16()
+        if any(type(weight).__module__.startswith(("torchao_npu.", "torchao.")) for weight in (w1, w3)):
+            gate = _grouped_mm(x_bf16, w1.bfloat16().transpose(-2, -1), offs=offsets)
+            up = _grouped_mm(x_bf16, w3.bfloat16().transpose(-2, -1), offs=offsets)
+        else:
+            w13 = torch.cat((w1, w3), dim=1)
+            gate_up = _grouped_mm(x_bf16, w13.bfloat16().transpose(-2, -1), offs=offsets)
+            gate, up = gate_up.chunk(2, dim=-1)
         limit = _effective_swiglu_limit(self)
         if limit is not None:
             gate = torch.clamp(gate, max=limit)

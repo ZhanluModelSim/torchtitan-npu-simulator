@@ -13,11 +13,12 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.protocols.module import Module
 
-from torchtitan_npu.models.deepseek_v4.cp_attention import restore_key_stream
+from torchtitan_npu.models.deepseek_v4.document_intervals import document_intervals
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
-from .compressor import Compressor, Indexer, LightningIndexer
-from .metadata import DeepSeekV4Metadata, build_v4_metadata
+from .compressor import Compressor, Indexer
+from .indexer_loss import IndexerLoss
+from .metadata import DeepSeekV4Metadata
 
 
 class UnitScaleRMSNorm(RMSNorm):
@@ -48,11 +49,11 @@ class CompressedSparseInnerAttention(Module):
     The core is Attention Gym's ``gather_attn`` over the packed offsets the metadata already
     carries, so no document-aware block mask is built per layer:
 
-    - ``compress_ratio == 1``: sliding window plus sink, no compressed stream;
-    - ``compress_ratio == 4`` (CSA): the selector's picks, already numbered inside each query's
+    - ``compress_ratio == 0``: sliding window plus sink, no compressed stream;
+    - ``compress_ratio == 4`` (CSA): the indexer's picks, already numbered inside each query's
       own document -- the numbering ``gather_attn`` addresses a packed pool by;
     - a higher ratio (the model's HCA layers): every causally reachable compressed slot of the
-      query's own document, which those layers reach without a selector.
+      query's own document, which those layers reach without an indexer.
 
     NPU overrides replace the whole class; they answer the same contract.  Two limits of this
     default are worth knowing before it is used for training:
@@ -62,9 +63,9 @@ class CompressedSparseInnerAttention(Module):
       debugging and numerics reference rather than the path to train on -- the fused
       ``sparse_attn.asc`` / ``sparse_attn.pypto`` recipes are the ones the model ships (both
       replace this class and keep working under context parallel, which this core refuses);
-    - it carries no indexer loss of its own: the LI objective is a property of a fused port (its
-      SMLAG backward hands the fused selector its teacher), so a recipe that runs this core
-      trains no gradient for the indexer's compressor.
+    - it carries the indexer's distillation objective when one is configured (``aux_loss``):
+      the teacher is recomputed from this operator's own log-sum-exp, so the core trains the
+      indexer by itself.  Left unconfigured, the indexer gets no gradient here.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -77,9 +78,13 @@ class CompressedSparseInnerAttention(Module):
         compress_ratio: int
         softmax_scale: float
         index_topk: int
-        return_lse: bool = False
-        """Hand back the per-head log-sum-exp beside the output.  A test hook: nothing in the
-        model consumes it, and a fused core takes its own from the kernel."""
+        aux_loss: IndexerLoss.Config | None = None
+        """The indexer's distillation objective, on the geometries that consume a selection.
+
+        ``None`` on a layer whose core reaches its pool without an indexer -- a window-only or a
+        heavily-compressed geometry: nothing is selected there, so there is no teacher and no
+        student to compare.
+        """
 
         @property
         def attention_metadata_key(self):
@@ -112,7 +117,15 @@ class CompressedSparseInnerAttention(Module):
             # into the pool grid its kernels address.  The selector's records are the selector
             # port's business: this builder produces the row's frames only, and a fused selector
             # backend attaches its own records.
-            return build_v4_metadata(positions, self.compress_ratio)
+            return DeepSeekV4Metadata.from_positions(positions, self.compress_ratio)
+
+        def build_aclgraph_metadata(self, positions, *, document_capacity, **_kwargs):
+            """Build fixed frames only for an enabled ACLGraph pass."""
+            if type(self) is not CompressedSparseInnerAttention.Config:
+                raise ValueError(f"ACLGraph fixed frames do not support {type(self).__qualname__}")
+            from .aclgraph_metadata import build_v4_metadata as build_fixed_metadata
+
+            return build_fixed_metadata(positions, self.compress_ratio, document_capacity=document_capacity)
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -121,7 +134,24 @@ class CompressedSparseInnerAttention(Module):
         self.compress_ratio = config.compress_ratio
         self.softmax_scale = config.softmax_scale
         self.index_topk = config.index_topk
-        self.return_lse = config.return_lse
+        self.aux_loss = config.aux_loss.build() if config.aux_loss is not None else None
+
+    def make_hca_indices(
+        self, q: torch.Tensor, cmp_k: torch.Tensor, cu_seqlens: torch.Tensor, cu_seqlens_k: torch.Tensor
+    ):
+        """A geometry without an indexer reaches every causally complete group of its document.
+
+        Document-local numbering with ``-1`` for an unreachable slot -- the coordinate system
+        ``gather_attn`` reads.  Built here rather than carried on the metadata: only this core
+        reads it, and the matrix is ``S x (S / ratio)``.  ``q`` and ``cmp_k`` supply the query rows
+        and the pool width as shapes, so nothing reads a device value on the host.
+        """
+        seqlen, n_cmp = q.size(1), cmp_k.size(1)
+        pool_start, pool_end, local = document_intervals(cu_seqlens, cu_seqlens_k, num_tokens=seqlen)
+        ends = torch.minimum(pool_end, pool_start + (local + 1) // self.compress_ratio)
+        slots = torch.arange(n_cmp, device=cu_seqlens.device).unsqueeze(0)
+        visible = (slots >= pool_start) & (slots < ends)
+        return torch.where(visible, slots.expand(seqlen, -1) - pool_start, -1).unsqueeze(0)
 
     def forward(  # pyrefly: ignore [bad-param-name-override]
         self,
@@ -133,11 +163,8 @@ class CompressedSparseInnerAttention(Module):
         topk_indices=None,
         topk_scores=None,
         attention_metadata: DeepSeekV4Metadata,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # ``topk_scores`` is the selector's student-logit edge (or a fused port's teacher
-        # carrier).  The reference core only gathers by ``topk_indices``, so it accepts the
-        # tensor for the shared forward contract and never reads it.
-        del topk_scores
+    ) -> torch.Tensor:
+        # The indexer's scores at the picks; the distillation objective is their only reader.
         if not isinstance(attention_metadata, DeepSeekV4Metadata):
             raise TypeError(
                 "CompressedSparseInnerAttention requires DeepSeekV4Metadata "
@@ -162,15 +189,17 @@ class CompressedSparseInnerAttention(Module):
             if cmp_frame is None:
                 raise ValueError("a compressed KV needs the entry's compressed frame")
             cu_seqlens_k = cmp_frame.cu_seqlens
-            # The selection is an input: the selector's picks at ratio four, and the entry's
-            # precomputed reference selection for a geometry without a selector.
-            kv_indices = topk_indices if self.compress_ratio == 4 else attention_metadata.slots
-            if kv_indices is None:
-                raise ValueError("the entry carries no selection for this geometry")
+            # The indexer's picks at ratio four, or, without one, every complete document group.
+            if self.compress_ratio == 4:
+                kv_indices = topk_indices
+            else:
+                kv_indices = self.make_hca_indices(q, cmp_k, cu_seqlens, cu_seqlens_k)
             sparse_kv = cmp_k.reshape(bsz, 1, n_cmp, head_dim)
 
-        aux = AuxRequest(lse=True) if self.return_lse else None
-        result = gather_attn(
+        # Bound to a local so the guard below can narrow it.
+        aux_loss = self.aux_loss
+        aux = AuxRequest(lse=True) if aux_loss is not None and self.training else None
+        result = gather_attn(  # pyrefly: ignore [no-matching-overload]
             q.transpose(1, 2),
             swa_k.reshape(bsz, 1, seqlen, head_dim),
             sparse_kv,
@@ -187,7 +216,26 @@ class CompressedSparseInnerAttention(Module):
             assert isinstance(result, torch.Tensor)
             return result.transpose(1, 2)
         output, gathered = result
-        return output.transpose(1, 2), gathered.lse
+        out_BLHD = output.transpose(1, 2)
+        if aux_loss is None or topk_indices is None or topk_scores is None or cmp_k is None:
+            return out_BLHD
+        # This layer's own distribution over the slots it read: the log-sum-exp already carries
+        # the window, the selection and the sink, so the compressed
+        # slots' mass falls out of it without a second pass over the row.  A packed row is one
+        # batch element -- the indexer's picks are numbered against it -- so the objective takes
+        # the row, not a batch.
+        assert bsz == 1, "the reference indexer objective takes one packed row"
+        return aux_loss(
+            q.squeeze(0),
+            cmp_k.squeeze(0),
+            topk_indices.squeeze(0),
+            topk_scores.squeeze(0),
+            gathered.lse.squeeze(0).transpose(0, 1),
+            cu_seqlens,
+            cu_seqlens_k,
+            softmax_scale=self.softmax_scale,
+            carrier=out_BLHD,
+        )
 
 
 class Attention(BaseAttention):
@@ -213,11 +261,11 @@ class Attention(BaseAttention):
         wo_a: BatchedLinear.Config
         wo_b: Linear.Config
 
-        # Built only for ``compress_ratio > 1`` layers (``indexer``/``lightning_indexer``
-        # only for ratio-4 CSA layers); the registry passes ``None`` otherwise.
+        # Built only for ``compress_ratio > 1`` layers (``indexer`` only for ratio-4 CSA
+        # layers, and it carries the selection node inside); the registry passes ``None``
+        # otherwise.
         compressor: Compressor.Config | None
         indexer: Indexer.Config | None
-        lightning_indexer: LightningIndexer.Config | None
         # The sparse core the decoder replaces wholesale with ``sparse_attn.asc``.  It is the
         # layer's only metadata backend and the CP boundary for its KV streams; the annotation
         # stays the base type because a port's config is a replacement of this node.
@@ -234,10 +282,6 @@ class Attention(BaseAttention):
         self.norm_eps = cfg.norm_eps
         self.rope = cfg.rope.build()
 
-        # The CP mesh this layer restores its key side on, wired by ``parallelize``; ``None`` at
-        # one degree, where the metadata carries no plan and nothing moves.
-        self.cp_group = None
-
         self.wq_a = cfg.wq_a.build()
         self.q_norm = cfg.q_norm.build()
         self.q_head_norm = cfg.q_head_norm.build()
@@ -252,28 +296,10 @@ class Attention(BaseAttention):
 
         self.compressor = cfg.compressor.build() if cfg.compressor is not None else None
         self.indexer = cfg.indexer.build() if cfg.indexer is not None else None
-        self.lightning_indexer = cfg.lightning_indexer.build() if cfg.lightning_indexer is not None else None
         self.inner_attention = cfg.inner_attention.build()
 
-    def parallelize(self, parallel_dims) -> None:
-        """Take the CP mesh the layer's key stream is restored on, then recurse.
-
-        The compressor and its carry exchange take the same mesh through their own
-        ``parallelize`` (the framework recurses into every child module), so nothing here wraps
-        them: their module paths, sharding and checkpoint entries stay as they are.
-        """
-        self.cp_group = parallel_dims.get_optional_mesh("cp")
-        super().parallelize(parallel_dims)
-
     def forward(self, x, attention_metadata, positions):
-        """The unified attention forward (CP and non-CP).
-
-        The input layout already put these rows on **chunk ``r`` of every document**, so the
-        query side projects them as they arrive and never moves.  The key side projects, rotates
-        and pools the same rows -- every step is per token, so it commutes with the layout -- and
-        each consumer restores what it reads on its own: the compressor its pooling window, the
-        core this rank's swa window, whose sharding then gathers the whole row at its boundary.
-        """
+        """Project queries and SWA keys in input order; compressors own their input streams."""
         bsz, seqlen, _ = x.size()
         metadata = attention_metadata
 
@@ -286,24 +312,21 @@ class Attention(BaseAttention):
         # positions are the ones the input layout carried with these rows.
         q = self.rope(q, positions=positions)
 
-        # The key stream's own positions are the entry's: the input's at one degree, this rank's
-        # window under CP.  The queries rotate at the positions the input carried.
         position_k = metadata.position_k
 
-        # The swa projection + RoPE run on the rows the layout produced: RoPE is per token, so it
-        # commutes with the movement.  The restore then hands the core this rank's window, whose
-        # sharding gathers the rows to the whole row at the core's own boundary.
+        # RoPE is per token, so SWA keys retain the input's positions before any exchange.
         swa_k = self.kv_norm(self.wkv(x))
         swa_k = self.rope(swa_k.unsqueeze(2), positions=positions).squeeze(2)
-        swa_k = restore_key_stream(metadata.cp, swa_k, group=self.cp_group)
 
         cmp_k = None
-        idx_q = idx_k = idx_w = None
+        topk_indices = topk_scores = None
 
         if self.compress_ratio > 1 and self.indexer is not None:
-            # The selector's queries and weights ride the doc-chunk rows with the attention's;
-            # its compressor restores and carries for the keys it pools.
-            idx_q, idx_k, idx_w = self.indexer(
+            # The indexer projects the selection's queries, keys and weights -- they ride the
+            # doc-chunk rows with the attention's -- and selects from the compressed pool.
+            # Both steps live behind this one call, so a fused kernel replaces only the inner
+            # node's forward.
+            topk_indices, topk_scores = self.indexer(
                 x.detach(),
                 qr.detach(),
                 positions=positions,
@@ -316,18 +339,12 @@ class Attention(BaseAttention):
             cmp_k = self.compressor(
                 x,
                 position_k,
-                cu_seqlens=metadata.swa_k.cu_seqlens,
+                cu_seqlens=metadata.cu_seqlens,
                 attention_metadata=metadata,
             )
 
-        # Every selector returns indices and scores: the reference exposes student logits,
-        # while the AscendC, PyPTO and quantized backends expose the teacher-gradient carrier.
-        topk_indices = topk_scores = None
-        if self.lightning_indexer is not None:
-            topk_indices, topk_scores = self.lightning_indexer(idx_q, idx_k, idx_w, attention_metadata=metadata)
-
         # Inner-attention positional contract: sink + swa_k always; the compressed pool and
-        # the selector's ``(topk_indices, topk_scores)`` pair only on a pooled layer.
+        # the indexer's ``(topk_indices, topk_scores)`` pair only on a pooled layer.
         o = self.inner_attention(
             q,
             swa_k,

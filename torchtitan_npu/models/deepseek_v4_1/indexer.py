@@ -28,7 +28,7 @@ a reference to a loss.
 
 The whole computation is single-pass: no query chunking, which is a kernel-side concern
 and not something the reference implementation should carry.  A kernel-backed variant
-replaces :class:`Selector`'s forward: the per-head weights and the relaxed score, the
+replaces :class:`InnerIndexer`'s forward: the per-head weights and the relaxed score, the
 visibility and candidate masking, and the top-k selection are what the NPU
 ``lightning_indexer`` forward and ``sparse_lightning_indexer_kl_loss_grad`` backward
 implement.
@@ -44,11 +44,12 @@ complete.  The selection is emitted inside that interval -- the document-local n
 
 The interval arithmetic is exact only when every document segment is a multiple of
 ``compress_ratio`` tokens; otherwise a pooling group straddles a document edge and its
-entry mixes the two documents.  The loaders pad every document up to
-:func:`~torchtitan_npu.models.deepseek_v4_1.model.compression_alignment`, so the
-straddling group does not arise in the packed layout they produce.
+entry mixes the two documents.  The loaders pad every document up to the least common
+multiple of the ratios the stack pools with (``--dataloader.per_doc_alignment``, defaulted by
+this stack's config registry), so the straddling group does not arise in the packed layout they
+produce.
 
-Every layer owns a :class:`HierarchicalIndexer`, statically assigned one of CSA2's three
+Every layer owns a :class:`Indexer`, statically assigned one of CSA2's three
 modes: Full Mode carries the parameters and produces both the index keys and the top-k,
 Reindex Mode carries its own query and rescores the shared keys, and Reuse Mode carries
 the shared top-k forward without computing anything.  The mode is asserted in ``forward``,
@@ -85,7 +86,7 @@ class IndexerMode(StrEnum):
     REUSE = "reuse"
 
 
-# Bound at module level so the mode adapters in HierarchicalIndexer read as
+# Bound at module level so the mode adapters in Indexer read as
 # "if self.mode is REUSE".
 FULL = IndexerMode.FULL
 REINDEX = IndexerMode.REINDEX
@@ -132,9 +133,9 @@ def _selection_mask(
 
 
 def _student_logits(
-    idx_q_BLHiDi: torch.Tensor,
-    idx_k_BNDi: torch.Tensor,
-    weights_BLHi: torch.Tensor,
+    idx_q: torch.Tensor,
+    idx_k: torch.Tensor,
+    weights: torch.Tensor,
     local_BLK: torch.Tensor,
     cu_seqlens: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
@@ -148,15 +149,15 @@ def _student_logits(
     ``-inf``.  The row is the batch, so the key axis is squeezed.  Returns ``[B, L, K]``,
     head-summed.
     """
-    pool_start_L1, _, _ = _document_intervals(cu_seqlens, cu_seqlens_k, num_tokens=idx_q_BLHiDi.size(1))
+    pool_start_L1, _, _ = _document_intervals(cu_seqlens, cu_seqlens_k, num_tokens=idx_q.size(1))
     # A ``-1`` slot may name a real entry once shifted; the value is discarded below.
-    selected_BLKDi = idx_k_BNDi.squeeze(0)[(local_BLK + pool_start_L1).squeeze(0).clamp_min(0)].unsqueeze(0)
-    logits_BLHiK = torch.einsum("blhd,blkd->blhk", idx_q_BLHiDi, selected_BLKDi)
-    logits_BLHiK = logits_BLHiK.relu() * weights_BLHi.unsqueeze(-1)
+    selected_BLKDi = idx_k.squeeze(0)[(local_BLK + pool_start_L1).squeeze(0).clamp_min(0)].unsqueeze(0)
+    logits_BLHiK = torch.einsum("blhd,blkd->blhk", idx_q, selected_BLKDi)
+    logits_BLHiK = logits_BLHiK.relu() * weights.unsqueeze(-1)
     return logits_BLHiK.sum(dim=2).masked_fill(local_BLK < 0, -torch.inf)
 
 
-class Selector(Module):
+class InnerIndexer(Module):
     """The selection node: scores every visible compressed entry and picks the top-k.
 
     The pool is scored row-wide -- one axis over the packed documents -- while the picks are
@@ -184,7 +185,6 @@ class Selector(Module):
 
     def __init__(self, config: Config):
         super().__init__()
-        self.num_global_queries: torch.Tensor | None = None
         self.mode = config.mode
         self.compress_ratio = config.compress_ratio
         self.num_index_heads = config.num_index_heads
@@ -286,8 +286,8 @@ class Selector(Module):
         # Both grids come with the metadata: the backend that owns this layer's ratio folded the
         # pool's at build time, so the selector reads a boundary set instead of dividing the row's
         # own -- and it is the same grid the fused port's kernels are handed.
-        cu_seqlens = attention_metadata.cu_seq_q
-        cu_seqlens_k = attention_metadata.cu_seq_k
+        cu_seqlens = attention_metadata.q.cu_seqlens
+        cu_seqlens_k = attention_metadata.cmp_k.cu_seqlens  # pyrefly: ignore [missing-attribute]
         visible_LN, newest_L1, newest_valid_L1, pool_start_L1 = _selection_mask(
             cu_seqlens,
             cu_seqlens_k,
@@ -323,13 +323,13 @@ class Selector(Module):
             # covers real entries only, so it is gathered at the picks.
             selected_valid_BLK = visible_LN.unsqueeze(0).gather(-1, selected_BLK)
             local_BLK = torch.where(selected_valid_BLK, selected_BLK - pool_start_L1, -1)
-            # Emitted in the fused selector's order: position descending, so ``-1`` padding
-            # lands at the tail.  The values alone are the emission; ``-1`` is the smallest
-            # entry, so it takes the tail without a second index tensor.
+            # Sorted here so ``-1`` lands at the tail, which both consumers rely on (the fused
+            # attention stops at the first ``-1``).  The fused port keeps the kernel's order;
+            # on this reference path the order is the selector's own choice.
             topk_indices_BLK = local_BLK.sort(dim=-1, descending=True).values
 
         # This gradient trains the indexer: into ``wq_b``, ``weights_proj`` and, through
-        # ``idx_k``, the shared keys' owner.  Built on every path; who consumes it is the
+        # ``idx_k_BNDi``, the shared keys' owner.  Built on every path; who consumes it is the
         # teacher edge's decision.
         topk_scores_BLK = _student_logits(
             idx_q_BLHiDi,
@@ -342,7 +342,7 @@ class Selector(Module):
         return topk_indices_BLK, topk_scores_BLK, candidates_BL1C
 
 
-class HierarchicalIndexer(Module):
+class Indexer(Module):
     """The Hierarchical Sparse Indexer (report section 2.3.2) across CSA2's layer modes.
 
     V4.1 is a Causal Encoder-Decoder (CED): the bottom ``L/2`` layers are the causal
@@ -370,12 +370,12 @@ class HierarchicalIndexer(Module):
     training/inference consistency and per-query cost device, not a learned component.
 
     Which layer plays which part is the selector's business, not the indexer's: the pool
-    capacity and the block size both live on ``Selector.Config``, and this adapter only
+    capacity and the block size both live on ``InnerIndexer.Config``, and this adapter only
     carries the candidate tensor between layers.
 
     The indexer is trained by distillation alone, so its graph starts at its own
     parameters: the caller detaches the trunk inputs (``Attention.forward``).  The shared
-    index keys are the one exception -- a Reindex Mode layer receives ``idx_k`` live, so
+    index keys are the one exception -- a Reindex Mode layer receives ``idx_k_BNDi`` live, so
     that the consumers of a key keep training its owner.
     """
 
@@ -391,7 +391,7 @@ class HierarchicalIndexer(Module):
         wq_b: Linear.Config | None = None
         weights_proj: Linear.Config | None = None
         # Present on Full Mode layers, which project their own keys:
-        selector: Selector.Config
+        inner_indexer: InnerIndexer.Config
         wk: Linear.Config | None = None
         k_norm: RMSNorm.Config | None = None
 
@@ -402,7 +402,7 @@ class HierarchicalIndexer(Module):
         self.num_index_heads = config.num_index_heads
         self.index_head_dim = config.index_head_dim
         self.index_topk = config.index_topk
-        self.selector = config.selector.build()
+        self.inner_indexer = config.inner_indexer.build()
         if self.mode is REUSE:
             return
         if config.rope is None or config.wq_b is None or config.weights_proj is None:
@@ -415,6 +415,21 @@ class HierarchicalIndexer(Module):
                 raise ValueError("A Full Mode indexer requires wk and k_norm configs to project its own index keys.")
             self.wk = config.wk.build()
             self.k_norm = config.k_norm.build()
+
+    def _project_index_keys(
+        self,
+        latent: torch.Tensor,
+        positions: torch.Tensor,
+        attention_metadata: DeepSeekV41Metadata,
+    ) -> torch.Tensor:
+        del positions
+        projected = self.k_norm(self.wk(latent))
+        # One rank-2 head; RoPE rotates rank-3 [B, N, 1, H], at the key stream's own pooled
+        # positions -- the entry's, one per compression block.
+        return self.rope(
+            projected.unsqueeze(2),
+            positions=attention_metadata.position_k[..., :: self.compress_ratio],  # pyrefly: ignore [missing-attribute]
+        ).squeeze(2)
 
     def forward(
         self,
@@ -478,12 +493,7 @@ class HierarchicalIndexer(Module):
         # rescores the keys a preceding Full Mode layer produced.
         if self.mode is FULL:
             assert latent is not None, "A Full Mode indexer projects its keys from the compressor latent."
-            idx_k = self.k_norm(self.wk(latent))
-            # One rank-2 head; RoPE rotates rank-3 [B, N, 1, H], at the key stream's own pooled
-            # positions -- the entry's, one per compression block.
-            idx_k = self.rope(
-                idx_k.unsqueeze(2), positions=attention_metadata.position_k[..., :: self.compress_ratio]
-            ).squeeze(2)
+            idx_k = self._project_index_keys(latent, positions, attention_metadata)
         else:
             assert idx_k is not None, (
                 "A Reindex Mode indexer rescores the shared index keys, which no preceding Full Mode layer produced."
@@ -499,7 +509,7 @@ class HierarchicalIndexer(Module):
         # per-head scores are averaged rather than summed.
         weights = self.weights_proj(x) * (self.index_head_dim**-0.5 * self.num_index_heads**-0.5)
 
-        topk_indices, topk_scores, candidates = self.selector(
+        topk_indices, topk_scores, candidates = self.inner_indexer(
             idx_q,
             idx_k,
             weights,

@@ -39,13 +39,16 @@ from tests.integration_tests.deepseek_v4_1 import (
     build_deepseek_v4_1_test_list,
 )
 from tests.integration_tests.ema import assert_ema_checkpoint_written, build_ema_test_list
+from tests.integration_tests.gemma3 import build_gemma3_test_list
 from tests.integration_tests.loss_compare import (
     assert_losses_equal,
     compare_checkpoint_metrics,
     extract_losses_from_tensorboard,
+    extract_scalar_from_tensorboard,
     log_print,
     read_losses_from_file,
 )
+from tests.integration_tests.qwen3 import build_qwen3_test_list
 from tests.integration_tests.qwen3_5 import build_qwen3_5_quantized_test_list, build_qwen3_5_test_list
 
 
@@ -66,6 +69,7 @@ def build_models_test_list() -> list[OverrideDefinitions]:
         + build_deepseek_v4_1_test_list()
         + build_deepseek_v4_1_golden_test_list()
         + build_deepseek_v3_2_test_list()
+        + build_qwen3_test_list()
         + build_qwen3_5_test_list()
     )
 
@@ -83,8 +87,15 @@ def build_engram_cp_test_list():
     return build()
 
 
+def build_last_words_test_list():
+    from tests.integration_tests.last_words import build_last_words_test_list as build
+
+    return build()
+
+
 # torchtitan-npu override: register the DeepSeek-V4, V4.1 and V3.2 NPU suites.
 _TEST_SUITES_FUNCTION = {
+    "torchft_last_words": build_last_words_test_list,
     "models": build_models_test_list,
     "deepseek_v3_2": build_deepseek_v3_2_test_list,
     "deepseek_v4": build_deepseek_v4_test_list,
@@ -99,7 +110,9 @@ _TEST_SUITES_FUNCTION = {
     "deepseek_v4_1_engram_hf": build_engram_hf_test_list,
     "deepseek_v4_1_engram_cp": build_engram_cp_test_list,
     "qwen3_5": build_qwen3_5_test_list,
+    "qwen3": build_qwen3_test_list,
     "qwen3_5_quantized": build_qwen3_5_quantized_test_list,
+    "gemma3": build_gemma3_test_list,
 }
 
 # Held while a test writes its captured output so concurrent tests do not
@@ -442,6 +455,10 @@ def _check_phase_results(
             for step in sorted(test_losses):
                 _emit_line(test_name, f"[GOLDEN_MISMATCH] {step} {test_losses[step]}")
             raise
+    if test_flavor.check_grad_norm:
+        grad_norms = extract_scalar_from_tensorboard(case_dir / "test_run", tb_folder, "grad_norm")
+        if set(grad_norms) != set(test_losses):
+            raise RuntimeError(f"{test_name} phase {idx}: grad_norm steps do not match loss steps")
 
 
 def run_single_test(
@@ -475,6 +492,8 @@ def run_single_test(
     # command line: per-case ``env_vars`` override --module/--config, while
     # NGPU/LOG_RANK always come last.
     env = os.environ.copy()
+    for key in test_flavor.unset_env:
+        env.pop(key, None)
     if gpu_ids is not None:
         env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, gpu_ids))
     if module is not None:
@@ -485,7 +504,12 @@ def run_single_test(
         env.update(test_flavor.env_vars)
     env["NGPU"] = str(test_flavor.ngpu)
     env["LOG_RANK"] = all_ranks
-    if test_flavor.ngpu >= 4:
+    if "LITE_CI_HCCL_IF_BASE_PORT" in env:
+        raw = env["LITE_CI_HCCL_IF_BASE_PORT"]
+        if not raw.isascii() or not raw.isdecimal() or not 1024 <= int(raw) <= 65535:
+            raise ValueError("invalid dispatcher-issued LITE_CI_HCCL_IF_BASE_PORT")
+        env["HCCL_IF_BASE_PORT"] = raw
+    elif test_flavor.ngpu >= 4:
         # The only 4-NPU model case shares the host with concurrent 2-NPU cases; give it a
         # distinct host side base port so it cannot collide with their default 60000.  Do not
         # inherit a platform-set value: an out-of-range port fails every rank at HCCL init.
@@ -633,6 +657,14 @@ def _filter_tests(
             continue
         if args.ngpu < test_flavor.ngpu:
             skipped_ngpu.append(test_flavor)
+            continue
+        env = {**os.environ, **(test_flavor.env_vars or {})}
+        missing = [name for name in test_flavor.required_env if not env.get(name)]
+        if missing:
+            message = f"{test_flavor.test_name} requires {', '.join(missing)}"
+            if args.test_name != "all":
+                raise ValueError(message)
+            log_print(f"Skipping {message}")
             continue
         runnable.append(test_flavor)
     return runnable, skipped_ngpu

@@ -32,8 +32,8 @@ def _patch_dram_bandwidth() -> None:
     def get_npu_dram_gbps() -> int:
         return _NPU_DRAM_GBPS
 
-    inductor_utils.get_gpu_dram_gbps = get_npu_dram_gbps  # pyrefly: ignore [bad-assignment]
-    runtime_estimation.get_gpu_dram_gbps = get_npu_dram_gbps  # pyrefly: ignore [bad-assignment]
+    inductor_utils.get_gpu_dram_gbps = get_npu_dram_gbps  # pyrefly: ignore [missing-attribute, bad-assignment]
+    runtime_estimation.get_gpu_dram_gbps = get_npu_dram_gbps  # pyrefly: ignore [missing-attribute, bad-assignment]
     _DRAM_PATCHED = True
     logger.info(
         "[NPU Runtime Estimation Patch] using %s GB/s DRAM bandwidth fallback",
