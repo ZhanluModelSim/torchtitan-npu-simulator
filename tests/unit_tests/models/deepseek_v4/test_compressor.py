@@ -35,3 +35,27 @@ def test_indexer_rotation_retraces_with_real_outputs_and_gradients():
             torch.testing.assert_close(input_grad, grad @ matrix, rtol=0, atol=0)
     finally:
         _hadamard.cache_clear()
+
+
+def test_indexer_rotation_compiles_with_fullgraph_torch_compile():
+    matrix = (
+        torch.tensor(
+            [[1, 1, 1, 1], [1, -1, 1, -1], [1, 1, -1, -1], [1, -1, -1, 1]],
+            dtype=torch.float64,
+        )
+        / 2
+    )
+    x = torch.tensor([[1.0, -2.0, 3.0, 0.5]], dtype=torch.float64, requires_grad=True)
+    grad = torch.tensor([[0.5, 1.0, -1.0, 2.0]], dtype=torch.float64)
+    compiled = torch.compile(Indexer._rotate_activation, backend="eager", fullgraph=True)
+
+    _hadamard.cache_clear()
+    try:
+        output = compiled(x)
+        output.backward(grad)
+
+        torch.testing.assert_close(output, x.detach() @ matrix.T, rtol=0, atol=0)
+        assert x.grad is not None
+        torch.testing.assert_close(x.grad, grad @ matrix, rtol=0, atol=0)
+    finally:
+        _hadamard.cache_clear()

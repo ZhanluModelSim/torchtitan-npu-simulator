@@ -22,14 +22,67 @@ from torchtitan.experiments.graph_trainer.compile import (
 )
 from torchtitan.experiments.graph_trainer.configs import MOE_BLOCK_FQN, validate_ep_overlap_config
 
+from torchtitan_npu.models.common.compile_policy import configure_model_compile
+
 if TYPE_CHECKING:
     from torchtitan.config import TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.parallelism_context import ParallelismContext
     from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 
+    from torchtitan_npu.config import ModelCompileConfig
     from torchtitan_npu.models.deepseek_v4.model import (
+        DeepSeekV4Model,
         GraphTrainerDeepSeekV4Model,
+    )
+
+
+def _apply_compile_v4(model: DeepSeekV4Model, *, compile_config: ModelCompileConfig) -> None:
+    """Compile each DeepSeek-V4 block with MoE-routing-aware fullgraph policy."""
+    import logging
+
+    from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter
+    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
+
+    from torchtitan_npu.override.common.token_dispatcher import configure_dispatchers_for_compile
+    from torchtitan_npu.override.deepseek_v4.compressor.ascendc import configure_compressors_for_compile
+
+    from .moe import RoundRobinDeepSeekV4Router
+
+    logger = logging.getLogger(__name__)
+    configure_model_compile()
+    configure_compressors_for_compile(model)
+
+    blocks = [*model.layers.values(), *(model.mtp_layers if model.mtp_layers is not None else ())]
+    routers = [
+        router
+        for block in blocks
+        if (router := getattr(getattr(block, "feed_forward", None), "router", None)) is not None
+    ]
+    force_balanced_moe = bool(routers) and all(
+        isinstance(router, (RoundRobinDeepSeekV4Router, RoundRobinTokenChoiceTopKRouter)) for router in routers
+    )
+    # Only EP>1 AllToAllTokenDispatcher passes data-dependent host split sizes to
+    # all_to_all_single; DeepEP custom ops and EP=1 local dispatch keep fullgraph=True.
+    has_ep_all_to_all = any(
+        isinstance(module, AllToAllTokenDispatcher) and module.ep_mesh is not None
+        for block in blocks
+        for module in block.modules()
+    )
+    eager_all_to_all = compile_config.backend == "inductor" and not force_balanced_moe and has_ep_all_to_all
+    fullgraph = (not eager_all_to_all) and compile_config.fullgraph
+    configure_dispatchers_for_compile(model, eager_all_to_all=eager_all_to_all)
+
+    for block in blocks:
+        block.compile(backend=compile_config.backend, fullgraph=fullgraph)
+
+    logger.info(
+        "Compiling each V4 TransformerBlock with torch.compile "
+        "(backend=%s, fullgraph=%s, force_balanced_moe=%s, eager_all_to_all=%s)",
+        compile_config.backend,
+        fullgraph,
+        force_balanced_moe,
+        eager_all_to_all,
     )
 
 

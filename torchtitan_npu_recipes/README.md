@@ -126,11 +126,12 @@ config.override.imports = [
 ]
 ```
 
-- **MoE 强制负载均衡**：在 recipe 中将各层 router 替换为 Round-Robin 路由（通用模型用 `RoundRobinTokenChoiceTopKRouter`，DeepSeek-V4.1 用 `RoundRobinDeepSeekV41Router` 以保留 `bias_vl` 等字段）：
+- **MoE 强制负载均衡**：在 recipe 中将各层 router 替换为 Round-Robin 路由（通用模型用 `RoundRobinTokenChoiceTopKRouter`，DeepSeek-V4 用 `RoundRobinDeepSeekV4Router` 保留 `tid2eid` 等字段，DeepSeek-V4.1 用 `RoundRobinDeepSeekV41Router` 保留 `bias_vl` 等字段）：
 
 ```python
 from torchtitan.config import derive
 from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter
+# DeepSeek-V4 改用:   from torchtitan_npu.models.deepseek_v4.moe import RoundRobinDeepSeekV4Router
 # DeepSeek-V4.1 改用: from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
 
 for layer in model.layers:

@@ -47,6 +47,7 @@ def _load(name, *, recipe_module=None):
         return ConfigLoader().load(["--module", recipe_module, "--config", name])
     if name.removesuffix("_reference") in {
         "deepseek_v4_debugmodel",
+        "deepseek_v4_flash_43layers_16experts_block_fp8_compile",
         "deepseek_v4_flash_43layers_16experts_eager_bf16",
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
         "deepseek_v4_flash_43layers_16experts_eager_fp8_qat",
@@ -64,6 +65,7 @@ def test_reduced_dsv4_recipe_surface_contains_only_verified_entries():
         name for name, value in vars(deepseek_v4).items() if name.startswith("deepseek_v4_") and callable(value)
     } == {
         "deepseek_v4_debugmodel",
+        "deepseek_v4_flash_43layers_16experts_block_fp8_compile",
         "deepseek_v4_flash_43layers_16experts_eager_bf16",
         "deepseek_v4_flash_43layers_16experts_eager_bf16_hmc_megamoe",
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
@@ -89,7 +91,8 @@ def test_a5_graph_hmc_megamoe_reuses_graph_baseline_configuration(monkeypatch):
     assert megamoe.override.imports == [
         entry
         for entry in baseline.override.imports
-        if entry not in {
+        if entry
+        not in {
             "torchtitan_npu.override.common.token_dispatcher.asc",
             "torchtitan_npu.override.common.swiglu_group.asc",
         }
@@ -182,6 +185,32 @@ def test_mega_moe_recipe_swaps_the_dispatcher_override_for_the_fused_op():
         {"num_max_tokens_per_rank": 4096},
     ) in config.override.imports
     assert "torchtitan_npu.override.common.token_dispatcher.asc" not in config.override.imports
+
+
+def test_block_fp8_compile_recipe_enables_block_compile_round_robin_and_selective_remat(monkeypatch):
+    """The compiled 8P FP8 recipe turns on block_compile, round-robin routing, and selective GEMM remat."""
+    from torchtitan.distributed.activation_remat import ActivationRematConfig
+
+    from torchtitan_npu.config import ModelCompileConfig
+    from torchtitan_npu.models.deepseek_v4.moe import RoundRobinDeepSeekV4Router
+
+    monkeypatch.setenv("HF_ASSETS_PATH", "/custom/dsv4_tokenizer")
+    config = _load("deepseek_v4_flash_43layers_16experts_block_fp8_compile")
+
+    assert config.hf_assets_path == "/custom/dsv4_tokenizer"
+    assert config.model.block_compile == ModelCompileConfig()
+    assert config.extension.quantization.enable_quantized_training
+    assert config.extension.quantization.recipe == "all_block_fp8"
+    assert config.activation_remat == ActivationRematConfig(
+        save_regions=["*"],
+        recompute_regions=[
+            "*attention.wq_b*",
+            "*attention.wo_a*",
+            "*routed_experts.w13*",
+        ],
+    )
+    for layer in config.model.layers:
+        assert isinstance(layer.feed_forward.router, RoundRobinDeepSeekV4Router.Config)
 
 
 def test_eager_fp8_qat_recipe_only_adds_mxfp4_qat():

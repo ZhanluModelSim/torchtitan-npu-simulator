@@ -26,6 +26,22 @@ NGPU=8 MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 \
 - 配方通过现有 override 选择 NPU 算子。GraphTrainer 的整步编译使用其独立配置。
 - A3 可复用 `deepseek_v4_flash_43layers_16experts_eager_bf16`，选择相同的局部编译区域。
 
+### DeepSeek-V4 按 Block 编译（`model.block_compile`）
+
+除函数级 `model.local_compile_regions` 外，`DeepSeekV4Model.Config` 提供 `block_compile: ModelCompileConfig | None = None`，用于在 activation remat 之后、FSDP 之前按 Transformer block（含 MTP 层）执行 `torch.compile`。A5 8 卡 block-FP8 编译示例配方如下（启用 `block_compile`、`RoundRobinDeepSeekV4Router` 与选择性 GEMM 重计算，用于 4K 性能基准与验证；真实收敛训练需保留原始路由）：
+
+```bash
+NGPU=8 HF_ASSETS_PATH=/path/to/DeepSeekV4_tokenizer \
+  MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 \
+  CONFIG=deepseek_v4_flash_43layers_16experts_block_fp8_compile \
+  TORCHINDUCTOR_NPU_BACKEND=ascendc \
+  bash scripts/run_train.sh
+```
+
+- `inductor` 后端下，仅在非 Round-Robin 路由且存在 `EP > 1` 的 `AllToAllTokenDispatcher` 时降为 `fullgraph=False`，并将 `AllToAll` 的 `dispatch` 和 `combine` 保留在 eager；`RoundRobinDeepSeekV4Router`、`DeepEP`（`AscDeepEPTokenDispatcher`）与 `EP = 1` 保持 `fullgraph=True`。
+- 在 arch22 上启用 `CP > 1` 时，`compiles_under_cp` 返回 `False`，模型跳过 `block_compile`、输出告警并回退 eager。
+- 普通 `TrainerEx` 仍要求 `config.compile` 为 `None`；`model.block_compile` 配方默认将 `model.local_compile_regions` 置空，与 GraphTrainer 整步编译分属独立路径。
+
 ## 1. 特性背景
 
 PyTorch eager 模式按算子执行模型。训练图中大量 pointwise、reduction、view 和 cast 等小算子会产生重复的
@@ -247,6 +263,7 @@ Dynamo 的 `use_recursive_dict_tags_for_guards`，加快已匹配子树的 guard
 | 能力 | 激活方式 | 当前状态与边界 |
 | --- | --- | --- |
 | 原生局部编译 | `model.local_compile_regions` 选择已注册的名称 | 空列表使用 eager。选择 `loss` 编译已注册的 loss 函数。选择 `rope` 或 `fp32_to_bf16_split` 后，在实际调用对应函数时捕获图 |
+| DeepSeek-V4 按 Block 编译 | `model.block_compile = ModelCompileConfig()` | 在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 `TrainerEx` 仍要求 `config.compile` 为 `None`，配方默认将 `model.local_compile_regions` 置空。`inductor` 下仅非 Round-Robin 路由且使用 `EP > 1` 的 `AllToAllTokenDispatcher` 时降为 `fullgraph=False`；`DeepEP` 与 `EP = 1` 保持 `fullgraph=True`；arch22 上 `CP > 1` 自动跳过编译并告警回退 eager |
 | AscendC AutoFuse | 使用 Inductor 并设置 `TORCHINDUCTOR_NPU_BACKEND=ascendc` | 融合范围由 `torch_npu`、CANN、SoC、dtype、shape 和 layout 决定 |
 | `aot_eager` 诊断 | PyTorch 调试程序在绑定区域前设置 `torch.compiler.set_default_backend("aot_eager")` | 区域列表只选择函数。该诊断仅用于排查 Dynamo 和 AOTAutograd 的图捕获与正反向执行 |
 | GraphTrainer | 选择对应的 `graph_trainer_*` 配方 | 使用独立的整步捕获和编译配置 |

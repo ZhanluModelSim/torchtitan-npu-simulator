@@ -52,10 +52,12 @@ class Indexer(v4_compressor.Indexer):
 
     @staticmethod
     def _rotate_activation(x):
-        # A cached FakeTensor belongs to one trace. Materialize the shared
-        # constant outside tracing before the upstream rotation reads its cache.
-        with unset_fake_temporarily(), disable_proxy_modes_tracing():
-            _hadamard(x.size(-1), dtype=x.dtype, device=x.device)
+        # A cached FakeTensor belongs to one make_fx trace. Materialize the shared
+        # constant outside tracing before the upstream rotation reads its cache;
+        # Dynamo skips unset_fake_temporarily and traces _hadamard directly.
+        if not torch.compiler.is_compiling():
+            with unset_fake_temporarily(), disable_proxy_modes_tracing():
+                _hadamard(x.size(-1), dtype=x.dtype, device=x.device)
         return v4_compressor.Indexer._rotate_activation(x)
 
     def forward(self, x, qr, *, positions, cu_seqlens=None, attention_metadata=None):

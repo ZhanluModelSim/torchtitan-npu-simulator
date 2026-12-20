@@ -44,7 +44,7 @@ class _RouterWithAdapter(DeepSeekV4Router):
         self.adapter = nn.Linear(config.gate.in_features, config.num_experts, bias=True)
 
 
-def _build_policy_model(*, router_adapter=False, master_dtype=torch.float32):
+def _build_policy_model(*, router_adapter=False, master_dtype=torch.float32, n_hash_layers=0):
     """Construct main HCA/CSA blocks and a dense MTP block through the factory."""
     config = _make_dsv4_config(
         dim=32,
@@ -66,7 +66,7 @@ def _build_policy_model(*, router_adapter=False, master_dtype=torch.float32):
         num_experts=2,
         num_shared_experts=1,
         top_k=1,
-        n_hash_layers=0,
+        n_hash_layers=n_hash_layers,
         route_norm=False,
         route_scale=1.0,
         load_balance_coeff=1e-3,
@@ -231,8 +231,7 @@ def test_declared_dtype_selection_survives_checkpoint_wrapping():
     declared = dict(model.named_preserve_dtype_params())
     assert any("_checkpoint_wrapped_module" in name for name in declared)
     canonical = {
-        ".".join(part for part in name.split(".") if part != "_checkpoint_wrapped_module")
-        for name in declared
+        ".".join(part for part in name.split(".") if part != "_checkpoint_wrapped_module") for name in declared
     }
     assert canonical == plain_names
     callback = fsdp.mixed_precision_policy(
@@ -242,3 +241,96 @@ def test_declared_dtype_selection_survives_checkpoint_wrapping():
     for name, parameter in model.named_parameters():
         expected = torch.float32 if name in declared else None
         assert callback(parameter) is expected, name
+
+
+@pytest.mark.parametrize("layer_id", ("0", "2"), ids=("hash-layer", "learned-layer"))
+def test_round_robin_v4_router_balances_hash_and_learned_layers(layer_id):
+    from torchtitan_npu.models.deepseek_v4.moe import RoundRobinDeepSeekV4Router
+
+    model = _build_policy_model(n_hash_layers=1)
+    base_router = model.layers[layer_id].feed_forward.router
+    rr_cfg = derive(model.config.layers[int(layer_id)].feed_forward.router, RoundRobinDeepSeekV4Router.Config)
+    with torch.random.fork_rng(devices=[]):
+        rr_router = rr_cfg.build()
+
+    assert set(rr_router.state_dict()) == set(base_router.state_dict())
+    assert rr_router.hash is (layer_id == "0")
+    scores = torch.randn(6, rr_router.num_experts)
+    selected = rr_router._select_experts(scores, input_ids_T=torch.arange(6, dtype=torch.long))
+    expected = torch.arange(6 * rr_router.top_k, dtype=torch.int64).reshape(6, rr_router.top_k) % rr_router.num_experts
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
+
+def test_v4_block_compile_respects_cp_avoids_double_compile_and_selects_fullgraph(monkeypatch, caplog):
+    import logging
+
+    from torchtitan_npu.config import ModelCompileConfig
+    from torchtitan_npu.models.deepseek_v4 import model as model_module
+    from torchtitan_npu.models.deepseek_v4 import parallelize as par
+    from torchtitan_npu.models.deepseek_v4.moe import RoundRobinDeepSeekV4Router
+    from torchtitan_npu.override.common import token_dispatcher as td_override
+    from torchtitan_npu.override.deepseek_v4.compressor import ascendc as compressor_override
+
+    model = _build_policy_model()
+    model.config.block_compile = ModelCompileConfig()
+    compile_calls = []
+    monkeypatch.setattr(par, "_apply_compile_v4", lambda m, *, compile_config: compile_calls.append(compile_config))
+    monkeypatch.setattr(model_module.TorchTitanV4Model, "_apply_fsdp", lambda self, **kwargs: None)
+    training = TrainingConfig(mixed_precision_param="bfloat16", mixed_precision_reduce="float32")
+    parallelism = ParallelismConfig()
+
+    monkeypatch.setattr(model_module, "compiles_under_cp", lambda ctx: False)
+    with caplog.at_level(logging.WARNING):
+        model._apply_fsdp(parallelism_context=SimpleNamespace(cp=2), training=training, parallelism=parallelism)
+    assert compile_calls == [] and "Skipping block_compile" in caplog.text
+
+    monkeypatch.setattr(model_module, "compiles_under_cp", lambda ctx: True)
+    for _ in range(2):
+        model._apply_fsdp(parallelism_context=SimpleNamespace(cp=1), training=training, parallelism=parallelism)
+    assert len(compile_calls) == 1
+
+    monkeypatch.undo()
+    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
+
+    seen_compile, seen_preload, seen_eager = [], [], []
+
+    class _EPAllToAll(AllToAllTokenDispatcher):
+        def __init__(self):
+            nn.Module.__init__(self)
+
+        @property
+        def ep_mesh(self):
+            return object()
+
+    class _Block(nn.Module):
+        def __init__(self, router=None, *, ep_all_to_all=False):
+            super().__init__()
+            self.feed_forward = SimpleNamespace() if router is None else SimpleNamespace(router=router)
+            if ep_all_to_all:
+                self.dispatcher = _EPAllToAll()
+
+        def compile(self, **kwargs):
+            seen_compile.append(kwargs)
+
+    monkeypatch.setattr(par, "configure_model_compile", lambda: None)
+    monkeypatch.setattr(compressor_override, "configure_compressors_for_compile", lambda m: seen_preload.append(m))
+    monkeypatch.setattr(
+        td_override,
+        "configure_dispatchers_for_compile",
+        lambda _m, *, eager_all_to_all: seen_eager.append(eager_all_to_all),
+    )
+    for router_cls, ep_all_to_all, exp_fullgraph, exp_eager_a2a in (
+        (RoundRobinDeepSeekV4Router, True, True, False),
+        (DeepSeekV4Router, True, False, True),
+        (DeepSeekV4Router, False, True, False),
+    ):
+        seen_compile.clear()
+        seen_preload.clear()
+        seen_eager.clear()
+        fake = SimpleNamespace(
+            layers=nn.ModuleDict({"0": _Block(), "1": _Block(object.__new__(router_cls), ep_all_to_all=ep_all_to_all)}),
+            mtp_layers=nn.ModuleList([_Block(object.__new__(router_cls), ep_all_to_all=ep_all_to_all)]),
+        )
+        par._apply_compile_v4(fake, compile_config=ModelCompileConfig(backend="inductor", fullgraph=True))
+        assert seen_preload == [fake] and seen_eager == [exp_eager_a2a]
+        assert seen_compile == [{"backend": "inductor", "fullgraph": exp_fullgraph}] * 3

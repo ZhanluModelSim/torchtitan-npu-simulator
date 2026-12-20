@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import logging
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -18,10 +19,14 @@ from torchtitan.models.deepseek_v3.mtp import MTPDecoder
 from torchtitan.models.deepseek_v4.model import DeepSeekV4Model as TorchTitanV4Model
 from torchtitan.models.deepseek_v4.model import DeepSeekV4TransformerBlock as DeepSeekV4TransformerBlock
 
+from torchtitan_npu.config import ModelCompileConfig
 from torchtitan_npu.models.common.attention_metadata import AttentionMetadataMap, GeometryAttentionMetadataMixin
+from torchtitan_npu.models.common.compile_policy import compiles_under_cp
 from torchtitan_npu.models.common.linear import SharedLinear
 
 from .mtp import _mtp_head_context
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from torchtitan.config import TrainingConfig
@@ -62,6 +67,49 @@ class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
             register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
         register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
+    def apply_model_compile(self, model_compile: ModelCompileConfig) -> None:
+        if getattr(self, "_blocks_compiled", False):
+            return
+        from .parallelize import _apply_compile_v4
+
+        _apply_compile_v4(self, compile_config=model_compile)
+        self._blocks_compiled = True
+
+    def _get_attention_metadata(
+        self,
+        positions: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        max_num_documents: int | None = None,
+        max_context_length: int | None = None,
+    ):
+        metadata = super()._get_attention_metadata(
+            positions,
+            padding_mask=padding_mask,
+            max_num_documents=max_num_documents,
+            max_context_length=max_context_length,
+        )
+        if getattr(getattr(self, "config", None), "block_compile", None) is not None:
+            for item in metadata.values():
+                tensors: list[Any] = []
+                documents = getattr(item, "documents", item)
+                if documents is not None:
+                    tensors.extend((getattr(documents, "cu_seq_q", None), getattr(documents, "cu_seq_k", None)))
+                for frame_name in ("q", "swa_k", "cmp_k"):
+                    frame = getattr(item, frame_name, None)
+                    if frame is not None:
+                        tensors.extend(
+                            (
+                                getattr(frame, "cu_seqlens", None),
+                                getattr(frame, "seqused", None),
+                                getattr(frame, "residual", None),
+                            )
+                        )
+                for tensor in tensors:
+                    if isinstance(tensor, torch.Tensor) and tensor.ndim >= 1 and tensor.shape[0] > 1:
+                        torch._dynamo.maybe_mark_dynamic(tensor, 0)
+        return metadata
+
     def _apply_fsdp(
         self,
         *,
@@ -79,6 +127,16 @@ class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
                         f"with mixed_precision_param='bfloat16', got {parameter.dtype}. "
                         "Use FP32 master parameters or mixed_precision_param='float32'."
                     )
+        block_compile = getattr(getattr(self, "config", None), "block_compile", None)
+        if block_compile is not None:
+            if compiles_under_cp(parallelism_context):
+                self.apply_model_compile(block_compile)
+            else:
+                logger.warning(
+                    "Skipping block_compile for %s: arch22 fused kernels read device row counts "
+                    "under context parallelism. Running the model eagerly.",
+                    type(self).__name__,
+                )
         if not getattr(parallelism, "disable_expert_replication", False):
             super()._apply_fsdp(
                 parallelism_context=parallelism_context,
@@ -118,6 +176,8 @@ class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
         vocab_size: int
         compress_ratios: tuple[int, ...]
         n_layers: int
+        block_compile: ModelCompileConfig | None = None
+        """Compile decoder blocks after activation remat and before FSDP."""
 
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             deepseek_v4_model = cast("DeepSeekV4Model", model)

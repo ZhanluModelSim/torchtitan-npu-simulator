@@ -5,14 +5,16 @@
 
 """DeepSeek V4 debug and reduced-model training configurations."""
 
+import os
 from typing import Literal
 
+from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ModelConfigConverter
-from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig, FullActivationRematConfig
 from torchtitan.models.common.moe import RoutedExperts
 
-from torchtitan_npu.config import OptimizerConfig
+from torchtitan_npu.config import ModelCompileConfig, OptimizerConfig
 from torchtitan_npu.config.configs import KVNormQuantizationConfig
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.common.moe import dispatcher_capacity
@@ -255,6 +257,45 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8(
     return config
 
 
+def deepseek_v4_flash_43layers_16experts_block_fp8_compile(
+    *,
+    num_mtp_layers: int = 0,
+    parallelism: ParallelismConfig | None = None,
+    seq_len: int = 4096,
+    hf_assets_path: str | None = None,
+    data_files: str = "tests/assets/c4_test/data.json",
+    per_doc_alignment: int | None = None,
+) -> TrainerEx.Config:
+    """Build 8-rank A5 block-FP8 compiled recipe with round-robin routing and selective GEMM remat."""
+    from torchtitan_npu.models.deepseek_v4.moe import RoundRobinDeepSeekV4Router
+
+    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
+        num_mtp_layers=num_mtp_layers,
+        parallelism=parallelism,
+        seq_len=seq_len,
+        hf_assets_path=hf_assets_path or os.environ.get("HF_ASSETS_PATH"),
+        data_files=data_files,
+        per_doc_alignment=per_doc_alignment,
+    )
+    model = config.model
+    assert isinstance(model, DeepSeekV4Model.Config)
+    model.block_compile = ModelCompileConfig()
+    for layer in (*model.layers, *(model.mtp_layers or ())):
+        moe = layer.feed_forward
+        moe.router = derive(moe.router, RoundRobinDeepSeekV4Router.Config)
+    # Save small dense Linears and routed_experts.w2 while recomputing the
+    # three largest activation projections (wq_b, wo_a, routed_experts.w13).
+    config.activation_remat = ActivationRematConfig(
+        save_regions=["*"],
+        recompute_regions=[
+            "*attention.wq_b*",
+            "*attention.wo_a*",
+            "*routed_experts.w13*",
+        ],
+    )
+    return config
+
+
 def deepseek_v4_flash_43layers_16experts_eager_fp8_qat(
     *,
     num_mtp_layers: int = 0,
@@ -269,7 +310,7 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8_qat(
         num_mtp_layers=num_mtp_layers,
         parallelism=parallelism,
         seq_len=seq_len,
-        hf_assets_path=hf_assets_path,
+        hf_assets_path=hf_assets_path or os.environ.get("HF_ASSETS_PATH"),
         data_files=data_files,
         per_doc_alignment=per_doc_alignment,
     )

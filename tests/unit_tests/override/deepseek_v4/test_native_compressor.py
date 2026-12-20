@@ -249,3 +249,71 @@ def test_native_compressor_partial_documents_match_independent_oracle(monkeypatc
     torch.testing.assert_close(x.grad.double(), reference_x.grad, rtol=2e-4, atol=2e-5)
     for name, parameter in module.named_parameters():
         torch.testing.assert_close(parameter.grad.double(), parameters[name].grad, rtol=2e-4, atol=2e-5)
+
+
+def test_native_compressor_aligned_metadata_and_compile_preload(monkeypatch):
+    from dataclasses import replace
+
+    from torchtitan.models.common.attention import VarlenAttentionMetadata
+
+    from torchtitan_npu.models.deepseek_v4.metadata import build_v4_metadata
+
+    seen, load_count = [], 0
+
+    def fake_kernel(x, *_args, cmp_ratio, cu_seqlens, seqused, **_kwargs):
+        seen.append((cu_seqlens.detach().clone(), seqused.detach().clone()))
+        blocks = x.reshape(x.shape[0] // cmp_ratio, cmp_ratio, -1).mean(dim=1)[:, :8]
+        return torch.cat((blocks, blocks.new_full((3, blocks.shape[-1]), 99.0)), dim=0)
+
+    def fake_load():
+        nonlocal load_count
+        load_count += 1
+        return fake_kernel
+
+    monkeypatch.setattr(ascendc, "load_compressor", fake_load)
+    config = _model_config()
+    apply_overrides(
+        OverrideConfig(
+            imports=[("torchtitan_npu.override.deepseek_v4.compressor.asc", {"fused_norm": False, "fused_rope": False})]
+        ),
+        config,
+    )
+    cfg = config.layers[0].attention.compressor
+    cfg.rope.scaling = "none"
+    cfg_unfused = copy.deepcopy(cfg)
+    cfg_unfused.fused_pooling = False
+    with torch.random.fork_rng(devices=[]):
+        fused = cfg.build()
+        fused.init_states(buffer_device=torch.device("cpu"))
+        unfused = cfg_unfused.build()
+        unfused.init_states(buffer_device=torch.device("cpu"))
+
+    ascendc.configure_compressors_for_compile(torch.nn.ModuleList([fused, unfused]))
+    assert load_count == 1 and fused._compressor_fn is fake_kernel and unfused._compressor_fn is None
+
+    positions = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3])
+    padded = torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32)
+    metadata = replace(
+        build_v4_metadata(positions, ratio=4, build_slots=False),
+        documents=VarlenAttentionMetadata(cu_seq_q=padded, cu_seq_k=padded, max_q=4, max_k=4),
+    )
+    x = torch.randn(8, 16)
+    with monkeypatch.context() as mp:
+        mp.setattr(fused, "_compress", lambda *a, **k: pytest.fail("Aligned metadata must take the fast path"))
+        eager_out = fused(x, positions, attention_metadata=metadata)
+        assert eager_out.shape == (2, fused.head_dim)
+        torch.testing.assert_close(seen[0][0], torch.tensor([0, 4, 8], dtype=torch.int32), rtol=0, atol=0)
+        torch.testing.assert_close(seen[0][1], torch.tensor([4, 4], dtype=torch.int32), rtol=0, atol=0)
+
+        compiled_meta = torch.compile(
+            lambda t, p: fused(t, p, attention_metadata=metadata), backend="eager", fullgraph=True
+        )
+        torch.testing.assert_close(compiled_meta(x, positions), eager_out)
+        assert len(seen) == 2
+
+    compiled_cu = torch.compile(lambda t, p, c: fused(t, p, c), backend="eager", fullgraph=True)
+    torch.testing.assert_close(
+        compiled_cu(x, positions, padded),
+        compiled_cu(x, positions, torch.tensor([0, 4, 8], dtype=torch.int32)),
+    )
+    assert len(seen) == 2
