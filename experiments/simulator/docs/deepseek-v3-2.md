@@ -9,7 +9,7 @@
 | `deepseek_v3_2_smoke` | 2 层，首层 dense，随后 1 层 MoE。隐藏宽度 64，注意力与索引器均为 4 头，索引 top-k 16。8 个路由专家，每 token 选 2 个，另有 1 个共享专家 | 单 rank，每微批 1 条，序列长 64 |
 | `deepseek_v3_2_full` | 61 层，前 3 层 dense，随后 58 层 MoE。隐藏宽度 7,168，128 个注意力头、64 个索引器头，索引 top-k 2,048。256 个路由专家，每 token 选 8 个，另有 1 个共享专家 | 8 个逻辑 rank，FSDP 8、EP 8，捕获 rank 0，每微批 1 条，序列长 4,096 |
 
-全量 preset 对应官方配置的主干。默认 MTP 为 0 时，嵌入和输出头各自保存权重，共有 671,877,929,216 个参数。全量配置使用词表 129,280、Q／KV 低秩维度 1,536／512、dense／专家中间宽度 18,432／2,048。官方发布配置还包含 1 层 next-token 预测与 FP8 量化参数，表中示例采用 FP32 原始参数及 BF16 计算。当前训练捕获拒绝量化。[DeepSeek-V3.2 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6/config.json)
+全量 preset 对应官方配置的主干。默认 MTP 为 0 时，嵌入和输出头各自保存权重，共有 671,877,929,216 个参数。全量配置使用词表 129,280、Q／KV 低秩维度 1,536／512、dense／专家中间宽度 18,432／2,048。官方发布配置还包含 1 层 next-token 预测与 FP8 量化参数，表中示例采用 FP32 原始参数及 BF16 计算。原生 `all_mxfp8` 可显式启用。[DeepSeek-V3.2 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6/config.json)、[MXFP8 训练捕获](dsa-mxfp8.md)
 
 按 [README](../README.md#安装与最小运行) 准备 CANN 和 sidecar 后运行以下命令。两条命令均由单进程捕获一个逻辑 rank，使用合成文本输入。显式传入序列长度以复现表中的配置。
 

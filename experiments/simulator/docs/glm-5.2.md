@@ -1,6 +1,6 @@
 # GLM-5.2 训练捕获
 
-`glm5_2_smoke` 和 `glm5_2_full` 通过标准 simulator 入口在 Meta 上生成 GLM-5.2 的训练算子图与静态显存预算。两套配置默认启用 `torchtitan_npu.override.glm5_2.sparse_attn.asc`，使用 FP32 原始参数、BF16 主干计算与 AdamW。捕获要求 PP 为 1，并关闭量化。MTP 默认关闭。
+`glm5_2_smoke` 和 `glm5_2_full` 通过标准 simulator 入口在 Meta 上生成 GLM-5.2 的训练算子图与静态显存预算。两套配置默认启用 `torchtitan_npu.override.glm5_2.sparse_attn.asc`，使用 FP32 原始参数、BF16 主干计算与 AdamW。捕获要求 PP 为 1。MTP 与 `all_mxfp8` 默认关闭。[MXFP8 训练捕获](dsa-mxfp8.md)
 
 ## 运行
 

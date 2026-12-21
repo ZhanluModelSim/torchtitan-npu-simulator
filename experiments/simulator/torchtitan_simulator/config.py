@@ -492,10 +492,6 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         raise ValueError("kimi_k31_short_sparse is specific to Kimi K3.1")
     if trainer.model_spec.name == "kimi_k3_1" and simulation.enable_quantized_training:
         raise ValueError("Kimi K3.1 capture currently supports unquantized training only")
-    if trainer.model_spec.name == "deepseek_v3_2" and simulation.enable_quantized_training:
-        raise ValueError("DeepSeek-V3.2 capture currently supports unquantized training only")
-    if trainer.model_spec.name == "glm5_2" and simulation.enable_quantized_training:
-        raise ValueError("GLM-5.2 capture currently supports unquantized training only")
     if trainer.model_spec.name not in {
         "deepseek_v3_2",
         "deepseek_v4",
@@ -714,7 +710,10 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
             adaptations.append("Kimi K3 expert MXFP8 using TorchAO-NPU")
         else:
             trainer.model_spec = apply_quantization_converter(
-                trainer.model_spec, quantization, model_compile_enabled=False
+                trainer.model_spec,
+                quantization,
+                model_compile_enabled=False,
+                override_config=trainer.override if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} else None,
             )
             adaptations.append("native TorchAO-NPU all_mxfp8 recipe; native FQN selection without simulator overrides")
     from torchtitan.config.override import apply_overrides
