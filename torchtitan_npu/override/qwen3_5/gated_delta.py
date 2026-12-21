@@ -123,7 +123,7 @@ def _causal_conv1d_varlen_tensor(
     segment_ids = boundary_mask.cumsum(dim=0)
 
     output = x_BTD * weight[:, -1].view(1, 1, -1)
-    for delay in range(1, _QWEN3_5_CONV_KERNEL_SIZE):
+    for delay in range(1, min(_QWEN3_5_CONV_KERNEL_SIZE, x_BTD.shape[1])):
         same_segment = (segment_ids[delay:] == segment_ids[:-delay]).to(x_BTD.dtype).view(1, -1, 1)
         term = x_BTD[:, :-delay, :] * weight[:, -1 - delay].view(1, 1, -1)
         output = output + F.pad(term * same_segment, (0, 0, delay, 0))

@@ -360,6 +360,34 @@ def test_fla_native_convolution_compile_uses_new_device_offsets_for_each_batch(f
     assert not torch.equal(*outputs)
 
 
+@pytest.mark.parametrize("seq_len", [1, 2, 3])
+def test_fla_native_convolution_compile_handles_short_sequences(fla, seq_len):
+    spec = model_registry("debugmodel")
+    original = next(layer.delta_net for layer in spec.model.layers if layer.delta_net is not None)
+    module = fla.operators(original, causal_conv1d=False).build()
+    conv = nn.Conv1d(3, 3, 4, groups=3, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        conv.weight.copy_(_distinct_tensor(conv.weight.shape, -6, torch.float64) / 16)
+
+    def forward(inputs, cu_seqlens):
+        return module._causal_conv(inputs, conv, cu_seqlens=cu_seqlens)
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    offsets = torch.tensor([0, seq_len], dtype=torch.long)
+    inputs = (_distinct_tensor((1, seq_len, 3), 1, torch.float64) / 8).requires_grad_()
+
+    x = F.pad(inputs.transpose(1, 2), (3, 0))
+    expected = F.silu(F.conv1d(x, conv.weight, groups=3).transpose(1, 2))
+    actual = compiled(inputs, offsets)
+
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    probe = _distinct_tensor(actual.shape, 3, torch.float64) / 16
+    actual_grads = torch.autograd.grad(actual, (inputs, conv.weight), probe)
+    expected_grads = torch.autograd.grad(expected, (inputs, conv.weight), probe)
+    for observed, reference in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(observed, reference, atol=1e-12, rtol=1e-12)
+
+
 @pytest.mark.parametrize(
     ("offsets", "error"),
     [
