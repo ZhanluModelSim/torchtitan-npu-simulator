@@ -293,6 +293,7 @@ class DeepSeekV41Model(Decoder):
         candidate_source_layer: int = 20
         candidate_topk_blocks: int = 2048
         candidate_block_size: int = 8
+        table_padding_multiple: int | None = None
 
         def update_from_config(self, *, config, **kwargs):
             parallelism = config.parallelism

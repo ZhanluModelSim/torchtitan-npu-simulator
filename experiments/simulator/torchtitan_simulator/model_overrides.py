@@ -46,6 +46,7 @@ class ModelOverrides:
     index_head_dim: int | None = None
     index_topk: int | None = None
     moe_inter_dim: int | None = None
+    table_padding_multiple: int | None = None
     hc_mult: int | None = None
     hc_sinkhorn_iters: int | None = None
     hc_eps: float | None = None
@@ -135,7 +136,12 @@ def describe_model_override_defaults(trainer, *, num_mtp_modules: int) -> dict |
         from torchtitan_npu.models.deepseek_v4_1 import describe_text_moe_geometry
 
         geometry = describe_text_moe_geometry(model_spec)
-        return _model_override_defaults(asdict(geometry)) if geometry is not None else None
+        if geometry is None:
+            return None
+        defaults = _model_override_defaults(asdict(geometry))
+        if model_spec.flavor == "deepseek_v4_1_flash_text":
+            defaults["table_padding_multiple"] = model_spec.model.table_padding_multiple
+        return defaults
     return None
 
 
@@ -305,9 +311,15 @@ def apply_model_overrides(trainer, overrides: ModelOverrides, *, num_mtp_modules
 
         geometry = describe_text_moe_geometry(model_spec)
         if geometry is not None:
-            defaults = _model_override_defaults(asdict(geometry))
+            defaults = describe_model_override_defaults(trainer, num_mtp_modules=num_mtp_modules)
+            assert defaults is not None
             changes, moe_changes = _supported_changes(overrides, defaults, model_name=model_spec.flavor)
-            rebuilt = model_registry(model_spec.flavor, moe_geometry=replace(geometry, **changes, **moe_changes))
+            padding = changes.pop("table_padding_multiple", None)
+            rebuilt = model_registry(
+                model_spec.flavor,
+                moe_geometry=replace(geometry, **changes, **moe_changes),
+                table_padding_multiple=padding,
+            )
             trainer.model_spec = replace(model_spec, model=rebuilt.model)
             trainer.optimizer._muon_profile = _v41_muon_profile(trainer.model_spec)
             return
