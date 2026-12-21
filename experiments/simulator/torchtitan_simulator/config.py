@@ -780,6 +780,7 @@ def build_meta_model(prepared: PreparedConfig):
         model.init_states(buffer_device=torch.device("meta"))
         sim = prepared.simulation
         if sim.omni_engram_residency == "npu" or sim.enable_omni_engram_prefetch:
+            from torchtitan_npu.models.omni100t.host_engram import OmniHostTable
             from torchtitan_npu.models.omni100t.layers import MemoryLayer
             from torchtitan_simulator.compat.device import MetaDeviceModule
 
@@ -789,5 +790,7 @@ def build_meta_model(prepared: PreparedConfig):
                 if isinstance(module, MemoryLayer):
                     module.lookup_stream = stream
                     if sim.omni_engram_residency == "npu":
+                        if not isinstance(module.table, OmniHostTable):
+                            raise ValueError("Device-resident Omni Engram requires a sharded table")
                         module.table.use_device_rows()
     return model

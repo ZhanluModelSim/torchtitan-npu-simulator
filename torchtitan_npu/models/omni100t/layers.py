@@ -563,7 +563,7 @@ class MoE(Module):
             ChannelDispatcher.Config(
                 num_experts=self.cfg.n_experts,
                 top_k=round(self.cfg.k_avg),
-                absorb_router_scores=self.cfg.absorb_router_scores,
+                absorb_router_scores=isinstance(self.cfg, Omni100TDsaGeometry) and self.cfg.absorb_router_scores,
             )
         )
         self.token_dispatcher.wire_meshes(ep_mesh=mesh)

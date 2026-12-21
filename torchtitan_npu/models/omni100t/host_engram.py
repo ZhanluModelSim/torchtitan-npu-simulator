@@ -44,8 +44,9 @@ class OmniHostTable(System3HostHashTable):
         """Keep the sparse training protocol but place the captured shard on device."""
         if not self.weight.is_meta:
             raise ValueError("Device-resident sharded Omni lookup requires Meta capture")
-        self.weight._engram_host_offload = False
-        self.weight._engram_device_sparse = True
+        # Parameter markers follow System3HostHashTable._mark_host_weight.
+        self.weight._engram_host_offload = False  # type: ignore[attr-defined]
+        self.weight._engram_device_sparse = True  # type: ignore[attr-defined]
 
     def shard_meta_rows(self, dims) -> None:
         if not self.weight.is_meta:
