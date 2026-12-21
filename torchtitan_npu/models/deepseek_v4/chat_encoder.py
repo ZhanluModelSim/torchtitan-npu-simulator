@@ -69,13 +69,8 @@ class DSV4ChatEncoder:
                 (index for index, message in enumerate(messages) if message.get("role") in {"user", "developer"}),
                 default=-1,
             )
-            last_context_user = max(
-                (index for index, message in enumerate(context) if message.get("role") in {"user", "developer"}),
-                default=-1,
-            )
             context_len -= sum(
-                message.get("role") == "developer" and index < last_context_user
-                for index, message in enumerate(context)
+                message.get("role") == "developer" and index < last_user for index, message in enumerate(context)
             )
             messages = [
                 message
