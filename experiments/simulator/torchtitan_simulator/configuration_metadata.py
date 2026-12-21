@@ -136,6 +136,13 @@ def _describe_presets(presets: Sequence[str]) -> dict:
         if trainer.model_spec.name == "omni100t" and trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
             mtp_count = len(trainer.model_spec.model.mtp_layers)
         model_fields = [_field(["num_mtp_modules"], "int", mtp_count, "model")]
+        if trainer.model_spec.name == "omni100t" and trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+            for key, group in (
+                ("omni_engram_residency", "memory"),
+                ("enable_omni_engram_prefetch", "execution"),
+                ("omni_absorb_router_scores", "execution"),
+            ):
+                model_fields.append(_field([key], str(declarations[key].type), getattr(simulation, key), group))
         for group, names in _GROUPS.items():
             for key in names:
                 if getattr(simulation, key) is not None:

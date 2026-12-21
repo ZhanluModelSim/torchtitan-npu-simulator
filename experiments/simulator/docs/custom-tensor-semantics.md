@@ -34,6 +34,7 @@
 | `virt.fusion_attention.default`、`fusion_attention_grad.default` | `KimiGatedMLA.forward` 已转置为 B/H/S/D；value 已 padding，不能把轴大小当作未填充的 V head dimension |
 | `virt.dsa_indexer.default`、`dsa_attention.default`、`dsa_attention_grad.default` | K3.1 选取为 B/S/index-head/feature；attention 为 B/H/S/D，分别声明 QK/V 宽度、索引、真实保存的输出和 FP32 logsumexp |
 | `virt.situ_glu.default`、`situ_glu_backward.default` | 仅末轴 `feature` 在边界明确；前轴保持 `None`，兼容 dense、共享专家和 routed expert 输入 |
+| `virt.omni_fast_weights.default`、`omni_fast_weights_backward.default` | Omni DSA 整文档单头 Delta Rule。FP32 Q/K/V 为 B/S/1/D，零对数衰减与更新门为 B/S/1。显式传入块长，Q 不缩放，仅 K 在边界外归一化。最终状态按 B/1/K/V 输出后转为 Omni 的 B/V/K。反向保存五个真实输入，接收序列输出梯度，不支持跨文档缓存梯度。 |
 | `virt.gated_delta_rule.default`、`gated_delta_rule_grad.default` | 生产 Triton-Ascend GDN 边界为 B/S/H/D（`torchtitan_npu.ops.triton.gdn`）；g、beta 为 B/S/H；`reset` 为可选 B/S bool 掩码，固定长度文本捕获由 cu_seqlens 物化，直接调用可为 None |
 | `torchtitan_npu.npu_moe_re_routing.default` | rank-major rows 转为 expert-major rows；计数矩阵为 EP rank × local expert；恢复索引为逆置换，缺 scales 时第二个输出仍为真实空张量 |
 | `torchtitan_npu.npu_moe_token_permute.default`、`npu_moe_token_permute_backward.default` | tokens 为 token × feature；indices 的公开包装契约支持 token 向量或 token × topk；输出为 routed rows |

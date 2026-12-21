@@ -140,11 +140,12 @@ def test_omni_loss_normalizes_uneven_ranks_by_each_heads_global_valid_target_cou
         torch.testing.assert_close(observed_grad, expected_head_grad)
 
 
-def test_channel_dispatch_and_grouped_experts_match_individual_projections():
+@pytest.mark.parametrize("absorb", [False, True])
+def test_channel_dispatch_and_grouped_experts_match_individual_projections(absorb):
     from torchtitan_npu.models.omni100t.layers import ChannelDispatcher, MoE, Omni100TDsaGeometry
 
     cfg = Omni100TDsaGeometry()
-    dispatcher = ChannelDispatcher(ChannelDispatcher.Config(num_experts=8, top_k=2))
+    layer_config = ChannelDispatcher.Config(num_experts=8, top_k=2, absorb_router_scores=absorb)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
         layer = MoE(cfg)
@@ -153,10 +154,8 @@ def test_channel_dispatch_and_grouped_experts_match_individual_projections():
     ids = torch.tensor([[3, 1], [3, 0], [7, 3], [7, 1]])
     widths = torch.tensor([[1, 4], [2, 1], [4, 3], [1, 2]])
     scores = torch.tensor([[0.3, 0.7], [0.6, 0.4], [0.1, 0.9], [0.5, 0.5]], requires_grad=True)
-    payload, counts, metadata = dispatcher.dispatch(
-        torch.cat((x, widths), dim=1), scores, ids, torch.tensor([1, 2, 0, 3, 0, 0, 0, 2])
-    )
-    actual = dispatcher.combine(layer._grouped_experts(payload, counts), metadata, x)
+    layer.token_dispatcher = ChannelDispatcher(layer_config)
+    actual, _ = layer._ep_experts(x, torch.cat((x, widths), dim=1), scores, ids, torch.tensor([1, 2, 0, 3, 0, 0, 0, 2]))
     rows = []
     for row in range(4):
         outputs = []
@@ -166,8 +165,11 @@ def test_channel_dispatch_and_grouped_experts_match_individual_projections():
             token = x[row].bfloat16()
             gate = F.linear(token, layer.w_gate[expert, :width].bfloat16())
             up = F.linear(token, layer.w_up[expert, :width].bfloat16())
-            value = F.linear(F.silu(gate) * up, layer.w_down[expert, :, :width].bfloat16())
-            outputs.append(value.float() * scores[row, slot])
+            hidden = F.silu(gate) * up
+            if absorb:
+                hidden = (hidden.float() * scores[row, slot]).bfloat16()
+            value = F.linear(hidden, layer.w_down[expert, :, :width].bfloat16())
+            outputs.append(value.float() if absorb else value.float() * scores[row, slot])
         rows.append(outputs[0] + outputs[1])
     expected = torch.stack(rows)
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=2e-5)

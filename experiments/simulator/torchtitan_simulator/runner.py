@@ -29,6 +29,10 @@ from torchtitan_simulator.step import run_simulation_step
 from torchtitan_simulator.warmup import warmup_training_iteration
 
 
+def _uses_sparse_gradient(parameter) -> bool:
+    return bool(getattr(parameter, "_engram_host_offload", False) or getattr(parameter, "_engram_device_sparse", False))
+
+
 def _has_pending_host_gradient(table):
     from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import _table_has_pending_grad
 
@@ -47,8 +51,8 @@ def _gradient_manifest(model, inactive_parameters=()):
     for name, parameter in logical_named_parameters(model):
         if not parameter.requires_grad:
             continue
-        if getattr(parameter, "_engram_host_offload", False):
-            # Host-offload sparse table: gradients reach SparseAdam through
+        if _uses_sparse_gradient(parameter):
+            # On both host and device, table gradients reach SparseAdam through
             # the pending sparse-grad path, never as a dense parameter grad.
             # The exemption is only valid with captured sparse work behind
             # it (PR #19 review): every table must hold a pending sparse
@@ -140,7 +144,7 @@ def _sparse_optimizer_validation(optimizers, model):
     }
     validation = {}
     for name, parameter in logical_named_parameters(model):
-        if not getattr(parameter, "_engram_host_offload", False):
+        if not _uses_sparse_gradient(parameter):
             continue
         table = host_tables.get(id(parameter))
         record = {
@@ -643,6 +647,11 @@ def _simulate(simulation, timings: HostTimings):
                 geometry = describe_model_override_defaults(config, num_mtp_modules=simulation.num_mtp_modules)
                 if geometry is not None:
                     annotations["model_configuration"]["geometry"] = geometry
+            elif config.model_spec.name == "omni100t" and config.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                geometry = config.model_spec.model.geometry
+                annotations["model_configuration"]["engram_without_ffn"] = [
+                    f"layers.{i}" for i in range(geometry.n_layers) if geometry.is_mem(i) and not geometry.has_ffn(i)
+                ]
             annotations["quantization_configuration"] = {
                 "enabled": simulation.enable_quantized_training,
                 "recipe": simulation.quantization_recipe if simulation.enable_quantized_training else None,

@@ -109,7 +109,13 @@ class RuntimeSession:
         ):
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
 
-            self.capabilities["omni_engram_host_table"] = install_system3_engram_meta_support(self.patches)
+            description = install_system3_engram_meta_support(self.patches)
+            if prepared.simulation.omni_engram_residency == "npu":
+                self.capabilities["omni_engram_device_table"] = "balanced row routing, device gather and sparse updates"
+            else:
+                self.capabilities["omni_engram_host_table"] = description
+            if prepared.simulation.enable_omni_engram_prefetch:
+                self.capabilities["omni_engram_prefetch"] = "same-layer attention and independent lookup stream"
         if prepared.trainer.model_spec.name == "system3":
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
             from torchtitan_simulator.compat.system3_fusions import install_system3_virtual_fusions
