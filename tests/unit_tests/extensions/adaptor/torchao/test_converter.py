@@ -436,15 +436,17 @@ def test_v4_kv_norm_fake_quant_traces_with_dynamic_sequence():
 
 
 def test_model_type_rejects_unknown_model_spec_name(converter_module):
-    with pytest.raises(ValueError, match=r"supports DeepSeek V4, DeepSeek V4\.1 and Qwen3\.5 model specs"):
+    with pytest.raises(ValueError, match=r"supports model specs .*deepseek_v3_2.*glm5_2.*got 'deepseek_v3'"):
         converter_module._model_type_for_spec(SimpleNamespace(name="deepseek_v3", model=object()))
 
 
 def test_model_type_comes_from_model_spec_name(converter_module):
     kinds = {
+        "deepseek_v3_2": converter_module.ModelType.DSV3_2,
         "deepseek_v4": converter_module.ModelType.DSV4,
         "deepseek_v4_1": converter_module.ModelType.DSV4_1,
         "qwen3_5": converter_module.ModelType.QWEN3_5,
+        "glm5_2": converter_module.ModelType.GLM5_2,
     }
     for spec_name, expected in kinds.items():
         assert converter_module._model_type_for_spec(SimpleNamespace(name=spec_name, model=object())) is expected
