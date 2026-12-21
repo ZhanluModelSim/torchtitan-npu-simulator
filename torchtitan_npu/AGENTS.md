@@ -14,10 +14,10 @@
 | `extensions/` | 本仓永久额外扩展、组件集成与图编译注册 | 可依赖 `patches/` 定义；不得新增对 `models/`、`override/` 或 `ops/` 的依赖 |
 | `extensions/adaptor/` | 可选外部 distribution 与本仓公开配置/模型接口的适配 | 使用公开接口；现有 patch 私有依赖是迁移债务 |
 | `override/` | `override.imports` 显式选择的 NPU/CANN 组件替换 | 可使用 `ops/`；现有对 `extensions/` 的依赖是迁移债务 |
-| `ops/` | 设备 kernel、最小启动封装与 `torch.library` 注册 | 仅实现算子所需的后端代码 |
+| `ops/` | 设备 kernel、最小启动封装与 `torch.library` 注册 | 仅实现算子所需的后端代码；不得新增对 `models/`、`extensions/` 或 `override/` 的依赖 |
 | `tools/` | 需要随 Python package 分发的 checkpoint 转换与导出工具 | 上游包与公开的本仓模型/集成 API |
 
-新增代码遵守单向边界：`extensions/` 可以依赖 `patches/`，`patches/` 不得新增对 `extensions/` 的依赖；`extensions/` 不得新增对 `models/`、`override/` 或 `ops/` 的依赖。现有反向边在架构 Agent Note 中登记并逐项收敛。
+新增代码遵守单向边界：`extensions/` 可以依赖 `patches/`，`patches/` 不得新增对 `extensions/` 的依赖；`extensions/` 不得新增对 `models/`、`override/` 或 `ops/` 的依赖；`ops/` 不得新增对 `models/`、`extensions/` 或 `override/` 的依赖。现有反向边在架构 Agent Note 中登记并逐项收敛。
 
 模型无关能力放在最通用的适用位置。不要把通用 patch、extension、算子或配置逻辑放进模型专属文件；不要为了绕开上述依赖方向增加临时 wrapper。
 

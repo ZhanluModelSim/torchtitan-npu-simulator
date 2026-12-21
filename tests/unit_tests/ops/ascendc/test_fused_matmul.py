@@ -6,8 +6,6 @@
 """CPU contracts for the A5 ``aten::baddbmm`` dispatch wrapper."""
 
 import importlib.util
-import os
-import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +14,7 @@ import pytest
 import torch
 
 from scripts.check_architecture_boundaries import collect_edges
+from tests.unit_tests.subprocess_probe import run_isolated_python
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _MODULE_REL = "torchtitan_npu/ops/ascendc/fused_matmul.py"
@@ -60,24 +59,7 @@ def test_importing_fused_matmul_does_not_load_override():
         "assert 'torchtitan_npu.override' not in sys.modules, "
         "[m for m in sys.modules if m.startswith('torchtitan_npu.override')]"
     )
-    env = os.environ.copy()
-    pythonpath_entries = [str(_REPO_ROOT)]
-    torchtitan_dir = os.environ.get("TORCHTITAN_DIR", os.path.expanduser("~/workspace/torchtitan"))
-    if os.path.isdir(torchtitan_dir):
-        pythonpath_entries.append(torchtitan_dir)
-    if env.get("PYTHONPATH"):
-        pythonpath_entries.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
-    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-    env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+    result = run_isolated_python(code, repo_root=_REPO_ROOT)
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 

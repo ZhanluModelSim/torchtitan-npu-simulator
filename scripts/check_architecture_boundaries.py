@@ -18,7 +18,7 @@ PACKAGE_ROOT = "torchtitan_npu"
 LAYER_NAMES = frozenset({"extensions", "models", "ops", "override", "patches"})
 FORBIDDEN_TARGETS = {
     "extensions": frozenset({"models", "ops", "override"}),
-    "ops": frozenset({"override"}),
+    "ops": frozenset({"extensions", "models", "override"}),
     "patches": frozenset({"extensions", "override"}),
 }
 

@@ -6,9 +6,6 @@
 """Exercise the fused HcPre override with a CPU stand-in for the CANN kernel."""
 
 import json
-import os
-import subprocess
-import sys
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +15,7 @@ import torch
 from torchtitan.config import apply_overrides
 from torchtitan.models.deepseek_v4.mhc import HcPre
 
+from tests.unit_tests.subprocess_probe import run_isolated_python
 from torchtitan_npu.ops.ascendc import mhc as mhc_ops
 from torchtitan_npu.override.deepseek_v4.mhc import ascendc
 from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
@@ -290,22 +288,5 @@ for key, expected_qualname in spec["expected_configs"].items():
     assert nodes, f"missing {{key}} nodes in config"
     assert all(node.__class__.__qualname__ == expected_qualname for node in nodes)
 """
-    env = os.environ.copy()
-    pythonpath_entries = [str(_REPO_ROOT)]
-    torchtitan_dir = os.environ.get("TORCHTITAN_DIR", os.path.expanduser("~/workspace/torchtitan"))
-    if os.path.isdir(torchtitan_dir):
-        pythonpath_entries.append(torchtitan_dir)
-    if env.get("PYTHONPATH"):
-        pythonpath_entries.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
-    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-    env["ASCEND_RT_VISIBLE_DEVICES"] = ""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+    result = run_isolated_python(code, repo_root=_REPO_ROOT)
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

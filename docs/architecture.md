@@ -28,7 +28,7 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 | `extensions/` | 本仓永久额外扩展、组件集成与图编译注册 | 可以依赖 `patches/` 提供的定义；不得新增对 `models/`、`override/` 或 `ops/` 的依赖 |
 | `extensions/adaptor/` | 可选外部 distribution 的适配器 | 使用公开配置、模型、算子或 extension API；对 patch 私有符号的现有使用为迁移债务 |
 | `override/` | `override.imports` 显式启用的 NPU/CANN 组件替换 | 可使用 `ops/`；现有对 `extensions/` 的依赖为迁移债务 |
-| `ops/` | 设备后端 kernel、最小启动封装与 `torch.library` 注册 | 仅保留实现算子所需的后端代码 |
+| `ops/` | 设备后端 kernel、最小启动封装与 `torch.library` 注册 | 仅保留实现算子所需的后端代码；不得新增对 `models/`、`extensions/` 或 `override/` 的依赖 |
 | `tools/` | 随 package 分发的 checkpoint 转换与导出工具 | 依赖公开模型与 integration API，不承载训练期自动注入 |
 
 完整训练配置位于 [`torchtitan_npu_recipes/`](../torchtitan_npu_recipes/README.md)，通过完整模块路径和配置名选择。Muon 参数匹配、compute layout 和 bucket 配置在模型对应的 recipe 中生成。模型 flavor registry、Engram 优化器 schema、数据转换函数和模型专属 trainer/engine 保留在插件中；插件实现不得反向导入 recipe。图训练组合单独放在 `torchtitan_npu_recipes/graph_trainer/`，不会因 eager recipe 的导入而自动启用。
