@@ -96,6 +96,12 @@ DeepSeek V4 和 V4.1 的 CP>1 沿用原生 `preprocess_inputs`、`context_parall
 
 ### Omni100T 主机记忆表
 
+Omni100T DSA 和 DSA Tiny 的 `omni_engram_residency` 可取 `host` 或 `npu`。显式设置后两种模式都按行分片，并用 SparseAdam 更新表。默认值 `None` 保持原配置，普通 DSA 仍使用稠密表，带 `_host` 后缀的 preset 仍使用主机分片。以下开关用于训练图捕获，不会根据设备空闲内存自动切换，也不启用真机分布式训练。
+
+- `enable_omni_engram_prefetch=True` 仅适用于分片表。每次进入记忆层时，独立流等待本层入口，使用 token ID 计算哈希并发起请求。主流执行 Attention 和归一化，在消费返回行的首次投影之前等待。重算时按本次输入重新发起查询。默认关闭。实际重叠量取决于计算和通信资源调度。
+- `npu` 在分片上执行 `index_select`，保留请求和结果的 AllToAll，省去 Engram 的行号、结果和梯度传输。SparseAdam 对命中行执行索引读写。Meta 没有实际行号，按去重前数量模拟，不能推算真实热点或去重收益。表的两份状态进入设备优化器预算，启用全局优化器状态卸载时也会计入每方向传输。
+- `host` 在一次无重算的前向中传出行号，传入 FP32 行，反向传出 FP32 梯度。以每卡 2048 个 token、2 个阶数、每阶 8 个头、行宽 1024 为例，每表传出 256 KiB 行号，传入 128 MiB 查询结果，反向另传出 128 MiB 梯度。激活和普通优化器卸载单独统计。
+
 `omni100t_dsa_host` 和 `omni100t_dsa_tiny_host` 复用 System3 的主机梯度累加、联合裁剪和 SparseAdam 边界。Omni 已按阶数和头计算行偏移。全局行号 `i` 对应 `owner = i % world_size` 和 `local_row = i // world_size`。当总行数不能整除组大小时，排在前面的余数个 rank 各多一行。主机表及其两份 FP32 状态计入 `host_param_bytes` 和 `host_optimizer_state_bytes`，不进入普通 FSDP 或普通优化器搬运量。
 
 分布式 Meta 使用 `[efsdp, ep]` 的 rank 顺序。每个非平凡维度各有一次计数、一次行号、一次查询结果、一次反向梯度交换。先按行号的低位分派到 EP，再按高位分派到专家 FSDP。查询结果沿相反顺序返回，逐跳恢复索引顺序。反向复用前向排列和分组。每跳请求数在各目的之间均分，余数从每个源的本地 rank 起轮转，保证各行各列总数相同。全组事实来源为 `omni_engram_balanced_lookup_v1`。该近似保留掩码前、去重前的所有位置，不模拟热点。

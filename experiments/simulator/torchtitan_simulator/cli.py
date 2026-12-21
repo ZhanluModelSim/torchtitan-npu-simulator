@@ -52,10 +52,28 @@ def main(argv=None):
         "--simulation.memory-offload-optimizer-states", dest="memory_offload_optimizer_states", action="store_true"
     )
     parser.add_argument(
+        "--simulation.omni-engram-residency",
+        dest="omni_engram_residency",
+        choices=["host", "npu"],
+        help="Place Omni DSA row shards on the host or device, keeping sparse routing",
+    )
+    parser.add_argument(
+        "--simulation.enable-omni-engram-prefetch",
+        dest="enable_omni_engram_prefetch",
+        action="store_true",
+        help="Launch Omni sharded lookup on a separate stream before same-layer attention",
+    )
+    parser.add_argument(
+        "--simulation.omni-absorb-router-scores",
+        dest="omni_absorb_router_scores",
+        action="store_true",
+        help="Dispatch Omni DSA EP router scores and apply them before the expert down projection",
+    )
+    parser.add_argument(
         "--simulation.enable-omni-fusion",
         dest="enable_omni_fusion",
         action="store_true",
-        help="Capture Omni100T DSA norm, rotary, causal attention, MoE reordering, SwiGLU and stream fusions",
+        help="Capture Omni100T DSA norm, rotary, causal attention, MoE, SwiGLU, streams and fast weights",
     )
     parser.add_argument(
         "--simulation.enable-bsa-fusion",

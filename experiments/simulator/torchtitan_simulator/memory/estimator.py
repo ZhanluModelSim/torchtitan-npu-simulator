@@ -138,8 +138,8 @@ def _snapshot_parameters(
                 )
             )
             if param.requires_grad and getattr(param, "grad", None) is None:
-                if host_resident:
-                    # Host-offload sparse tables are exempt from the dense
+                if host_resident or getattr(param, "_engram_device_sparse", False):
+                    # Sparse tables on either device are exempt from the dense
                     # gradient contract; their gradients reach the sparse
                     # optimizer, never ``param.grad``.
                     continue
