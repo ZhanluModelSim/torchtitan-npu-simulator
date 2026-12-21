@@ -6,7 +6,7 @@
 
 import functools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import spmd_types as spmd
 import torch
@@ -17,7 +17,7 @@ from torch.distributed.tensor import DTensor, Replicate
 from torchtitan.distributed.context_parallel import cp_shard
 from torchtitan.distributed.spmd_types import annotate_input_spmd_types
 from torchtitan.distributed.utils import get_spmd_backend
-from torchtitan.models.common import Decoder, LayerNorm, Linear
+from torchtitan.models.common import ComplexRoPE, Decoder, LayerNorm, Linear
 from torchtitan.models.common.attention import (
     AttentionMasksType,
     VarlenAttention,
@@ -39,6 +39,7 @@ from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from .document_intervals import document_intervals
+from .geometry import DsaBuildOptions, DsaGeometry, GeometryValue
 from .mtp import DsaMTPBatch, DsaMTPOutput, prepare_mtp_batch
 
 AttentionMetadata = VarlenMetadata
@@ -587,13 +588,51 @@ class DeepSeekV32Model(DeepSeekV3Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV3Model.Config):
+        geometry: DsaGeometry | None = None
+        _geometry_options: DsaBuildOptions | None = field(default=None, repr=False)
+
+        def rebuild_geometry(self, **overrides: GeometryValue) -> "DeepSeekV32Model.Config":
+            """Rebuild a preset's native tree before sharding or component conversion."""
+            if self.geometry is None or self._geometry_options is None:
+                raise ValueError("Geometry rebuilding requires a native DSA preset config.")
+            attention = self.first_attention
+            if not isinstance(attention, Attention.Config) or not isinstance(attention.rope, ComplexRoPE.Config):
+                raise ValueError("Geometry rebuilding requires the native DSA attention and RoPE configs.")
+            geometry = self.geometry.with_overrides(**overrides)
+            rebuilt = self._build_with_geometry(
+                geometry,
+                options=self._geometry_options,
+                rope=replace(attention.rope, dim=geometry.qk_rope_head_dim),
+                num_mtp_layers=len(self.mtp_layers),
+            )
+            rebuilt.enable_weight_tying = self.enable_weight_tying
+            return rebuilt
+
+        @staticmethod
+        def _build_with_geometry(
+            geometry: DsaGeometry,
+            *,
+            options: DsaBuildOptions,
+            rope: ComplexRoPE.Config,
+            num_mtp_layers: int,
+        ) -> "DeepSeekV32Model.Config":
+            from . import _build_model_from_geometry
+
+            return _build_model_from_geometry(geometry, options=options, rope=rope, num_mtp_layers=num_mtp_layers)
+
         def update_from_config(self, *, config, **kwargs):
+            parallelism = config.parallelism
+            if self.geometry is not None:
+                if self.geometry.index_n_heads % parallelism.tensor_parallel_degree:
+                    raise ValueError("tensor_parallel_degree must divide index_n_heads.")
+                has_moe = any(layer.moe is not None for layer in (*self.layers, *self.mtp_layers))
+                if has_moe and self.geometry.num_experts % parallelism.expert_parallel_degree:
+                    raise ValueError("expert_parallel_degree must divide num_experts.")
             if hasattr(config, "training"):
                 seq_len = config.training.seq_len
                 for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
                     setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
 
-            parallelism = config.parallelism
             if parallelism.context_parallel_degree > 1:
                 if parallelism.spmd_backend != "spmd_types" or parallelism.context_parallel_load_balancer is not None:
                     raise ValueError(

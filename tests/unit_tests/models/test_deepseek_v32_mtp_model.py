@@ -20,69 +20,29 @@ from tests.unit_tests.models.mtp_test_utils import (
     build_cpu_model,
     preprocess,
 )
-from torchtitan_npu.models.deepseek_v3_2 import (
-    ComplexRoPE,
-    DeepSeekV32Model,
-    Embedding,
-    Linear,
-    RMSNorm,
-    _build_dsv3_2_layers,
-    _build_mtp_layers,
-)
+from torchtitan_npu.models.deepseek_v3_2.config_registry import deepseek_v3_2_smoke
 from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan_npu.patches.torchtitan.models.deepseek_v3 import mtp as mtp_patch
 
 
-def _build_rope_config() -> ComplexRoPE.Config:
-    return ComplexRoPE.Config(
-        dim=8,
-        max_seq_len=SEQ_LEN,
-        theta=10000.0,
-        original_seq_len=SEQ_LEN,
-    )
-
-
 def _build_model_config():
-    dim = 32
-    layers = _build_dsv3_2_layers(
+    trainer = deepseek_v3_2_smoke(num_mtp_layers=1)
+    trainer.training.seq_len = SEQ_LEN
+    model = trainer.model_spec.model.rebuild_geometry(
         n_layers=1,
         n_dense_layers=1,
-        dim=dim,
-        n_heads=4,
+        dim=32,
+        vocab_size=VOCAB_SIZE,
         q_lora_rank=16,
         kv_lora_rank=8,
         qk_nope_head_dim=8,
-        qk_rope_head_dim=8,
         v_head_dim=8,
-        mscale=1.0,
-        dense_hidden_dim=64,
-        moe_hidden_dim=16,
-        num_experts=4,
-        num_shared_experts=1,
-        router_top_k=2,
-        router_score_func="softmax",
-        moe_comm_backend="standard",
-        non_blocking_capacity_factor=None,
-        rope=_build_rope_config(),
-        index_n_heads=4,
+        inter_dim=64,
         index_head_dim=8,
         index_topk=4,
     )
-    return DeepSeekV32Model.Config(
-        vocab_size=VOCAB_SIZE,
-        dim=dim,
-        tok_embeddings=Embedding.Config(
-            num_embeddings=VOCAB_SIZE,
-            embedding_dim=dim,
-        ),
-        norm=RMSNorm.Config(normalized_shape=dim),
-        lm_head=Linear.Config(
-            in_features=dim,
-            out_features=VOCAB_SIZE,
-        ),
-        layers=layers,
-        mtp_layers=_build_mtp_layers(layers[-1], dim=dim, num_mtp_layers=1),
-    )
+    model.update_from_config(config=trainer)
+    return model
 
 
 @pytest.fixture(autouse=True)

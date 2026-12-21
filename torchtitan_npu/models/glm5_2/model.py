@@ -25,8 +25,10 @@ from torchtitan_npu.models.deepseek_v3_2.model import (
 from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_prefetch
 
 if TYPE_CHECKING:
+    from torchtitan.models.common import ComplexRoPE
     from torchtitan.models.common.attention import AttentionMasksType
 
+    from torchtitan_npu.models.deepseek_v3_2.geometry import DsaBuildOptions, DsaGeometry
     from torchtitan_npu.models.deepseek_v3_2.mtp import DsaMTPBatch
     from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import AttentionMetadataMap
 
@@ -181,6 +183,18 @@ class GlmMTPAttention(GlmAttention):
 class Glm52Model(DeepSeekV32Model):
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV32Model.Config):
+        @staticmethod
+        def _build_with_geometry(
+            geometry: DsaGeometry,
+            *,
+            options: DsaBuildOptions,
+            rope: ComplexRoPE.Config,
+            num_mtp_layers: int,
+        ) -> Glm52Model.Config:
+            from . import _build_model_from_geometry
+
+            return _build_model_from_geometry(geometry, options=options, rope=rope, num_mtp_layers=num_mtp_layers)
+
         def update_from_config(self, *, config, **kwargs):
             if config.parallelism.pipeline_parallel_degree > 1:
                 raise ValueError("GLM-5.2 requires a pipeline parallel degree of one.")

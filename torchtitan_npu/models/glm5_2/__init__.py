@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import replace
 from typing import Literal
 
 from torchtitan.config import derive
@@ -18,6 +19,7 @@ from torchtitan_npu.models.deepseek_v3_2 import (
     _build_model_config,
     _post_optimizer_build_fn,
 )
+from torchtitan_npu.models.deepseek_v3_2.geometry import DsaBuildOptions, DsaGeometry, glm_index_share_pattern
 from torchtitan_npu.models.deepseek_v3_2.model import Attention, SparseInnerAttention
 from torchtitan_npu.models.deepseek_v3_2.parallelize import parallelize_deepseek_v3_2
 from torchtitan_npu.models.deepseek_v3_2.state_dict_adapter import DeepSeekV32StateDictAdapter
@@ -41,57 +43,66 @@ def _model_config(
     non_blocking_capacity_factor: float | None,
 ) -> Glm52Model.Config:
     # https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json
-    if flavor == "full":
-        layers, dim, vocab, heads = 78, 6144, 154880, 64
-        q_rank, kv_rank, nope, rope, value = 2048, 512, 192, 64, 256
-        index_heads, index_dim, index_topk = 32, 128, 2048
-        dense_ffn, expert_ffn, experts, top_k = 12288, 2048, 256, 8
-    else:
-        layers, dim, vocab, heads = 7, 64, 2048, 4
-        q_rank, kv_rank, nope, rope, value = 32, 16, 16, 8, 16
-        index_heads, index_dim, index_topk = 4, 16, 16
-        dense_ffn, expert_ffn, experts, top_k = 128, 32, 8, 2
-
-    # ComplexRoPE rotates adjacent coordinate pairs in both MLA and the indexer.
-    rotary = ComplexRoPE.Config(dim=rope, max_seq_len=1048576, theta=8_000_000.0)
-    source_layers = _build_dsv3_2_layers(
-        n_layers=layers + num_mtp_layers,
+    full = flavor == "full"
+    n_layers = 78 if full else 7
+    geometry = DsaGeometry(
+        dim=6144 if full else 64,
+        n_layers=n_layers,
+        vocab_size=154880 if full else 2048,
+        n_heads=64 if full else 4,
         n_dense_layers=3,
-        dim=dim,
-        n_heads=heads,
-        q_lora_rank=q_rank,
-        kv_lora_rank=kv_rank,
-        qk_nope_head_dim=nope,
-        qk_rope_head_dim=rope,
-        v_head_dim=value,
-        index_n_heads=index_heads,
-        index_head_dim=index_dim,
-        index_topk=index_topk,
-        dense_hidden_dim=dense_ffn,
-        moe_hidden_dim=expert_ffn,
-        num_experts=experts,
+        inter_dim=12288 if full else 128,
+        moe_inter_dim=2048 if full else 32,
+        q_lora_rank=2048 if full else 32,
+        kv_lora_rank=512 if full else 16,
+        qk_nope_head_dim=192 if full else 16,
+        qk_rope_head_dim=64 if full else 8,
+        v_head_dim=256 if full else 16,
+        index_n_heads=32 if full else 4,
+        index_head_dim=128 if full else 16,
+        index_topk=2048 if full else 16,
+        num_experts=256 if full else 8,
         num_shared_experts=1,
-        router_top_k=top_k,
-        router_score_func="sigmoid",
-        # The released router selects from all experts (one group, one selected group).
-        router_route_norm=True,
-        router_route_scale=2.5,
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
-        mscale=1.0,
-        rope=rotary,
+        top_k=8 if full else 2,
+        route_norm=True,
+        route_scale=2.5,
+        index_share_pattern=glm_index_share_pattern(n_layers),
     )
+    return _build_model_from_geometry(
+        geometry,
+        options=DsaBuildOptions(
+            moe_comm_backend=moe_comm_backend,
+            non_blocking_capacity_factor=non_blocking_capacity_factor,
+            rms_norm_eps=1e-5,
+        ),
+        # ComplexRoPE rotates adjacent coordinate pairs in both MLA and the indexer.
+        rope=ComplexRoPE.Config(dim=geometry.qk_rope_head_dim, max_seq_len=1048576, theta=8_000_000.0),
+        num_mtp_layers=num_mtp_layers,
+    )
+
+
+def _build_model_from_geometry(
+    geometry: DsaGeometry,
+    *,
+    options: DsaBuildOptions,
+    rope: ComplexRoPE.Config,
+    num_mtp_layers: int,
+) -> Glm52Model.Config:
+    pattern = geometry.index_share_pattern
+    if pattern is None:
+        raise ValueError("GLM-5.2 requires index_share_pattern.")
+    source_layers = _build_dsv3_2_layers(geometry, rope=rope, options=options, extra_mtp_layers=num_mtp_layers)
     blocks = []
     for layer, block in enumerate(source_layers):
         attention = block.attention
         assert isinstance(attention, Attention.Config)
         inner = attention.inner_attention
         assert isinstance(inner, SparseInnerAttention.Config)
-        owns_index = layer < 3 or (layer - 2) % 4 == 0 or layer == layers
+        owns_index = layer >= geometry.n_layers or pattern[layer] == 1
         indexer = attention.indexer if owns_index else None
         if indexer is not None:
             indexer.k_norm.eps = 1e-6
-            indexer.rope = ComplexRoPE.Config(dim=rope, max_seq_len=rotary.max_seq_len, theta=rotary.theta)
+            indexer.rope = replace(rope)
             indexer.weights_proj = derive(indexer.weights_proj, Float32Linear.Config)
         core = derive(
             inner,
@@ -107,15 +118,16 @@ def _model_config(
                 attention=derive(attention, GlmAttention.Config, indexer=indexer, inner_attention=core),
             )
         )
-    main_blocks: list[TransformerBlock.Config] = list(blocks[:layers])
-    base = _build_model_config(main_blocks, dim=dim, vocab_size=vocab, num_mtp_layers=0, rms_norm_eps=1e-5)
-    mtp_layers = _build_mtp_layers(blocks[-1], dim=dim, num_mtp_layers=num_mtp_layers)
+    main_blocks: list[TransformerBlock.Config] = list(blocks[: geometry.n_layers])
+    base = _build_model_config(main_blocks, geometry=geometry, options=options, num_mtp_layers=0)
+    mtp_layers = _build_mtp_layers(blocks[-1], dim=geometry.dim, num_mtp_layers=num_mtp_layers)
     if mtp_layers:
         mtp = mtp_layers[0]
         mtp.attention = derive(mtp.attention, GlmMTPAttention.Config)
-        for _, norm, _, _ in mtp.traverse(RMSNorm.Config):
-            assert isinstance(norm, RMSNorm.Config)
-            norm.eps = 1e-5
+        if options.rms_norm_eps is not None:
+            for _, norm, _, _ in mtp.traverse(RMSNorm.Config):
+                assert isinstance(norm, RMSNorm.Config)
+                norm.eps = options.rms_norm_eps
     return derive(base, Glm52Model.Config, mtp_layers=mtp_layers)
 
 
