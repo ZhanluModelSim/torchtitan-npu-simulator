@@ -108,6 +108,9 @@ def _fake_cann_ops():
     for fn_name in _FAKE_FUNCTIONS:
         setattr(ct, fn_name, _make(fn_name))
 
+    # The EP wrappers import CANN's host types when registering custom ops.
+    ct.EPHandle = type("EPHandle", (), {})
+
     ct.ops = types.ModuleType("cann_ops_transformer.ops")
     for fn_name in _FAKE_FUNCTIONS:
         setattr(ct.ops, fn_name, _make(fn_name))
@@ -121,6 +124,10 @@ def _fake_cann_ops():
     # registration side effect; an empty module satisfies that import.
     ct.mhc_post_backward_module = types.ModuleType("cann_ops_transformer.ops.mhc_post_backward")
     ct.mhc_post_backward_module.__path__ = []
+    ct.ops.mc2 = types.ModuleType("cann_ops_transformer.ops.mc2")
+    ct.ops.mc2.moonep = types.ModuleType("cann_ops_transformer.ops.mc2.moonep")
+    ct.ops.mc2.moonep.Buffer = type("Buffer", (), {})
+    ct.ops.mc2.moonep.MoonepPlan = types.SimpleNamespace
     return ct
 
 
@@ -146,6 +153,8 @@ def install():
     sys.modules["cann_ops_transformer.ops"] = recorder.ops
     sys.modules["cann_ops_transformer.ops.inplace_partial_rotary_mul"] = recorder.inplace_partial_rotary_mul_module
     sys.modules["cann_ops_transformer.ops.mhc_post_backward"] = recorder.mhc_post_backward_module
+    sys.modules["cann_ops_transformer.ops.mc2"] = recorder.ops.mc2
+    sys.modules["cann_ops_transformer.ops.mc2.moonep"] = recorder.ops.mc2.moonep
     ns = torch.ops.cann_ops_transformer
     for fn_name in _TORCH_OPS_FUNCTIONS:
         if not hasattr(ns, fn_name):

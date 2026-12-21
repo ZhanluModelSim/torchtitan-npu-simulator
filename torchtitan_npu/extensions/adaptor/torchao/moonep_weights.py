@@ -93,6 +93,10 @@ def _staged_weight(
     experts, rows = qdata.shape[:2]
     cols = master.shape[-1]
     config, activation = master.weight_config, master.activation_config
+    # MoonEP's quantized transport reconstructs the expert window for BF16
+    # grouped-MX compute.  The master parameter may remain FP32 for training,
+    # but the staged quantized wrapper must expose the compute dtype.
+    staged_dtype = torch.bfloat16
     packed_col_blocks = (cols + 63) // 64
     row_shape = (experts, rows, packed_col_blocks, 2)
     if isinstance(config, BlockMXQuantizeConfig):
@@ -102,7 +106,7 @@ def _staged_weight(
             qdata,
             scale1,
             scale2,
-            master.dtype,
+            staged_dtype,
             config,
             activation,
             pack_axis=-1 if qdata.dtype is torch.float4_e2m1fn_x2 else None,
@@ -112,7 +116,7 @@ def _staged_weight(
         value = MXTensor(
             qdata,
             scales.reshape(row_shape),
-            master.dtype,
+            staged_dtype,
             -1,
             config,
             activation,

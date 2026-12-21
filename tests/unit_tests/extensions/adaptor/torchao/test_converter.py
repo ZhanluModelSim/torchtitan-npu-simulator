@@ -558,7 +558,7 @@ def test_apply_quantization_converter_passes_model_type(converter_module, monkey
     monkeypatch.setattr(converter_module, "_recipe_converters", lambda *args, **kwargs: calls.append(kwargs) or [])
     monkeypatch.setattr(converter_module, "validate_converter_order", lambda converters: None)
 
-    model_spec = FakeModelSpec(name=model_name, model=object())
+    model_spec = FakeModelSpec(name=model_name, model=converter_module.Module.Config())
     converted = converter_module.apply_quantization_converter(
         model_spec,
         quantization_config,
@@ -698,63 +698,140 @@ def test_alltoall_quantization_reports_unresolved_scale_algorithm_without_replac
 
 
 @pytest.mark.parametrize(
-    "use_late_override",
-    [False, True],
-    ids=["deepep", "deepep-late-override"],
+    ("override_name", "override_first", "comm_format", "recipe"),
+    [
+        (None, False, "mxfp8", "all_mxfp8"),
+        ("asc_deepep", False, "mxfp8", "all_mxfp8"),
+        ("asc_moonep", False, "mxfp8", "all_block_fp8"),
+        ("asc_moonep", True, "mxfp8", "all_block_fp8"),
+        ("asc_moonep", False, None, "all_block_fp8"),
+        ("asc_moonep", False, "mxfp8", "all_mxfp8"),
+    ],
+    ids=[
+        "deepep",
+        "deepep-late-override",
+        "moonep-late-override",
+        "moonep-early-override",
+        "moonep-block-bf16-tokens",
+        "moonep-mx-mxfp8-tokens",
+    ],
 )
-def test_alltoall_quantization_preserves_deepep_backend(use_late_override, converter_module, monkeypatch):
+def test_alltoall_quantization_preserves_deepep_backend(
+    override_name, override_first, comm_format, recipe, converter_module, monkeypatch
+):
+    # The CPU test converts configs without building CANN kernels.
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", ModuleType("cann_ops_nn"))
+    monkeypatch.setitem(sys.modules, "cann_ops_nn.ops", ModuleType("cann_ops_nn.ops"))
+    cann = sys.modules["cann_ops_transformer"]
+    monkeypatch.setattr(cann, "ElasticBuffer", object, raising=False)
+    monkeypatch.setattr(cann, "EPHandle", object, raising=False)
     from torchtitan.config.override import OverrideConfig, apply_overrides
     from torchtitan.models.common.moe import RoutedExperts
 
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.extensions.adaptor.torchao import deepep_token_dispatcher
+    from torchtitan_npu.extensions.adaptor.torchao import deepep_token_dispatcher, moonep_token_dispatcher
     from torchtitan_npu.models.deepseek_v4 import model_registry
-    from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher
+    from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher, AscMoonEPTokenDispatcher
 
     monkeypatch.setattr(deepep_token_dispatcher, "_dispatcher_cache", {})
+    monkeypatch.setattr(moonep_token_dispatcher, "_dispatcher_cache", {})
     model_spec = model_registry("debugmodel", moe_comm_backend="deepep")
     for _, routed_config, _, _ in model_spec.model.traverse(RoutedExperts.Config):
         routed_config.token_dispatcher.absorb_router_scores = True
+        routed_config.token_dispatcher.expert_hidden_dim = 256
+    override_config = OverrideConfig(
+        imports=[f"torchtitan_npu.override.common.token_dispatcher.{override_name}"] if override_name else []
+    )
+    if comm_format is None:
+
+        def unexpected_alltoall_converter(*args, **kwargs):
+            pytest.fail("BF16 communication must skip the all-to-all quantization converter")
+
+        monkeypatch.setattr(converter_module.NpuAllToAllQuantizeConverter, "Config", unexpected_alltoall_converter)
+    if override_first:
+        apply_overrides(override_config, model_spec.model)
     converted = converter_module.apply_quantization_converter(
         model_spec,
         QuantizationExtensionConfig(
             enable_quantized_training=True,
-            recipe="all_mxfp8",
-            all_to_all_quant_format="mxfp8",
+            recipe=recipe,
+            all_to_all_quant_format=comm_format,
         ),
         model_compile_enabled=False,
+        override_config=None if override_first else override_config,
     )
-    if use_late_override:
+    if override_name and not override_first:
         # Match Trainer's order: converter first, explicit overrides before build.
-        apply_overrides(
-            OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc_deepep"]),
-            converted.model,
-        )
+        apply_overrides(override_config, converted.model)
     routed = list(converted.model.traverse(RoutedExperts.Config))
     assert routed
-    parent_cls = AscDeepEPTokenDispatcher
+    parent_cls = AscMoonEPTokenDispatcher if override_name == "asc_moonep" else AscDeepEPTokenDispatcher
     for _, config, _, _ in routed:
         token_dispatcher = config.token_dispatcher  # pyrefly: ignore [missing-attribute]
         dispatcher_cls = type(token_dispatcher)._owner
-        assert issubclass(dispatcher_cls, parent_cls)
-        assert dispatcher_cls.__name__ == f"MXFP8{parent_cls.__name__}"
-        assert isinstance(token_dispatcher, dispatcher_cls.Config)
+        if comm_format is None:
+            assert dispatcher_cls is parent_cls
+            assert not hasattr(token_dispatcher, "mxfp8_quant_params")
+            continue
+        if parent_cls is AscMoonEPTokenDispatcher:
+            assert dispatcher_cls is moonep_token_dispatcher.get_mxfp8_moonep_dispatcher_cls(parent_cls)
+            assert dispatcher_cls is moonep_token_dispatcher.get_mxfp8_moonep_dispatcher_cls(dispatcher_cls)
+        else:
+            assert dispatcher_cls is deepep_token_dispatcher.get_mxfp8_deepep_dispatcher_cls(parent_cls)
+        assert type(token_dispatcher) is dispatcher_cls.Config
         assert token_dispatcher.mxfp8_quant_params[0] == 32
         assert token_dispatcher.absorb_router_scores is True
-        assert dispatcher_cls._dispatch_activation_exchange is not parent_cls._dispatch_activation_exchange
+        assert token_dispatcher.expert_hidden_dim == 256
+        if parent_cls is AscMoonEPTokenDispatcher:
+            assert dispatcher_cls._dispatch_planned_tokens is not parent_cls._dispatch_planned_tokens
+        else:
+            assert dispatcher_cls._dispatch_activation_exchange is not parent_cls._dispatch_activation_exchange
         assert dispatcher_cls._combine_activation_exchange is not parent_cls._combine_activation_exchange
 
+    if parent_cls is AscMoonEPTokenDispatcher:
+        with torch.device("meta"):
+            routed_module = routed[0][1].build()
+        expected_dtype = torch.bfloat16 if comm_format is None else torch.float8_e4m3fn
+        assert routed_module.token_dispatcher._weight_dtype == expected_dtype
 
-def test_mxfp8_deepep_dispatcher_factory_is_cached_and_idempotent(monkeypatch):
-    from torchtitan_npu.extensions.adaptor.torchao import deepep_token_dispatcher
-    from torchtitan_npu.extensions.adaptor.torchao.deepep_token_dispatcher import get_mxfp8_deepep_dispatcher_cls
+
+def test_deepep_accepts_weight_layout_rejected_only_by_moonep(converter_module):
+    from torchtitan.models.common.moe import RoutedExperts
+
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.deepseek_v4 import model_registry
     from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher
 
-    monkeypatch.setattr(deepep_token_dispatcher, "_dispatcher_cache", {})
-    dispatcher_cls = get_mxfp8_deepep_dispatcher_cls(AscDeepEPTokenDispatcher)
-    assert dispatcher_cls.__name__ == "MXFP8AscDeepEPTokenDispatcher"
-    # Feeding an already-generated subclass is idempotent (no re-wrapping).
-    assert get_mxfp8_deepep_dispatcher_cls(dispatcher_cls) is dispatcher_cls
+    spec = converter_module.apply_quantization_converter(
+        model_registry("debugmodel", moe_comm_backend="deepep"),
+        QuantizationExtensionConfig(enable_quantized_training=True, recipe="all_block_fp8"),
+        model_compile_enabled=False,
+    )
+    routed = next(iter(spec.model.traverse(RoutedExperts.Config)))[1]
+    expert_quant_config = deepcopy(routed.inner_experts._torchao_npu_config)
+    expert_quant_config.weight_config.block_size = 64
+    routed.inner_experts._torchao_npu_config = expert_quant_config
+    converter_module.NpuAllToAllQuantizeConverter.Config(model_compile_enabled=False).build().convert(spec.model)
+
+    config = routed.token_dispatcher
+    assert issubclass(type(config)._owner, AscDeepEPTokenDispatcher)
+    assert config.mxfp8_quant_params[0] == 32
+    moonep_converter = converter_module.NpuAllToAllQuantizeConverter.Config(
+        model_compile_enabled=False, use_moonep=True
+    ).build()
+    with pytest.raises(ValueError, match=r"MoonEP requires.*block_size=32"):
+        moonep_converter.convert(spec.model)
+
+
+def test_moonep_quantization_rejects_standard_dispatcher(converter_module):
+    from torchtitan_npu.models.deepseek_v4 import model_registry
+
+    spec = model_registry("debugmodel", moe_comm_backend="standard")
+    converter = converter_module.NpuAllToAllQuantizeConverter.Config(
+        model_compile_enabled=False, use_moonep=True
+    ).build()
+    with pytest.raises(ValueError, match=r"requires a DeepEPTokenDispatcher.Config"):
+        converter.convert(spec.model)
 
 
 @pytest.mark.parametrize("quant_format", ["mx", "block_mx"])

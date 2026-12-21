@@ -438,9 +438,7 @@ def test_mxfp8_deepep_pre_w2_vjp_keeps_mxfp8_gradient_for_gmm(monkeypatch, mxfp8
     """Pre-W2 experts must receive the wire MXFP8 dY from combine backward."""
     from torchtitan_npu.override.common.token_dispatcher import DispatchState
 
-    grad_values = torch.tensor(
-        [[2.0, -1.0, 0.5], [0.5, 3.0, -2.0], [-2.0, 4.0, 1.0], [1.0, -0.5, 2.0]]
-    )
+    grad_values = torch.tensor([[2.0, -1.0, 0.5], [0.5, 3.0, -2.0], [-2.0, 4.0, 1.0], [1.0, -0.5, 2.0]])
     _patch_fake_combine_transport(monkeypatch, mxfp8_deepep_adaptor, grad_values)
     dispatcher = _mxfp8_dispatcher(mxfp8_deepep_adaptor, absorb_router_scores=True)
 
@@ -464,9 +462,7 @@ def test_mxfp8_deepep_pre_w2_vjp_keeps_mxfp8_gradient_for_gmm(monkeypatch, mxfp8
             return grad_output_hp @ weight, None
 
     expert_input = torch.randn(4, 3, requires_grad=True)
-    weight = torch.tensor(
-        [[1.0, 0.0, 0.5], [-0.5, 2.0, 0.0], [0.25, -1.0, 1.5]]
-    )
+    weight = torch.tensor([[1.0, 0.0, 0.5], [-0.5, 2.0, 0.0], [0.25, -1.0, 1.5]])
     routed_output = FakeGroupedMM.apply(expert_input, weight)
     metadata = DispatchState(
         recv_scores=torch.tensor([0.2, 0.3, 0.8, 0.7]),
@@ -487,9 +483,7 @@ def test_mxfp8_deepep_post_w2_vjp_dequantizes_activation_and_score_gradients(
     """Post-W2 score multiplication must consume dequantized combine dY."""
     from torchtitan_npu.override.common.token_dispatcher import DispatchState
 
-    grad_values = torch.tensor(
-        [[2.0, -1.0, 0.5], [0.5, 3.0, -2.0], [-2.0, 4.0, 1.0], [1.0, -0.5, 2.0]]
-    )
+    grad_values = torch.tensor([[2.0, -1.0, 0.5], [0.5, 3.0, -2.0], [-2.0, 4.0, 1.0], [1.0, -0.5, 2.0]])
     _patch_fake_combine_transport(monkeypatch, mxfp8_deepep_adaptor, grad_values)
     # ``_DequantizeGradient`` is defined in the payload module and resolves
     # its class/function globals there; patch both namespaces used by the
@@ -553,7 +547,7 @@ def test_mxfp8_deepep_combine_keeps_score_multiply_outside_transport(
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["high-precision", "mxfp8-payload"])
-def test_default_selective_ac_reuses_dispatch_tensor_list_outputs(deepep, cpu_dispatch_kernels, quantized, monkeypatch):
+def test_default_selective_ac_reuses_dispatch_tensor_list_outputs(monkeypatch, deepep, cpu_dispatch_kernels, quantized):
     from torchtitan.distributed.activation_checkpoint import SelectiveAC
 
     # CPU-only checkpoint inputs otherwise inherit the default accelerator for recomputation.

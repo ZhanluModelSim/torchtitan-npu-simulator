@@ -68,7 +68,7 @@ DeepSeek-V4/V4.1 不注册 `W4A8_MXFP` 或 `W8A8_MXFP8`，选择这些组合会�
 
 ### MoE all-to-all 低精度通信
 
-`--extension.quantization.all-to-all-quant-format` 默认未设置（`None`），关闭通信量化。目前只接受 `mxfp8`，用于在标准 EP `AllToAllTokenDispatcher` 或者 DeepEP `DeepEPTokenDispatcher` 路径上启用 MXFP8 token 通信。接收端会直接使用 MXFP8 数据的方向才采用低精度通信。选择 `mxfp8` 时必须同时启用 `enable-quantized-training`，且 recipe 必须是 `all_mxfp8`、`mix` 或 `all_block_fp8`。
+`--extension.quantization.all-to-all-quant-format` 默认未设置（`None`），关闭通信量化。目前只接受 `mxfp8`，用于在标准 EP `AllToAllTokenDispatcher` 或者 DeepEP `DeepEPTokenDispatcher` 路径上启用 MXFP8 token 通信, 以及在MoonEP 路径上启用MXFP8 token 通信和量化后的专家权重通信。选择 `mxfp8` 时必须同时启用 `enable-quantized-training`，且 recipe 必须是 `all_mxfp8`、`mix` 或 `all_block_fp8`。
 
 以下命令在仓库根目录启动 DeepSeek-V4 单机 8 卡示例。先按[环境要求](#环境要求)安装 TorchAO-NPU，并准备脚本所需的 Tokenizer、数据和 checkpoint 路径：
 
@@ -92,6 +92,8 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
 | combine 对应的反向 | MXFP8 | 梯度返回专家所在 rank 后按本地专家重排；grouped MM 反向直接复用沿最后一维量化的 `qdata` 和 scale 计算 dgrad。wgrad 仍需将其恢复为逻辑值，再生成沿分组 M 维的量化表示。 |
 | dispatch 对应的反向 | BF16 | 激活梯度返回原 token 所在 rank，后续反向不直接消费 MXFP8 表示。 |
 
+通信过程分别对 `qdata` 和 scale 执行一次 all-to-all，不将两者拼接为单个通信张量。通信格式配置不影响 FSDP 参数 all-gather 或梯度 reduce-scatter。权重预量化另由 `enable-fsdp-prequantize` 控制。
+
 与标准通信相比，DeepEP在通信过程中原生完成专家槽位排布（免去独立的重排）。其四个通信阶段的数据格式与用途如下：
 
 | 通信阶段 | 通信格式 | 接收后的用途 |
@@ -101,8 +103,7 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
 | combine 对应的反向 | MXFP8 | 梯度返回专家所在 rank 后直接呈本地专家排布；grouped MM 反向直接复用沿最后一维量化的 `qdata` 和 scale 计算 dgrad。wgrad 仍需将其恢复为逻辑值，再生成沿分组 M 维的量化表示。 |
 | dispatch 对应的反向 | BF16 | 激活梯度返回原 token 所在 rank，后续反向不直接消费 MXFP8 表示。 |
 
-MXFP8 通信分别对 `qdata` 和 scale 执行一次 all-to-all，不将两者拼接为单个通信张量。通信格式配置不影响 FSDP 参数 all-gather 或梯度 reduce-scatter。权重预量化另由 `enable-fsdp-prequantize` 控制。
-
+对于MoonEP低精通信，token的通信传输同DeepEP，额外会对专家权重进行量化后传输，量化方式跟随recipe配置。
 
 ## MXFP4 QAT
 

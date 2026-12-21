@@ -11,23 +11,14 @@ CANN kernels or communication between ranks.
 """
 
 import importlib
-import sys
-import types
-from typing import NamedTuple
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._library.fake_class_registry import maybe_to_fake_obj
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-
-class _FakeMoonepPlan(NamedTuple):
-    dst_n: torch.Tensor
-    cu_seqlens: torch.Tensor
-    experts_to_copy: torch.Tensor
-    src_n: torch.Tensor
-    vtopk: torch.Tensor
 
 
 @pytest.fixture(scope="module")
@@ -47,27 +38,7 @@ def moonep_ops():
             pytest.skip("PyTorch build lacks the opaque-object registration API")
         opaque_object.register_opaque_type = register_custom_class
 
-    # The shared conftest installs a call-recorder fake in place of the real
-    # ``cann_ops_transformer`` package, but it has no ``ops.mc2`` submodule.
-    # Production imports ``EPHandle`` and ``ops.mc2.moonep.Buffer/MoonepPlan``
-    # at module scope, so provide that surface before loading it.
-    cann = sys.modules["cann_ops_transformer"]
-    if not hasattr(cann, "ElasticBuffer"):
-        cann.ElasticBuffer = type("ElasticBuffer", (), {})
-    if not hasattr(cann, "EPHandle"):
-        cann.EPHandle = type("EPHandle", (), {})
-    ops_module = sys.modules["cann_ops_transformer.ops"]
-    if not hasattr(ops_module, "mc2"):
-        mc2 = types.ModuleType("cann_ops_transformer.ops.mc2")
-        mc2.__path__ = []
-        moonep_module = types.ModuleType("cann_ops_transformer.ops.mc2.moonep")
-        moonep_module.Buffer = type("Buffer", (), {})
-        moonep_module.MoonepPlan = _FakeMoonepPlan
-        mc2.moonep = moonep_module
-        ops_module.mc2 = mc2
-        sys.modules["cann_ops_transformer.ops.mc2"] = mc2
-        sys.modules["cann_ops_transformer.ops.mc2.moonep"] = moonep_module
-
+    # The shared unit-test conftest provides the fake ``ops.mc2.moonep`` surface.
     return importlib.import_module("torchtitan_npu.ops.ascendc.moonep")
 
 
@@ -130,9 +101,7 @@ def cpu_moonep_kernels(moonep_ops):
 
     def prefetch(gate, up, down, plan_handle, buffer):
         calls.append(("prefetch", gate, up, down))
-        return tuple(
-            torch.cat((weight, weight), dim=0) for weight in (gate, up, down)
-        )
+        return tuple(torch.cat((weight, weight), dim=0) for weight in (gate, up, down))
 
     def reduce(gate_grad, up_grad, down_grad, plan_handle, buffer):
         calls.append(("reduce", gate_grad, up_grad, down_grad))
@@ -143,6 +112,8 @@ def cpu_moonep_kernels(moonep_ops):
         library.impl("moonep_dispatch", dispatch)
         library.impl("moonep_dispatch_backward", dispatch_backward)
         library.impl("moonep_combine", combine)
+        library.impl("moonep_dispatch_backward", dispatch_backward)
+        library.impl("moonep_combine_backward", combine_backward)
         library.impl("moonep_combine_backward", combine_backward)
         library.impl("moonep_prefetch_weight", prefetch)
         library.impl("moonep_reduce_grad", reduce)
@@ -165,9 +136,7 @@ class _FakeBuffer:
         rows, top_k = plan.vtopk.shape
         grad_x = hidden_nvsh[:rows] * 2.0
         grad_weights = (
-            None
-            if route_weights_nvs is None
-            else route_weights_nvs[: rows * top_k].reshape(rows, top_k) + 1.0
+            None if route_weights_nvs is None else route_weights_nvs[: rows * top_k].reshape(rows, top_k) + 1.0
         )
         return grad_x, grad_weights, None
 
@@ -360,3 +329,92 @@ def test_moonep_save_op_edits_resolve(moonep_ops):
     assert torch.ops.torchtitan_npu.moonep_plan.default in save_ops
     assert torch.ops.torchtitan_npu.moonep_dispatch.default in save_ops
     assert torch.ops.torchtitan_npu.moonep_combine.default in save_ops
+
+
+class _TwoRouteBuffer:
+    """Both tokens visit both experts. The four received rows are expert-major."""
+
+    def dispatch(self, x, weights, *, plan, do_cpu_sync):
+        assert do_cpu_sync
+        self._handle_fwd = self.saved_handle = object()
+        return x.repeat(2, 1), weights.T.flatten(), plan.cu_seqlens, plan
+
+    def _combine_cached(self, *, plan, hidden_nvsh, route_weights_nvs, handle):
+        assert handle is self.saved_handle
+        combined = hidden_nvsh[:2] + hidden_nvsh[2:]
+        weights = None if route_weights_nvs is None else route_weights_nvs.reshape(2, 2).T.contiguous()
+        return combined, weights, plan
+
+    def _dispatch_cached(self, grad, *, plan, handle, do_cpu_sync):
+        assert handle is self.saved_handle
+        assert not do_cpu_sync
+        return grad.repeat(2, 1), None, plan.cu_seqlens, plan
+
+
+@pytest.mark.parametrize("num_ranks", [2, 16])
+def test_compiled_moonep_routes_hidden_and_score_gradients(moonep_ops, num_ranks):
+    buffer = moonep_ops.MoonEPBufferHandle(_TwoRouteBuffer())
+
+    def route(x, scores, cu, copies, ids):
+        recv, weights, handle = moonep_ops.dispatch(x, scores, cu, copies, ids, buffer)
+        # Give the two experts different multipliers so a score permutation
+        # changes the gradients.
+        expert_weights = torch.where(torch.arange(recv.shape[0]) < 2, 1.0, 2.0)
+        weighted = recv * (weights * expert_weights)[:, None]
+        return moonep_ops.combine(weighted, cu, copies, ids, handle, buffer, x.shape[0], weights)
+
+    x = torch.tensor([[1.0, 2.0], [4.0, 8.0]], requires_grad=True)
+    scores = torch.tensor([[0.25, 0.5], [0.5, 1.0]], requires_grad=True)
+    cu = torch.tensor([2, 4], dtype=torch.int32)
+    copies = torch.zeros((num_ranks, 1), dtype=torch.int32)
+    ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    # Exercise the production kernels on CPU with only the CANN plan and buffer replaced.
+    with torch.library._scoped_library("torchtitan_npu", "IMPL", "CPU") as library:
+        for op in (moonep_ops.dispatch, moonep_ops.combine, moonep_ops.dispatch_backward, moonep_ops.combine_backward):
+            library.impl(op._opoverload, op._init_fn)
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            output = torch.compile(route, backend="aot_eager", fullgraph=True)(x, scores, cu, copies, ids)
+            output.backward(torch.tensor([[1.0, 3.0], [2.0, 5.0]]))
+
+    torch.testing.assert_close(output, torch.tensor([[1.25, 2.5], [10.0, 20.0]]))
+    torch.testing.assert_close(x.grad, torch.tensor([[1.25, 3.75], [5.0, 12.5]]))
+    torch.testing.assert_close(scores.grad, torch.tensor([[7.0, 14.0], [48.0, 96.0]]))
+
+
+@pytest.mark.parametrize("pending", ["later-forward", "also-backward"])
+def test_combine_uses_its_saved_route_when_dispatches_overlap(moonep_ops, pending):
+    transport = _TwoRouteBuffer()
+    buffer = moonep_ops.MoonEPBufferHandle(transport)
+    values = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    cu = torch.tensor([2, 4], dtype=torch.int32)
+    scores = torch.ones(2, 2)
+    with torch.library._scoped_library("torchtitan_npu", "IMPL", "CPU") as library:
+        for op in (moonep_ops.dispatch, moonep_ops.combine):
+            library.impl(op._opoverload, op._init_fn)
+        _, recv_scores, handle = moonep_ops.dispatch(values[:2], scores, cu, ids, ids, buffer)
+        if pending == "later-forward":
+            transport._handle_fwd = object()
+        else:
+            transport._handle_bwd = object()
+        pending_fwd = transport._handle_fwd
+        result = moonep_ops.combine(values, cu, ids, ids, handle, buffer, 2, recv_scores)
+
+    torch.testing.assert_close(result, torch.tensor([[4.0, 6.0], [8.0, 10.0]]))
+    assert transport._handle_fwd is pending_fwd
+
+
+def test_moonep_combine_backward_does_not_read_fake_opaque_state(moonep_ops):
+    with FakeTensorMode() as fake_mode:
+        recv_scores = torch.empty((7,), dtype=torch.float32, device="npu")
+        cu_seqlens = torch.empty((8,), dtype=torch.int32, device="npu")
+        experts_to_copy = torch.empty((4, 2), dtype=torch.int32, device="npu")
+        vtopk = torch.empty((4, 2), dtype=torch.int32, device="npu")
+        ctx = SimpleNamespace(
+            saved_tensors=(cu_seqlens, experts_to_copy, vtopk, recv_scores),
+            handle=maybe_to_fake_obj(fake_mode, moonep_ops.MoonEPDispatchHandle(None)),
+            buffer=maybe_to_fake_obj(fake_mode, moonep_ops.MoonEPBufferHandle(None)),
+        )
+        grad_slots = moonep_ops._combine_backward(ctx, torch.empty((4, 32), device="npu"))
+
+    assert grad_slots[0].shape == (7, 32)

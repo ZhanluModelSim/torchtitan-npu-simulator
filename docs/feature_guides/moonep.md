@@ -70,7 +70,7 @@ A5 MoonEP 入口在默认的 `AC_MODE=selective` 下会一并配置 SelectiveAC 
 缓存规划结果并禁止激活重算重跑 token 通信：
 
 ```text
-torchtitan_npu.override.common.activation_checkpoint.update_save_ops={"edits":"+torch.ops.torchtitan_npu.moonep_plan.default,+torch.ops.torchtitan_npu.moonep_dispatch.default,+torch.ops.torchtitan_npu.moonep_combine.default"}
+torchtitan_npu.override.common.activation_checkpoint.update_save_ops={"edits":"+torch.ops.torchtitan_npu.moonep_plan.default,+torch.ops.torchtitan_npu.moonep_dispatch.default,+torch.ops.torchtitan_npu.moonep_dispatch_quantized.default,+torch.ops.torchtitan_npu.moonep_combine.default"}
 ```
 
 启动脚本：
@@ -89,8 +89,17 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5_moonep.sh
 
 
 MoonEP 要求 `expert_parallel_degree > 1`，不满足时 `init_buffer()` 会抛出 `ValueError`。
-专家权重传输只使用 BF16。量化 dispatcher（带
-`mxfp8_quant_params`）会被 `asc_moonep` 拒绝。
+专家权重传输支持 BF16 快照，也支持传 E4M3 MXFP8 或 BlockMX 量化后权重。
+MoonEP 低精通信还需单独安装仓内的 `experiments/torchao-npu` 包。在上述 MoonEP 配置下，用以下参数启用 MXFP8 token 通信和量化专家权重传输。示例选择 BlockMX 权重：
+
+```bash
+bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5_moonep.sh \
+    --extension.quantization.enable-quantized-training \
+    --extension.quantization.recipe=all_block_fp8 \
+    --extension.quantization.all-to-all-quant-format mxfp8
+```
+
+不启用 `all-to-all-quant-format` 时，已包装的专家权重以 BF16 快照搬运。启用时，对于如上命令，权重按照Block MX量化后传输，激活则通过mxfp8量化后传输。
 
 ## 架构
 
@@ -102,8 +111,8 @@ model config (moe_comm_backend="deepep")
       ├─ init_buffer()
       │    ├─ get_deepep_group(ep_mesh) → 专用 EP HCCL group
       │    └─ moonep.Buffer(S=..., H=..., Hp=..., K=..., E=..., num_ep_ranks=R,
-      │                     group=..., weight_dtype="bf16", grad_dtype="bf16")
-      │         （进程级单例；含 MoonEP context 与 ElasticBuffer）
+      │                     group=..., weight_dtype=self._weight_dtype, grad_dtype="bf16")
+      │         （按 weight_dtype 缓存；含 MoonEP context 与 ElasticBuffer）
       ├─ dispatch()
       │    ├─ moonep.plan(...) → vtopk / cu_seqlens / experts_to_copy / plan handle
       │    ├─ prefetch_expert_weights(...) → staged_weights（2×本地专家行快照）
@@ -112,16 +121,18 @@ model config (moe_comm_backend="deepep")
       └─ combine() → moonep.combine(...)（MoonEP 自己的 combine）
 ```
 
-所有层共享同一个 `Buffer`（单飞行使用，与旧实现共享 ElasticBuffer 的方式一致；进程级
-单例的配置约束见「通信域与容量」）。plan 和 dispatch handle 随每次调用携带，不放在
+同一 `weight_dtype` 的层共享一个 `Buffer`（单飞行使用，与旧实现共享 ElasticBuffer 的方式一致；
+进程级缓存的配置约束见「通信域与容量」）。plan 和 dispatch handle 随每次调用携带，不放在
 共享对象上。
 
 ## 组件清单
 
 | 模块 | 职责 |
 | --- | --- |
-| `override/common/token_dispatcher.py` | `AscMoonEPTokenDispatcher`、`MoonEPDispatchState`、`asc_moonep` override、Buffer 进程级单例 |
-| `ops/ascendc/moonep.py` | `torchtitan_npu::moonep_plan` / `moonep_dispatch` / `moonep_combine` / `moonep_prefetch_weight` / `moonep_reduce_grad`、`MoonEPBufferHandle`、`MoonEPPlanHandle`、`MoonEPDispatchHandle`、fake/meta 与反向 |
+| `override/common/token_dispatcher.py` | `AscMoonEPTokenDispatcher`、`MoonEPDispatchState`、`asc_moonep` override、按 `weight_dtype` 分键的 Buffer 进程级缓存 |
+| `ops/ascendc/moonep.py` | `torchtitan_npu::moonep_plan` / `moonep_dispatch` / `moonep_dispatch_quantized` / `moonep_combine` / `moonep_combine_backward_quantized` / `moonep_prefetch_weight` / `moonep_prefetch_weight_quantized` / `moonep_reduce_grad`、`MoonEPBufferHandle`、`MoonEPDispatchHandle`、fake/meta 与反向 |
+| `extensions/adaptor/torchao/moonep_token_dispatcher.py` | TorchAO MXFP8 token dispatch/combine 与 MoonEP dispatcher 适配 |
+| `extensions/adaptor/torchao/moonep_weights.py` | BF16、MXFP8 和 BlockMX 专家权重预取、快照封装与梯度归并 |
 | `patches/torchtitan/models/common/moe.py` | 给 dispatcher 传专家权重；有 `staged_weights` 时用 `functional_call` 替换 W1/W3/W2；填充 `expert_hidden_dim` |
 | `patches/torchtitan/models/common/token_dispatcher.py` | DeepEP dispatcher 配置增加 `expert_hidden_dim` 字段 |
 | `override/common/activation_checkpoint.py` | `update_save_ops`，用于把 plan/dispatch/combine 加入 SelectiveAC 保存集合 |
@@ -182,8 +193,6 @@ SwiGLU 之后、W2 之前乘 score，否则由 combine 前加权。
 `AscMoonEPTokenDispatcher.combine` 在非 absorb 模式下先乘 `recv_scores`，再调用
 `moonep.combine`；后者走 `Buffer._combine_cached`（显式 handle，纯 gather，不在传输层重复
 加权）。反向通过 `Buffer._dispatch_cached` 把 combined 梯度按同一 handle 散回接收行。
-combine 同时保存 dispatch 返回的 `recv_scores`，仅从其 shape 恢复反向接收行数，
-不依赖重算的专家中间结果，也不在 combine 内读取其数值。
 
 ### 5. reduce_grad
 
@@ -196,7 +205,7 @@ combine 同时保存 dispatch 返回的 `recv_scores`，仅从其 shape 恢复�
 
 `moonep_prefetch_weight` 的返回值是独立快照，因此反向可以在任意时刻重建；`moonep_plan`
 和 MoonEP dispatch/combine 都包含跨 rank 通信，重放会重复通信。A5 脚本在 SelectiveAC 下把
-`moonep_plan`、`moonep_dispatch`、`moonep_combine` 加入保存集合：缓存规划结果与 token
+`moonep_plan`、`moonep_dispatch`、`moonep_dispatch_quantized`、`moonep_combine` 加入保存集合：缓存规划结果与 token
 传输输出，让预取权重在重算时重建。
 
 ## 通信域与容量
@@ -206,12 +215,15 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 的明确设计（token 传输与权重预取各自使用独立的内存区域，不共享 heap）。
 
 - `Buffer` 构造时按 `(S, H, Hp, K, E, R, weight_dtype, grad_dtype, slots)` 精算 workspace；
-  当前 `weight_dtype=bf16`、`grad_dtype=bf16`、`slots=1`，3 个权重组对应 gate/up/down。
+  BF16 路径使用 `weight_dtype=torch.bfloat16`，量化路径使用
+  `weight_dtype=torch.float8_e4m3fn`，两者的 Buffer 按 dtype 分开缓存；
+  `grad_dtype=bf16`、`slots=1`，3 个权重组对应 gate/up/down。
 - workspace 是本 rank 私有的注册内存，不受 `HCCL_BUFFSIZE` / `hccl_buffer_size` 约束；
   容量不足由 `check_heap_capacity()` 在初始化阶段报错。
-- `Buffer` 按进程级单例复用（`_moonep_buffer_cache`）：同一进程内的 `deepep_group`、
-  device、`S`、`H`、`Hp`、`K`、`E` 必须一致。当前 Trainer/HSDP 的一进程一模型、
-  一个 EP group 拓扑满足该条件；同进程多模型或多 EP mesh 不属于当前支持范围。
+- `Buffer` 按进程级单例复用（`_moonep_buffer_cache`），并按 `weight_dtype` 分键；
+  同一 dtype 的缓存要求进程内 `deepep_group`、device、`S`、`H`、`Hp`、`K`、`E` 一致。
+  当前 Trainer/HSDP 的一进程一模型、一个 EP group 拓扑满足该条件；同进程多模型或多 EP mesh
+  不属于当前支持范围。
 - `grad_dtype="bf16"` 与模型专家梯度一致；重构前 grad-slot view 也使用 `grad.dtype`
   （`grad_bytes_per_elem=4` 只用于 heap 预留），`Buffer.reduce_grad` 内部以 fp32 累加后写回。
 - plan 约束：`E <= 1024`、`R <= 128`、`E % R == 0`，且 `2 * R * E * 4 <= 192 KiB`
@@ -225,9 +237,9 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 | DP shard + EP（EP>1） | 支持 | DeepSeek V4/V4.1 可使能 asc_moonep |
 | AC none / full / selective | 支持 | 集成套件三种 policy；selective 由脚本缓存 plan/dispatch/combine |
 | fused SwiGLU | 支持 | 与 MoonEP 是独立的 override，脚本同时启用 |
-| torch.compile | 支持 | ops 提供 fake/meta；dispatch 接收行数保持动态符号 |
+| torch.compile | 支持 | ops 提供 fake/meta；dispatch 接收行数保持动态符号，集成 case 覆盖 `aot_eager` 配置 |
 | PP / TP | 不支持 | 当前没有 PP/TP 组合的验证路径 |
-| 量化权重 | 不支持 | `asc_moonep` 检测到 `mxfp8_quant_params` 时直接报错 |
+| 量化权重 | 支持 | 支持 MX/BlockMX 格式量化 |
 | A3 | 不支持 | 仅 Ascend 950 支持 |
 
 ## 与其他特性的关系
@@ -239,7 +251,7 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 | fused SwiGLU | 独立 override，需要和 `asc_moonep` 同时选择；见 [融合算子](fused_ops.md) |
 | score absorption | 沿用 `absorb_router_scores`，两种模式均可运行 |
 | 激活检查点 | SelectiveAC 缓存 plan 与 MoonEP dispatch/combine；预取快照支持重算 |
-| 低精度训练 | 不支持；量化 dispatch/combine 会被拒绝 |
+| 低精度训练 | 支持token和专家权重量化传输 |
 
 ## 限制
 
@@ -250,7 +262,6 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 - 同进程多配置不支持：`Buffer` 按进程级单例复用，要求 EP group、device、S/H/Hp/K/E
   一致；详见「通信域与容量」。
 - 要求 `moe_comm_backend="deepep"` 且 `expert_parallel_degree > 1`。不支持 PP、TP。
-- 只支持 BF16 专家权重传输；量化 dispatch/combine 会被拒绝。
 - 权重传输只有一个可复用通信槽，下一层的预取会覆盖该槽；快照必须 clone。
 - plan/dispatch/combine 重放会重复跨 rank 通信；SelectiveAC 下须按脚本把三个算子加入
   保存集合。
