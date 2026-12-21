@@ -80,7 +80,15 @@ def test_deepseek_v3_2_tp_sp_checkpoint_replays_native_attention(mode, save_ops,
         assert node.inputs[dict(node.attrs["input_tensor_bindings"])["query"]].shape == (24, 2, 16)
         assert dict(node.attrs["attention_geometry"])["query_lens"] == (24,)
     assert any(node.annotations["is_recompute"] for node in nodes if node.annotations["raw_op_type"] == _INDEXER)
-    gradients = workload.iteration.schedule.annotations["gradient_validation"]
+    annotations = workload.iteration.schedule.annotations
+    index_grad = [node for node in nodes if node.annotations["raw_op_type"] == _INDEXER_GRAD]
+    assert len(index_grad) == 2
+    for node in index_grad:
+        inputs = dict(node.attrs["input_tensor_bindings"])
+        assert node.inputs[inputs["query"]].shape == (24, 2, 16)
+        assert node.inputs[inputs["softmax_max"]].shape == node.inputs[inputs["softmax_sum"]].shape == (1, 24, 2)
+    assert any("local teacher heads" in note for note in annotations["simulation_assumptions"])
+    gradients = annotations["gradient_validation"]
     assert "layers.0.attention.wkv_a.weight" in gradients
     assert "layers.0.attention.indexer.wq_b.weight" in gradients
 

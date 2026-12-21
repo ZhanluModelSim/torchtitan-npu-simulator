@@ -68,24 +68,25 @@ def _apply_v3_2_attention_sharding(attention: Attention.Config) -> None:
 
     # Indexer projections and normalization.
     indexer_cfg = attention.indexer
-    indexer_cfg.wq_b.sharding_config = ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.S(0))},
-    )
-    indexer_cfg.wk.sharding_config = ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-    )
-    indexer_cfg.weights_proj.sharding_config = ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-    )
-    indexer_cfg.k_norm.sharding_config = ShardingConfig(
-        state_shardings={
-            "weight": dense_param_placement(tp=spmd.R),
-            "bias": dense_param_placement(tp=spmd.R),
-        },
-    )
-    indexer_cfg.rope.sharding_config = ShardingConfig(
-        state_shardings={"cache": dense_param_placement(tp=spmd.R)},
-    )
+    if indexer_cfg is not None:
+        indexer_cfg.wq_b.sharding_config = ShardingConfig(
+            state_shardings={"weight": dense_param_placement(tp=spmd.S(0))},
+        )
+        indexer_cfg.wk.sharding_config = ShardingConfig(
+            state_shardings={"weight": dense_param_placement(tp=spmd.R)},
+        )
+        indexer_cfg.weights_proj.sharding_config = ShardingConfig(
+            state_shardings={"weight": dense_param_placement(tp=spmd.R)},
+        )
+        indexer_cfg.k_norm.sharding_config = ShardingConfig(
+            state_shardings={
+                "weight": dense_param_placement(tp=spmd.R),
+                "bias": dense_param_placement(tp=spmd.R),
+            },
+        )
+        indexer_cfg.rope.sharding_config = ShardingConfig(
+            state_shardings={"cache": dense_param_placement(tp=spmd.R)},
+        )
 
     # The MQA inner attention has one K/V head, which remains replicated on TP.
     inner_cfg = attention.inner_attention
@@ -118,6 +119,8 @@ def _apply_v3_2_attention_sharding(attention: Attention.Config) -> None:
     indexer_loss_cfg = (
         attention.inner_attention.indexer_loss  # pyrefly: ignore [missing-attribute]
     )
+    if indexer_loss_cfg is None:
+        return
     indexer_loss_cfg.sharding_config = ShardingConfig(
         state_shardings={"instance_acc": dense_param_placement(tp=spmd.I)},
         in_src_shardings={

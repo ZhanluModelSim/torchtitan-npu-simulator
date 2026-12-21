@@ -22,6 +22,8 @@ python -m torchtitan_simulator --config deepseek_v3_2_full --training.seq-len 40
 
 Smoke 在 A5 逻辑目标下覆盖多文档微批、TP2 序列并行与 full／selective 激活重算，以及 FSDP2 下的独立激活／优化器状态卸载和一层 MTP。通过 `--training.num-mtp-modules 1` 启用 MTP。捕获要求 CP 和 PP 均为 1。各组合见 [稀疏捕获测试](../tests/test_deepseek_v3_2_capture.py)。
 
+TP 大于 1 时，索引器 KL 接收本地 teacher 头及其 softmax 统计量。全头 KL 的数值等价性尚未验证。
+
 ## 图与静态显存
 
 每层的索引器产生稀疏索引，稀疏注意力前向、注意力反向和索引器辅助损失梯度均消费该索引。注意力前向的 softmax 统计在反向复用。捕获保留 `npu_lightning_indexer`、`npu_sparse_flash_attention`、`npu_sparse_flash_attention_grad` 和 `npu_sparse_lightning_indexer_grad_kl_loss` 算子，并记录请求长度以及因果 top-k 选中的 query/key 对数。分布式捕获按合成均衡规则分派专家 token，并保留实际调用的 collective。数据相关的专家倾斜需要真实样本验证。

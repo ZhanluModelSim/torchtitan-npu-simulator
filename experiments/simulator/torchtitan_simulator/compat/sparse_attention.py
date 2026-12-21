@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Capture the native DeepSeek-V3.2 TND attention and learned indexer on Meta."""
+"""Capture the shared native TND attention and learned indexer on Meta."""
 
 from contextvars import ContextVar
 from functools import wraps
@@ -21,7 +21,7 @@ def _geometry(query_offsets: list[int], key_offsets: list[int], topk: int) -> di
     query_lens = tuple(end - start for start, end in pairwise((0, *query_offsets)))
     key_lens = tuple(end - start for start, end in pairwise((0, *key_offsets)))
     if query_lens != key_lens:
-        raise ValueError("DeepSeek-V3.2 TND capture requires matching query/key documents")
+        raise ValueError("TND sparse attention capture requires matching query/key documents")
     # Every token selects at most topk keys from its own causal prefix.
     selected = []
     for length in query_lens:
@@ -124,7 +124,7 @@ def _native_attention_has_gradients(op) -> bool:
         return all(gradient is not None for gradient in gradients)
 
 
-def install_deepseek_v3_2_meta_support(scope: PatchScope) -> str:
+def install_tnd_sparse_attention_meta_support(scope: PatchScope) -> str:
     """Keep host offsets beside the native Meta dispatchers and restore the module bindings on exit."""
     import spmd_types
 
@@ -135,8 +135,8 @@ def install_deepseek_v3_2_meta_support(scope: PatchScope) -> str:
     if not native_autograd:
         spmd_types.register_local_autograd_function(_SparseAttentionMetaAutograd)
 
-    host_offsets = ContextVar("deepseek_v3_2_tnd_offsets", default=None)
-    original_forward = owner.AscSparseInnerAttention.forward
+    host_offsets = ContextVar("tnd_sparse_attention_offsets", default=None)
+    original_forward = owner.AscSparseInnerAttention._forward_sparse
 
     @wraps(original_forward)
     def forward(module, query, *args, attention_masks, **kwargs):
@@ -161,7 +161,7 @@ def install_deepseek_v3_2_meta_support(scope: PatchScope) -> str:
         if offsets is None:
             return vendor.npu_sparse_flash_attention(query, key, value, indices, scale, **kwargs)
         if key is not value:
-            raise RuntimeError("DeepSeek-V3.2 TND attention requires shared latent key/value")
+            raise RuntimeError("TND sparse attention requires shared latent key/value")
         facts = {**_geometry(*offsets, indices.shape[-1]), "logical_q_heads": query.shape[1], "shared_key_value": True}
         if native_autograd:
             with capture_attention_geometry("npu.npu_sparse_flash_attention.default", **facts):
@@ -188,7 +188,7 @@ def install_deepseek_v3_2_meta_support(scope: PatchScope) -> str:
         with capture_attention_geometry("npu.npu_sparse_lightning_indexer_grad_kl_loss.default", **facts):
             return call(*tensors, **kwargs)
 
-    scope.replace(owner.AscSparseInnerAttention, "forward", forward)
+    scope.replace(owner.AscSparseInnerAttention, "_forward_sparse", forward)
     scope.replace(
         owner,
         "torch_npu",

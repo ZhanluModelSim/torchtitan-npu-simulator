@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V3.2、DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V3.2、DeepSeek-V4、DeepSeek-V4.1、GLM-5.2、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 ## 从哪里开始
 
@@ -12,6 +12,7 @@
 | Python／CLI 调用、草稿字段查询、批次预检与返回对象 | [同进程接入](docs/upstream-integration.md) |
 | 判断当前配置是否在支持范围 | [能力矩阵](docs/capability-matrix.md) |
 | DeepSeek-V3.2 稀疏注意力、全量几何与验证命令 | [DeepSeek-V3.2 接入说明](docs/deepseek-v3-2.md) |
+| GLM-5.2 索引共享、全量训练配置与验证命令 | [GLM-5.2 接入说明](docs/glm-5.2.md) |
 | Qwen3-32B dense 的路线决策、验证边界与未覆盖范围 | [Qwen3 接入说明](docs/qwen3-integration.md) |
 | Kimi K3.1 的 DSA、模型入口与参考实现边界 | [Kimi K3.1 接入说明](docs/kimi-k3-1.md) |
 

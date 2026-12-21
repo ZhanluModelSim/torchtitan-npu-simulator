@@ -313,7 +313,7 @@ class SparseInnerAttention(VarlenAttention):
     @dataclass(kw_only=True, slots=True)
     class Config(VarlenAttention.Config):
         index_topk: int
-        indexer_loss: SparseIndexerLoss.Config = field(default_factory=SparseIndexerLoss.Config)
+        indexer_loss: SparseIndexerLoss.Config | None = field(default_factory=SparseIndexerLoss.Config)
 
         def build_attention_metadata(
             self,
@@ -335,7 +335,7 @@ class SparseInnerAttention(VarlenAttention):
     def __init__(self, config: Config):
         super().__init__(config)
         self.index_topk = config.index_topk
-        self.indexer_loss = config.indexer_loss.build()
+        self.indexer_loss = config.indexer_loss.build() if config.indexer_loss is not None else None
 
     def forward(  # pyrefly: ignore [bad-param-name-override]
         self,
@@ -350,36 +350,65 @@ class SparseInnerAttention(VarlenAttention):
         attention_masks: AttentionMetadata,
         scale: float,
     ) -> torch.Tensor:
-        q_BLNH = torch.cat([q_nope_BLNH, q_rope_BLNH], dim=-1)
-        k_BL1H = torch.cat([k_nope_BL1H, k_rope_BL1H], dim=-1)
-
-        topk_indices_BLqK, topk_scores_BLqK = Indexer.select(
+        return self._forward_sparse(
+            q_nope_BLNH,
+            k_nope_BL1H,
+            q_rope_BLNH,
+            k_rope_BL1H,
             idx_q_BLNH,
             idx_k_BL1H,
             idx_w_BLN,
-            attention_masks,
-            self.index_topk,
-        )
+            attention_masks=attention_masks,
+            scale=scale,
+        )[0]
+
+    def _forward_sparse(
+        self,
+        q_nope_BLNH: torch.Tensor,
+        k_nope_BL1H: torch.Tensor,
+        q_rope_BLNH: torch.Tensor,
+        k_rope_BL1H: torch.Tensor,
+        idx_q_BLNH: torch.Tensor | None,
+        idx_k_BL1H: torch.Tensor | None,
+        idx_w_BLN: torch.Tensor | None,
+        *,
+        attention_masks: AttentionMetadata,
+        scale: float,
+        sparse_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q_BLNH = torch.cat([q_nope_BLNH, q_rope_BLNH], dim=-1)
+        k_BL1H = torch.cat([k_nope_BL1H, k_rope_BL1H], dim=-1)
+
+        topk_scores = None
+        if sparse_indices is None:
+            assert idx_q_BLNH is not None and idx_k_BL1H is not None and idx_w_BLN is not None
+            sparse_indices, topk_scores = Indexer.select(
+                idx_q_BLNH,
+                idx_k_BL1H,
+                idx_w_BLN,
+                attention_masks,
+                self.index_topk,
+            )
 
         output_BLNH = self._sparse_attention(
             q_BLNH,
             k_BL1H,
-            topk_indices_BLqK,
+            sparse_indices,
             attention_masks,
             k_nope_BL1H.size(-1),
             scale,
         )
-        if self.training:
+        if self.training and topk_scores is not None and self.indexer_loss is not None:
             output_BLNH = self.indexer_loss(
                 q_BLNH.detach(),
                 k_BL1H.detach(),
                 scale,
-                topk_indices_BLqK,
-                topk_scores_BLqK,
+                sparse_indices,
+                topk_scores,
                 attention_masks,
                 carrier=output_BLNH,
             )
-        return output_BLNH
+        return output_BLNH, sparse_indices
 
     @staticmethod
     def _sparse_attention(
@@ -425,7 +454,7 @@ class Attention(V3Attention):
     class Config(V3Attention.Config):
         w_uk: BatchedLinear.Config
         w_uv: BatchedLinear.Config
-        indexer: Indexer.Config
+        indexer: Indexer.Config | None
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -433,7 +462,7 @@ class Attention(V3Attention):
 
         self.w_uk = config.w_uk.build()
         self.w_uv = config.w_uv.build()
-        self.indexer = config.indexer.build()
+        self.indexer = config.indexer.build() if config.indexer is not None else None
 
         self.register_state_dict_post_hook(self._merge_wkv_b_on_save)
         self.register_load_state_dict_pre_hook(self._split_wkv_b_on_load)
@@ -456,6 +485,22 @@ class Attention(V3Attention):
         attention_masks: AttentionMasksType,
         positions: torch.Tensor | None = None,
     ):
+        qr_BLD, q_nope, kv_nope, q_rope, k_rope = self._project_mla(x_BLD, positions)
+        idx_q, idx_k, idx_w = self._project_indexer(x_BLD, qr_BLD, positions)
+        output = self.inner_attention(
+            q_nope,
+            kv_nope,
+            q_rope,
+            k_rope,
+            idx_q,
+            idx_k,
+            idx_w,
+            attention_masks=attention_masks,
+            scale=self.softmax_scale,
+        )
+        return self._finish_mla(output)
+
+    def _project_mla(self, x_BLD: torch.Tensor, positions: torch.Tensor | None):
         bsz, seqlen, _ = x_BLD.size()
 
         qr_BLD = self.q_norm(self.wq_a(x_BLD))
@@ -477,26 +522,21 @@ class Attention(V3Attention):
         q_pe_BLNH, k_pe_BL1H = self.rope(q_pe_BLNH, k_pe_BL1H, positions)
         q_nope_BLNH = self.w_uk(q_nope_BLNH)
 
+        return qr_BLD, q_nope_BLNH, kv_nope_BL1H, q_pe_BLNH, k_pe_BL1H
+
+    def _project_indexer(self, x_BLD: torch.Tensor, qr_BLD: torch.Tensor, positions: torch.Tensor | None):
+        assert self.indexer is not None
         idx_q_BLNH, idx_k_BL1H, idx_w_BLN = self.indexer(x_BLD.detach(), qr_BLD.detach(), positions=positions)
         # ``spmd_types`` cannot yet express the required TP-CP redistribution
         # for ``idx_k``, so mark the TP transition explicitly.
         if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
             spmd.mutate_type(idx_k_BL1H, "tp", src=spmd.R, dst=spmd.I)
 
-        output_BLNH = self.inner_attention(
-            q_nope_BLNH,
-            kv_nope_BL1H,
-            q_pe_BLNH,
-            k_pe_BL1H,
-            idx_q_BLNH,
-            idx_k_BL1H,
-            idx_w_BLN,
-            attention_masks=attention_masks,
-            scale=self.softmax_scale,
-        )
+        return idx_q_BLNH, idx_k_BL1H, idx_w_BLN
 
-        output_BLNH = self.w_uv(output_BLNH)
-        output_BLNH = output_BLNH.contiguous().view(bsz, seqlen, -1)
+    def _finish_mla(self, output_BLNH: torch.Tensor):
+        bsz, seqlen = output_BLNH.shape[:2]
+        output_BLNH = self.w_uv(output_BLNH).contiguous().view(bsz, seqlen, -1)
         return self.wo(output_BLNH)
 
     @staticmethod

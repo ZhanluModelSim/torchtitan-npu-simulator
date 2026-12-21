@@ -239,6 +239,7 @@ _COMMON_OVERRIDES = [
 ]
 
 _DSV32_SPARSE_OVERRIDE = "torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc"
+_GLM52_SPARSE_OVERRIDE = "torchtitan_npu.override.glm5_2.sparse_attn.asc"
 
 _SYSTEM3_OVERRIDES = [
     # common.rms_norm.asc gates the simulator npu_rms_norm Meta bridge; the
@@ -442,6 +443,8 @@ PRESET_FACTORIES = {
     "glm5_next_reduced_2l": "torchtitan_simulator.presets.glm5_next_reduced_2l",
     "glm5_next": "torchtitan_simulator.presets.glm5_next",
     "glm5_next_910b_test": "torchtitan_simulator.presets.glm5_next_910b_test",
+    "glm5_2_smoke": "torchtitan_npu.models.glm5_2.config_registry.glm5_2_smoke",
+    "glm5_2_full": "torchtitan_npu.models.glm5_2.config_registry.glm5_2_full",
 }
 
 # GLM-5.3-Flash is NoPE (no rope override) and its KDA/DSA mixers are custom
@@ -489,6 +492,8 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         raise ValueError("Kimi K3.1 capture currently supports unquantized training only")
     if trainer.model_spec.name == "deepseek_v3_2" and simulation.enable_quantized_training:
         raise ValueError("DeepSeek-V3.2 capture currently supports unquantized training only")
+    if trainer.model_spec.name == "glm5_2" and simulation.enable_quantized_training:
+        raise ValueError("GLM-5.2 capture currently supports unquantized training only")
     if trainer.model_spec.name not in {
         "deepseek_v3_2",
         "deepseek_v4",
@@ -501,13 +506,24 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "system3",
         "sys2mot",
         "glm5_next",
+        "glm5_2",
         "omni100t",
     }:
         raise ValueError(
             "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3, sys2mot, glm5_next and omni100t"
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3, sys2mot, glm5_next, glm5_2 and omni100t"
         )
     adaptations = []
+    if trainer.model_spec.name == "glm5_2":
+        adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")
+        adaptations.append("GLM-5.2 projects indexer weights in FP32 and casts them to the native indexer input dtype")
+        if simulation.num_mtp_modules:
+            adaptations.append("GLM-5.2 MTP uses one independent full indexer and standard shifted-label cross entropy")
+    if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} and simulation.tensor_parallel_degree > 1:
+        adaptations.append(
+            "Native TP indexer KL receives the local teacher heads and softmax statistics. "
+            "Numerical equivalence to global-head KL is unverified."
+        )
     if simulation.model_overrides is not None:
         adaptations.append("typed geometry overrides rebuilt the complete native model configuration tree")
     if trainer.compile.enable:
@@ -647,6 +663,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 # fused npu_moe_token_permute/unpermute boundary applies.
                 "sys2mot": ["torchtitan_npu.override.common.token_dispatcher.asc"],
                 "glm5_next": _GLM5_NEXT_OVERRIDES,
+                "glm5_2": [*_COMMON_OVERRIDES, _GLM52_SPARSE_OVERRIDE],
                 "omni100t": [],
             }[trainer.model_spec.name]
         )
@@ -702,12 +719,15 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
     except ValueError as exc:
         raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     prepared = prepare_config(simulation)
-    if prepared.trainer.model_spec.name == "deepseek_v3_2" and not any(
-        override_target(entry) == _DSV32_SPARSE_OVERRIDE for entry in prepared.trainer.override.imports
+    sparse_override = {"deepseek_v3_2": _DSV32_SPARSE_OVERRIDE, "glm5_2": _GLM52_SPARSE_OVERRIDE}.get(
+        prepared.trainer.model_spec.name
+    )
+    if sparse_override is not None and not any(
+        override_target(entry) == sparse_override for entry in prepared.trainer.override.imports
     ):
         raise ConfigurationCheckError(
             "capture_backend",
-            "DeepSeek-V3.2 capture requires the native AscendC sparse-attention override",
+            f"Capture requires the native AscendC sparse-attention override {sparse_override!r}",
             "override_imports",
         )
     try:

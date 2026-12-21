@@ -220,7 +220,7 @@ class AscSparseInnerAttention(VarlenAttention):
     @dataclass(kw_only=True, slots=True)
     class Config(VarlenAttention.Config):
         index_topk: int
-        indexer_loss: AscSparseIndexerLoss.Config
+        indexer_loss: AscSparseIndexerLoss.Config | None
 
         def build_attention_metadata(
             self,
@@ -243,7 +243,7 @@ class AscSparseInnerAttention(VarlenAttention):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.index_topk = config.index_topk
-        self.indexer_loss = AscSparseIndexerLoss(config.indexer_loss)
+        self.indexer_loss = AscSparseIndexerLoss(config.indexer_loss) if config.indexer_loss is not None else None
 
     def forward(  # pyrefly: ignore [bad-param-name-override]
         self,
@@ -258,9 +258,34 @@ class AscSparseInnerAttention(VarlenAttention):
         attention_masks: AscVarlenMetadata,
         scale: float,
     ) -> torch.Tensor:
+        return self._forward_sparse(
+            q_nope_BLNH,
+            k_nope_BL1H,
+            q_rope_BLNH,
+            k_rope_BL1H,
+            idx_q_BLNH,
+            idx_k_BL1H,
+            idx_w_BLN,
+            attention_masks=attention_masks,
+            scale=scale,
+        )[0]
+
+    def _forward_sparse(
+        self,
+        q_nope_BLNH: torch.Tensor,
+        k_nope_BL1H: torch.Tensor,
+        q_rope_BLNH: torch.Tensor,
+        k_rope_BL1H: torch.Tensor,
+        idx_q_BLNH: torch.Tensor | None,
+        idx_k_BL1H: torch.Tensor | None,
+        idx_w_BLN: torch.Tensor | None,
+        *,
+        attention_masks: AscVarlenMetadata,
+        scale: float,
+        sparse_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         B, L_q, N, _ = q_nope_BLNH.shape
         _, L_k, _, _ = k_nope_BL1H.shape
-        _, _, N2, _ = idx_q_BLNH.shape
         T_q = B * L_q
         T_k = B * L_k
 
@@ -268,26 +293,30 @@ class AscSparseInnerAttention(VarlenAttention):
         k_nope_T1H = k_nope_BL1H.reshape(T_k, 1, -1)
         q_rope_TNH = q_rope_BLNH.reshape(T_q, N, -1)
         k_rope_T1H = k_rope_BL1H.reshape(T_k, 1, -1)
-        idx_q_TNH = idx_q_BLNH.reshape(T_q, N2, -1)
-        idx_k_T1H = idx_k_BL1H.reshape(T_k, 1, -1)
-        idx_w_TN = idx_w_BLN.reshape(T_q, N2)
 
         varlen_meta = attention_masks.varlen_meta
         cu_seq_q_1 = varlen_meta.cu_seq_q[1:]
         cu_seq_k_1 = varlen_meta.cu_seq_k[1:]
 
-        sparse_indices, _ = torch_npu.npu_lightning_indexer(
-            idx_q_TNH,
-            idx_k_T1H,
-            idx_w_TN,
-            actual_seq_lengths_query=cu_seq_q_1,
-            actual_seq_lengths_key=cu_seq_k_1,
-            layout_query="TND",
-            layout_key="TND",
-            sparse_count=self.index_topk,
-            sparse_mode=3,
-            return_value=False,
-        )
+        indexer_inputs = None
+        if sparse_indices is None:
+            assert idx_q_BLNH is not None and idx_k_BL1H is not None and idx_w_BLN is not None
+            N2 = idx_q_BLNH.size(2)
+            indexer_inputs = (
+                idx_q_BLNH.reshape(T_q, N2, -1),
+                idx_k_BL1H.reshape(T_k, 1, -1),
+                idx_w_BLN.reshape(T_q, N2),
+            )
+            sparse_indices, _ = torch_npu.npu_lightning_indexer(
+                *indexer_inputs,
+                actual_seq_lengths_query=cu_seq_q_1,
+                actual_seq_lengths_key=cu_seq_k_1,
+                layout_query="TND",
+                layout_key="TND",
+                sparse_count=self.index_topk,
+                sparse_mode=3,
+                return_value=False,
+            )
 
         output_TNH, softmax_max, softmax_sum = torch_npu.npu_sparse_flash_attention(
             q_nope_TNH,
@@ -306,13 +335,11 @@ class AscSparseInnerAttention(VarlenAttention):
             return_softmax_lse=True,
         )
 
-        if self.training:
+        if self.training and indexer_inputs is not None and self.indexer_loss is not None:
             output_TNH = self.indexer_loss(
                 q_nope_TNH,
                 k_nope_T1H,
-                idx_q_TNH,
-                idx_k_T1H,
-                idx_w_TN,
+                *indexer_inputs,
                 sparse_indices,
                 softmax_max,
                 softmax_sum,
@@ -324,7 +351,7 @@ class AscSparseInnerAttention(VarlenAttention):
                 carrier=output_TNH,
             )
 
-        return output_TNH.reshape(B, L_q, N, -1)
+        return output_TNH.reshape(B, L_q, N, -1), sparse_indices
 
 
 # ---------------------------------------------------------------------------
