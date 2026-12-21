@@ -20,7 +20,14 @@ python -m torchtitan_simulator --config deepseek_v3_2_full --training.seq-len 40
   --parallelism.expert-parallel-degree 8
 ```
 
-Smoke 在 A5 逻辑目标下覆盖多文档微批、TP2 序列并行与 full／selective 激活重算，以及 FSDP2 下的独立激活／优化器状态卸载和一层 MTP。通过 `--training.num-mtp-modules 1` 启用 MTP。捕获要求 CP 和 PP 均为 1。各组合见 [稀疏捕获测试](../tests/test_deepseek_v3_2_capture.py)。
+Smoke 在 A5 逻辑目标下覆盖多文档微批、TP2 序列并行与 full／selective 激活重算，以及 FSDP2 下的独立激活／优化器状态卸载和一层 MTP。通过 `--training.num-mtp-modules 1` 启用 MTP。捕获要求 PP 为 1。各组合见[稀疏捕获测试](../tests/test_deepseek_v3_2_capture.py)。
+
+通过以下设置捕获 CP2 的 rank 1。输入序列长度需能被 CP 度整除。内置 preset 的主干 loss 使用默认 8 块与 CP 本地序列长度的最大公约数，分块变化记录在 `simulation_assumptions`。自定义工厂的分块数需整除本地序列长度。启用单层 MTP 时，token 和标签在整条序列上先移位，再沿 CP 切分。[捕获契约](capture-runtime.md#上下文并行)、[CP 捕获测试](../tests/test_tnd_sparse_context_parallel.py)
+
+```bash
+python -m torchtitan_simulator --config deepseek_v3_2_smoke --training.seq-len 64 \
+  --simulation.world-size 2 --simulation.logical-rank 1 --parallelism.context-parallel-degree 2
+```
 
 TP 大于 1 时，索引器 KL 接收本地 teacher 头及其 softmax 统计量。全头 KL 的数值等价性尚未验证。
 

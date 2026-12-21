@@ -221,18 +221,10 @@ def test_glm5_2_full_meta_parameters_match_published_main_trunk():
     assert parameters["layers.3.attention.w_uv.weight"].shape == (16384, 512)
 
 
-@pytest.mark.parametrize(
-    ("settings", "message"),
-    [
-        ({"world_size": 2, "context_parallel_degree": 2}, "context parallel"),
-        ({"num_mtp_modules": 2}, "zero or one MTP layer"),
-    ],
-    ids=("context-parallel", "mtp"),
-)
-def test_glm5_2_rejects_unsupported_configuration_before_capture(settings, message):
-    config = SimulationConfig(config="glm5_2_smoke", **settings)
+def test_glm5_2_rejects_multiple_mtp_layers_before_capture():
+    config = SimulationConfig(config="glm5_2_smoke", num_mtp_modules=2)
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="zero or one MTP layer"):
         prepare_capture_config(config)
 
 

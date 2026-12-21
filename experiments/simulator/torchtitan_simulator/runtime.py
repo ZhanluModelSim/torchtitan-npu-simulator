@@ -47,11 +47,16 @@ class RuntimeSession:
         imports = prepared.trainer.override.imports
         import_targets = [override_target(entry) for entry in imports]
         if prepared.trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"}:
-            from torchtitan_simulator.compat.sparse_attention import install_tnd_sparse_attention_meta_support
+            from torchtitan_simulator.compat.sparse_attention import (
+                install_tnd_sparse_attention_meta_support,
+                observe_tnd_sparse_cp,
+            )
 
             self.capabilities[f"{prepared.trainer.model_spec.name}_sparse_autograd"] = (
                 install_tnd_sparse_attention_meta_support(self.patches)
             )
+            if prepared.simulation.context_parallel_degree > 1:
+                observe_tnd_sparse_cp(self.patches)
         if prepared.simulation.enable_quantized_training or any(
             target.startswith("torchtitan_npu.override.common.swiglu_group.") for target in import_targets
         ):

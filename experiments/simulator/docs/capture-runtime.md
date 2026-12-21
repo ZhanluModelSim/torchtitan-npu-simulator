@@ -90,6 +90,12 @@ Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域�
 
 缺实际组、归约或完整 split 通过 `unresolved_fields` 表示，下游据此保留预测缺口。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)。这些测试验证捕获契约，设备数值与通信性能需在真实硬件上独立验证。
 
+### 上下文并行
+
+DeepSeek-V3.2 和 GLM-5.2 通过原生 `preprocess_inputs` 连续切分查询。前向保留潜在 KV、RoPE key 和 Full 层索引器 key 的原生 all-gather。每个相交文档的 KV 使用从文档起点到本 rank 查询片段终点的前缀。因果掩码从各片段末端对齐，查询只能看见原文档内截至该位置的 key。反向保留 gather 对应的 reduce-scatter 及数据依赖。原生 SPMD 的 CP 轴标记同时记录到 gather 和反向 reduce-scatter，即使 CP 与 FSDP 共用进程组，原始组名也与通信维度一并保留。
+
+TND 算子的 `attention_geometry` 保留 `query_lens`、`kv_lens` 和 `causal_prefix_lens`。每段的稠密对数是查询长度乘以 KV 长度。索引选择对第 `i` 个查询的位置，从 1 开始计数，最多选择 `min(topk, causal_prefix_lens + i)` 个 key。Meta 记录张量、偏移和通信事实。融合设备算子可运行是此捕获的前提，设备数值与性能需另行验证。
+
 DeepSeek V4 和 V4.1 的 CP>1 沿用原生 `preprocess_inputs`、`context_parallel.py` 和文档布局 planner。观察器在并行化前安装，在原生 permutation 生成后绑定；从 permutation 和文档区间计算全组 A2A 收发事实，并用本 rank 的原生 split 校验。前向、重算和反向均保留事实，异常退出恢复原生方法。分片计数及不可变矩阵按排列和边界缓存，carry 几何按 CP 度复用，不为每个 rank 重跑完整 planner；每次重新绑定 permutation 都使用独立的缓存状态。
 
 观察器的张量构造、转置和矩阵转换放在 `host_only_work()` 内，不进入设备图或静态内存事件。`collective_fact_scope` 只包围原生窗口交换，不覆盖内部 attention 的其他通信。回归分别比较有／无观察器的算子序列和依赖边，并核对跨压缩块、空分片、非对称窗口、cp=1／cp=2 的有效 token 与因果范围，以及 V4.1 源层 cmp_k、idx_k 的 AllGather、反向 ReduceScatter 和依赖。Meta 结果不证明真实设备数值或 HCCL 性能。

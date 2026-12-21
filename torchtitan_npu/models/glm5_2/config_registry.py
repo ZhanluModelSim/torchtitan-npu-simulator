@@ -5,21 +5,22 @@
 
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optimizer import default_adamw
-from torchtitan.config import TrainingConfig
+from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.config_utils import decoder_vocab_size
-from torchtitan.models.deepseek_v3.mtp import MTPLoss
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
+
+from torchtitan_npu.models.deepseek_v3_2.mtp import DsaMTPLoss
 
 from . import model_registry
 
 
-def _training_loss(model: ModelSpec, *, num_mtp_layers: int) -> ChunkedLossWrapper.Config | MTPLoss.Config:
+def _training_loss(model: ModelSpec, *, num_mtp_layers: int) -> ChunkedLossWrapper.Config | DsaMTPLoss.Config:
     vocab_size = decoder_vocab_size(model)
     if num_mtp_layers:
-        return MTPLoss.Config(global_vocab_size=vocab_size)
+        return DsaMTPLoss.Config(global_vocab_size=vocab_size)
     return ChunkedLossWrapper.Config(loss_fn=CrossEntropyLoss.Config(global_vocab_size=vocab_size))
 
 
@@ -27,6 +28,7 @@ def glm5_2_smoke(*, num_mtp_layers: int = 0) -> Trainer.Config:
     model = model_registry("smoke", num_mtp_layers=num_mtp_layers)
     return Trainer.Config(
         model_spec=model,
+        parallelism=ParallelismConfig(context_parallel_load_balancer=None),
         loss=_training_loss(model, num_mtp_layers=num_mtp_layers),
         hf_assets_path="./tests/assets/deepseek_v3",
         dataloader=HuggingFaceTextDataLoader.Config(dataset="c4_test"),
@@ -39,6 +41,7 @@ def glm5_2_full(*, num_mtp_layers: int = 0) -> Trainer.Config:
     model = model_registry("full", num_mtp_layers=num_mtp_layers)
     return Trainer.Config(
         model_spec=model,
+        parallelism=ParallelismConfig(context_parallel_load_balancer=None),
         loss=_training_loss(model, num_mtp_layers=num_mtp_layers),
         hf_assets_path="./assets/hf/GLM-5.2",
         dataloader=HuggingFaceTextDataLoader.Config(dataset="c4"),

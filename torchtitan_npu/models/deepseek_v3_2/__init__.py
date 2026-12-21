@@ -219,6 +219,7 @@ def _build_model_config(
     )
     if rms_norm_eps is not None:
         for _, norm, _, _ in config.traverse(RMSNorm.Config):
+            assert isinstance(norm, RMSNorm.Config)
             norm.eps = rms_norm_eps
     return config
 

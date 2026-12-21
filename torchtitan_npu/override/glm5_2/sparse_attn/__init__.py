@@ -36,7 +36,7 @@ class AscGlmSparseInnerAttention(AscSparseInnerAttention):
         attention_masks: AscVarlenMetadata,
         scale: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_sparse(
+        output, indices = self._forward_sparse(
             q_nope_BLNH,
             k_nope_BL1H,
             q_rope_BLNH,
@@ -49,6 +49,9 @@ class AscGlmSparseInnerAttention(AscSparseInnerAttention):
             attention_masks=attention_masks,
             scale=scale,
         )
+        # CP shards the sequence dimension. Keep B and L separate across the
+        # local-map boundary while retaining the kernel's original storage.
+        return output, indices.unflatten(0, q_nope_BLNH.shape[:2])
 
 
 class AscGlmSharedSparseInnerAttention(AscSparseInnerAttention):
@@ -77,7 +80,7 @@ class AscGlmSharedSparseInnerAttention(AscSparseInnerAttention):
             None,
             attention_masks=attention_masks,
             scale=scale,
-            sparse_indices=sparse_indices,
+            sparse_indices=sparse_indices.flatten(0, 1),
         )[0]
 
 

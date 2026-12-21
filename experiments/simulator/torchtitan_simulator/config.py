@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
+from math import gcd
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -240,6 +241,7 @@ _COMMON_OVERRIDES = [
 
 _DSV32_SPARSE_OVERRIDE = "torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc"
 _GLM52_SPARSE_OVERRIDE = "torchtitan_npu.override.glm5_2.sparse_attn.asc"
+_DSA_CP_PRESETS = {"deepseek_v3_2_smoke", "deepseek_v3_2_full", "glm5_2_smoke", "glm5_2_full"}
 
 _SYSTEM3_OVERRIDES = [
     # common.rms_norm.asc gates the simulator npu_rms_norm Meta bridge; the
@@ -546,6 +548,25 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "expert_parallel_degree",
     ):
         setattr(trainer.parallelism, name, getattr(simulation, name))
+    if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} and simulation.context_parallel_degree > 1:
+        trainer.parallelism.context_parallel_load_balancer = None
+        adaptations.append(
+            "TND sparse CP uses contiguous queries, full latent KV and index-key all-gathers, "
+            "and document-local end-aligned KV prefixes. Fused device kernel execution is assumed."
+        )
+        if simulation.config in _DSA_CP_PRESETS and simulation.seq_len % simulation.context_parallel_degree == 0:
+            from torchtitan.components.loss import ChunkedLossWrapper
+
+            loss = trainer.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                local_seq_len = simulation.seq_len // simulation.context_parallel_degree
+                chunks = gcd(loss.num_chunks, local_seq_len)
+                if chunks != loss.num_chunks:
+                    adaptations.append(
+                        f"Native chunked loss uses {chunks} chunks instead of the preset default {loss.num_chunks} "
+                        f"for CP-local sequence length {local_seq_len}."
+                    )
+                    trainer.loss = replace(loss, num_chunks=chunks)
     if trainer.model_spec.name == "qwen3_5" and simulation.context_parallel_degree > 1:
         # The production CP recipe uses the varlen consumer for both hybrid
         # branches. Keep the existing reduced geometry and text parallelizer.
@@ -730,6 +751,18 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
             f"Capture requires the native AscendC sparse-attention override {sparse_override!r}",
             "override_imports",
         )
+    if sparse_override is not None and simulation.context_parallel_degree > 1:
+        from torchtitan.components.loss import ChunkedLossWrapper
+
+        loss = prepared.trainer.loss
+        local_seq_len = simulation.seq_len // simulation.context_parallel_degree
+        if isinstance(loss, ChunkedLossWrapper.Config) and local_seq_len % loss.num_chunks:
+            raise ConfigurationCheckError(
+                "capture_context_sequence",
+                f"The CP-local sequence length {local_seq_len} must be divisible by the native loss chunk count "
+                f"({loss.num_chunks}).",
+                "seq_len",
+            )
     try:
         validate_target_selection(
             simulation.target_npu_device_type,

@@ -6,7 +6,7 @@
 """Native TND capture, forward/backward storage identity and checkpoint replay."""
 
 import pytest
-from torchtitan_simulator.config import SimulationConfig, prepare_capture_config
+from torchtitan_simulator.config import SimulationConfig
 from torchtitan_simulator.runner import simulate
 from torchtitan_simulator.validation import validate_workload
 
@@ -91,13 +91,6 @@ def test_deepseek_v3_2_tp_sp_checkpoint_replays_native_attention(mode, save_ops,
     gradients = annotations["gradient_validation"]
     assert "layers.0.attention.wkv_a.weight" in gradients
     assert "layers.0.attention.indexer.wq_b.weight" in gradients
-
-
-def test_deepseek_v3_2_rejects_context_parallel_before_capture():
-    config = SimulationConfig(config="deepseek_v3_2_smoke", world_size=2, context_parallel_degree=2)
-
-    with pytest.raises(ValueError, match=r"DeepSeek-V3\.2 does not support context parallel"):
-        prepare_capture_config(config)
 
 
 @pytest.mark.parametrize(

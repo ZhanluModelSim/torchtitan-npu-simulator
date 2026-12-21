@@ -17,20 +17,32 @@ from torchtitan_simulator.capture.dispatch_capture import capture_attention_geom
 from torchtitan_simulator.compat.patches import PatchScope
 
 
-def _geometry(query_offsets: list[int], key_offsets: list[int], topk: int) -> dict:
+def _geometry(
+    query_offsets: list[int], key_offsets: list[int], topk: int, *, query_tokens: int, key_tokens: int
+) -> dict:
     query_lens = tuple(end - start for start, end in pairwise((0, *query_offsets)))
     key_lens = tuple(end - start for start, end in pairwise((0, *key_offsets)))
-    if query_lens != key_lens:
-        raise ValueError("TND sparse attention capture requires matching query/key documents")
-    # Every token selects at most topk keys from its own causal prefix.
+    if (
+        not query_lens
+        or len(query_lens) != len(key_lens)
+        or query_offsets[-1] != query_tokens
+        or key_offsets[-1] != key_tokens
+        or topk < 1
+    ):
+        raise ValueError("TND sparse attention offsets must cover paired query/key documents and actual token rows")
+    if any(query < 1 or key < query for query, key in zip(query_lens, key_lens, strict=True)):
+        raise ValueError("TND sparse attention requires nonempty queries and an end-aligned key prefix per document")
+    prefixes = tuple(key - query for query, key in zip(query_lens, key_lens, strict=True))
     selected = []
-    for length in query_lens:
-        prefix = min(length, topk)
-        selected.append(prefix * (prefix + 1) // 2 + (length - prefix) * prefix)
+    for query, prefix in zip(query_lens, prefixes, strict=True):
+        # Local query i sees prefix + i keys (with i starting at one).
+        growing = min(query, max(topk - prefix, 0))
+        selected.append(growing * prefix + growing * (growing + 1) // 2 + (query - growing) * topk)
     return {
         "query_lens": query_lens,
         "kv_lens": key_lens,
-        "dense_qk_pairs": sum(length * length for length in query_lens),
+        "causal_prefix_lens": prefixes,
+        "dense_qk_pairs": sum(query * key for query, key in zip(query_lens, key_lens, strict=True)),
         "effective_qk_pairs": sum(selected),
         "selected_pairs_by_request": tuple(selected),
         "pair_count_source": "causal_learned_topk",
@@ -152,7 +164,7 @@ def install_tnd_sparse_attention_meta_support(scope: PatchScope) -> str:
         offsets = host_offsets.get()
         if offsets is None:
             return vendor.npu_lightning_indexer(query, key, weights, **kwargs)
-        facts = _geometry(*offsets, kwargs["sparse_count"])
+        facts = _geometry(*offsets, kwargs["sparse_count"], query_tokens=query.shape[0], key_tokens=key.shape[0])
         with capture_attention_geometry("npu.npu_lightning_indexer.default", **facts):
             return vendor.npu_lightning_indexer(query, key, weights, **kwargs)
 
@@ -162,7 +174,8 @@ def install_tnd_sparse_attention_meta_support(scope: PatchScope) -> str:
             return vendor.npu_sparse_flash_attention(query, key, value, indices, scale, **kwargs)
         if key is not value:
             raise RuntimeError("TND sparse attention requires shared latent key/value")
-        facts = {**_geometry(*offsets, indices.shape[-1]), "logical_q_heads": query.shape[1], "shared_key_value": True}
+        facts = _geometry(*offsets, indices.shape[-1], query_tokens=query.shape[0], key_tokens=key.shape[0])
+        facts.update(logical_q_heads=query.shape[1], shared_key_value=True)
         if native_autograd:
             with capture_attention_geometry("npu.npu_sparse_flash_attention.default", **facts):
                 return vendor.npu_sparse_flash_attention(query, key, value, indices, scale, **kwargs)
@@ -184,7 +197,13 @@ def install_tnd_sparse_attention_meta_support(scope: PatchScope) -> str:
         tensors = (query, key, query_index, key_index, weights, indices, *args)
         if query.device.type != "meta":
             return call(*tensors, **kwargs)
-        facts = _geometry(kwargs["actual_seq_qlen"], kwargs["actual_seq_klen"], indices.shape[-1])
+        facts = _geometry(
+            kwargs["actual_seq_qlen"],
+            kwargs["actual_seq_klen"],
+            indices.shape[-1],
+            query_tokens=query.shape[0],
+            key_tokens=key.shape[0],
+        )
         with capture_attention_geometry("npu.npu_sparse_lightning_indexer_grad_kl_loss.default", **facts):
             return call(*tensors, **kwargs)
 
@@ -199,3 +218,42 @@ def install_tnd_sparse_attention_meta_support(scope: PatchScope) -> str:
         ),
     )
     return "native" if native_autograd else "bridge"
+
+
+def observe_tnd_sparse_cp(scope: PatchScope) -> None:
+    """Keep the named SPMD axis when CP and FSDP reuse a process group."""
+    import spmd_types as spmd
+    from spmd_types._collectives import _AllGatherShard
+    from torchtitan.distributed.parallel_dims import MeshAxisName
+    from torchtitan.protocols import module
+
+    from torchtitan_simulator.capture.collective_facts import op_attribute_scope, retain_op_attributes
+
+    original = module.spmd_redistribute_per_axis
+    cp = MeshAxisName.CP
+
+    @wraps(original)
+    def redistribute(x, mesh, src_types, dst_types):
+        if (
+            x.device.type != "meta"
+            or mesh is None
+            or src_types.get(cp) != spmd.S(1)
+            or dst_types.get(cp) is not spmd.R
+            or "cp" not in mesh.mesh_dim_names
+            or mesh.size(mesh.mesh_dim_names.index("cp")) == 1
+            or any(
+                axis != cp and src_types.get(axis) != target and axis.value in mesh.mesh_dim_names
+                for axis, target in dst_types.items()
+            )
+        ):
+            return original(x, mesh, src_types, dst_types)
+        attributes = {"native_spmd_axis": "cp"}
+        with op_attribute_scope(attributes, raw_name="c10d._allgather_base_.default"):
+            result = original(x, mesh, src_types, dst_types)
+        if torch.is_grad_enabled() and x.requires_grad:
+            if getattr(result.grad_fn, "_forward_cls", None) is not _AllGatherShard:
+                raise RuntimeError("Native context-parallel all-gather backward contract requires review")
+            retain_op_attributes(result, attributes, raw_name="c10d._reduce_scatter_base_.default")
+        return result
+
+    scope.replace(module, "spmd_redistribute_per_axis", redistribute)

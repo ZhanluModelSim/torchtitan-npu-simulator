@@ -12,11 +12,11 @@ from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.config_utils import decoder_vocab_size
-from torchtitan.models.deepseek_v3.mtp import MTPLoss
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
 from . import model_registry
+from .mtp import DsaMTPLoss
 
 
 def deepseek_v3_2_debugmodel() -> Trainer.Config:
@@ -45,6 +45,7 @@ def deepseek_v3_2_debugmodel() -> Trainer.Config:
         ),
         parallelism=ParallelismConfig(
             expert_parallel_degree=1,
+            context_parallel_load_balancer=None,
         ),
         checkpoint=CheckpointManager.Config(
             interval=10,
@@ -54,10 +55,10 @@ def deepseek_v3_2_debugmodel() -> Trainer.Config:
     )
 
 
-def _training_loss(model_spec: ModelSpec, *, num_mtp_layers: int) -> ChunkedLossWrapper.Config | MTPLoss.Config:
+def _training_loss(model_spec: ModelSpec, *, num_mtp_layers: int) -> ChunkedLossWrapper.Config | DsaMTPLoss.Config:
     vocab_size = decoder_vocab_size(model_spec)
     if num_mtp_layers:
-        return MTPLoss.Config(global_vocab_size=vocab_size)
+        return DsaMTPLoss.Config(global_vocab_size=vocab_size)
     return ChunkedLossWrapper.Config(loss_fn=CrossEntropyLoss.Config(global_vocab_size=vocab_size))
 
 
@@ -67,6 +68,7 @@ def deepseek_v3_2_671b(*, num_mtp_layers: int = 0) -> Trainer.Config:
         loss=_training_loss(model_spec, num_mtp_layers=num_mtp_layers),
         hf_assets_path="./assets/hf/DeepSeek-V3.2",
         model_spec=model_spec,
+        parallelism=ParallelismConfig(context_parallel_load_balancer=None),
         dataloader=HuggingFaceTextDataLoader.Config(dataset="c4"),
         optimizer=default_adamw(lr=2.2e-4),
         lr_scheduler=LRSchedulersContainer.Config(
@@ -93,6 +95,7 @@ def deepseek_v3_2_smoke(*, num_mtp_layers: int = 0) -> Trainer.Config:
         hf_assets_path="./tests/assets/deepseek_v3",
         metrics=MetricsProcessor.Config(log_freq=1),
         model_spec=model_spec,
+        parallelism=ParallelismConfig(context_parallel_load_balancer=None),
         dataloader=HuggingFaceTextDataLoader.Config(dataset="c4_test"),
         optimizer=default_adamw(lr=8e-4),
         training=TrainingConfig(

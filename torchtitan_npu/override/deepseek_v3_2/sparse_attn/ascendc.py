@@ -12,20 +12,21 @@ the metadata (upstream #4897) and its forward consumes it.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
+from itertools import accumulate
 
 import spmd_types as spmd
 import torch
 import torch_npu
-from torchtitan.models.common.attention import (
-    VarlenAttention,
-    VarlenMetadata,
-)
+from torchtitan.models.common.attention import VarlenMetadata
+from torchtitan.protocols.module import Module
 
 from torchtitan_npu.models.deepseek_v3_2.model import (
     SparseIndexerLoss,
     build_reference_varlen_metadata,
 )
+from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import cp_shard_context
 from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 
 
@@ -175,7 +176,7 @@ class AscSparseIndexerLoss(SparseIndexerLoss):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
 
-    def forward(  # pyrefly: ignore [bad-param-name-override]
+    def forward(  # pyrefly: ignore [bad-override, bad-param-name-override]
         self,
         q_nope_TNH,
         k_nope_T1H,
@@ -214,11 +215,11 @@ class AscSparseIndexerLoss(SparseIndexerLoss):
         return self.inject(dummy, carrier=carrier)
 
 
-class AscSparseInnerAttention(VarlenAttention):
+class AscSparseInnerAttention(Module):
     """Sparse attention using AscendC fused ops (MLA-absorb mode)."""
 
     @dataclass(kw_only=True, slots=True)
-    class Config(VarlenAttention.Config):
+    class Config(Module.Config):
         index_topk: int
         indexer_loss: AscSparseIndexerLoss.Config | None
 
@@ -238,10 +239,12 @@ class AscSparseInnerAttention(VarlenAttention):
             of this geometry, instead of once per layer.
             """
             del padding_mask, max_num_documents, max_context_length
-            return AscVarlenMetadata.from_varlen(build_reference_varlen_metadata(positions))
+            return AscVarlenMetadata.from_varlen(
+                build_reference_varlen_metadata(positions), batch_size=positions.size(0), seq_len=positions.size(1)
+            )
 
     def __init__(self, config: Config) -> None:
-        super().__init__(config)
+        super().__init__()
         self.index_topk = config.index_topk
         self.indexer_loss = AscSparseIndexerLoss(config.indexer_loss) if config.indexer_loss is not None else None
 
@@ -285,14 +288,12 @@ class AscSparseInnerAttention(VarlenAttention):
         sparse_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, L_q, N, _ = q_nope_BLNH.shape
-        _, L_k, _, _ = k_nope_BL1H.shape
         T_q = B * L_q
-        T_k = B * L_k
 
         q_nope_TNH = q_nope_BLNH.reshape(T_q, N, -1)
-        k_nope_T1H = k_nope_BL1H.reshape(T_k, 1, -1)
         q_rope_TNH = q_rope_BLNH.reshape(T_q, N, -1)
-        k_rope_T1H = k_rope_BL1H.reshape(T_k, 1, -1)
+        k_nope_T1H = attention_masks.pack_kv(k_nope_BL1H)
+        k_rope_T1H = attention_masks.pack_kv(k_rope_BL1H)
 
         varlen_meta = attention_masks.varlen_meta
         cu_seq_q_1 = varlen_meta.cu_seq_q[1:]
@@ -304,7 +305,7 @@ class AscSparseInnerAttention(VarlenAttention):
             N2 = idx_q_BLNH.size(2)
             indexer_inputs = (
                 idx_q_BLNH.reshape(T_q, N2, -1),
-                idx_k_BL1H.reshape(T_k, 1, -1),
+                attention_masks.pack_kv(idx_k_BL1H).unsqueeze(1),
                 idx_w_BLN.reshape(T_q, N2),
             )
             sparse_indices, _ = torch_npu.npu_lightning_indexer(
@@ -372,9 +373,12 @@ class AscVarlenMetadata:
     varlen_meta: VarlenMetadata
     actual_seq_qlen: list[int]
     actual_seq_klen: list[int]
+    batch_size: int
+    seq_len: int
+    kv_ranges: tuple[tuple[int, int], ...] | None = None
 
     @classmethod
-    def from_varlen(cls, varlen_meta: VarlenMetadata) -> AscVarlenMetadata:
+    def from_varlen(cls, varlen_meta: VarlenMetadata, *, batch_size: int, seq_len: int) -> AscVarlenMetadata:
         """Read both host offset lists of a packed layout in one transfer."""
         cu_q, cu_k = varlen_meta.cu_seq_q, varlen_meta.cu_seq_k
         actual_seq_qlen, actual_seq_klen = torch.stack([cu_q[1:], cu_k[1:]]).cpu().tolist()
@@ -382,4 +386,63 @@ class AscVarlenMetadata:
             varlen_meta=varlen_meta,
             actual_seq_qlen=actual_seq_qlen,
             actual_seq_klen=actual_seq_klen,
+            batch_size=batch_size,
+            seq_len=seq_len,
         )
+
+    @staticmethod
+    def prepare_cp_metadata(metadata: AscVarlenMetadata, *, permutation: torch.Tensor | None) -> AscVarlenMetadata:
+        context = cp_shard_context()
+        if context.load_balancer is not None or permutation is not None:
+            raise ValueError("TND sparse context parallelism requires contiguous shards without a load balancer.")
+        mesh = context.cp_mesh
+        degree, rank = mesh.size(), mesh.get_local_rank()
+        seq_len = metadata.seq_len
+        if seq_len % degree:
+            raise ValueError(f"DSA sequence length {seq_len} must be divisible by context parallel degree {degree}.")
+        local_len = seq_len // degree
+        start, end = rank * local_len, (rank + 1) * local_len
+        documents = (0, *metadata.actual_seq_qlen)
+        q_lengths: list[int] = []
+        k_lengths: list[int] = []
+        kv_ranges: list[tuple[int, int]] = []
+        for row in range(metadata.batch_size):
+            base = row * seq_len
+            doc = bisect_right(documents, base + start) - 1
+            kv_ranges.append((documents[doc] - base, end))
+            # Each overlapping document's query interval is a suffix of its
+            # retained key interval. End-aligned causal masking then exposes
+            # exactly up to the query's original position in that document.
+            while documents[doc] < base + end:
+                left, right = documents[doc], min(documents[doc + 1], base + end)
+                q_lengths.append(right - max(left, base + start))
+                k_lengths.append(right - left)
+                doc += 1
+
+        q_offsets, k_offsets = list(accumulate(q_lengths)), list(accumulate(k_lengths))
+        template = metadata.varlen_meta.cu_seq_q
+        return AscVarlenMetadata(
+            varlen_meta=VarlenMetadata(
+                template.new_tensor([0, *q_offsets]),
+                template.new_tensor([0, *k_offsets]),
+                max(q_lengths),
+                max(k_lengths),
+                cu_seq_q_host=(0, *q_offsets),
+            ),
+            actual_seq_qlen=q_offsets,
+            actual_seq_klen=k_offsets,
+            batch_size=metadata.batch_size,
+            seq_len=seq_len,
+            kv_ranges=tuple(kv_ranges),
+        )
+
+    def pack_kv(self, source: torch.Tensor) -> torch.Tensor:
+        """Pack the retained per-row prefixes after native CP gathers."""
+        if self.kv_ranges is None:
+            return source.flatten(0, 1)
+        if source.shape[:2] != (self.batch_size, self.seq_len):
+            raise ValueError("TND sparse context parallelism requires full sequence K/V before packing.")
+        if self.batch_size == 1:
+            left, right = self.kv_ranges[0]
+            return source[0, left:right]
+        return torch.cat([source[row, left:right] for row, (left, right) in enumerate(self.kv_ranges)], dim=0)

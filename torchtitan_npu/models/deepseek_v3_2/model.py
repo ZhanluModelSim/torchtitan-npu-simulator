@@ -14,8 +14,10 @@ import torch.nn.functional as F
 from attn_gym.sparse import gather_attn
 from attn_gym.sparse.indexer import lightning_indexer
 from torch.distributed.tensor import DTensor, Replicate
+from torchtitan.distributed.context_parallel import cp_shard
+from torchtitan.distributed.spmd_types import annotate_input_spmd_types
 from torchtitan.distributed.utils import get_spmd_backend
-from torchtitan.models.common import LayerNorm, Linear
+from torchtitan.models.common import Decoder, LayerNorm, Linear
 from torchtitan.models.common.attention import (
     AttentionMasksType,
     VarlenAttention,
@@ -32,10 +34,12 @@ from torchtitan.models.deepseek_v3.model import (
 from torchtitan.models.deepseek_v3.mtp import MTPDecoder
 from torchtitan.protocols.module import Module
 
+from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_prefetch
 from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from .document_intervals import document_intervals
+from .mtp import DsaMTPBatch, DsaMTPOutput, prepare_mtp_batch
 
 AttentionMetadata = VarlenMetadata
 
@@ -337,7 +341,7 @@ class SparseInnerAttention(VarlenAttention):
         self.index_topk = config.index_topk
         self.indexer_loss = config.indexer_loss.build() if config.indexer_loss is not None else None
 
-    def forward(  # pyrefly: ignore [bad-param-name-override]
+    def forward(  # pyrefly: ignore [bad-override, bad-param-name-override]
         self,
         q_nope_BLNH: torch.Tensor,
         k_nope_BL1H: torch.Tensor,
@@ -589,16 +593,28 @@ class DeepSeekV32Model(DeepSeekV3Model):
                 for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
                     setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
 
-            MTPDecoder.Config.update_from_config(self, config=config, **kwargs)
             parallelism = config.parallelism
             if parallelism.context_parallel_degree > 1:
-                raise ValueError(
-                    "DeepSeek-V3.2 does not support context parallel: attn-gym's indexer selects a "
-                    "query's prefix of its own document, while a CP rank holds a document's middle "
-                    "and needs the kernels' end-aligned causal range. Run with "
-                    "--parallelism.context-parallel-degree 1."
-                )
+                if parallelism.spmd_backend != "spmd_types" or parallelism.context_parallel_load_balancer is not None:
+                    raise ValueError(
+                        "DSA context parallelism requires spmd_types and contiguous shards without load balancing."
+                    )
+                if hasattr(config, "training") and config.training.seq_len % parallelism.context_parallel_degree:
+                    raise ValueError("DSA sequence length must be divisible by the context parallel degree.")
 
+            if parallelism.context_parallel_degree > 1 and self.mtp_layers:
+                if len(self.mtp_layers) != 1 or parallelism.pipeline_parallel_degree > 1:
+                    raise ValueError("DSA context-parallel MTP requires one MTP layer and no pipeline parallelism.")
+                # Upstream's MTP guard assumes shifts are rank-local. For
+                # DSA the replicated row is shifted before context sharding.
+                main_layers = self.layers
+                self.layers = [*main_layers, *self.mtp_layers]
+                try:
+                    Decoder.Config.update_from_config(self, config=config, **kwargs)
+                finally:
+                    self.layers = main_layers
+            else:
+                MTPDecoder.Config.update_from_config(self, config=config, **kwargs)
             from torchtitan_npu.models.deepseek_v3_2.sharding import (
                 set_deepseek_v3_2_sharding_config,
             )
@@ -608,3 +624,59 @@ class DeepSeekV32Model(DeepSeekV3Model):
                 enable_sp=parallelism.enable_sequence_parallel,
                 enable_ep=parallelism.expert_parallel_degree > 1,
             )
+
+    def preprocess_inputs(self, input_dict, labels, *, parallel_dims, device, parallelism, **kwargs):
+        mtp_batch = None
+        if parallel_dims.cp_enabled:
+            inner = self.config.layers[0].attention.inner_attention
+            if isinstance(inner, SparseInnerAttention.Config):
+                raise ValueError("DSA context parallelism requires fused end-aligned causal attention.")
+            positions = input_dict.get("positions")
+            if positions is None:
+                raise ValueError("DSA context parallelism requires the global document positions.")
+            if self.mtp_layers is not None:
+                mtp_batch = prepare_mtp_batch(input_dict["input"], labels, positions)
+        tokens, labels, extra = super().preprocess_inputs(  # pyrefly: ignore [not-callable]
+            input_dict, labels, parallel_dims=parallel_dims, device=device, parallelism=parallelism, **kwargs
+        )
+        if mtp_batch is not None:
+            shifted, _ = cp_shard(parallel_dims.get_mesh("cp"), tuple(mtp_batch), None, None)
+            shifted_tokens, valid, shifted_labels = shifted
+            shifted_tokens, shifted_labels, valid_metadata = annotate_input_spmd_types(
+                parallel_dims, shifted_tokens, shifted_labels, {"positions": valid}
+            )
+            extra["mtp_batch"] = DsaMTPBatch(shifted_tokens, valid_metadata["positions"], shifted_labels)
+        return tokens, labels, extra
+
+    def forward(self, tokens, positions=None, attention_masks=None, *, attention_metadata=None, mtp_batch=None):
+        if mtp_batch is None:
+            return super().forward(
+                tokens,
+                positions,
+                attention_masks,
+                attention_metadata=attention_metadata,  # pyrefly: ignore [unexpected-keyword]
+            )
+        if self.mtp_layers is None:
+            raise ValueError("Prepared MTP input requires an MTP layer.")
+        hidden = self.tok_embeddings(tokens)
+        for layer in self.layers.values():
+            masks = (
+                attention_masks
+                if attention_metadata is None
+                else attention_metadata[layer.attention.attention_metadata_key]  # pyrefly: ignore [missing-attribute]
+            )
+            hidden = layer(hidden, masks, positions)
+        mtp = self.mtp_layers[0]
+        masks = (
+            attention_masks if attention_metadata is None else attention_metadata[mtp.attention.attention_metadata_key]  # pyrefly: ignore [missing-attribute]
+        )
+        return self._forward_sharded_mtp(hidden, masks, positions, mtp_batch)
+
+    def _forward_sharded_mtp(self, hidden, masks, positions, batch: DsaMTPBatch) -> DsaMTPOutput:
+        if self._skip_lm_head:
+            raise ValueError("DSA MTP requires the unchunked MTP loss.")
+        assert self.mtp_layers is not None
+        with suppress_fsdp_forward_prefetch(self.tok_embeddings):
+            shifted_embeddings = self.tok_embeddings(batch.tokens)
+        mtp_hidden = self.mtp_layers[0](shifted_embeddings, hidden, batch.valid, masks, positions)
+        return DsaMTPOutput(self.lm_head(self.norm(hidden)), self.lm_head(mtp_hidden), batch.labels)

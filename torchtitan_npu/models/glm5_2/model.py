@@ -27,6 +27,7 @@ from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_
 if TYPE_CHECKING:
     from torchtitan.models.common.attention import AttentionMasksType
 
+    from torchtitan_npu.models.deepseek_v3_2.mtp import DsaMTPBatch
     from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import AttentionMetadataMap
 
 
@@ -181,8 +182,8 @@ class Glm52Model(DeepSeekV32Model):
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV32Model.Config):
         def update_from_config(self, *, config, **kwargs):
-            if config.parallelism.pipeline_parallel_degree > 1 or config.parallelism.context_parallel_degree > 1:
-                raise ValueError("GLM-5.2 requires pipeline and context parallel degrees of one.")
+            if config.parallelism.pipeline_parallel_degree > 1:
+                raise ValueError("GLM-5.2 requires a pipeline parallel degree of one.")
             super(Glm52Model.Config, self).update_from_config(config=config, **kwargs)
             selection_layout = dense_activation_placement(tp=spmd.R)
             for layer in (*self.layers, *self.mtp_layers):
@@ -205,6 +206,7 @@ class Glm52Model(DeepSeekV32Model):
         attention_masks: AttentionMasksType | None = None,
         *,
         attention_metadata: AttentionMetadataMap | None = None,
+        mtp_batch: DsaMTPBatch | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
         hidden = self.tok_embeddings(tokens)
         selection = None
@@ -222,8 +224,8 @@ class Glm52Model(DeepSeekV32Model):
             else:
                 hidden, selection = layer(hidden, masks, positions, selection)
 
-        main_hidden = self.norm(hidden)
         if self.mtp_layers is None:
+            main_hidden = self.norm(hidden)
             return main_hidden if self._skip_lm_head else self.lm_head(main_hidden)
 
         if self._skip_lm_head:
@@ -233,6 +235,9 @@ class Glm52Model(DeepSeekV32Model):
         masks = (
             attention_masks if attention_metadata is None else attention_metadata.get(attention.attention_metadata_key)  # pyrefly: ignore [missing-attribute]
         )
+        if mtp_batch is not None:
+            return self._forward_sharded_mtp(hidden, masks, positions, mtp_batch)
+        main_hidden = self.norm(hidden)
         shifted, valid_mask = roll_mtp_sequence(
             tokens, shift=1, positions=positions, fill_value=0, return_valid_mask=True
         )
