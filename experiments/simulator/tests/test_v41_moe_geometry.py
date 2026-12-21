@@ -49,10 +49,13 @@ def test_v41_moe_geometry_preserves_native_roles_and_is_captured(flavor, dim, ex
         assert moe.shared_experts.w1.out_features == width
 
     annotations = simulate(draft).iteration.schedule.annotations
-    assert annotations["model_configuration"]["geometry"] == {
+    expected_geometry = {
         "moe_inter_dim": width,
         "moe_args": {"num_experts": experts, "top_k": 4},
     }
+    if flavor == "flash":
+        expected_geometry["table_padding_multiple"] = 2048
+    assert annotations["model_configuration"]["geometry"] == expected_geometry
     name = "layers.0.moe.routed_experts.inner_experts.w1_EFD"
     assert annotations["parameter_layouts"][name]["original_shape"] == (experts, width, dim)
     assert annotations["gradient_validation"][name]["shape"] == (experts, width, dim)
@@ -77,3 +80,46 @@ def test_v41_moe_candidates_enforce_ep_and_reject_other_geometry():
     draft.model_overrides = ModelOverrides(n_layers=20)
     with pytest.raises(ConfigurationCheckError, match="n_layers is unsupported"):
         prepare_capture_config(draft)
+
+
+def test_flash_engram_padding_preserves_hash_geometry_and_enables_ep96(monkeypatch):
+    from torchtitan_npu.models.deepseek_v4_1 import model_registry
+
+    monkeypatch.delenv("TORCHTITAN_ENGRAM_TABLE_ROWS", raising=False)
+    preset = "deepseek_v4_1_flash_text"
+    original = model_registry(preset).model
+    draft = SimulationConfig(
+        config=preset,
+        world_size=96,
+        expert_parallel_degree=96,
+        seq_len=4096,
+        activation_checkpoint_mode="full",
+        enable_quantized_training=True,
+    )
+    path = ["model_overrides", "table_padding_multiple"]
+    query = describe_configuration_field(draft, path, candidates=[2048, 6144, 0, True])
+    assert query["field"]["default"] == 2048
+    assert [item["available"] for item in query["field"]["choices"]] == [False, True, False, False]
+    assert "384008192" in query["field"]["choices"][0]["reason"]
+
+    draft.model_overrides = ModelOverrides(table_padding_multiple=6144)
+    prepared = prepare_capture_config(draft).trainer.model_spec.model
+    assert original.table_padding_multiple == 2048
+    assert prepared.table_padding_multiple == 6144
+    for layer_id, physical_rows in ((1, 384012288), (14, 384018432)):
+        before = original.layers[layer_id].engram.table
+        after = prepared.layers[layer_id].engram.table
+        assert after.head_vocab_sizes == before.head_vocab_sizes
+        assert after.embedding_dim == before.embedding_dim == 256
+        assert after.num_embeddings == physical_rows
+        assert after.num_embeddings % 96 == 0
+
+
+def test_engram_padding_override_is_flash_text_only():
+    with pytest.raises(ConfigurationCheckError, match="table_padding_multiple is unsupported"):
+        prepare_capture_config(
+            SimulationConfig(
+                config="deepseek_v4_1_debugmodel_text",
+                model_overrides=ModelOverrides(table_padding_multiple=6144),
+            )
+        )

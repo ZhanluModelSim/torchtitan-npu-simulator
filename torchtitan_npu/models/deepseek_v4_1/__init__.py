@@ -1001,6 +1001,7 @@ def _attach_engram(config, engram):
         vocab_size=config.vocab_size,
         engram=engram,
     )
+    config.table_padding_multiple = engram.table_padding_multiple
     for layer_id, engram_config in configs.items():
         config.layers[layer_id].engram = engram_config
     return config
@@ -1046,6 +1047,7 @@ def model_registry(
     non_blocking_capacity_factor: float | None = None,
     converters: list[ModelConfigConverter.Config] | None = None,
     moe_geometry: V41MoeGeometry | None = None,
+    table_padding_multiple: int | None = None,
 ) -> ModelSpec:
     from .parallelize import parallelize_deepseek_v4_1
 
@@ -1066,6 +1068,14 @@ def model_registry(
             num_experts=moe_geometry.num_experts,
             moe_inter_dim=moe_geometry.moe_inter_dim,
             top_k=moe_geometry.top_k,
+        )
+    if table_padding_multiple is not None:
+        if flavor != "deepseek_v4_1_flash_text":
+            raise ValueError("Engram table_padding_multiple requires the DeepSeek-V4.1 Flash text flavor.")
+        if type(table_padding_multiple) is not int or table_padding_multiple <= 0:
+            raise ValueError("Engram table_padding_multiple must be a positive integer.")
+        _attach_engram(
+            config, dataclasses.replace(_flash_engram_geometry(), table_padding_multiple=table_padding_multiple)
         )
     if converters is not None:
         validate_converter_order(converters)

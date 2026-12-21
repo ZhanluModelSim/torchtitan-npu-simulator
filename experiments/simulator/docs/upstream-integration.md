@@ -77,7 +77,7 @@ workload = main(
 
 ### 模型几何与 selective AC
 
-`ModelOverrides` 与 `MoEOverrides` 使用同一套 Python、CLI 和字段查询入口。内置 DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel 文本 preset 各自公开支持的字段。V4.1 文本仅覆盖 `moe_inter_dim`、`moe_args.num_experts` 和 `moe_args.top_k`。自定义 factory 维护自己的原生配置树。捕获准备先重建模型及依赖的 loss 或优化器配置，再应用原生并行、精度和算子 override。`compress_ratios` 与 `index_share_pattern` 在 Python 中使用 tuple，在 CLI 中使用空格分隔的多值列表。
+`ModelOverrides` 与 `MoEOverrides` 使用同一套 Python、CLI 和字段查询入口。内置 DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel 文本 preset 各自公开支持的字段。V4.1 文本支持 `moe_inter_dim`、`moe_args.num_experts` 和 `moe_args.top_k`。Flash 文本预设还支持 `table_padding_multiple`，默认 2048。该值只对齐 Engram 物理表行数，哈希空间保持原样。须确保每张表的补齐行数可被 EP 整除。已有 checkpoint 续训应沿用原对齐值。自定义 factory 维护自己的原生配置树。捕获准备先重建模型及依赖的 loss 或优化器配置，再应用原生并行、精度和算子 override。`compress_ratios` 与 `index_share_pattern` 在 Python 中使用 tuple，在 CLI 中使用空格分隔的多值列表。
 
 DeepSeek-V3.2 和 GLM-5.2 支持 `dim`、`n_layers`、`vocab_size`、`n_heads`、`n_dense_layers`、`inter_dim`、`moe_inter_dim`、`q_lora_rank`、`kv_lora_rank`、`qk_nope_head_dim`、`qk_rope_head_dim`、`v_head_dim`、`index_n_heads`、`index_head_dim`、`index_topk`，以及 `moe_args` 下的 `num_experts`、`num_shared_experts`、`top_k`、`route_norm`、`route_scale`。GLM-5.2 另支持 `index_share_pattern`。省略 `n_dense_layers` 时，缩短主干会将超过新深度的默认 dense 层数截到新深度。配置预检调用原生模型校验并行与几何的组合。字段与原生配置间的映射见 [model_overrides.py](../torchtitan_simulator/model_overrides.py)。
 
