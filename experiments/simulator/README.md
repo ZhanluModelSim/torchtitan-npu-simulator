@@ -99,6 +99,8 @@ DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和�
 
 模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`／`deepseek_v4_1_flash_text`，默认 A5 融合算子栈、Host Engram EP 查表分解与 Muon 混合优化器）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
 
+DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel 文本 preset 提供类型化几何覆盖。各模型支持的字段、预检规则和示例见[模型几何配置](docs/upstream-integration.md#模型几何与-selective-ac)。
+
 ## 主要边界
 
 - 单进程承载一个 logical rank，使用逻辑 world；PP 必须为 1，不用 torchrun worker 数替代逻辑设备数。

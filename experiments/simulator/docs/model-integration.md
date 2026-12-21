@@ -105,7 +105,7 @@ Dense（无 MoE）模型的补充事实：`override.common.token_dispatcher.asc`
 2. 检查公共 override 是否真实适用。默认应复用已有公共 RMSNorm／dispatcher 等路径，模型特有数学另行实现；不能照抄 DSV4 sparse attention／mHC override 到另一模型。
 3. `runtime.RuntimeSession.configure_model()`：只有确需模拟兼容时增加有作用域的安装；没有缺口则无需新分支。
 4. `runner.py`：核对上述协议、dtype 约束和事实交付。模型不满足既有协议时先收敛窄接口，不扩散按模型名判断的分支。
-5. `model_overrides.py`：当前平铺几何覆盖只支持已列出的 DSV4 preset，不自动支持新模型。新模型可先由 `module.factory` 返回完整配置树，不得静默接受后忽略覆盖。
+5. `model_overrides.py`：平铺几何覆盖按 preset 从原生配置导出字段和默认值。使用 `module.factory` 的新模型由工厂返回完整配置树。新增平铺支持时，应在并行和精度转换前重建投影、专家、层角色和相关训练组件。
 6. 若新增用户参数，同步 `SimulationConfig`、`validate()`、CLI 白名单、实际 consumer 与接入文档。只添加参数声明不算支持。
 
 **本阶段通过条件**：工厂能独立创建配置，build-only 使用正确模块和 dtype；非法 MTP、并行、精度或几何在明确边界拒绝。此时还不能声称已完成负载捕获。

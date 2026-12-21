@@ -241,7 +241,8 @@ _COMMON_OVERRIDES = [
 
 _DSV32_SPARSE_OVERRIDE = "torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc"
 _GLM52_SPARSE_OVERRIDE = "torchtitan_npu.override.glm5_2.sparse_attn.asc"
-_DSA_CP_PRESETS = {"deepseek_v3_2_smoke", "deepseek_v3_2_full", "glm5_2_smoke", "glm5_2_full"}
+_DSA_SPARSE_OVERRIDES = {"deepseek_v3_2": _DSV32_SPARSE_OVERRIDE, "glm5_2": _GLM52_SPARSE_OVERRIDE}
+
 
 _SYSTEM3_OVERRIDES = [
     # common.rms_norm.asc gates the simulator npu_rms_norm Meta bridge; the
@@ -474,7 +475,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.model_overrides is not None:
         from torchtitan_simulator.model_overrides import apply_model_overrides
 
-        if target not in set(PRESET_FACTORIES.values()) or trainer.model_spec.name != "deepseek_v4":
+        if target not in PRESET_FACTORIES.values():
             raise ValueError(
                 "Flat model_overrides require a supported simulator preset; custom factories own their config trees"
             )
@@ -544,23 +545,26 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "expert_parallel_degree",
     ):
         setattr(trainer.parallelism, name, getattr(simulation, name))
-    if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} and simulation.context_parallel_degree > 1:
-        trainer.parallelism.context_parallel_load_balancer = None
-        adaptations.append(
-            "TND sparse CP uses contiguous queries, full latent KV and index-key all-gathers, "
-            "and document-local end-aligned KV prefixes. Fused device kernel execution is assumed."
-        )
-        if simulation.config in _DSA_CP_PRESETS and simulation.seq_len % simulation.context_parallel_degree == 0:
+    if trainer.model_spec.name in _DSA_SPARSE_OVERRIDES:
+        cp = simulation.context_parallel_degree
+        if cp > 1:
+            trainer.parallelism.context_parallel_load_balancer = None
+            adaptations.append(
+                "TND sparse CP uses contiguous queries, full latent KV and index-key all-gathers, "
+                "and document-local end-aligned KV prefixes. Fused device kernel execution is assumed."
+            )
+        if simulation.config in PRESET_FACTORIES and simulation.seq_len % cp == 0:
             from torchtitan.components.loss import ChunkedLossWrapper
 
             loss = trainer.loss
             if isinstance(loss, ChunkedLossWrapper.Config):
-                local_seq_len = simulation.seq_len // simulation.context_parallel_degree
+                local_seq_len = simulation.seq_len // cp
                 chunks = gcd(loss.num_chunks, local_seq_len)
                 if chunks != loss.num_chunks:
+                    sequence = "CP-local sequence length" if cp > 1 else "sequence length"
                     adaptations.append(
                         f"Native chunked loss uses {chunks} chunks instead of the preset default {loss.num_chunks} "
-                        f"for CP-local sequence length {local_seq_len}."
+                        f"for {sequence} {local_seq_len}."
                     )
                     trainer.loss = replace(loss, num_chunks=chunks)
     if trainer.model_spec.name == "qwen3_5" and simulation.context_parallel_degree > 1:
@@ -687,6 +691,11 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         if simulation.override_imports is None
         else simulation.override_imports
     )
+    if trainer.model_spec.name == "deepseek_v4_1" and target in PRESET_FACTORIES.values():
+        ep = simulation.expert_parallel_degree
+        num_experts = model.layers[0].moe.num_experts
+        if num_experts % ep:
+            raise ValueError(f"expert_parallel_degree ({ep}) must divide num_experts ({num_experts}).")
     model.update_from_config(config=trainer)
     _prepare_optimizer(simulation, trainer, materialize=False)
     quantization = None
@@ -739,9 +748,7 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
     except ValueError as exc:
         raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     prepared = prepare_config(simulation)
-    sparse_override = {"deepseek_v3_2": _DSV32_SPARSE_OVERRIDE, "glm5_2": _GLM52_SPARSE_OVERRIDE}.get(
-        prepared.trainer.model_spec.name
-    )
+    sparse_override = _DSA_SPARSE_OVERRIDES.get(prepared.trainer.model_spec.name)
     if sparse_override is not None and not any(
         override_target(entry) == sparse_override for entry in prepared.trainer.override.imports
     ):
@@ -750,16 +757,36 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
             f"Capture requires the native AscendC sparse-attention override {sparse_override!r}",
             "override_imports",
         )
-    if sparse_override is not None and simulation.context_parallel_degree > 1:
+    if sparse_override is not None:
         from torchtitan.components.loss import ChunkedLossWrapper
 
-        loss = prepared.trainer.loss
-        local_seq_len = simulation.seq_len // simulation.context_parallel_degree
+        trainer = prepared.trainer
+        tp = simulation.tensor_parallel_degree
+        cp = simulation.context_parallel_degree
+        vocab_size = trainer.model_spec.model.vocab_size
+        if vocab_size % tp:
+            raise ConfigurationCheckError(
+                "capture_vocab_partition",
+                f"DSA Meta capture requires vocab_size ({vocab_size}) divisible by tensor_parallel_degree ({tp}) "
+                "for equal vocabulary shards in loss.",
+                "model_overrides.vocab_size"
+                if simulation.model_overrides is not None and simulation.model_overrides.vocab_size is not None
+                else "tensor_parallel_degree",
+            )
+        local_seq_len = simulation.seq_len // cp
+        sequence = "CP-local sequence length" if cp > 1 else "sequence length"
+        if trainer.parallelism.enable_sequence_parallel and local_seq_len % tp:
+            raise ConfigurationCheckError(
+                "capture_context_sequence",
+                f"The {sequence} {local_seq_len} must be divisible by tensor_parallel_degree ({tp}) "
+                "when sequence parallelism is enabled.",
+                "seq_len",
+            )
+        loss = trainer.loss
         if isinstance(loss, ChunkedLossWrapper.Config) and local_seq_len % loss.num_chunks:
             raise ConfigurationCheckError(
                 "capture_context_sequence",
-                f"The CP-local sequence length {local_seq_len} must be divisible by the native loss chunk count "
-                f"({loss.num_chunks}).",
+                f"The {sequence} {local_seq_len} must be divisible by the native loss chunk count ({loss.num_chunks}).",
                 "seq_len",
             )
     try:

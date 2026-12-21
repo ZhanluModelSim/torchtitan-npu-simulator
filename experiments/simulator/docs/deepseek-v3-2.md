@@ -31,6 +31,8 @@ python -m torchtitan_simulator --config deepseek_v3_2_smoke --training.seq-len 6
 
 TP 大于 1 时，索引器 KL 接收本地 teacher 头及其 softmax 统计量。全头 KL 的数值等价性尚未验证。
 
+两套 preset 都接受[类型化几何覆盖](upstream-integration.md#模型几何与-selective-ac)。例如添加 `--model-overrides.n-layers 3 --model-overrides.vocab-size 4096 --model-overrides.index-topk 8` 可以从 smoke 重建三层模型，词表变化同时应用于嵌入、输出头和 loss。全量 preset 的 MoE 保留原生分组路由，专家数和 `top_k` 仍须满足路由分组约束。TP 须整除 MLA 和索引器的头数，启用 MoE 时 EP 须整除路由专家数。
+
 ## 图与静态显存
 
 每层的索引器产生稀疏索引，稀疏注意力前向、注意力反向和索引器辅助损失梯度均消费该索引。注意力前向的 softmax 统计在反向复用。捕获保留 `npu_lightning_indexer`、`npu_sparse_flash_attention`、`npu_sparse_flash_attention_grad` 和 `npu_sparse_lightning_indexer_grad_kl_loss` 算子，并记录请求长度以及因果 top-k 选中的 query/key 对数。分布式捕获按合成均衡规则分派专家 token，并保留实际调用的 collective。数据相关的专家倾斜需要真实样本验证。

@@ -20,6 +20,13 @@ python -m torchtitan_simulator --config glm5_2_full --training.seq-len 4096 \
 
 全量模型按官方主干配置使用隐藏宽度 6,144、64 个注意力头、32 个索引器头和索引 top-k 2,048。MoE 包含 256 个路由专家，每 token 选 8 个，另有 1 个共享专家。参数预算包含 743,377,000,704 个主干参数。[GLM-5.2 官方配置](https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json)
 
+两套 preset 都接受[类型化几何覆盖](upstream-integration.md#模型几何与-selective-ac)。`index_share_pattern` 每个主干层一项，`1` 表示 Full、`0` 表示 Shared，首项须为 `1`。只改变深度时，按原生规则重新生成 Full 层位置，即第 0、1、2 层及第 6 层起每隔 4 层。单层 MTP 始终使用独立 Full 索引器。
+
+```bash
+python -m torchtitan_simulator --config glm5_2_smoke --training.seq-len 64 \
+  --model-overrides.n-layers 4 --model-overrides.index-share-pattern 1 0 0 1
+```
+
 ## 索引共享与训练假设
 
 每个 Full 层执行 `npu_lightning_indexer` 并产生选中索引。后续 Shared 层读取最近一个 Full 层的同一索引 storage，直到出现下一个 Full 层。每层运行自己的 `npu_sparse_flash_attention` 与反向。Shared 层保留自己的 MLA 参数和梯度，只有 Full 层包含索引器参数。

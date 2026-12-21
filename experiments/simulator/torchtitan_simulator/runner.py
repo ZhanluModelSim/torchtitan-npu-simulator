@@ -637,6 +637,12 @@ def _simulate(simulation, timings: HostTimings):
                 ),
                 "num_mtp_layers": len(getattr(config.model_spec.model, "mtp_layers", ())),
             }
+            if config.model_spec.name in {"deepseek_v3_2", "glm5_2", "deepseek_v4_1"}:
+                from torchtitan_simulator.model_overrides import describe_model_override_defaults
+
+                geometry = describe_model_override_defaults(config, num_mtp_modules=simulation.num_mtp_modules)
+                if geometry is not None:
+                    annotations["model_configuration"]["geometry"] = geometry
             annotations["quantization_configuration"] = {
                 "enabled": simulation.enable_quantized_training,
                 "recipe": simulation.quantization_recipe if simulation.enable_quantized_training else None,
