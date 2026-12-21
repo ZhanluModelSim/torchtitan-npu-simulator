@@ -53,11 +53,15 @@ def _npu_moe_token_unpermute_fake(permuted_tokens, sorted_indices, probs=None):
 
 
 def _npu_moe_token_unpermute_setup_context(ctx, inputs, output):
+    del output
     permuted_tokens, sorted_indices, probs = inputs
-    ctx.probs = probs
+    ctx.has_probs = probs is not None
+    ctx.probs_requires_grad = bool(probs is not None and probs.requires_grad)
     # permuted_tokens is only needed for grad_probs.
-    if probs is not None and probs.requires_grad:
-        ctx.save_for_backward(permuted_tokens, sorted_indices)
+    if ctx.probs_requires_grad:
+        ctx.save_for_backward(permuted_tokens, sorted_indices, probs)
+    elif ctx.has_probs:
+        ctx.save_for_backward(sorted_indices, probs)
     else:
         ctx.save_for_backward(sorted_indices)
 
@@ -82,19 +86,18 @@ def _npu_moe_token_unpermute_backward(ctx, grad_output):
     if grad_output is None:
         return None, None, None
 
-    probs = ctx.probs
-    if probs is None:
+    if not ctx.has_probs:
         (sorted_indices,) = ctx.saved_tensors
 
         grad_tokens = _npu_moe_token_unpermute_grad_unweighted(grad_output, sorted_indices)
         return grad_tokens, None, None
 
-    if probs.requires_grad:
-        permuted_tokens, sorted_indices = ctx.saved_tensors
+    if ctx.probs_requires_grad:
+        permuted_tokens, sorted_indices, probs = ctx.saved_tensors
     else:
+        sorted_indices, probs = ctx.saved_tensors
         # probs is (T, K); permuted_tokens is (T*K, D).
         permuted_tokens = grad_output.new_zeros((probs.numel(), grad_output.size(1)))
-        (sorted_indices,) = ctx.saved_tensors
 
     grad_tokens, grad_probs = torch_npu.npu_moe_token_unpermute_grad(
         permuted_tokens,
@@ -102,7 +105,7 @@ def _npu_moe_token_unpermute_backward(ctx, grad_output):
         sorted_indices,
         probs=probs,
     )
-    return grad_tokens, None, grad_probs
+    return grad_tokens, None, (grad_probs if ctx.probs_requires_grad else None)
 
 
 npu_moe_token_unpermute.register_autograd(
