@@ -36,7 +36,7 @@ def set_deepseek_v3_2_sharding_config(
     set_decoder_sharding_config(config, enable_sp=enable_sp)
     for layer_cfg in config.layers:
         _set_deepseek_v3_layer_sharding(layer_cfg, enable_sp=enable_sp, enable_ep=enable_ep)
-        _apply_v3_2_attention_sharding(layer_cfg.attention, enable_sp=enable_sp)
+        _apply_v3_2_attention_sharding(layer_cfg.attention)
 
     if config.mtp_layers:
         _set_deepseek_v3_mtp_sharding(
@@ -45,14 +45,18 @@ def set_deepseek_v3_2_sharding_config(
             enable_ep=enable_ep,
         )
         for mtp_layer_cfg in config.mtp_layers:
-            _apply_v3_2_attention_sharding(mtp_layer_cfg.attention, enable_sp=enable_sp)
+            _apply_v3_2_attention_sharding(mtp_layer_cfg.attention)
 
 
-def _apply_v3_2_attention_sharding(
-    attention: Attention.Config,
-    *,
-    enable_sp: bool,
-) -> None:
+def _apply_v3_2_attention_sharding(attention: Attention.Config) -> None:
+    # The shared MLA rule gathers the sequence-sharded activation by its
+    # forward argument name, which is x_BLD in this attention implementation.
+    sharding = attention.sharding_config
+    assert sharding is not None
+    assert sharding.in_src_shardings is not None and sharding.in_dst_shardings is not None
+    sharding.in_src_shardings["x_BLD"] = sharding.in_src_shardings.pop("x")
+    sharding.in_dst_shardings["x_BLD"] = sharding.in_dst_shardings.pop("x")
+
     # ``w_uk`` and ``w_uv`` store independent per-head matrices flattened
     # across head and output dimensions, so TP shards their row dimension.
     attention.w_uk.sharding_config = ShardingConfig(

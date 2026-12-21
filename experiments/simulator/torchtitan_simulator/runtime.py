@@ -46,6 +46,10 @@ class RuntimeSession:
             )
         imports = prepared.trainer.override.imports
         import_targets = [override_target(entry) for entry in imports]
+        if prepared.trainer.model_spec.name == "deepseek_v3_2":
+            from torchtitan_simulator.compat.deepseek_v3_2 import install_deepseek_v3_2_meta_support
+
+            self.capabilities["deepseek_v3_2_sparse_autograd"] = install_deepseek_v3_2_meta_support(self.patches)
         if prepared.simulation.enable_quantized_training or any(
             target.startswith("torchtitan_npu.override.common.swiglu_group.") for target in import_targets
         ):

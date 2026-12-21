@@ -238,6 +238,8 @@ _COMMON_OVERRIDES = [
     "torchtitan_npu.override.common.token_dispatcher.asc",
 ]
 
+_DSV32_SPARSE_OVERRIDE = "torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc"
+
 _SYSTEM3_OVERRIDES = [
     # common.rms_norm.asc gates the simulator npu_rms_norm Meta bridge; the
     # recipe itself has no targets because system3 ships its own norm class.
@@ -389,6 +391,8 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
 
 
 PRESET_FACTORIES = {
+    "deepseek_v3_2_smoke": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_smoke",
+    "deepseek_v3_2_full": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_671b",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
     "kimi_k3_full": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_full",
     "kimi_k3_16layer_reduced": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_16layer_reduced",
@@ -483,7 +487,10 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         raise ValueError("kimi_k31_short_sparse is specific to Kimi K3.1")
     if trainer.model_spec.name == "kimi_k3_1" and simulation.enable_quantized_training:
         raise ValueError("Kimi K3.1 capture currently supports unquantized training only")
+    if trainer.model_spec.name == "deepseek_v3_2" and simulation.enable_quantized_training:
+        raise ValueError("DeepSeek-V3.2 capture currently supports unquantized training only")
     if trainer.model_spec.name not in {
+        "deepseek_v3_2",
         "deepseek_v4",
         "deepseek_v4_1",
         "kimi_k3",
@@ -497,7 +504,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "omni100t",
     }:
         raise ValueError(
-            "Supported model families are deepseek_v4, deepseek_v4_1, kimi_k3, "
+            "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
             "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3, sys2mot, glm5_next and omni100t"
         )
     adaptations = []
@@ -626,6 +633,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
             else _dsv4_1_overrides(model)
             if trainer.model_spec.name == "deepseek_v4_1"
             else {
+                "deepseek_v3_2": [*_COMMON_OVERRIDES, _DSV32_SPARSE_OVERRIDE],
                 "kimi_k3": _COMMON_OVERRIDES,
                 "kimi_k3_1": _COMMON_OVERRIDES,
                 "multi_head_moe": _MULTI_HEAD_MOE_OVERRIDES,
@@ -694,6 +702,14 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
     except ValueError as exc:
         raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     prepared = prepare_config(simulation)
+    if prepared.trainer.model_spec.name == "deepseek_v3_2" and not any(
+        override_target(entry) == _DSV32_SPARSE_OVERRIDE for entry in prepared.trainer.override.imports
+    ):
+        raise ConfigurationCheckError(
+            "capture_backend",
+            "DeepSeek-V3.2 capture requires the native AscendC sparse-attention override",
+            "override_imports",
+        )
     try:
         validate_target_selection(
             simulation.target_npu_device_type,

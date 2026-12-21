@@ -6,6 +6,7 @@
 
 | 能力 | 当前范围和边界 | 实现／验证入口 |
 | --- | --- | --- |
+| DeepSeek-V3.2 | 两层 smoke 和 61 层全量主干，原生 TND 稀疏注意力与索引器辅助损失，FP32 参数、BF16 计算、AdamW。单 rank smoke 与 FSDP8＋EP8 全量 Meta 捕获对照独立参数、梯度和静态预算预期。量化训练当前拒绝 | [接入说明](deepseek-v3-2.md)、[test_dsv32_delivery.py](../tests/test_dsv32_delivery.py) |
 | DeepSeek-V4 | smoke、flash、pro、pro_20t 结构 preset；原生 attention/compressor/indexer loss/mHC/MoE/shared expert；MTP 0/1 有回归；CP=2 的 doc_chunk、EP/TP 组合和重算已验证，保留新版原生 CP 执行及全组交换事实，观察器辅助计算不进入设备图 | `config.py`、`presets.py`；[test_dsv4_capture.py](../tests/test_dsv4_capture.py)、[CP 事实测试](../tests/capture/test_cp_exchange_facts.py) |
 | Kimi K3 | 原生模型与 loss、MoE、共享组件；KDA/attention/SiTU 采用显式 Meta 虚拟融合；MXFP8 由仿真层选择 routed 与 shared experts 并使用原生 TorchAO-NPU converter；不提供真实 KDA 硬件 kernel | `compat/kimi.py`；[test_kimi_capture.py](../tests/test_kimi_capture.py)、[test_kimi_parallel.py](../tests/test_kimi_parallel.py) |
 | Kimi K3.1 Pro | 复用 K3，24 个 MLA 层增加冻结 DSA indexer；长序列 Meta 捕获采用选取／稀疏注意力正反向融合契约，普通设备保持 ATen 参考路径，短序列复用 dense 边界；不含索引器蒸馏、量化或融合 NPU 性能验证 | [接入说明](kimi-k3-1.md)、[test_kimi_k3_1_capture.py](../tests/test_kimi_k3_1_capture.py) |

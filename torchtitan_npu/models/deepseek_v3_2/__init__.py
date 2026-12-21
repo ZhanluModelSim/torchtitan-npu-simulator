@@ -16,6 +16,7 @@ from torchtitan.models.common import (
     LayerNorm,
     Linear,
     RMSNorm,
+    TransformerBlock,
 )
 from torchtitan.models.deepseek_v3 import (
     _EMBEDDING_INIT,
@@ -188,7 +189,18 @@ def _debugmodel_v3_2(
         index_head_dim=index_head_dim,
         index_topk=index_topk,
     )
-    return DeepSeekV32Model.Config(
+    return _build_model_config(layers, dim=dim, vocab_size=vocab_size, num_mtp_layers=num_mtp_layers)
+
+
+def _build_model_config(
+    layers: list[TransformerBlock.Config],
+    *,
+    dim: int,
+    vocab_size: int,
+    num_mtp_layers: int,
+    rms_norm_eps: float | None = None,
+) -> DeepSeekV32Model.Config:
+    config = DeepSeekV32Model.Config(
         vocab_size=vocab_size,
         dim=dim,
         tok_embeddings=Embedding.Config(num_embeddings=vocab_size, embedding_dim=dim, param_init=_EMBEDDING_INIT),
@@ -205,10 +217,108 @@ def _debugmodel_v3_2(
             num_mtp_layers=num_mtp_layers,
         ),
     )
+    if rms_norm_eps is not None:
+        for _, norm, _, _ in config.traverse(RMSNorm.Config):
+            norm.eps = rms_norm_eps
+    return config
+
+
+def _671b(
+    moe_comm_backend: str,
+    non_blocking_capacity_factor: float | None = None,
+    num_mtp_layers: int = 0,
+) -> DeepSeekV32Model.Config:
+    # https://huggingface.co/deepseek-ai/DeepSeek-V3.2/raw/main/config.json
+    layers = _build_dsv3_2_layers(
+        n_layers=61,
+        n_dense_layers=3,
+        dim=7168,
+        n_heads=128,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        index_n_heads=64,
+        index_head_dim=128,
+        index_topk=2048,
+        dense_hidden_dim=18432,
+        moe_hidden_dim=2048,
+        num_experts=256,
+        num_shared_experts=1,
+        router_top_k=8,
+        router_score_func="sigmoid",
+        router_num_expert_groups=8,
+        router_num_limited_groups=4,
+        router_route_norm=True,
+        router_route_scale=2.5,
+        moe_comm_backend=moe_comm_backend,
+        non_blocking_capacity_factor=non_blocking_capacity_factor,
+        mscale=1.0,
+        rope=ComplexRoPE.Config(
+            dim=64,
+            max_seq_len=163840,
+            theta=10000.0,
+            scaling="yarn",
+            rope_factor=40.0,
+            beta_fast=32.0,
+            beta_slow=1.0,
+            original_seq_len=4096,
+        ),
+    )
+    return _build_model_config(
+        layers,
+        dim=7168,
+        vocab_size=129280,
+        num_mtp_layers=num_mtp_layers,
+        rms_norm_eps=1e-6,
+    )
+
+
+def _smoke(
+    moe_comm_backend: str,
+    non_blocking_capacity_factor: float | None = None,
+    num_mtp_layers: int = 0,
+) -> DeepSeekV32Model.Config:
+    layers = _build_dsv3_2_layers(
+        n_layers=2,
+        n_dense_layers=1,
+        dim=64,
+        n_heads=4,
+        q_lora_rank=32,
+        kv_lora_rank=16,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
+        index_n_heads=4,
+        index_head_dim=16,
+        index_topk=16,
+        dense_hidden_dim=128,
+        moe_hidden_dim=32,
+        num_experts=8,
+        num_shared_experts=1,
+        router_top_k=2,
+        router_score_func="sigmoid",
+        router_route_norm=True,
+        router_route_scale=2.5,
+        moe_comm_backend=moe_comm_backend,
+        non_blocking_capacity_factor=non_blocking_capacity_factor,
+        mscale=1.0,
+        rope=ComplexRoPE.Config(dim=8, max_seq_len=64, theta=10000.0),
+    )
+    return _build_model_config(
+        layers,
+        dim=64,
+        vocab_size=2048,
+        num_mtp_layers=num_mtp_layers,
+        rms_norm_eps=1e-6,
+    )
 
 
 deepseekv3_2_configs = {
     "debugmodel": _debugmodel_v3_2,
+    "671b": _671b,
+    "smoke": _smoke,
 }
 
 
@@ -224,6 +334,8 @@ def model_registry(
     num_mtp_layers: int = 0,
     converters: list[ModelConfigConverter.Config] | None = None,
 ) -> ModelSpec:
+    if flavor in ("671b", "smoke") and (type(num_mtp_layers) is not int or num_mtp_layers not in (0, 1)):
+        raise ValueError("DeepSeek-V3.2 671b and smoke require num_mtp_layers to be 0 or 1.")
     config = deepseekv3_2_configs[flavor](
         moe_comm_backend=moe_comm_backend,
         non_blocking_capacity_factor=non_blocking_capacity_factor,

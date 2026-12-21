@@ -12,6 +12,8 @@ from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.deepseek_v3.mtp import MTPLoss
+from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
 from . import model_registry
@@ -49,4 +51,54 @@ def deepseek_v3_2_debugmodel() -> Trainer.Config:
             last_save_model_only=False,
         ),
         activation_checkpoint=FullAC.Config(),
+    )
+
+
+def _training_loss(model_spec: ModelSpec, *, num_mtp_layers: int) -> ChunkedLossWrapper.Config | MTPLoss.Config:
+    vocab_size = decoder_vocab_size(model_spec)
+    if num_mtp_layers:
+        return MTPLoss.Config(global_vocab_size=vocab_size)
+    return ChunkedLossWrapper.Config(loss_fn=CrossEntropyLoss.Config(global_vocab_size=vocab_size))
+
+
+def deepseek_v3_2_671b(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    model_spec = model_registry("671b", num_mtp_layers=num_mtp_layers)
+    return Trainer.Config(
+        loss=_training_loss(model_spec, num_mtp_layers=num_mtp_layers),
+        hf_assets_path="./assets/hf/DeepSeek-V3.2",
+        model_spec=model_spec,
+        dataloader=HuggingFaceTextDataLoader.Config(dataset="c4"),
+        optimizer=default_adamw(lr=2.2e-4),
+        lr_scheduler=LRSchedulersContainer.Config(
+            warmup_steps=2000,
+            decay_ratio=0.8,
+            decay_type="cosine",
+            min_lr_factor=0.1,
+        ),
+        training=TrainingConfig(
+            local_batch_size=1,
+            seq_len=4096,
+            steps=10000,
+            disable_cuda_graphs=True,
+        ),
+        checkpoint=CheckpointManager.Config(interval=500),
+        activation_checkpoint=FullAC.Config(),
+    )
+
+
+def deepseek_v3_2_smoke(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    model_spec = model_registry("smoke", num_mtp_layers=num_mtp_layers)
+    return Trainer.Config(
+        loss=_training_loss(model_spec, num_mtp_layers=num_mtp_layers),
+        hf_assets_path="./tests/assets/deepseek_v3",
+        metrics=MetricsProcessor.Config(log_freq=1),
+        model_spec=model_spec,
+        dataloader=HuggingFaceTextDataLoader.Config(dataset="c4_test"),
+        optimizer=default_adamw(lr=8e-4),
+        training=TrainingConfig(
+            local_batch_size=1,
+            seq_len=64,
+            steps=1,
+            disable_cuda_graphs=True,
+        ),
     )

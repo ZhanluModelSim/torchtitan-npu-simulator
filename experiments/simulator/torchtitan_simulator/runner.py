@@ -367,7 +367,9 @@ def _simulate(simulation, timings: HostTimings):
             positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
             cp_mesh = dims.get_optional_mesh("cp")
             family = config.model_spec.name
-            if family in {"deepseek_v4", "deepseek_v4_1"} or (family == "qwen3" and cp_mesh is not None):
+            if family in {"deepseek_v3_2", "deepseek_v4", "deepseek_v4_1"} or (
+                family == "qwen3" and cp_mesh is not None
+            ):
                 # The native backend builds metadata from concrete positions.
                 # Capture uses plain Meta tensors after host preprocessing.
                 host_parallelism = (
