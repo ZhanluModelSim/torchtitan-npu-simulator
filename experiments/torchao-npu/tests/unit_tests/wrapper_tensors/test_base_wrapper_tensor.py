@@ -304,6 +304,79 @@ def test_fsdp_post_all_gather_existing_out_same_dtype(wrapper_cls, weight_config
         wrapper.fsdp_post_all_gather((storage_mismatch,), None, dtype, out=out)
 
 
+@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _ALL_WRAPPER_CASES)
+def test_narrow_tensor_preserves_wrapper_storage_through_sharded_param_reset(wrapper_cls, weight_config, act_config):
+    """FSDP-style view/narrow reset preserves wrapper identity and storage through post-gather."""
+
+    def narrow(tensor, length):
+        # FSDP calls ``Tensor.narrow``; it decomposes to ``aten.slice.Tensor``
+        # before reaching ``__torch_dispatch__``, which is the preserved op.
+        return tensor.narrow(0, 0, length)
+
+    buffer = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    param_data = wrapper_cls(buffer, weight_config=weight_config, activation_config=act_config).view(-1)
+    start = torch.scalar_tensor(0, dtype=torch.int64)
+    public_result = torch.ops.aten.narrow.Tensor(param_data, 0, start, 16)
+    assert isinstance(public_result, wrapper_cls)
+
+    shard = narrow(param_data, 16)
+    reset_param = narrow(shard.view(-1), 12)
+
+    assert isinstance(shard, wrapper_cls)
+    assert isinstance(reset_param, wrapper_cls)
+    assert reset_param.weight_config is weight_config
+    assert reset_param.activation_config is act_config
+    expected = buffer.view(-1).narrow(0, 0, 12)
+    assert torch.equal(reset_param._data, expected)
+    assert reset_param._data.untyped_storage().data_ptr() == buffer.untyped_storage().data_ptr()
+
+    source = wrapper_cls(
+        torch.empty_like(reset_param._data),
+        weight_config=weight_config,
+        activation_config=act_config,
+    )
+    reset_param.weight_config = None
+    reset_param.activation_config = None
+    assert source.fsdp_post_all_gather((reset_param._data,), None, torch.float32, out=reset_param) is None
+    assert reset_param.weight_config is weight_config
+    assert reset_param.activation_config is act_config
+
+
+@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _ALL_WRAPPER_CASES)
+def test_pin_memory_pool_adapter_preserves_wrapper_and_fsdp_hook(wrapper_cls, weight_config, act_config):
+    data = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    wrapper = wrapper_cls(data, weight_config=weight_config, activation_config=act_config)
+    wrapper.requires_grad_(True)
+    pooled_data = torch.empty_like(data)
+    copied_inputs = []
+
+    def pin_copy(tensor):
+        copied_inputs.append(tensor)
+        pooled_data.copy_(tensor)
+        return pooled_data
+
+    pinned = wrapper._pin_memory_with_pool(pin_copy)
+
+    assert len(copied_inputs) == 1
+    assert copied_inputs[0] is data
+    assert isinstance(pinned, wrapper_cls)
+    assert pinned.weight_config is weight_config
+    assert pinned.activation_config is act_config
+    assert pinned._data is pooled_data
+    assert pinned.requires_grad == wrapper.requires_grad
+    assert torch.equal(pinned._data, data)
+
+    all_gather_inputs, metadata = pinned.fsdp_pre_all_gather(
+        _SizeOnlyMesh(1),
+        pinned.size(),
+        pinned.stride(),
+        None,
+        MixedPrecisionPolicy(param_dtype=torch.float32),
+    )
+    assert len(all_gather_inputs) == 1
+    assert metadata == ()
+
+
 @pytest.mark.parametrize(
     "in_dtype, out_dtype",
     [

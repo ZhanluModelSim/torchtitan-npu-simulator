@@ -99,6 +99,41 @@ cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成�
 | CP (context parallel) | ✅ | CP 维度参与范数归约 |
 | PP | ✅ | pp_mesh 参与 clip 总范数 all_reduce |
 | TP | ❌ | 未测试 |
+| 量化训练（Block MX wrapper） | ✅ 部分 | 需保留量化 wrapper 类型；FSDP = 1 走批量 copy-in，FSDP > 1 批量搬运高精度分片、量化 payload 仍逐参数 staging |
+
+## 与量化训练的组合
+
+CPU offload 可与 Block MX 等量化训练同时启用。量化权重在模型中以特殊的张量包装类型保存，CPU offload 需要保证其 pin、拷贝、切分与重建过程都不丢失量化信息和并行语义。
+
+### 基本要求
+
+1. **pin 时保留量化包装类型**：把参数固定到 CPU 内存池时，需要重建同类型的量化权重对象，只替换其底层数据为 pinned 副本，并保留量化配置和 FSDP 扩展信息。未适配池化协议的类型回退原生 `pin_memory`，普通 Tensor 行为不变。
+2. **FSDP = 1 时保证设备一致**：当参与参数 all-gather 的 FSDP 分片通信组大小为 1（专家 FSDP 轴 `efsdp = dp_shard × cp × tp / ep == 1`）时，没有参数 all-gather，完整权重由本地分片重建。开启 offload 后本地分片位于 CPU，因此重建时需要把数据搬到设备端，并由 FSDP 管理重建后的存储以便 reshard 时释放；关闭 offload 时该步骤不产生额外搬运。
+3. **批量 H2D 准入**：
+   - 普通高精度参数可直接进入批量 copy-in。
+   - FSDP = 1 时，量化权重以 tensor 子类包装。上游快速路径默认在 pre-all-gather 返回空 payload，再由 post-all-gather 在设备端从本地完整分片重建并量化。量化包装若要在 CPU offload 下进入批量 copy-in，需要显式声明支持这一 size-1 空 payload 契约；批量路径实际会把完整本地高精度分片送到设备，作为 post-all-gather 的输入，因此 post-all-gather 需要能基于该分片重建权重、执行量化并保持 master dtype。
+   - FSDP > 1 时，量化包装不进入上述批量 copy-in；CPU offload 会先把高精度分片批量搬到设备端 staging，再逐参数执行 pre-all-gather 量化和通信。
+   - 未声明 size-1 契约的量化 wrapper 继续回退上游逐参数路径。
+
+### FSDP > 1 与 FSDP = 1 的路径差异
+
+这里 FSDP > 1 / FSDP = 1 指参与参数 all-gather 的 FSDP 分片通信组大小。两种场景使用不同的执行路径，这是上游 FSDP2 的分片快速路径与 CPU offload 预取需求共同决定的：
+
+| 场景 | FSDP > 1 | FSDP = 1 |
+| --- | --- | --- |
+| 通信方式 | 需要跨 rank 的 all-gather collective | 无通信，仅本地拷贝 |
+| 触发入口 | 参数 all-gather 阶段 | FSDP 单分片快速路径，参数 unshard 与 copy-out 阶段 |
+| 权重形态 | 各 rank 先量化本地分片，再 all-gather 量化权重与 scale | 本地完整权重；上游 pre-all-gather 默认返回空 payload，由 post-all-gather 在设备端重建/量化；进入批量 copy-in 时直接以完整本地分片作为 post-all-gather 输入 |
+| CPU offload 批量搬运 | 高精度本地分片批量 H2D 到设备端 staging，再按参数执行预量化与 all-gather；量化 payload 本身仍逐参数处理 | 完整本地高精度分片批量 H2D 到设备，作为 post-all-gather 输入并重建/量化 |
+| 回退条件 | 参数组少于 2 个、非 `SHARDED`、或参数未适配 staging 时逐参数 H2D | 不支持 size-1 空 payload 契约的量化 wrapper 回退上游逐参数路径 |
+
+两条路径共享批量 copy-in plan 与 H2D 实现，但 collective 与非 collective 的输出 buffer、等待事件、存储管理和量化 payload 契约不同，因此不能简单合并为同一条路径。
+
+限制：
+
+- FSDP > 1 的量化参数组：高精度 CPU 分片先批量 H2D 到设备端 staging；随后每个参数仍需独立执行 pre-all-gather 量化、记录 padding 元数据，并将量化 payload（FP8 数据与多组 scale）逐参数送入 all-gather staging。这里的“逐参数”不包含高精度分片的批量 H2D，量化 payload 本身不进入通用批量 copy-in。
+- 路由专家的 `fsdp_prequantize` 关闭时，权重在计算时量化；offload 的 H2D 传输的是高精度分片，批量 copy-in 只减少拷贝份数，不减少字节数。
+- `all-to-all` 低精通信（`--extension.quantization.all-to-all-quant-format`）面向 EP token 通信，与参数 all-gather 无关，且当前不支持 DeepEP。
 
 ## 显存与带宽权衡
 

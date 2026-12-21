@@ -26,6 +26,11 @@ https://github.com/pytorch/pytorch/issues/202040, with the same relaxation
 proposed in https://github.com/pytorch/pytorch/pull/202101.  Retire this patch
 once a released torch carries the fix.
 
+:func:`stage_cpu_offload_all_gather_inputs` batches the CPU-offload unshard:
+one ``_foreach_copy_`` stages every high-precision shard of a parameter group
+into per-parameter device buffers, and each subclass is then rebuilt around its
+buffer instead of paying one ``.to(device)`` dispatch per parameter.
+
 Optional AG/RS compute-stream allocation adapts the pinned FSDP communication
 interfaces to NPU stream-local memory reuse. AG enables native asynchronous
 unshard, moving allocation, cast and copy-in to the current stream; configure
@@ -228,6 +233,98 @@ def _check_all_gather_inputs(fsdp_param: FSDPParam, all_gather_inputs) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Batched host-to-device staging of CPU-offload shards
+# ---------------------------------------------------------------------------
+# ``(fsdp_param, staged_view)`` pairs for the unshard in flight. Membership is
+# decided by ``is`` rather than ``id()`` so a recycled object id cannot match a
+# stale entry; every gather drops the whole list.
+_STAGED_ALL_GATHER_INPUTS: list[tuple[FSDPParam, torch.Tensor]] = []
+
+
+def _staging_reference(fsdp_param: FSDPParam) -> torch.Tensor | None:
+    """Device-shaped stand-in ``all_gather_inputs`` needs, or ``None`` if unsupported.
+
+    For plain parameters the reference is the flat shard itself; for a
+    pre-all-gather subclass it is the subclass payload (``_data``), so the
+    staged view can be handed to ``_rebuild_with_data`` unchanged.
+    """
+    source = getattr(fsdp_param, "_sharded_param_data", None)
+    if source is None or source.device.type != "cpu" or source.numel() == 0:
+        return None
+    local = getattr(fsdp_param, "_sharded_local_tensor", None)
+    if local is None or not hasattr(local, "fsdp_pre_all_gather"):
+        return source
+    if not callable(getattr(local, "_rebuild_with_data", None)):
+        return None
+    return getattr(local, "_data", None)
+
+
+def stage_cpu_offload_all_gather_inputs(
+    fsdp_params: list[FSDPParam],
+    device: torch.device,
+) -> bool:
+    """Copy every CPU-offload shard of ``fsdp_params`` with one batched H2D.
+
+    Replaces the per-parameter ``sharded_local_tensor.to(device)`` dispatch with
+    one ``_foreach_copy_`` per destination dtype (one in practice). Each
+    destination is its own freshly allocated tensor -- one per parameter, like
+    the ``.to(device)`` it replaces -- so only the *dispatch count* drops; the
+    staged shard is then rebuilt into a wrapper *on the device* by
+    ``_rebuild_with_data``.  Quantization therefore still runs on NPU (in
+    ``fsdp_pre_all_gather``) and only the high-precision shards cross PCIe.
+
+    Staging is all-or-nothing per parameter group: a group that is not entirely
+    CPU-offloaded, not ``SHARDED``, or holds a subclass without
+    ``_rebuild_with_data`` returns ``False`` and keeps the untouched
+    per-parameter path.  Returns ``True`` when the group is staged; the caller
+    must run ``all_gather_inputs`` for each staged parameter and then call
+    :func:`clear_staged_all_gather_inputs`.
+
+    Call this on the copy-in stream: the copy has to precede the pre-all-gather
+    quantization that upstream issues there.
+    """
+    _STAGED_ALL_GATHER_INPUTS.clear()
+    entries: list[tuple[FSDPParam, torch.Tensor]] = []
+    for fsdp_param in fsdp_params:
+        if not fsdp_param.offload_to_cpu or fsdp_param.sharded_state != ShardedState.SHARDED:
+            return False
+        reference = _staging_reference(fsdp_param)
+        if reference is None or reference.device.type != "cpu":
+            return False
+        # ``_sharded_param_data`` may carry FSDP's uneven-shard padding. The
+        # pre-all-gather hook expects the logical local shard shape, which is
+        # what ``reference`` provides for both plain and wrapper params.
+        entries.append((fsdp_param, reference))
+    if len(entries) < 2:
+        return False
+    destinations: dict[torch.dtype, list[torch.Tensor]] = {}
+    pinned_shards: dict[torch.dtype, list[torch.Tensor]] = {}
+    for fsdp_param, reference in entries:
+        staged = torch.empty(reference.shape, dtype=reference.dtype, device=device)
+        _STAGED_ALL_GATHER_INPUTS.append((fsdp_param, staged))
+        destinations.setdefault(reference.dtype, []).append(staged.view(-1))
+        pinned_shards.setdefault(reference.dtype, []).append(reference.view(-1))
+    # Grouped by dtype so each dispatch sees one element type on both sides.
+    for dtype, staged_shards in destinations.items():
+        torch._foreach_copy_(staged_shards, pinned_shards[dtype], non_blocking=True)
+    return True
+
+
+def _take_staged_all_gather_input(fsdp_param: FSDPParam) -> torch.Tensor | None:
+    """Consume the staged view for ``fsdp_param``, or ``None`` if not staged."""
+    for index, (staged_param, staged) in enumerate(_STAGED_ALL_GATHER_INPUTS):
+        if staged_param is fsdp_param:
+            del _STAGED_ALL_GATHER_INPUTS[index]
+            return staged
+    return None
+
+
+def clear_staged_all_gather_inputs() -> None:
+    """Drop every staged view (and thus the scratch buffer) after the copy-in."""
+    _STAGED_ALL_GATHER_INPUTS.clear()
+
+
 @wraps(_ORIGINAL_ALL_GATHER_INPUTS_FGET)
 def _patched_all_gather_inputs(self: FSDPParam):
     # Mirrors the native property (torch 2.14.0.dev); uneven-sharding check delegated below.
@@ -236,7 +333,12 @@ def _patched_all_gather_inputs(self: FSDPParam):
         if hasattr(self._sharded_local_tensor, "fsdp_pre_all_gather"):
             sharded_local_tensor = self._sharded_local_tensor
             if self.offload_to_cpu:
-                sharded_local_tensor = sharded_local_tensor.to(self.device, non_blocking=True)
+                staged = _take_staged_all_gather_input(self)
+                if staged is None:
+                    sharded_local_tensor = sharded_local_tensor.to(self.device, non_blocking=True)
+                else:
+                    # pyrefly: ignore [missing-attribute]
+                    sharded_local_tensor = sharded_local_tensor._rebuild_with_data(staged)
             pre_all_gather_signature = inspect.signature(
                 # pyrefly: ignore [missing-attribute]
                 sharded_local_tensor.fsdp_pre_all_gather
@@ -273,7 +375,11 @@ def _patched_all_gather_inputs(self: FSDPParam):
             return [t.view(-1) for t in all_gather_inputs]
         sharded_param_data = self._sharded_param_data
         if self.offload_to_cpu:
-            sharded_param_data = sharded_param_data.to(self.device, non_blocking=True)
+            staged = _take_staged_all_gather_input(self)
+            if staged is None:
+                sharded_param_data = sharded_param_data.to(self.device, non_blocking=True)
+            else:
+                sharded_param_data = staged.view(-1)
         return [_to_dtype_if_needed(sharded_param_data, self.param_dtype)]
     return _ORIGINAL_ALL_GATHER_INPUTS_FGET(self)
 

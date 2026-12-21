@@ -59,7 +59,7 @@ def test_fp8_prequantize_rejects_misaligned_shards(shape):
 def test_prequantize_size_one_mesh_returns_an_empty_payload():
     """A size-1 mesh runs no collective; the empty payload keeps FSDP's buffer at zero bytes."""
     wrapper = BlockMXTrainingWeightWrapperTensor(
-        torch.randn(32, 32, dtype=torch.bfloat16),
+        torch.empty(32, 32, dtype=torch.bfloat16, device="meta"),
         weight_config=BlockMXQuantizeConfig(fsdp_prequantize=True),
         activation_config=MXQuantizeConfig(),
     )
@@ -78,6 +78,17 @@ def test_prequantize_size_one_mesh_returns_an_empty_payload():
     assert payload[0].dtype is torch.bfloat16
 
 
+@pytest.mark.parametrize(("mesh_size", "expected"), [(1, True), (2, False)], ids=("singleton", "distributed"))
+def test_singleton_payload_capability_matches_mesh_size(mesh_size, expected):
+    wrapper = BlockMXTrainingWeightWrapperTensor(
+        torch.empty(32, 32, dtype=torch.bfloat16, device="meta"),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=True),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    assert wrapper.fsdp_singleton_payload_is_empty(_SizeOnlyMesh(mesh_size)) is expected
+
+
 @pytest.mark.parametrize("master_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
 def test_disabled_prequantize_size_one_mesh_skips_the_gather_buffer(master_dtype):
     """A size-1 mesh skips the buffer even without ``fsdp_prequantize``.
@@ -86,7 +97,7 @@ def test_disabled_prequantize_size_one_mesh_skips_the_gather_buffer(master_dtype
     quantizes it anyway, so a cast would only add a full-size copy.
     """
     wrapper = BlockMXTrainingWeightWrapperTensor(
-        torch.randn(32, 32, dtype=master_dtype),
+        torch.empty(32, 32, dtype=master_dtype, device="meta"),
         weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
         activation_config=MXQuantizeConfig(),
     )
@@ -110,8 +121,82 @@ def test_disabled_prequantize_size_one_mesh_skips_the_gather_buffer(master_dtype
     assert not isinstance(output._data, (BlockMXTensor, MXTensor)), "no quantization is expected"
     assert output._data.shape == wrapper.shape
     assert output._data.dtype is master_dtype, "the high-precision weight keeps the master dtype at size 1"
-    assert output._data.data_ptr() == wrapper._data.data_ptr(), "the sharded weight backs the unsharded one"
-    assert inner is payload
+    assert output._data is wrapper._data, "the sharded weight backs the unsharded one"
+    assert len(inner) == 1 and inner[0] is payload[0], "FSDP keeps the empty payload for an aliased shard"
+
+
+def test_cpu_resident_size_one_post_gather_uses_payload_device():
+    weight = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32)
+    wrapper = BlockMXTrainingWeightWrapperTensor(
+        weight,
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    device_copy = wrapper.to(device="meta", non_blocking=True)
+
+    payload, metadata = device_copy.fsdp_pre_all_gather(
+        _SizeOnlyMesh(1),
+        wrapper.shape,
+        wrapper.stride(),
+        None,
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+    )
+
+    (empty_payload,) = payload
+    assert empty_payload.device.type == "meta"
+    assert empty_payload.numel() == 0
+
+    output, inner = wrapper.fsdp_post_all_gather(payload, metadata, torch.bfloat16)
+    assert isinstance(output, BlockMXTrainingWeightWrapperTensor)
+    assert output._data.device.type == "meta"
+    assert output._data.shape == weight.shape
+    assert len(inner) == 1 and inner[0] is output._data
+
+
+def test_disabled_prequantize_size_one_reuses_out_storage_on_later_steps():
+    """Step 1+ copies into the existing ``out._data`` instead of replacing it."""
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.zeros(32, 32, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    payload = (torch.empty(0, dtype=torch.float32),)
+    first, inner = source.fsdp_post_all_gather(payload, (), torch.bfloat16)
+    assert len(inner) == 1 and inner[0] is payload[0]
+    managed = first._data
+    assert managed is source._data
+
+    out = BlockMXTrainingWeightWrapperTensor(
+        managed,
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    updated_source = BlockMXTrainingWeightWrapperTensor(
+        torch.ones(32, 32, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    assert updated_source.fsdp_post_all_gather(payload, (), torch.bfloat16, out=out) is None
+    assert out._data is managed, "the existing storage must be reused, not replaced"
+    assert torch.equal(out._data, updated_source._data)
+
+
+def test_disabled_prequantize_size_one_alias_step_keeps_version():
+    """A no-offload size-1 shard aliases ``out``; copying it into itself must be skipped."""
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.zeros(32, 32, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    payload = (torch.empty(0, dtype=torch.float32),)
+    out, inner = source.fsdp_post_all_gather(payload, (), torch.bfloat16)
+    assert out._data is source._data
+    assert len(inner) == 1 and inner[0] is payload[0]
+
+    version = source._data._version
+    assert source.fsdp_post_all_gather(payload, (), torch.bfloat16, out=out) is None
+    assert source._data._version == version, "copy_(self) must not bump the autograd version"
 
 
 def test_prequantize_disabled_falls_back_to_hp_payload():

@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 import torch
 import torch.nn.functional as F
+from _support.testing_utils import _SizeOnlyMesh, target_devices
 from torch import nn
 from torch.distributed._tensor import DeviceMesh, DTensor, Shard
 from torch.distributed.fsdp import MixedPrecisionPolicy
@@ -16,8 +17,6 @@ from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuan
 from torchao_npu.quantized_tensors.block_mx_tensor import BlockMXTensor
 from torchao_npu.quantized_tensors.mx_tensor import MXTensor
 from torchao_npu.wrapper_tensors.block_mx_wrapper_tensor import BlockMXTrainingWeightWrapperTensor
-
-from _support.testing_utils import _SizeOnlyMesh, target_devices
 
 
 @pytest.mark.parametrize("device", target_devices)
@@ -320,7 +319,8 @@ def test_prequantize_rebuilds_from_the_sharded_weight_on_size_one_mesh(device, c
     if config.fsdp_prequantize_dtype == "mxfp4":
         assert output._data.quant_config == config.mxfp4_fake_quantize_config
         assert output._data.qdata.dtype is torch.float4_e2m1fn_x2
-    assert inner is payload
+    names, _ = output._data.__tensor_flatten__()
+    assert inner == tuple(getattr(output._data, name) for name in names)
 
 
 @pytest.mark.parametrize("device", target_devices)
@@ -581,6 +581,37 @@ def _quant_fsdp(full, config, num_shards=2):
     payload = tuple(torch.cat([result[0][i] for result in results]) for i in range(num_components))
     output, _ = wrappers[0].fsdp_post_all_gather(payload, results[0][1], torch.bfloat16)
     return output
+
+
+@pytest.mark.parametrize("device", target_devices)
+def test_cpu_offloaded_size_one_post_gather_moves_block_mx_weight(device):
+    weight = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32).pin_memory()
+    wrapper = BlockMXTrainingWeightWrapperTensor(
+        weight,
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    device_copy = wrapper.to(device=device, non_blocking=True)
+
+    payload, metadata = device_copy.fsdp_pre_all_gather(
+        _SizeOnlyMesh(1),
+        wrapper.shape,
+        wrapper.stride(),
+        None,
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+    )
+
+    (empty_payload,) = payload
+    assert empty_payload.device.type == "npu"
+    assert empty_payload.numel() == 0
+
+    output, inner = wrapper.fsdp_post_all_gather(payload, metadata, torch.bfloat16)
+
+    assert output._data.device.type == "npu"
+    assert output._data.shape == weight.shape
+    assert output._data.dtype is weight.dtype
+    assert torch.equal(output._data.cpu(), weight)
+    assert len(inner) == 1 and inner[0] is output._data
 
 
 @pytest.mark.parametrize("device", target_devices)

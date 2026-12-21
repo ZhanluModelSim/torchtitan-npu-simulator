@@ -61,6 +61,15 @@ from torchao_npu.wrapper_tensors import (
         ((4, 64, 128), lambda x: x[:3]),
         ((4, 64, 128), lambda x: x[::2]),
         ((4, 64, 128), lambda x: x[:, 0]),
+        (
+            (4, 64, 128),
+            lambda x: torch.ops.aten.narrow.Tensor(
+                x,
+                0,
+                torch.scalar_tensor(0, dtype=torch.int64, device=x.device),
+                2,
+            ),
+        ),
         # index
         ((4, 64, 128), lambda x: x[torch.tensor([0, 2])]),
         ((4, 64, 128), lambda x: x[torch.tensor([True, False, True, False])]),

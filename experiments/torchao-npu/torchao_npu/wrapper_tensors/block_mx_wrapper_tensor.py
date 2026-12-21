@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -30,6 +30,93 @@ from torchao_npu.wrapper_tensors.base_wrapper_tensor import (
     BaseTrainingWeightWrapperTensor,
     _pad_uneven_shard_dim0,
 )
+
+
+def _managed_inner_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Return the storage-owning tensors FSDP must free on reshard.
+
+    For quantized inner tensors FSDP cannot resize a wrapper subclass's own
+    storage, so return its flattened component tensors instead. For a plain
+    high-precision tensor the tensor itself owns the storage.
+    """
+    if isinstance(tensor, BaseQuantizedTensor):
+        names, _ = tensor.__tensor_flatten__()
+        return tuple(getattr(tensor, name) for name in names)
+    return (tensor,)
+
+
+def _same_tensor_elements(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
+    """Whether two tensors are the same object/storage view.
+
+    A size-1 non-offload mesh reuses the sharded parameter itself as the
+    unsharded parameter. ``copy_(self)`` still bumps the version counter and
+    breaks autograd, so callers must skip that no-op.
+    """
+    if lhs is rhs:
+        return True
+    if lhs.device.type == "meta" or rhs.device.type == "meta":
+        return False
+    return bool(
+        lhs.shape == rhs.shape
+        and lhs.dtype == rhs.dtype
+        and lhs.stride() == rhs.stride()
+        and lhs.storage_offset() == rhs.storage_offset()
+        and lhs.untyped_storage().data_ptr() == rhs.untyped_storage().data_ptr()
+    )
+
+
+def _shares_storage(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
+    """Whether two tensors (or their quantized components) share storage."""
+    if lhs is rhs:
+        return True
+    lhs_parts = _managed_inner_tensors(lhs) if isinstance(lhs, BaseQuantizedTensor) else (lhs,)
+    rhs_parts = _managed_inner_tensors(rhs) if isinstance(rhs, BaseQuantizedTensor) else (rhs,)
+    for lhs_part in lhs_parts:
+        for rhs_part in rhs_parts:
+            if lhs_part.device.type == "meta" or rhs_part.device.type == "meta":
+                continue
+            if lhs_part.untyped_storage().data_ptr() == rhs_part.untyped_storage().data_ptr():
+                return True
+    return False
+
+
+def _copy_tensor_elements_(dst: torch.Tensor, src: torch.Tensor, *, non_blocking: bool = False) -> None:
+    """Copy matching tensor elements, routing sub-byte FP4 through uint8.
+
+    ``aclnnInplaceCopy`` does not support ``DT_FLOAT4_E2M1`` on Ascend, so a
+    direct ``copy_`` on MXFP4 ``qdata`` raises error 161002. Copy the packed
+    bytes instead; a uint8 view needs no conversion.
+    """
+    if dst.dtype is torch.float4_e2m1fn_x2:
+        dst.view(torch.uint8).copy_(src.view(torch.uint8), non_blocking=non_blocking)
+    else:
+        dst.copy_(src, non_blocking=non_blocking)
+
+
+def _copy_tensor_data_in_place_(dst: torch.Tensor, src: torch.Tensor) -> bool:
+    """Copy ``src`` into FSDP-managed ``dst`` storage if layouts match."""
+    if type(dst) is not type(src) or dst.shape != src.shape or dst.dtype != src.dtype:
+        return False
+    if isinstance(dst, BaseQuantizedTensor):
+        src_quant = cast("BaseQuantizedTensor", src)
+        dst_names, _ = dst.__tensor_flatten__()
+        src_names, _ = src_quant.__tensor_flatten__()
+        if dst_names != src_names:
+            return False
+        for name in dst_names:
+            dst_part = getattr(dst, name)
+            src_part = getattr(src_quant, name)
+            if dst_part.shape != src_part.shape or dst_part.dtype != src_part.dtype:
+                return False
+        for name in dst_names:
+            dst_part = getattr(dst, name)
+            src_part = getattr(src_quant, name)
+            if not _same_tensor_elements(dst_part, src_part):
+                _copy_tensor_elements_(dst_part, src_part)
+        return True
+    if not _same_tensor_elements(dst, src):
+        _copy_tensor_elements_(dst, src, non_blocking=True)
+    return True
 
 
 class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
@@ -209,7 +296,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             # A size-1 mesh runs no collective: FSDP would only copy the payload
             # into an all-gather buffer. Return an empty payload so that buffer
             # stays at zero bytes; ``fsdp_post_all_gather`` rebuilds the unsharded
-            # weight from the sharded weight, which is full at size 1.
+            # weight from the full sharded weight and stages it to the payload device.
             dtype = mp_policy.param_dtype or self._data.dtype
             return (torch.empty(0, dtype=dtype, device=self._data.device),), ()
 
@@ -222,6 +309,26 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             all_gather_metadata = {"_uneven_logical_dim0": outer_size[0]}
         return all_gather_inputs, all_gather_metadata
 
+    def fsdp_singleton_payload_is_empty(self, mesh: DeviceMesh) -> bool:
+        """Declare support for the singleton full-shard copy-in substitution.
+
+        Returns ``True`` only for a size-1 mesh, where both halves of the
+        contract used by ``grad_accum._collect_cpu_ag_inputs`` hold:
+
+        * ``fsdp_pre_all_gather`` returns an empty payload and empty metadata
+          so FSDP allocates no all-gather buffer;
+        * ``fsdp_post_all_gather`` accepts the complete source shard in that
+          payload with ``metadata=()`` and
+          ``all_gather_input_sizes=[padded_sharded_param_size]``, rebuilding
+          the wrapper exactly as the non-offload size-1 path does (including
+          keeping the master dtype when ``fsdp_prequantize`` is off).
+
+        The batch path bypasses ``FSDPParam.all_gather_inputs`` and therefore
+        relies on both halves; a wrapper that only satisfies the first half
+        must return ``False`` here.
+        """
+        return mesh.size() == 1
+
     def fsdp_post_all_gather(
         self,
         all_gather_outputs: tuple[torch.Tensor, ...],
@@ -232,57 +339,100 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     ):
         """Rebuild the wrapper tensor from the gathered and potentially quantized components.
 
-        An empty payload marks a size-1 mesh: no collective ran, the sharded weight is
-        the full weight, and the empty payload stays FSDP's inner tensor. With
-        ``fsdp_prequantize`` set the weight is quantized here from that shard and
-        retagged to ``param_dtype``; on a multi-rank mesh the gathered payload is
-        already quantized, so it is only unflattened here. Without the flag the
-        high-precision payload is used as-is; on a size-1 mesh that keeps the master
-        dtype instead of casting to ``param_dtype``, since the matmul quantizes the
-        weight anyway and the cast would only add a full-size copy.
+        An empty payload marks a size-1 mesh: no collective ran and the sharded
+        weight is the full weight. When step 0 has to allocate a fresh
+        full-size weight (CPU offload or prequantize), it returns that
+        allocation's backing tensors in FSDP's ``_unsharded_inner_tensors`` so
+        their storage is freed on reshard; subsequent steps copy the rebuilt
+        shard into that managed storage via ``out`` instead of retaining a
+        fresh full-size tensor. When the shard already lives on the payload
+        device, the rebuilt wrapper aliases it and the empty payload stays
+        FSDP's inner tensor, as before. With
+        ``fsdp_prequantize`` set the weight is quantized here from that shard
+        and retagged to ``param_dtype``; on a multi-rank mesh the gathered
+        payload is already quantized, so it is only unflattened here. Without
+        the flag the high-precision payload is used as-is; on a size-1 mesh
+        that keeps the master dtype instead of casting to ``param_dtype``,
+        since the matmul quantizes the weight anyway and the cast would only
+        add a full-size copy.
         """
+        out_local: BlockMXTrainingWeightWrapperTensor | None = None
+        if out is not None:
+            if isinstance(out, BlockMXTrainingWeightWrapperTensor):
+                out_local = out
+            elif isinstance(out, DTensor) and isinstance(out._local_tensor, BlockMXTrainingWeightWrapperTensor):
+                # Bind to a local: pyrefly doesn't propagate isinstance narrowing
+                # through attribute accesses reliably.
+                local: BlockMXTrainingWeightWrapperTensor = out._local_tensor
+                out_local = local
+            else:
+                raise RuntimeError(
+                    f"expected out to be {type(self).__name__} or DTensor with "
+                    f"local_tensor={type(self).__name__}, but got {type(out)}"
+                )
+
+        singleton_payload = False
+        reused_out_data = False
+        inner_tensor: torch.Tensor | None = None
+        # A fresh full-size allocation must be handed to FSDP for release on
+        # reshard. That covers the empty-payload size-1 path and a size-1
+        # batched high-precision payload that this hook quantizes into new
+        # component tensors (FSDP only knows about ``all_gather_outputs``).
+        needs_managed_storage = False
         if len(all_gather_outputs) == 1:
             (data,) = all_gather_outputs
             if data.numel() == 0:
                 # Size-1 mesh: the payload is FSDP's empty gather buffer, and the
-                # sharded weight is the full weight. Rebuild from it; the empty
-                # payload remains FSDP's inner tensor.
-                data = self._data
+                # sharded weight is the full weight. Under CPU offload, FSDP runs
+                # pre-gather on a device copy but invokes this hook on the original
+                # CPU shard, so stage it to the gather buffer's device here.
+                singleton_payload = True
+                if (
+                    out_local is not None
+                    and self.weight_config.fsdp_prequantize is not True
+                    and _copy_tensor_data_in_place_(out_local._data, self._data)
+                ):
+                    inner_tensor = out_local._data
+                    reused_out_data = True
+                else:
+                    data = self._data.to(device=data.device, non_blocking=True)
             else:
                 assert data.dtype in _SUPPORTED_HP_DTYPES, (
                     f"When only one tensor is gathered, it is expected to be in high precision "
                     f"{_SUPPORTED_HP_DTYPES}, got a {data.dtype} tensor."
                 )
+            needs_managed_storage = singleton_payload or self.weight_config.fsdp_prequantize is True
 
-            if self.weight_config.fsdp_prequantize is not True:
-                # Trim to the stashed EP-local dim-0; ``out.size(0)`` is the
-                # global count when ``out`` is an outer DTensor, which underflows.
-                logical_dim0 = metadata.get("_uneven_logical_dim0") if isinstance(metadata, dict) else None
-                if logical_dim0 is not None and data.size(0) > logical_dim0:
-                    inner_tensor = data.narrow(0, 0, logical_dim0)
+            if inner_tensor is None:
+                if self.weight_config.fsdp_prequantize is not True:
+                    # Trim to the stashed EP-local dim-0; ``out.size(0)`` is the
+                    # global count when ``out`` is an outer DTensor, which underflows.
+                    logical_dim0 = metadata.get("_uneven_logical_dim0") if isinstance(metadata, dict) else None
+                    if logical_dim0 is not None and data.size(0) > logical_dim0:
+                        inner_tensor = data.narrow(0, 0, logical_dim0)
+                    else:
+                        inner_tensor = data
                 else:
-                    inner_tensor = data
-            else:
-                if self.weight_config.fsdp_prequantize_dtype == "fp8":
-                    inner_tensor = BlockMXTensor.from_hp(
-                        data,
-                        quant_config=self.weight_config,
-                        axis=-1,
-                        act_quant_config=self.activation_config,
-                    )
-                elif self.weight_config.fsdp_prequantize_dtype == "mxfp4":
-                    mxfp4_config = self.weight_config.mxfp4_fake_quantize_config
-                    assert mxfp4_config is not None, "mxfp4_fake_quantize_config is None"
-                    inner_tensor = MXTensor.from_hp(
-                        data,
-                        quant_config=mxfp4_config,
-                        axis=-1,
-                        act_quant_config=self.activation_config,
-                    )
-                else:
-                    raise ValueError(
-                        f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
-                    )
+                    if self.weight_config.fsdp_prequantize_dtype == "fp8":
+                        inner_tensor = BlockMXTensor.from_hp(
+                            data,
+                            quant_config=self.weight_config,
+                            axis=-1,
+                            act_quant_config=self.activation_config,
+                        )
+                    elif self.weight_config.fsdp_prequantize_dtype == "mxfp4":
+                        mxfp4_config = self.weight_config.mxfp4_fake_quantize_config
+                        assert mxfp4_config is not None, "mxfp4_fake_quantize_config is None"
+                        inner_tensor = MXTensor.from_hp(
+                            data,
+                            quant_config=mxfp4_config,
+                            axis=-1,
+                            act_quant_config=self.activation_config,
+                        )
+                    else:
+                        raise ValueError(
+                            f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
+                        )
 
         else:
             # Trim the zero pad tail that ``fsdp_pre_all_gather`` added under uneven
@@ -314,46 +464,41 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     f"`len(all_gather_outputs)` == {len(all_gather_outputs)}"
                 )
 
+        assert inner_tensor is not None
+
         # Quantized tensors only retag their logical dtype here. A high-precision
         # tensor is used as-is: on a size-1 mesh a cast to ``param_dtype`` would add a
         # full-size copy that the matmul quantizes away anyway.
         if isinstance(inner_tensor, BaseQuantizedTensor):
             inner_tensor = inner_tensor.to(param_dtype)
 
-        if out is None:
-            # Training step 0: build a new wrapper. The returned
-            # ``all_gather_outputs`` become FSDP's inner tensors: it frees and
-            # re-allocates their storage as the gather buffers, so ``_data`` must
-            # not alias them unless it is meant to be rewritten on every step
-            # (the multi-rank quantized payloads are; the size-1 empty payload
-            # is not).
+        if out_local is None:
+            # Training step 0: build a new wrapper. On a multi-rank mesh the
+            # returned ``all_gather_outputs`` become FSDP's inner tensors: it
+            # frees and re-allocates their storage as the gather buffers, so
+            # ``_data`` aliases them because it is rewritten on every step. The
+            # size-1 payload is empty: if we allocated a fresh full-size weight,
+            # hand FSDP its storage owners so reshard() can release it. If the
+            # unsharded wrapper aliases the sharded parameter (no-offload), keep
+            # the empty payload; freeing that storage would corrupt the shard.
             output = type(self)(
                 inner_tensor,
                 activation_config=self.activation_config,
                 weight_config=self.weight_config,
             )
-            return output, all_gather_outputs
+            inner_tensors = all_gather_outputs
+            if needs_managed_storage and not _shares_storage(inner_tensor, self._data):
+                inner_tensors = _managed_inner_tensors(inner_tensor)
+            return output, inner_tensors
 
         # Training step 1+: the pre-allocated unsharded param, bare or wrapped
-        # in DTensor. Replace its ``_data`` with the freshly gathered
-        # components; the configs are restored from the sharded wrapper (FSDP2
-        # hands over a shallow copy of it).
-        if isinstance(out, BlockMXTrainingWeightWrapperTensor):
-            out._data = inner_tensor
-            out.activation_config = self.activation_config
-            out.weight_config = self.weight_config
-        elif isinstance(out, DTensor) and isinstance(out._local_tensor, BlockMXTrainingWeightWrapperTensor):
-            # Bind to a local: pyrefly doesn't propagate isinstance narrowing
-            # through attribute accesses reliably.
-            local: BlockMXTrainingWeightWrapperTensor = out._local_tensor
-            local._data = inner_tensor
-            local.activation_config = self.activation_config
-            local.weight_config = self.weight_config
-        else:
-            raise RuntimeError(
-                f"expected out to be {type(self).__name__} or DTensor with "
-                f"local_tensor={type(self).__name__}, but got {type(out)}"
-            )
+        # in DTensor. Reuse its storage when possible; the configs are restored
+        # from the sharded wrapper (FSDP2 hands over a shallow copy of it).
+        if needs_managed_storage and not reused_out_data and _copy_tensor_data_in_place_(out_local._data, inner_tensor):
+            inner_tensor = out_local._data
+        out_local._data = inner_tensor
+        out_local.activation_config = self.activation_config
+        out_local.weight_config = self.weight_config
         return None
 
     # ------------------------------------------------------------------

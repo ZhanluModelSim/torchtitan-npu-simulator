@@ -293,6 +293,14 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 该功能基于 FSDP2，当前不支持 FSDP1 低精度通信。`EFSDP=1` 时不发生 all-gather；开启该开关后，post-all-gather 仍会按
 `fsdp-prequantize-dtype` 量化反分片权重，使单卡与多卡路径保存相同的权重格式。
 
+## 与 CPU offload 的组合
+
+低精度训练可与 CPU offload 同时启用，详细的 offload 机制与路径说明见 [CPU offload 与量化训练的组合](cpu_offload.md#与量化训练的组合)。
+
+- 支持能力：Block MX 量化权重可在 CPU offload 下保留量化包装类型、量化配置与 FSDP 扩展；参数 pin 到 CPU 内存池后仍参与 FSDP 分片、all-gather 与反分片重建。
+- 批量 H2D：FSDP = 1（参与参数 all-gather 的 FSDP 分片通信组大小为 1）时，上游快速路径默认在 pre-all-gather 返回空 payload，再由 post-all-gather 在设备端从本地完整分片重建并量化；量化包装声明支持该 size-1 契约后可进入批量 copy-in，批量路径会把完整本地高精度分片送到设备作为 post-all-gather 输入。FSDP > 1 时，高精度本地分片先批量 H2D 到设备端 staging；随后每个参数独立执行预量化、记录 padding 元数据，并将生成的量化 payload（FP8 数据与多组 scale）逐参数送入 all-gather staging。这里的“逐参数”仅指量化 payload 的生成与 staging，高精度分片的 H2D 仍为批量搬运，量化 payload 不进入通用批量 copy-in。
+- 回退与限制：FSDP > 1 时，参数组少于 2 个、非 `SHARDED` 或 wrapper 未适配批量 staging 会回退逐参数路径；FSDP = 1 时，非 `SHARDED`、wrapper 未实现 size-1 空 payload 契约或批量 copy-in plan 不可用会回退上游逐参数路径；关闭路由专家的 `fsdp_prequantize` 时传输高精度分片，批量 copy-in 只减少拷贝次数，不减少字节数；`all-to-all` 低精度通信属于 EP token 通信，与 CPU offload 参数搬运无关，也不支持 DeepEP。
+
 ## 配置与生效检查
 
 以下字段均位于 `--extension.quantization` 下，表中省略公共前缀：
