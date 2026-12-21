@@ -96,7 +96,7 @@ def _blocks(
     return blocks
 
 
-def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
+def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
     memory: MemoryPlan = workload.iteration.schedule.annotations["memory_plan"]
     if not memory.offload_ac_saved_tensors:
         return []
@@ -176,6 +176,60 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
     return sorted(plans, key=lambda plan: plan.forward.start_seq)
 
 
+def _plan_with_budget(workload: WorkloadGraph) -> tuple[list[ActivationTransferPlan], MemoryPlan, list[str]]:
+    """Allow a copy to span a short Engram block and the following decoder when it fits."""
+    from torchtitan_simulator.memory.activation_transfer_budget import apply_activation_transfer_budget
+
+    annotations = workload.iteration.schedule.annotations
+    memory = annotations["memory_plan"]
+    plans = _neighbor_plans(workload)
+    if not plans:
+        return plans, memory, []
+    baseline = apply_activation_transfer_budget(memory, plans)
+    short_layers = set(annotations.get("model_configuration", {}).get("engram_without_ffn", ()))
+    if not short_layers:
+        return plans, baseline, []
+
+    # Move only the buffer reuse fence. The copy still starts at the original
+    # producer frontier. Never jump across a gap, head, MTP or phase drain.
+    expanded = plans.copy()
+    extended = []
+    for i, plan in enumerate(plans[:-1]):
+        neighbor = plans[i + 1]
+        window = plan.forward_wait
+        wait = neighbor.forward_wait
+        if (
+            plan.layer.startswith("layers.")
+            and neighbor.layer in short_layers
+            and plan.forward_window == neighbor.forward
+            and window is not None
+            and window.layer.startswith("layers.")
+            and neighbor.forward_window == window
+            and wait is not None
+            and wait.layer.startswith("layers.")
+        ):
+            expanded[i] = replace(plan, forward_window=window, forward_release_seq=window.end_seq, forward_wait=wait)
+            extended.append(plan.layer)
+    if not extended:
+        return plans, baseline, []
+
+    # The platform selects hardware and optional residency after capture.
+    # Reuse known F/B headroom without assuming any additional HBM capacity.
+    forward = baseline.steady_state_forward_peak_active_bytes
+    backward = baseline.steady_state_backward_peak_active_bytes
+    if forward is None or backward is None:
+        return plans, baseline, []
+    candidate = apply_activation_transfer_budget(memory, expanded)
+    peak = candidate.steady_state_forward_peak_active_bytes
+    if peak is None or peak > max(forward, backward):
+        return plans, baseline, []
+    return expanded, candidate, extended
+
+
+def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
+    return _plan_with_budget(workload)[0]
+
+
 def _block_frontiers(
     raw: dict[int, OpNode],
     blocks: set[ExecutionBlock],
@@ -210,7 +264,7 @@ def _block_frontiers(
 
 def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     """Insert modeled copies after FSDP projection; phase barriers drain copies."""
-    plans = build_activation_transfer_plan(workload)
+    plans, budget, extended = _plan_with_budget(workload)
     if not plans:
         return workload
     annotations = workload.iteration.schedule.annotations
@@ -331,13 +385,12 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         )
         for key, step in workload.step_templates.items()
     }
-    from torchtitan_simulator.memory.activation_transfer_budget import apply_activation_transfer_budget
-
     updated = dict(annotations)
-    updated["memory_plan"] = apply_activation_transfer_budget(annotations["memory_plan"], plans)
+    updated["memory_plan"] = budget
     updated["memory_summary"] = updated["memory_plan"].to_summary_dict()
     updated["activation_transfer_plan"] = {
         "policy": "neighbor_v1_phase_barrier",
+        "extended_d2h_layers": extended,
         "modeled_op_ids": modeled_ids,
         "layers": [plan.layer for plan in plans],
         "phase_drain_layers": [plan.layer for plan in plans if plan.ready_seq > plan.forward.end_seq],

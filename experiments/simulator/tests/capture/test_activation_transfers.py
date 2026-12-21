@@ -146,6 +146,40 @@ def test_transfers_use_full_dependency_frontiers_and_wait_before_recompute():
 
 
 @pytest.mark.parametrize(
+    ("workspace", "decoder_tail", "target", "release", "forward_peak"),
+    [(9, True, 5, 4, 57), (10, True, 6, 5, 67), (10, False, 5, 4, 57)],
+)
+def test_engram_window_respects_peak_budget_and_decoder_boundary(
+    workspace, decoder_tail, target, release, forward_peak
+):
+    raw = _workload()
+    annotations = raw.iteration.schedule.annotations
+    annotations["model_configuration"] = {"engram_without_ffn": ["layers.1"]}
+    memory = annotations["memory_plan"]
+    if decoder_tail:
+        _nodes(raw)[6].annotations.update(module_path="layers.3", execution_kind="forward")
+        memory.raw_events[5] = replace(memory.raw_events[5], module_path="layers.3", execution_kind="forward")
+    # Baseline uses 7 + 20 + 30 in F and adds workspace in B. Keeping a0
+    # across layer 2 costs 10 more in F, so exactly 10 bytes of slack suffice.
+    memory.tensor_lifetimes.append(TensorLifetime("temp", "activation", workspace, 7, 11, 7, storage_key="temp"))
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    nodes = _nodes(result)
+    copy = _copies(result)["d2h", "layers.0"]
+    assert copy.predecessors == [1, 3]
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert wait.successors == [target]
+    updated = result.iteration.schedule.annotations
+    assert updated["activation_transfer_plan"]["extended_d2h_layers"] == (["layers.0"] if target == 6 else [])
+    budget = updated["memory_plan"]
+    (saved,) = [item for item in budget.activation_buffer_lifetimes if item.storage_key == "a0" and item.birth_seq == 1]
+    assert saved.death_seq == release
+    assert budget.steady_state_forward_peak_active_bytes == forward_peak
+    assert budget.steady_state_backward_peak_active_bytes == budget.steady_state_peak_active_bytes == 57 + workspace
+    assert not memory.activation_buffer_lifetimes
+    assert all(step.is_acyclic for step in result.step_templates.values())
+
+
+@pytest.mark.parametrize(
     ("raw_op", "stream", "wait_target", "release_seq"),
     [
         ("aten.view.default", None, 5, 4),

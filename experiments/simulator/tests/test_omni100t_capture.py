@@ -274,12 +274,15 @@ def test_dsa_checkpoint_input_copy_does_not_consume_decoder_offload_window(mode)
             memory_offload_ac_saved_tensors=True,
         )
     )
+    # Layer 3 has Engram without an FFN. The PLE input clone must not
+    # consume either of the two available decoder blocks (3 and 4).
+    assert "layers.2" in run.iteration.schedule.annotations["activation_transfer_plan"]["extended_d2h_layers"]
     nodes = run.step_templates["s0_F"].nodes
     copy = next(
         n for n in nodes.values() if n.op_type == "activation_d2h" and n.annotations["module_path"] == "layers.2"
     )
     (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
-    assert {activation_layer_scope(nodes[key].annotations["module_path"]) for key in wait.successors} == {"layers.4"}
+    assert {activation_layer_scope(nodes[key].annotations["module_path"]) for key in wait.successors} == {"layers.5"}
     plan = run.iteration.schedule.annotations["memory_plan"]
     lifetimes = {item.tensor_id: item for item in plan.tensor_lifetimes}
     ple = next(
@@ -296,7 +299,7 @@ def test_dsa_checkpoint_input_copy_does_not_consume_decoder_offload_window(mode)
     layer_end = max(
         n.seq_idx
         for n in nodes.values()
-        if activation_layer_scope(n.annotations.get("module_path", "")) == "layers.3"
+        if activation_layer_scope(n.annotations.get("module_path", "")) == "layers.4"
         and n.annotations.get("raw_op_type") == "aten.mm.default"
     )
     assert layer_end <= buffer.death_seq < wait.seq_idx

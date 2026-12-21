@@ -569,6 +569,11 @@ def _simulate(simulation, timings: HostTimings):
                 ),
                 "num_mtp_layers": len(getattr(config.model_spec.model, "mtp_layers", ())),
             }
+            if config.model_spec.name == "omni100t" and config.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                geometry = config.model_spec.model.geometry
+                annotations["model_configuration"]["engram_without_ffn"] = [
+                    f"layers.{i}" for i in range(geometry.n_layers) if geometry.is_mem(i) and not geometry.has_ffn(i)
+                ]
             annotations["quantization_configuration"] = {
                 "enabled": simulation.enable_quantized_training,
                 "recipe": simulation.quantization_recipe if simulation.enable_quantized_training else None,
