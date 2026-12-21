@@ -51,6 +51,32 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True)
+class V41MoeGeometry:
+    moe_inter_dim: int
+    num_experts: int
+    top_k: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or value < 1 for value in (self.moe_inter_dim, self.num_experts, self.top_k)):
+            raise ValueError("V4.1 MoE requires positive integer geometry fields.")
+        if self.top_k > self.num_experts:
+            raise ValueError("V4.1 MoE requires positive dimensions and 1 <= top_k <= num_experts.")
+
+
+def describe_text_moe_geometry(model_spec: ModelSpec) -> V41MoeGeometry | None:
+    model = model_spec.model
+    if model_spec.flavor not in _TEXT_MOE_GEOMETRY_FACTORIES or not isinstance(model, DeepSeekV41Model.Config):
+        return None
+    moe = model.layers[0].moe
+    assert moe is not None
+    return V41MoeGeometry(
+        moe_inter_dim=moe.routed_experts.inner_experts.hidden_dim,
+        num_experts=moe.num_experts,
+        top_k=moe.router.top_k,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
 class EngramArgs:
     """Model-flavor arguments for attaching Engram to selected layers.
 
@@ -755,6 +781,8 @@ def _debugmodel(
     non_blocking_capacity_factor: float | None = None,
     *,
     num_experts: int = 16,
+    moe_inter_dim: int = 256,
+    top_k: int = 6,
     vision: bool = True,
 ) -> DeepSeekV41Model.Config:
     config = _make_v41_config(
@@ -768,7 +796,7 @@ def _debugmodel(
         index_n_heads=8,
         index_head_dim=32,
         index_topk=32,
-        moe_inter_dim=256,
+        moe_inter_dim=moe_inter_dim,
         candidate_topk_blocks=4,
         vision_dim=128,
         vision_heads=8,
@@ -780,7 +808,7 @@ def _debugmodel(
         norm_eps=1e-20,
         hc_mult=4,
         num_shared_experts=1,
-        top_k=6,
+        top_k=top_k,
         route_scale=1.5,
         route_norm=True,
         load_balance_coeff=0.001,
@@ -810,6 +838,8 @@ def _deepseek_v4_1_flash(
     non_blocking_capacity_factor: float | None = None,
     *,
     num_experts: int = 384,
+    moe_inter_dim: int = 2304,
+    top_k: int = 6,
     vision: bool = True,
     max_seq_len: int = 1_048_576,
 ) -> DeepSeekV41Model.Config:
@@ -824,7 +854,7 @@ def _deepseek_v4_1_flash(
         index_n_heads=32,
         index_head_dim=128,
         index_topk=512,
-        moe_inter_dim=2304,
+        moe_inter_dim=moe_inter_dim,
         candidate_topk_blocks=2048,
         vision_dim=1024,
         vision_heads=16,
@@ -836,7 +866,7 @@ def _deepseek_v4_1_flash(
         norm_eps=1e-20,
         hc_mult=4,
         num_shared_experts=1,
-        top_k=6,
+        top_k=top_k,
         route_scale=1.5,
         route_norm=True,
         load_balance_coeff=0.001,
@@ -976,9 +1006,15 @@ def _attach_engram(config, engram):
     return config
 
 
+_TEXT_MOE_GEOMETRY_FACTORIES = {
+    "deepseek_v4_1_flash_text": partial(_deepseek_v4_1_flash, vision=False),
+    "deepseek_v4_1_debugmodel_text": partial(_debugmodel, vision=False),
+}
+
+
 deepseek_v4_1_configs = {
     "deepseek_v4_1_flash": _deepseek_v4_1_flash,
-    "deepseek_v4_1_flash_text": partial(_deepseek_v4_1_flash, vision=False),
+    "deepseek_v4_1_flash_text": _TEXT_MOE_GEOMETRY_FACTORIES["deepseek_v4_1_flash_text"],
     "deepseek_v4_1_flash_40layers_16experts_vision": partial(
         _deepseek_v4_1_flash,
         num_experts=16,
@@ -998,7 +1034,7 @@ deepseek_v4_1_configs = {
         vision=False,
     ),
     "deepseek_v4_1_debugmodel": _debugmodel,
-    "deepseek_v4_1_debugmodel_text": partial(_debugmodel, vision=False),
+    "deepseek_v4_1_debugmodel_text": _TEXT_MOE_GEOMETRY_FACTORIES["deepseek_v4_1_debugmodel_text"],
     "deepseek_v4_1_stripped": _stripped,
 }
 
@@ -1009,15 +1045,28 @@ def model_registry(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     converters: list[ModelConfigConverter.Config] | None = None,
+    moe_geometry: V41MoeGeometry | None = None,
 ) -> ModelSpec:
     from .parallelize import parallelize_deepseek_v4_1
 
     if flavor not in deepseek_v4_1_configs:
         raise ValueError(f"Unknown deepseek_v4_1 flavor: {flavor}. Available: {list(deepseek_v4_1_configs.keys())}")
-    config = deepseek_v4_1_configs[flavor](
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
-    )
+    if moe_geometry is None:
+        config = deepseek_v4_1_configs[flavor](
+            moe_comm_backend=moe_comm_backend,
+            non_blocking_capacity_factor=non_blocking_capacity_factor,
+        )
+    else:
+        factory = _TEXT_MOE_GEOMETRY_FACTORIES.get(flavor)
+        if factory is None:
+            raise ValueError("V4.1 MoE geometry overrides require the Flash or debugmodel text flavor.")
+        config = factory(
+            moe_comm_backend=moe_comm_backend,
+            non_blocking_capacity_factor=non_blocking_capacity_factor,
+            num_experts=moe_geometry.num_experts,
+            moe_inter_dim=moe_geometry.moe_inter_dim,
+            top_k=moe_geometry.top_k,
+        )
     if converters is not None:
         validate_converter_order(converters)
         for converter_cfg in converters:
@@ -1062,6 +1111,8 @@ __all__ = [
     "DeepSeekV41Model",
     "DeepSeekV41MultimodalModel",
     "DeepSeekV41StateDictAdapter",
+    "V41MoeGeometry",
     "deepseek_v4_1_configs",
+    "describe_text_moe_geometry",
     "model_registry",
 ]

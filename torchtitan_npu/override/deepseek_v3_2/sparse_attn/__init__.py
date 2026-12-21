@@ -22,6 +22,7 @@ from .ascendc import (
 def asc(
     cfg: SparseInnerAttention.Config,
 ) -> AscSparseInnerAttention.Config:
+    assert cfg.indexer_loss is not None
     return AscSparseInnerAttention.Config(
         sharding_config=cfg.sharding_config,
         index_topk=cfg.index_topk,

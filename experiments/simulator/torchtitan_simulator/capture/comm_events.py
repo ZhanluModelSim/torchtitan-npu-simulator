@@ -531,6 +531,8 @@ def _record_comm_with_l0(
             native = capture._events[-1]
             event.src_exit_op = source_op_id or 0
             event.seq_idx = native.seq_idx
+            if not event.fsdp_group_id and (native.attrs or {}).get("native_spmd_axis") == "cp":
+                event.group_name = event.comm_dim = comm_dim = "cp"
             native.extra_annotations = {
                 **(native.extra_annotations or {}),
                 "fsdp_group_id": event.fsdp_group_id,

@@ -371,7 +371,9 @@ def _simulate(simulation, timings: HostTimings):
             positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
             cp_mesh = dims.get_optional_mesh("cp")
             family = config.model_spec.name
-            if family in {"deepseek_v4", "deepseek_v4_1"} or (family == "qwen3" and cp_mesh is not None):
+            if family in {"deepseek_v3_2", "deepseek_v4", "deepseek_v4_1", "glm5_2"} or (
+                family == "qwen3" and cp_mesh is not None
+            ):
                 # The native backend builds metadata from concrete positions.
                 # Capture uses plain Meta tensors after host preprocessing.
                 host_parallelism = (
@@ -639,7 +641,13 @@ def _simulate(simulation, timings: HostTimings):
                 ),
                 "num_mtp_layers": len(getattr(config.model_spec.model, "mtp_layers", ())),
             }
-            if config.model_spec.name == "omni100t" and config.model_spec.flavor in {"dsa", "dsa_tiny"}:
+            if config.model_spec.name in {"deepseek_v3_2", "glm5_2", "deepseek_v4_1"}:
+                from torchtitan_simulator.model_overrides import describe_model_override_defaults
+
+                geometry = describe_model_override_defaults(config, num_mtp_modules=simulation.num_mtp_modules)
+                if geometry is not None:
+                    annotations["model_configuration"]["geometry"] = geometry
+            elif config.model_spec.name == "omni100t" and config.model_spec.flavor in {"dsa", "dsa_tiny"}:
                 geometry = config.model_spec.model.geometry
                 annotations["model_configuration"]["engram_without_ffn"] = [
                     f"layers.{i}" for i in range(geometry.n_layers) if geometry.is_mem(i) and not geometry.has_ffn(i)

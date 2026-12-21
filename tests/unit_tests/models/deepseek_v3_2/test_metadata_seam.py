@@ -19,16 +19,9 @@ import torch
 from torchtitan.models.common.attention import VarlenMetadata
 
 import torchtitan_npu  # noqa: F401  imported for its patch chain: the seam under test
-from torchtitan_npu.models.deepseek_v3_2 import (
-    ComplexRoPE,
-    DeepSeekV32Model,
-    Embedding,
-    Linear,
-    RMSNorm,
-    _build_dsv3_2_layers,
-)
 from torchtitan_npu.models.deepseek_v3_2 import model as v32_model
-from torchtitan_npu.models.deepseek_v3_2.model import SparseInnerAttention
+from torchtitan_npu.models.deepseek_v3_2 import model_registry
+from torchtitan_npu.models.deepseek_v3_2.model import DeepSeekV32Model, SparseInnerAttention
 from torchtitan_npu.override.deepseek_v3_2.sparse_attn import asc
 from torchtitan_npu.override.deepseek_v3_2.sparse_attn.ascendc import AscSparseInnerAttention, AscVarlenMetadata
 
@@ -42,37 +35,18 @@ _NO_SPMD = SimpleNamespace(spmd_backend="partial_dtensor")
 
 
 def _model_config(n_layers: int = 3, *, ascendc: bool = False) -> DeepSeekV32Model.Config:
-    layers = _build_dsv3_2_layers(
+    config = model_registry("smoke").model.rebuild_geometry(
         n_layers=n_layers,
         n_dense_layers=n_layers,
         dim=32,
-        n_heads=4,
+        vocab_size=64,
         q_lora_rank=16,
         kv_lora_rank=8,
         qk_nope_head_dim=8,
-        qk_rope_head_dim=8,
         v_head_dim=8,
-        mscale=1.0,
-        dense_hidden_dim=64,
-        moe_hidden_dim=16,
-        num_experts=4,
-        num_shared_experts=1,
-        router_top_k=2,
-        router_score_func="softmax",
-        moe_comm_backend="standard",
-        non_blocking_capacity_factor=None,
-        rope=ComplexRoPE.Config(dim=8, max_seq_len=_SEQ_LEN, theta=10000.0, original_seq_len=_SEQ_LEN),
-        index_n_heads=4,
+        inter_dim=64,
         index_head_dim=8,
         index_topk=4,
-    )
-    config = DeepSeekV32Model.Config(
-        vocab_size=64,
-        dim=32,
-        tok_embeddings=Embedding.Config(num_embeddings=64, embedding_dim=32),
-        norm=RMSNorm.Config(normalized_shape=32),
-        lm_head=Linear.Config(in_features=32, out_features=64),
-        layers=layers,
     )
     if ascendc:
         # What ``--override.imports ...sparse_attn.asc`` does to a recipe.

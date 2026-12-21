@@ -315,7 +315,8 @@ class _RouterScoreAbsorbingRoutedExperts(RoutedExperts):
         B, L, D = x_BLD.shape
         K = topk_scores_BLK.size(-1)
         T = B * L
-        x_TD = x_BLD.view(T, D)
+        # CP + sequence-parallel redistribution may leave gaps between batch rows.
+        x_TD = x_BLD.reshape(T, D)
 
         topk_scores_TK = topk_scores_BLK.view(T, K)
         topk_expert_ids_TK = topk_expert_ids_BLK.view(T, K)
