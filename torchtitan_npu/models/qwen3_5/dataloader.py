@@ -23,7 +23,9 @@ from torchtitan.components.data import (
     IndexedJsonlSource,
     SingleDatasetConfig,
 )
+from torchtitan.components.data.collators import TextCollator
 from torchtitan.components.data.sources import _file_patterns_to_paths
+from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import derive, override
@@ -293,6 +295,46 @@ class SFTGrainDataLoader(GrainDataLoader):
                 "Incompatible Qwen Grain state: input, packing, topology, policy, runtime, or loader version"
             )
         super().load_state_dict(state_dict)
+
+
+class TrimmedTextCollator(TextCollator):
+    """Keep the native text batch and token counts, trimming terminal padding only."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(TextCollator.Config):
+        alignment: int
+
+    def __init__(self, config, *, context):
+        self.alignment = config.alignment
+        if self.alignment <= 0 or context.num_tokens_per_microbatch % self.alignment:
+            raise ValueError("Packed tail alignment must divide the configured microbatch length.")
+        super().__init__(config, context=context)
+
+    def __call__(self, rows):
+        microbatch = super().__call__(rows)
+        return trim_terminal_padding(microbatch, self.alignment)
+
+
+def trim_terminal_padding(microbatch: TokenizedTrainingMicrobatch, alignment: int):
+    if microbatch.labels.ndim != 1 or microbatch.model_kwargs:
+        raise ValueError("Packed tail trimming requires a folded text microbatch.")
+    if alignment <= 0 or microbatch.labels.numel() % alignment:
+        raise ValueError("Packed tail alignment must divide the configured microbatch length.")
+    real = (~microbatch.padding_mask).nonzero(as_tuple=True)[0]
+    if not real.numel():
+        return microbatch
+    stop = (int(real[-1]) + alignment) // alignment * alignment
+    if stop == microbatch.labels.numel():
+        return microbatch
+    if not microbatch.padding_mask[stop:].all() or not (microbatch.labels[stop:] == IGNORE_INDEX).all():
+        raise ValueError("Only terminal masked padding may be trimmed.")
+    return replace(
+        microbatch,
+        input=microbatch.input[:stop],
+        labels=microbatch.labels[:stop],
+        positions=microbatch.positions[:stop],
+        padding_mask=microbatch.padding_mask[:stop],
+    )
 
 
 def _has_supervision(sample) -> bool:

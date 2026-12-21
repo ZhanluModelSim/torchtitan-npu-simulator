@@ -11,6 +11,7 @@
 from dataclasses import dataclass
 from itertools import pairwise
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 from torchtitan.config import derive, override
@@ -21,6 +22,7 @@ from torchtitan.models.common.attention import LinearAttentionMetadata
 from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 from torchtitan.models.common.attention.gdn import GDNKernel, InnerGDN
 from torchtitan.models.common.norm import GatedRMSNorm
+from torchtitan.models.qwen3_5.model import OffsetRMSNorm
 
 from torchtitan_npu.ops.triton.gdn import gated_delta_rule as run_gdn
 
@@ -225,6 +227,8 @@ class AscInnerGDN(InnerGDN):
 class AscContextParallelInnerGDN(CPInnerAttention[LinearAttentionMetadata, LinearAttentionMetadata], AscInnerGDN):
     """CP8 exchanges packed GDN inputs before causal convolution so document resets stay global."""
 
+    projections_exchanged: bool = False
+
     @dataclass(kw_only=True, slots=True)
     class Config(CPInnerAttention.Config, AscInnerGDN.Config):
         pass
@@ -255,14 +259,15 @@ class AscContextParallelInnerGDN(CPInnerAttention[LinearAttentionMetadata, Linea
         group = spmd_mesh_group(MeshAxisName.CP)
         if group is None:
             raise RuntimeError("NPU context-parallel GDN requires an active CP group.")
-        if any(
-            tensor.shape[1] % (group.size() * dimension)
-            for tensor, dimension in ((query_TC, key_head_dim), (key_TC, key_head_dim), (value_TC, value_head_dim))
-        ):
-            raise ValueError("GDN query, key and value head counts must be divisible by CP.")
-        query_TC, key_TC, value_TC, a_TH, b_TH = exchange_sequence_heads(
-            (query_TC, key_TC, value_TC, a_TH, b_TH), group
-        )
+        if not self.projections_exchanged:
+            if any(
+                tensor.shape[1] % (group.size() * dimension)
+                for tensor, dimension in ((query_TC, key_head_dim), (key_TC, key_head_dim), (value_TC, value_head_dim))
+            ):
+                raise ValueError("GDN query, key and value head counts must be divisible by CP.")
+            query_TC, key_TC, value_TC, a_TH, b_TH = exchange_sequence_heads(
+                (query_TC, key_TC, value_TC, a_TH, b_TH), group
+            )
         parameters = tuple(
             shard_local_heads(tensor, group)
             for tensor in (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W, A_log_H, dt_bias_H)
@@ -328,3 +333,42 @@ class QwenSFTGatedRMSNorm(GatedRMSNorm):
 )
 def qwen_sft(cfg: GatedRMSNorm.Config) -> QwenSFTGatedRMSNorm.Config:
     return derive(cfg, QwenSFTGatedRMSNorm.Config)
+
+
+class MixedOffsetRMSNorm(OffsetRMSNorm):
+    """Ascend RMSNorm with BF16 activation and FP32 offset scale."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(OffsetRMSNorm.Config):
+        pass
+
+    def forward(self, hidden_states: torch.Tensor, /) -> torch.Tensor:
+        if hidden_states.device.type != "npu" or hidden_states.dtype != torch.bfloat16:
+            return super().forward(hidden_states)
+        import torch_npu
+
+        with spmd.no_typecheck():
+            output = torch_npu.npu_rms_norm(hidden_states, 1.0 + self.weight.float(), epsilon=self.eps)[0]
+        if spmd.is_type_checking():
+            spmd.assert_type_like(output, hidden_states)
+        return output
+
+
+class MixedGatedRMSNorm(QwenSFTGatedRMSNorm):
+    """Preserve the BF16 normalization rounding point before FP32 gating."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(QwenSFTGatedRMSNorm.Config):
+        pass
+
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if hidden_states.device.type != "npu" or hidden_states.dtype != torch.bfloat16:
+            return super().forward(hidden_states, gate)
+        import torch_npu
+
+        with spmd.no_typecheck():
+            normalized = torch_npu.npu_rms_norm(hidden_states, self.weight.float(), epsilon=self.eps)[0]
+            output = (normalized * self.activation_fn(gate.float())).to(hidden_states.dtype)
+        if spmd.is_type_checking():
+            spmd.assert_type_like(output, hidden_states)
+        return output

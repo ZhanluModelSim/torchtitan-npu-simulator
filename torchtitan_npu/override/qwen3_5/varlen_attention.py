@@ -7,6 +7,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import lcm
 
 import spmd_types as spmd
 import torch
@@ -18,18 +19,38 @@ from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.attention.attention import VarlenAttentionMetadata
 from torchtitan.models.common.attention.cp_attention import CPInnerAttention, UlyssesVarlenInnerAttention
 
+from .parallelize import packed_attention_qkv_exchange
+
+
+@dataclass(frozen=True, slots=True)
+class _CANNSequenceLengths:
+    query: tuple[int, ...]
+    key_value: tuple[int, ...]
+
+    @staticmethod
+    def _nonempty_ends(offsets: torch.Tensor) -> tuple[int, ...]:
+        cpu = offsets.to(device="cpu", dtype=torch.int64)
+        return tuple(cpu[1:][cpu[1:] > cpu[:-1]].tolist())
+
+    @classmethod
+    def from_varlen(cls, metadata: VarlenAttentionMetadata) -> "_CANNSequenceLengths":
+        query = cls._nonempty_ends(metadata.cu_seq_q)
+        key_value = query if metadata.cu_seq_k is metadata.cu_seq_q else cls._nonempty_ends(metadata.cu_seq_k)
+        return cls(query, key_value)
+
 
 class AscVarlenInnerAttention(VarlenInnerAttention):
     """Use the CANN TND operator at the native varlen attention boundary."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(VarlenInnerAttention.Config):
-        pass
+        native_gqa: bool = False
 
     def __init__(self, config: Config):
         Module.__init__(self)
         if config.window_size != (-1, 0):
             raise ValueError("The Qwen CANN adapter requires full causal attention.")
+        self.native_gqa = config.native_gqa
         self._causal_mask = None
 
     def forward(
@@ -49,13 +70,14 @@ class AscVarlenInnerAttention(VarlenInnerAttention):
         if out_transform is not None:
             raise NotImplementedError("NPU CP attention does not provide the LSE required by out_transform.")
         if enable_gqa and q_THK.shape[1] != k_THK.shape[1]:
-            repeats = q_THK.shape[1] // k_THK.shape[1]
-            k_THK = k_THK.repeat_interleave(repeats, 1)
-            v_THV = v_THV.repeat_interleave(repeats, 1)
-        cu_q = attention_metadata.cu_seq_q.to(device="cpu", dtype=torch.int64)
-        cu_k = attention_metadata.cu_seq_k.to(device="cpu", dtype=torch.int64)
-        actual_seq_q = cu_q[1:][cu_q[1:] > cu_q[:-1]].tolist()
-        actual_seq_kv = cu_k[1:][cu_k[1:] > cu_k[:-1]].tolist()
+            if q_THK.shape[1] % k_THK.shape[1] or v_THV.shape[1] != k_THK.shape[1]:
+                raise ValueError("Grouped query attention requires compatible query and KV head counts.")
+            if not self.native_gqa:
+                repeats = q_THK.shape[1] // k_THK.shape[1]
+                k_THK = k_THK.repeat_interleave(repeats, 1)
+                v_THV = v_THV.repeat_interleave(repeats, 1)
+        if not isinstance(attention_metadata, _CANNSequenceLengths):
+            attention_metadata = _CANNSequenceLengths.from_varlen(attention_metadata)
         if self._causal_mask is None or self._causal_mask.device != q_THK.device:
             self._causal_mask = torch.triu(torch.ones(2048, 2048, dtype=torch.bool, device=q_THK.device), diagonal=1)
         output_THV = torch.ops.npu.npu_fusion_attention(
@@ -69,27 +91,33 @@ class AscVarlenInnerAttention(VarlenInnerAttention):
             keep_prob=1.0,
             pre_tockens=q_THK.shape[0],
             next_tockens=0,
-            actual_seq_qlen=actual_seq_q,
-            actual_seq_kvlen=actual_seq_kv,
+            actual_seq_qlen=attention_metadata.query,
+            actual_seq_kvlen=attention_metadata.key_value,
             sparse_mode=7,
         )[0]
         return output_THV
 
 
 class AscCPVarlenInnerAttention(
-    CPInnerAttention[VarlenAttentionMetadata, VarlenAttentionMetadata], AscVarlenInnerAttention
+    CPInnerAttention[VarlenAttentionMetadata, _CANNSequenceLengths], AscVarlenInnerAttention
 ):
     """Replicate Qwen's four KV heads before Ulysses sharding across eight CP ranks."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(CPInnerAttention.Config, AscVarlenInnerAttention.Config):
-        pass
+        packed_qkv_exchange: bool = False
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.packed_qkv_exchange = config.packed_qkv_exchange
 
     @staticmethod
     def prepare_cp_metadata(attention_metadata, *, permutation):
         if permutation is not None:
             raise ValueError("NPU head exchange requires contiguous CP sharding without a load balancer.")
-        return attention_metadata
+        # This metadata is shared by every full-attention layer in the microbatch.
+        # Convert before model execution to avoid synchronizing the NPU in each layer.
+        return _CANNSequenceLengths.from_varlen(attention_metadata)
 
     def forward(self, q_THK, k_THK, v_THV, *, out_transform=None, enable_gqa=False, **kwargs):
         if out_transform is not None:
@@ -100,13 +128,22 @@ class AscCPVarlenInnerAttention(
         if q_THK.shape[1] % group.size():
             raise ValueError("Qwen query heads must be divisible by CP.")
         if enable_gqa and k_THK.shape[1] % group.size():
-            repeats = q_THK.shape[1] // k_THK.shape[1]
+            query_heads, kv_heads = q_THK.shape[1], k_THK.shape[1]
+            if query_heads % kv_heads or v_THV.shape[1] != kv_heads:
+                raise ValueError("Grouped query attention requires compatible query and KV head counts.")
+            # Native GQA only needs the minimum head replication that fits CP.
+            # For Qwen 24Q/4KV on CP8, this moves 8 rather than 24 KV heads.
+            exchanged_heads = lcm(kv_heads, group.size()) if self.native_gqa else query_heads
+            repeats = exchanged_heads // kv_heads
             k_THK = k_THK.repeat_interleave(repeats, 1)
             v_THV = v_THV.repeat_interleave(repeats, 1)
         if k_THK.shape[1] % group.size() or v_THV.shape[1] % group.size():
             raise ValueError("Qwen K/V heads must divide CP, or enable_gqa must allow head replication.")
         seq, heads = spmd.S(0), spmd.S(1)
-        q_THK, k_THK, v_THV = (spmd.redistribute(x, group, src=seq, dst=heads) for x in (q_THK, k_THK, v_THV))
+        if self.packed_qkv_exchange:
+            q_THK, k_THK, v_THV = packed_attention_qkv_exchange((q_THK, k_THK, v_THV), group)
+        else:
+            q_THK, k_THK, v_THV = (spmd.redistribute(x, group, src=seq, dst=heads) for x in (q_THK, k_THK, v_THV))
         output = super().forward(q_THK, k_THK, v_THV, enable_gqa=enable_gqa, **kwargs)
         return spmd.redistribute(output, group, src=heads, dst=seq)
 

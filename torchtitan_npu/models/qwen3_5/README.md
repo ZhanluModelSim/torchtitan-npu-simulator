@@ -1,6 +1,10 @@
 # Qwen3.5 系列模型
 
-Qwen3.5 系列包括 Qwen3.5、Qwen3.6 和 Qwen3.8。同架构的官方权重使用同一套 SFT 入口。训练从各自的 HF 目录读取权重、tokenizer 和 chat template。以下用 27B 配方演示。
+Qwen3.5 系列包括 Qwen3.5、Qwen3.6 和 Qwen3.8。同架构的官方权重共用文本训练入口。训练从各自的 HF 目录读取权重和 tokenizer，SFT 还会读取 chat template。以下用 27B 配方演示。
+
+> **未安装 Flash Linear Attention（FLA）时的功能调测**
+>
+> [`torchtitan_npu_recipes.tests.models.qwen3_5`](../../../torchtitan_npu_recipes/tests/models/qwen3_5.py) 中的 `debugmodel` 配方仅用于检查模型初始化、数据加载、前反向计算和优化器更新。**这些配方不属于仓库提供的性能配置，不适合作为性能基线或用于大规模长训。**
 
 ## 1. 安装训练环境
 
@@ -57,7 +61,7 @@ bash examples/qwen3_5/run_qwen_sft.sh \
 {"tools":[{"type":"function","function":{"name":"get_temperature","description":"查询城市示例气温","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"messages":[{"role":"user","content":"报气温用什么单位？"},{"role":"assistant","content":"用摄氏度。","loss":false},{"role":"user","content":"查询上海和深圳的示例气温。"},{"role":"assistant","content":"","reasoning_content":"两个城市可以并行查询。","tool_calls":[{"id":"sh","type":"function","function":{"name":"get_temperature","arguments":{"city":"上海"}}},{"id":"sz","type":"function","function":{"name":"get_temperature","arguments":{"city":"深圳"}}}]},{"role":"tool","content":"上海测站返回 21 ℃","tool_call_id":"sh"},{"role":"tool","content":"深圳测站返回 29 ℃","tool_call_id":"sz"},{"role":"assistant","content":"上海 21 ℃，深圳 29 ℃。"}]}
 ```
 
-启用已安装的 FLA 时，追加 `--override torchtitan_npu.override.qwen3_5.fla.operators`。使用长上下文配方时，运行 `bash examples/qwen3_5/run_qwen_sft.sh --help` 查看配置列表。
+普通配方启用已安装的 FLA 时，追加 `--override torchtitan_npu.override.qwen3_5.fla.operators`。名称以 `_fla` 结尾的配方已启用 FLA，无需追加该参数。运行 `bash examples/qwen3_5/run_qwen_sft.sh --help` 查看配置列表。
 
 ## 4. 定制模板、短测和导出
 
@@ -68,3 +72,48 @@ bash examples/qwen3_5/run_qwen_sft.sh \
 - 续训沿用原输出目录、训练配置、数据、模板和运行环境，使用 `--resume-step N` 指定步数。`--max-steps M` 截短时保存完整 DCP，目标步数必须大于已恢复步数。旧版本游标请使用原提交续训。
 - 自定义 Python 配方用 `--module /jobs/config_registry.py --config train`。可导入的模型配方也能通过 `scripts/run_train.sh --module torchtitan_npu_recipes.models.qwen3_5 --config run_qwen3_5_4k` 启动。
 - 正常训练结束时，配方可用 `checkpointer.last_save_in_hf = True`、`checkpointer.last_save_model_only = True` 和 `checkpointer.export_dtype = "bfloat16"` 导出。保留初始化所用的 HF 权重目录，续训后的导出也从该目录补齐未训练的辅助权重。推理目录使用同一步的 safetensors 及其索引，配上同源模型配置、tokenizer 和处理器文件。
+
+Dense 文本 LoRA 选择 `--config qwen35_9b_lora_sft` 或 `--config qwen35_27b_lora_sft`，沿用同一 SFT 启动器和数据格式。通过 `LORA_RANK`、`LORA_ALPHA` 指定适配器配置。Qwen3.6/3.8 的兼容 27B Dense HF 基座使用对应的 27B 配方。在最终的 `checkpoint/step-N/peft` 目录发布标准 PEFT 权重，新任务通过 `LORA_ADAPTER_PATH` 初始化。PEFT 热启动允许同一基座重新分片，仍校验适配器配置、参数名和形状。DCP 续训要求基座身份和分片布局一致。原训练目录的原生 DCP 包含 adapter、优化器、调度器和数据游标并用于续训。
+
+## 5. CP8 长上下文 FLA 配方
+
+安装上面的官方 FLA 后，在 16 个逻辑 NPU 上通过 `--config` 选择配方。所有 `_fla` 配方均采用 CP8 和两个数据副本，使用 BF16 梯度归约，交叉熵分 4 块。前两个 GDN 层保留注意力激活，只重算前馈网络，其余层整块重算。BF16 归约可能改变梯度舍入结果。
+
+| SFT 配方 | 训练方式 |
+| --- | --- |
+| `run_qwen3_5_32k_cp8_fla`、`run_qwen3_5_64k_cp8_fla` | 27B 全参数，32K 或 64K |
+| `qwen35_9b_lora_128k_cp8_fla`、`qwen35_27b_lora_128k_cp8_fla` | 9B 或 27B LoRA，128K |
+
+64K 全参数和 128K LoRA 配方合并 GDN 投影通信，并与独立 gate 投影计算重叠。64K 全参数配方使用 CANN 混合精度 RMSNorm，只裁剪批次末尾标记为填充的部分，按 256 个 token 对齐。全注意力使用紧凑 KV 头、合并 QKV 通信和 CANN RoPE。
+
+首次运行可用以下命令检查初始化和一个优化步。
+
+```bash
+bash examples/qwen3_5/run_qwen_sft.sh \
+  --config run_qwen3_5_64k_cp8_fla \
+  --hf-assets-path /models/Qwen3.6-27B \
+  --dataset-path /data/train.jsonl \
+  --output-dir ./outputs/qwen-64k-fla-smoke \
+  --smoke-test
+```
+
+## 6. 继续预训练（CPT）
+
+每行 JSONL 提供一篇文档，例如 `{"text":"一篇完整的训练文档。"}`。CPT 使用 TorchTitan 原生文本处理和拼接逻辑，按文档生成下一词标签。仅使用 `text` 字段，不读取预分词标签，不应用对话模板或 SFT 的 `--loss-mask`。
+
+| 配方 | 全参数 CPT | LoRA CPT |
+| --- | --- | --- |
+| 9B，默认 4K | `qwen35_9b_cpt` | `qwen35_9b_lora_cpt` |
+| 27B，默认 4K | `qwen35_27b_cpt` | `qwen35_27b_lora_cpt` |
+| 9B，FLA | — | `qwen35_9b_lora_cpt_128k_cp8_fla` |
+| 27B，FLA | `qwen35_27b_cpt_64k_cp8_fla` | `qwen35_27b_lora_cpt_128k_cp8_fla` |
+
+下例使用 27B 全参数配方。切换 LoRA 时选用表中对应的配置并更换输出目录，适配器设置和恢复方式见第 4 节。
+
+```bash
+bash examples/qwen3_5/run_qwen_sft.sh \
+  --config qwen35_27b_cpt_64k_cp8_fla \
+  --hf-assets-path /models/Qwen3.6-27B \
+  --dataset-path /data/text.jsonl \
+  --output-dir ./outputs/qwen-64k-cpt
+```

@@ -3,17 +3,20 @@
 
 """Optional official FLA operators for Qwen's inner GDN."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch_remat as remat
 from torchtitan.config import derive, override
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention.attention import local_head_split
 from torchtitan.models.common.attention.gdn import GDN, GDNKernel, InnerGDN
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.qwen3_5.model import OffsetRMSNorm
 
 try:
     from fla.modules.causal_conv1d import causal_conv1d  # pyrefly: ignore [missing-import]
@@ -23,7 +26,13 @@ except ImportError as error:
         "Install the supported flash-linear-attention and fla-core packages to use the Qwen FLA override."
     ) from error
 
-from .gated_delta import AscContextParallelInnerGDN, AscInnerGDN
+from .gated_delta import AscContextParallelInnerGDN, AscInnerGDN, MixedGatedRMSNorm, MixedOffsetRMSNorm
+from .parallelize import (
+    finish_sequence_heads_exchange,
+    fixed_scalar_projection,
+    head_sharded_projection_placement,
+    start_sequence_heads_exchange,
+)
 
 if TYPE_CHECKING:
     from torchtitan.models.common.attention.linear_attention import LinearAttentionMetadata
@@ -131,6 +140,9 @@ def operators(
     uses_cp = isinstance(cfg, AscContextParallelInnerGDN.Config)
     if context_parallel is not None and context_parallel != uses_cp:
         raise ValueError("FLA context_parallel must match the Qwen recipe's GDN layout.")
+    if isinstance(cfg, _ExchangedFLAInnerGDN.Config):
+        # The packed outer GDN already exchanges the heads and sets the convolution policy.
+        return cfg
     kernel = derive(cfg.kernel, FLAGatedDeltaKernel.Config, force_fp32=force_fp32)
     if uses_cp:
         return derive(
@@ -209,3 +221,117 @@ def use_master_fla(config: "Trainer.Config") -> None:
             layer.attention = derive(attention, _MasterOrderGDN.Config, inner_attention=inner)
     for _, linear, _, _ in config.model.traverse(Linear.Config):
         linear.inplace_wgrad_accum = False
+
+
+class _ExchangedFLAInnerGDN(FLAContextParallelInnerGDN):
+    """Consume the outer projection exchange once and reuse the native GDN stages."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(FLAContextParallelInnerGDN.Config):
+        pass
+
+    projections_exchanged = True
+
+
+class _PackedExchangeGDN(_MasterOrderGDN):
+    """Overlap the peer-major CP exchange with the independent gate projection."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(_MasterOrderGDN.Config):
+        overlap_gate: bool = True
+        full_local_rows: int = 0
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.overlap_gate = config.overlap_gate
+        self.full_local_rows = config.full_local_rows
+
+    def forward(self, hidden_states, attention_metadata=None):
+        hidden_states = maybe_gather_tp_input(self, hidden_states)
+        group = spmd_mesh_group(MeshAxisName.CP)
+        if group is None:
+            raise RuntimeError("Qwen packed GDN exchange requires an active context-parallel group.")
+        projections = (self.in_proj_q, self.in_proj_k, self.in_proj_v)
+        fields = tuple(projection(hidden_states) for projection in projections)
+        fields += tuple(
+            fixed_scalar_projection(
+                projection,
+                hidden_states,
+                full_rows=self.full_local_rows,
+                cp_rank=group.rank(),
+            )
+            for projection in (self.in_proj_a, self.in_proj_b)
+        )
+        degree = group.size()
+        if any(
+            tensor.shape[1] % (degree * dim)
+            for tensor, dim in zip(fields[:3], (self.key_head_dim, self.key_head_dim, self.value_head_dim), strict=True)
+        ):
+            raise ValueError("Qwen GDN head counts must be divisible by the CP degree.")
+        pending, rows, widths = start_sequence_heads_exchange(fields, group)
+        gate = self.in_proj_z(hidden_states) if self.overlap_gate else None
+        exchanged = finish_sequence_heads_exchange(pending, rows, widths)
+        if gate is None:
+            gate = self.in_proj_z(hidden_states)
+        output = self.inner_attention(
+            *exchanged,
+            self.conv_q.weight,
+            self.conv_k.weight,
+            self.conv_v.weight,
+            self.A_log,
+            self.dt_bias,
+            key_head_dim=self.key_head_dim,
+            value_head_dim=self.value_head_dim,
+            attention_metadata=attention_metadata,
+        )
+        gate = local_head_split(gate, self.value_head_dim, cp_shard_dim=0)
+        output = self.norm(output, gate)
+        return self.out_proj(output.reshape(hidden_states.shape[0], -1))
+
+
+def use_packed_fla(
+    config: "Trainer.Config",
+    *,
+    overlap_gate: bool = True,
+    full_local_rows: int = 0,
+    mixed_norm: bool = False,
+) -> None:
+    """Pack CP exchanges independently of the full-tuning normalization policy."""
+    if full_local_rows < 0:
+        raise ValueError("Original local projection row count must be nonnegative.")
+    from torchtitan_npu.models.qwen3_5 import Qwen35TextModel
+
+    use_master_fla(config)
+    assert isinstance(config.model, Qwen35TextModel.Config)
+    placement = head_sharded_projection_placement()
+    projected_names = ("query_TC", "key_TC", "value_TC", "a_TH", "b_TH")
+    for layer in config.model.layers:
+        attention = layer.attention
+        if not isinstance(attention, _MasterOrderGDN.Config):
+            continue
+        inner = attention.inner_attention
+        sharding = inner.sharding_config
+        assert sharding is not None and sharding.in_src_shardings is not None and sharding.in_dst_shardings is not None
+        projected = dict.fromkeys(projected_names, placement)
+        sharding = replace(
+            sharding,
+            in_src_shardings={**sharding.in_src_shardings, **projected},
+            in_dst_shardings={**sharding.in_dst_shardings, **projected},
+        )
+        inner = derive(inner, _ExchangedFLAInnerGDN.Config, causal_conv1d=False, sharding_config=sharding)
+        if mixed_norm:
+            attention.norm = derive(attention.norm, MixedGatedRMSNorm.Config)
+        layer.attention = derive(
+            attention,
+            _PackedExchangeGDN.Config,
+            inner_attention=inner,
+            overlap_gate=overlap_gate,
+            full_local_rows=full_local_rows,
+        )
+    if not mixed_norm:
+        return
+    for _, norm, parent, attr in config.model.traverse(OffsetRMSNorm.Config, recurse=True):
+        assert parent is not None and isinstance(attr, str)
+        setattr(parent, attr, derive(norm, MixedOffsetRMSNorm.Config))
+    sft_norm = "torchtitan_npu.override.qwen3_5.gated_delta.qwen_sft"
+    config.override.imports = [item for item in config.override.imports if item != sft_norm]

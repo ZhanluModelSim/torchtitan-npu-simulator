@@ -13,9 +13,13 @@ usage() {
     cat <<'HELP'
 Usage: bash examples/qwen3_5/run_qwen_sft.sh --hf-assets-path DIR --dataset-path FILE --output-dir DIR
 Presets: --config run_qwen_sft (default), run_qwen3_5_32k_cp8, run_qwen3_5_64k_cp8, run_qwen3_5_128k_cp8
-Optional FLA 32K preset: --config run_qwen3_5_32k_cp8_fla
+LoRA: qwen35_9b_lora_sft, qwen35_27b_lora_sft
+FLA presets (require FLA): run_qwen3_5_32k_cp8_fla, run_qwen3_5_64k_cp8_fla
+Packed 128K FLA LoRA: qwen35_9b_lora_128k_cp8_fla, qwen35_27b_lora_128k_cp8_fla
+CPT: qwen35_9b_cpt, qwen35_27b_cpt, qwen35_9b_lora_cpt, qwen35_27b_lora_cpt
+CPT with FLA: qwen35_27b_cpt_64k_cp8_fla, qwen35_9b_lora_cpt_128k_cp8_fla, qwen35_27b_lora_cpt_128k_cp8_fla
 Custom recipe: --module FILE.py --config FUNCTION
-Data: JSONL with messages. Optional: --chat-template FILE, --loss-mask POLICY
+Data: JSONL with text for CPT or messages for SFT. SFT only: --chat-template FILE, --loss-mask POLICY
 Training: --smoke-test, --max-steps N, --resume-step N, --init-checkpoint DIR
 HELP
 }
@@ -47,7 +51,7 @@ main() {
         case "${1%%=*}" in
             --help|-h) usage; return ;;
             --print-config) export COMM_BACKEND=fake; args+=("$1") ;;
-            --module|--dataset-path|--hf-assets-path|--chat-template|--loss-mask|--init-checkpoint)
+            --module|--config|--dataset-path|--hf-assets-path|--chat-template|--loss-mask|--init-checkpoint)
                 option="${1%%=*}"
                 if [[ "$1" == *=* ]]; then
                     value="${1#*=}"
@@ -60,6 +64,7 @@ main() {
                     return 2
                 fi
                 case "$option" in
+                    --config) CONFIG="$value" ;;
                     --dataset-path) dataset="$value" ;;
                     --hf-assets-path) assets="$value" ;;
                     --chat-template) template="$value" ;;
@@ -77,6 +82,7 @@ main() {
         shift
     done
 
+    CONFIG="${CONFIG:-run_qwen_sft}"
     if [[ -n "$dataset$assets$template$mask" ]]; then
         dataset="${dataset:-${DATA_FILES:-}}"
         assets="${assets:-${HF_ASSETS_PATH:-}}"
@@ -85,12 +91,19 @@ main() {
             return 2
         fi
         export HF_ASSETS_PATH="$(cd -- "$assets" && pwd)"
-        unset DATA_FILES
-        kwargs=$(data_override "$dataset" "$template" "$mask")
-        data_args=(--override "torchtitan_npu.models.qwen3_5.dataloader.chat_sft=$kwargs")
+        if [[ "$CONFIG" == qwen35_*_cpt* ]]; then
+            if [[ -n "$template$mask" || ! -f "$dataset" ]]; then
+                echo 'CPT needs a JSONL file with text and does not accept chat template or loss mask options' >&2
+                return 2
+            fi
+            export DATA_FILES="$(cd -- "$(dirname -- "$dataset")" && pwd)/$(basename -- "$dataset")"
+        else
+            unset DATA_FILES
+            kwargs=$(data_override "$dataset" "$template" "$mask")
+            data_args=(--override "torchtitan_npu.models.qwen3_5.dataloader.chat_sft=$kwargs")
+        fi
     fi
 
-    CONFIG="${CONFIG:-run_qwen_sft}"
     export MODULE CONFIG NGPU TRAIN_FILE
     exec bash "$SCRIPT_DIR/../../scripts/run_train.sh" "${data_args[@]}" "${args[@]}"
 }
