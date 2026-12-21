@@ -37,11 +37,11 @@ USE_GOLDEN=0  # wrapper 里的默认测试组合：
         │      └─ DeepSeekV4Metadata（attention backend 的 config 每 microbatch 构建一次公共契约；
         │         AscendC 记录由 AscCompressedSparseInnerAttention.Config 一并注入）
         │
-        ├─ Compressor：扁平 ratio 折叠 + softmax gate → 池化键流；CP 下由 CarryExchange 提供 carry
+        ├─ Compressor：扁平 ratio 折叠 + softmax gate → 池化键流；CP 下由 CP compressor 补 carry
         │     负责「前一块 carry + prepend + 压缩 + 裁掉多出块」，输出本地压缩 chunk，由内核边界 all-gather 成整行
         │
         ├─ 默认内核（CompressedSparseInnerAttention）
-        │     gather_attn(q, swa_k, cmp_k, topk_indices) + sink；选择由 LightningIndexer 给出
+        │     gather_attn(q, swa_k, cmp_k, topk_indices) + sink；选择由 InnerIndexer 给出
         │
         └─ AscendC 融合内核（AscCompressedSparseInnerAttention）
              q/swa_k flatten → [T, N, D] / [T, 1, D]
@@ -65,20 +65,19 @@ TND 只存在于 NPU 融合内核的局部计算中，不会成为模型公共�
 
 ## 压缩布局：DeepSeekV4Metadata
 
-[`metadata.py`](../../torchtitan_npu/models/deepseek_v4/metadata.py) 定义公共注意力契约 `DeepSeekV4Metadata`（V4.1 形状：一个类、一组字段，CP / 非 CP 只有数值不同）。每个 microbatch 由 attention backend 自己的 config 构建一次（upstream PR #4897 的接缝）：`CompressedSparseInnerAttention.Config.build_attention_metadata` 从 `positions` 用 `build_v4_metadata` 生成这个几何的行与折叠网格；融合路径的 `AscCompressedSparseInnerAttention.Config` 在其上按 `AicpuGeometry` 生成 AscendC 记录（LI record 也由它在同一入口构建）。参考契约的 `prepare_cp_metadata` 直接拒绝 CP；融合路径的 hook 调 `doc_chunk_entry`（`models/deepseek_v4/cp_attention.chunk_plan` 推导静态 doc-chunk 计划），把 entry 换成本 rank 的 `q` / `swa_k` / `cmp_k` frame 与 `cp` 计划，再按这些 frame 重建记录。CP 下输入布局在 `DeepSeekV4Model.preprocess_inputs` 里**每 batch 一次**搬到 doc-chunk，本层的 KV 侧再用 entry 的 `cp.restore` 恢复回 slab。`Decoder` 每个 microbatch 为每个几何构建一次，供所有同几何 DSA 层共享：
+[`metadata.py`](../../torchtitan_npu/models/deepseek_v4/metadata.py) 定义公共注意力契约 `DeepSeekV4Metadata`（V4.1 形状：一个类、一组字段，CP / 非 CP 只有数值不同）。每个 microbatch 由 attention backend 自己的 config 构建一次（upstream PR #4897 的接缝）：`CompressedSparseInnerAttention.Config.build_attention_metadata` 从 `positions` 用 `DeepSeekV4Metadata.from_positions` 生成这个几何的行与折叠网格；融合路径的 `AscCompressedSparseInnerAttention.Config` 在其上按 `AicpuGeometry` 生成 AscendC 记录（LI record 也由它在同一入口构建）。参考契约的 `prepare_cp_metadata` 直接拒绝 CP；融合路径的 hook 用 `rebuild_cp_metadata` 重建本 rank 的 `q` / `swa_k` / `cmp_k` frame 与 `xchg.cmp` 交换表，细节见 [CP 切分原理](../developer_guides/context_parallel.md)。`Decoder` 每个 microbatch 为每个几何构建一次，供所有同几何 DSA 层共享：
 
-- `ratio`：这个 entry 的压缩比（1、4、128 之一）；每个 consumer 都按它寻址。
-- `q` / `swa_k` / `cmp_k`：V4.1 形态的三个 frame（`cu_seqlens` / `seqused` / `residual`）。CP 下 `q` 是本 rank 的文档 chunk，`swa_k` / `cmp_k` 是整行，`seqused` 是本 rank 的 reach；非 CP 下三者都退化为边界差。没有 `cu_seq_q` / `cu_seq_k` 别名：用哪个 frame 就读哪个网格——行网格 `swa_k.cu_seqlens`、查询网格 `q.cu_seqlens`、压缩网格 `cmp_k.cu_seqlens`，`ratio == 1` 的 key 网格就是 `swa_k.cu_seqlens`。
-- `slots`：无选择器几何（ratio 128）的参考选择，构建 entry 时按整行一次算好；融合路径不读它。
+- `ratio`：这个 entry 的压缩比（0、1、2、4、128 之一；0 表示只有滑窗、没有压缩轴）；每个 consumer 都按它寻址。
+- `cu_seqlens` 保存全局文档边界；`q` / `swa_k` / `cmp_k` 各自描述实际操作数。CP 下 query 按文档切分，SWA 使用局部窗口，压缩 KV 保持整行并由 `seqused` 表达可见前缀，详见 [CP 切分原理](../developer_guides/context_parallel.md)。
 - `position_k`：key 流自己的文档内位置（纯算术，零通信）。degree=1 时就是输入的 `positions`，CP 下是本 rank slab 的——消费者的 RoPE 读它，不自己推、也不需要知道流被搬过。
-- `cp`（`CPMetadata`）：只有 CP 下存在，带 `restore`（`RestorePlan`：只有 `exchange`），即 KV 侧恢复回 slab 的移动；恢复后流自己的位置由 entry 的 `position_k` 承载。
-- `batch_size`：查询 container 的真实 batch 维（构建 entry 时按 `positions.size(0)` 记一次，各 degree 不变；frame 只描述文档，carry 不了行数）。融合注意力在 CP=1 时支持 `local_batch_size > 1`，输入布局按批展平、输出保留 `[B, S]`；CP>1 暂不支持多 batch。参考选择器仍仅支持 MBS1。
+- `xchg.cmp`（`FlattenMetadata`）：只有 CP 下存在，带 `send_index` / `send_split` / `recv_split`，即 KV 侧恢复回 flatten 段的移动（`apply`）；恢复后流自己的位置由 entry 的 `position_k` 承载。
+融合注意力在 CP=1 时支持 `local_batch_size > 1`，输入布局按批展平、输出保留 `[B, S]`；CP>1 暂不支持多 batch。参考选择器仍仅支持 MBS1。
 - `aicpu_metadata`（`AscV4Metadata`）：只有融合 entry 才有，按 kernel 分组保存 `sparse_attn.fwd/bwd` 与 `lightning_indexer.fwd/bwd`（arch22 上 `lightning_indexer.fwd` 为 `None`：该 SoC 的 selector 自己算调度、按 `metadata=None` 调用；其余三条照建）；模型目录的 `DeepSeekV4Metadata` 不携带这些张量。
 - `a3_workaround`（`AscV4Metadata`，`override/a3_workaround.py`）：arch22 的融合内核按 key frame 的**末端**对齐 mask 且不读 key 侧 `seqused`，所以 reach 只是文档前缀的 rank 要把两路 key 换成 reach 自己写成的帧并压行；两个流各带一个可微 `index_select`。arch35 不建这个字段。
 
-压缩器没有自己的 metadata 字段：输入为 `[B, L, D]`，每行 token 数必须是 `ratio` 的整数倍。公共入口把整批展平成一条 `[1, B * L, D]` 打包流，完成压缩和 RoPE 后还原为 `[B, L // ratio, D]`。每行 positions 从 0 开始，`create_varlen_metadata_for_document` 据此把行首加入整批 `cu_seq_q`，使 ratio-4 的重叠不会跨行借 token。
+压缩器没有自己的 metadata 字段：输入为 `[B, L, D]`，每行 token 数必须是 `ratio` 的整数倍。公共入口把整批展平成一条 `[1, B * L, D]` 打包流，完成压缩和 RoPE 后还原为 `[B, L // ratio, D]`。每行 positions 从 0 开始，`DeepSeekV4Metadata.from_positions` 据此把行首加入整批 `cu_seq_q`，使 ratio-4 的重叠不会跨行借 token。
 
-CP 的重叠 carry 在 `models/deepseek_v4/cp_compressor.CarryExchange` 里，调用点用它拿到增强流（`CarryStream`：`x` / `positions` / `cu_seqlens` / `trim`），把增强流以 keyword 参数 `cu_seqlens` 传给同一个压缩器实例（`compressor(x, positions, *, cu_seqlens=None)`），最后按 `trim` 裁掉 carry 输出块；融合实现的 `_state_inputs` 在内部按流的形状符号构造 kernel 的零 tiling 表。`varlen` / `plan` / `CompressedBlockLayout` / `CompressorFrames` / `window` 字段都已删除。
+CP 的重叠 carry 在 `models/deepseek_v4/context_parallel.ContextParallelCompressor` 的 `_prepare_input` 中：CP compressor 得到增强流（`CompressorInput`：`x` / `positions` / `cu_seqlens` / `trim`），以 keyword 参数 `cu_seqlens` 传给同一个压缩器实例的实现，最后按 `trim` 裁掉 carry 输出块；调用方看不到这一步。融合实现的 `_state_inputs` 在内部按流的形状符号构造 kernel 的零 tiling 表。`varlen` / `plan` / `CompressedBlockLayout` / `CompressorFrames` / `window` 字段都已删除。
 
 一个 batch 里可以打包多条序列，所以 `B` 与序列条数无关。例如：
 
@@ -94,10 +93,10 @@ cu_seqlens = [0, 3, 5]   # 一行里打包了 2 条序列
 
 文档在进入行拼接前按 `lcm(compress_ratios)`（V4 为 `128`）对齐：dataloader 在 EOS 之后补 pad token
 （label 为 `-100`，位置继续累加），因此每篇文档都是所有压缩比的整数倍，尾部余数恒为 0，压缩块不会跨文档。
-对齐由 `dataloader.per_doc_alignment` 驱动：非 CP 时 registry 从 `compress_ratios` 推出 `lcm`（V4 为 `128`）；CP 时该值提升为 `lcm × cp_size`（V4 为 `128 × cp`，由 recipe/example 传入 `--dataloader.per_doc_alignment`），与压缩器、内核看到的块网格同源。布局构建器把这条契约当作前提：`build_v4_metadata` 对非空且按
+对齐由 `dataloader.per_doc_alignment` 驱动：非 CP 时 registry 从 `compress_ratios` 推出 `lcm`（V4 为 `128`）；CP 时该值提升为 `lcm × cp_size`（V4 为 `128 × cp`，由 recipe/example 传入 `--dataloader.per_doc_alignment`），与压缩器、内核看到的块网格同源。布局构建器把这条契约当作前提：`DeepSeekV4Metadata.from_positions` 对非空且按
 `lcm(compress_ratios)` 对齐的流，直接把这一行按 ratio 除出压缩网格（`cmp_k.cu_seqlens`），没有逐文档扫描、
 也没有「尾部不足一块」的分支；破约的流（含空文档或长度不是对齐倍数）在构建处直接报错。压缩器本身同样是扁平的
-`unflatten(1, (-1, ratio))` 折叠，只有在 ratio-4 重叠时才用 `cu_seqlens` 的段起点做掩码。CP 时文档按 `128 × cp` 对齐（每个 entry 再检查 `cp × max(ratio, 1)`）：查询按文档内部分 cp 片，切分后每段仍要是压缩块的整数倍。`doc_chunk_entry` 对未按该值对齐的流直接报错。CP=128 面向长文本（1M 序列），把短文档拼成长文本再切分不是目标场景，填充开销在该场景下可接受。
+`unflatten(1, (-1, ratio))` 折叠，只有在 ratio-4 重叠时才用 `cu_seqlens` 的段起点做掩码。CP 下的对齐（`lcm × cp`）与检查见 [CP 切分原理](../developer_guides/context_parallel.md)。CP=128 面向长文本（1M 序列），把短文档拼成长文本再切分不是目标场景，填充开销在该场景下可接受。
 
 同一对齐值也约束后续两条路径：`seq_len` 必须是 `per_doc_alignment` 的倍数（loader 在构建时校验），
 SFT 的 chat 数据集按同一个值补 pad（`chat_dataloader.sft` 把对齐值透传到 `DeepSeekV4ChatDataLoader`）。
@@ -119,35 +118,34 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
 
 CP 的 `cmp_k.residual = reach % ratio`；文档按 `cp × ratio` 对齐后 `reach` 是 ratio 的整数倍，因此 residual 恒 0，内核不会遇到半块前缀。
 
-- `r=1`：不生成压缩 KV，仅执行原始 KV 的滑窗注意力。该几何没有压缩 frame（`cmp_k is None`），key 网格就是行网格 `swa_k.cu_seqlens`；融合 entry 仍生成对应的 `aicpu_metadata` 记录，融合算子使用 `has_cmp_kv=False`。
-- `r=4`（CSA）：启用重叠压缩和 LightningIndexer；前驱块必须属于同一文档（`overlap_valid`）。
-- `r=128`（HCA）：生成连续压缩 KV，不执行 LightningIndexer TopK。
+- `r=1`：不生成压缩 KV，仅执行原始 KV 的滑窗注意力。该几何没有压缩 frame（`cmp_k is None`），key 网格取 `swa_k.cu_seqlens`：非 CP 时它就是行网格，CP 下是本 rank 的窗口网格；融合 entry 仍生成对应的 `aicpu_metadata` 记录，融合算子使用 `has_cmp_kv=False`。
+- `r=4`（CSA）：启用重叠压缩和 InnerIndexer；前驱块必须属于同一文档（`overlap_valid`）。
+- `r=128`（HCA）：生成连续压缩 KV，不执行 InnerIndexer TopK。
 
 ## 参考路径（默认内核）
 
-模型目录默认内核是 `CompressedSparseInnerAttention`：它读公共 metadata 的 frame（查询帧 `q` 的偏移、压缩帧 `cmp_k` 的偏移），用 Attention Gym 的 `gather_attn` 在 `cat([swa_k, cmp_k 容器])` 上做滑窗 + sink，并按 ratio 取选择——`r=4` 走 `LightningIndexer` 给出的逐文档 TopK，`r=128` 直接取本查询本自然段内因果可达的全部压缩槽。选择与 `gather_attn` 都按“文档内”下标寻址（见 `models/deepseek_v4/document_intervals.py`），因此不再需要文档感知的 BlockMask，也不再需要额外的 metadata 扩展来预计算参考 tier。
+模型目录默认内核是 `CompressedSparseInnerAttention`：它读公共 metadata 的 frame（查询帧 `q` 的偏移、压缩帧 `cmp_k` 的偏移），用 Attention Gym 的 `gather_attn` 在 `cat([swa_k, cmp_k 容器])` 上做滑窗 + sink，并按 ratio 取选择——`r=4` 走 `InnerIndexer` 给出的逐文档 TopK，`r=128` 直接取本查询本自然段内因果可达的全部压缩槽。选择与 `gather_attn` 都按“文档内”下标寻址（见 `models/deepseek_v4/document_intervals.py`），因此不再需要文档感知的 BlockMask，也不再需要额外的 metadata 扩展来预计算参考 tier。
 
 默认内核就是唯一的参考路径，不再有独立的 golden override：`test_dsv4.py` 以形状/有限值和 pool 梯度的可复现性守护它，融合内核与它做容差对照。
 
-参考组合不训练 indexer：`r=4` 层的 `LightningIndexer` 返回 `(topk_indices, topk_scores)`，`topk_scores` 是可导的 student logits，但参考核心不产生 KL loss；它的 KL 蒸馏目标由融合组合的 `sparse_attn.asc` + `lightning_indexer.asc`（SMLAG → SLIKG）承担。因此用参考组合与融合组合对比 `loss` / `grad_norm` 时，indexer 相关参数在参考组合下没有梯度属于预期；`test_dsv4.py` 与 `dsv4_golden_*` 用例只校验注意力数值，不覆盖 indexer 的训练目标。
+参考组合也训练 indexer：`r=4` 层的 `InnerIndexer` 返回 `(topk_indices, topk_scores)`，后者是可导的 student logits，参考核心用它和自身的 log-sum-exp（已含 window、选中槽与 sink）算出 teacher，交给 `IndexerLoss` 注入注意力输出——这条路径与融合路径用同一个目标函数（见 [aux_loss.md](aux_loss.md#deepseek-v4v41-的-indexer-蒸馏损失)），只是 teacher 的来源不同。
 
-因此参考组合目前只能用 AdamW：`DistMuon` 在 step 前要求每个配置的参数都有梯度，会以 `missing gradients: layers.<n>.attention.indexer.*` 报错（`USE_GOLDEN=1` 搭配示例里的 Muon 参数即属此情况）。
 
 ## AscendC 融合路径
 
 [`sparse_attn/ascendc.py`](../../torchtitan_npu/override/deepseek_v4/sparse_attn/ascendc.py) 中的 `AscCompressedSparseInnerAttention` 执行以下步骤：
 
 1. 校验模型输入是 `AscV4Metadata`，读这一层的 `q` / `swa_k` / `cmp_k` frame。
-2. query 转 TND；swa_k / cmp_k 是整行（CP 下由 wrapper 的 `S(1) -> R` 声明式 all-gather 得到），直接转 TND。
-3. selector 的独立 override（`lightning_indexer.asc`）调用 `lightning_indexer` 生成序列内局部 TopK，返回 `topk_indices` 与 `topk_scores`（前者文档局部、降序、`-1` 落尾；后者是 teacher 的 carrier）。
-4. 调用 SparseFlashMLA；`_SparseFlashMLATND` 只做 SMLA 前向与 SMLAG 反向（使用 `asc.sparse_attn.bwd`）。SMLAG 反向把 raw marginal `p` 写到 `topk_scores` 的梯度上，`-1` 槽位清零，并乘一次 `softmax_scale`；`lightning_indexer.asc` 的 `_LightningIndexerTND.backward` 再除以本 microbatch 的 query 行数，用 `sparse_lightning_indexer_kl_loss_grad` 训练 indexer。`sparse_attn.asc` 与 `lightning_indexer.asc` 必须成对启用。
+2. query 转 TND；`cmp_k` 是整行（CP 下由 converter 声明 `S(1) -> R` 的 all-gather），`swa_k` 是本 rank 的窗口（CP 下由 `CPAttention` 内部交换缺失前缀后组装），两者都直接转 TND。
+3. indexer 的独立 override（`lightning_indexer.asc`）调用 `lightning_indexer` 生成序列内局部 TopK，返回 `topk_indices` 与 `topk_scores`（前者文档局部、可用槽位在前、`-1` 补齐在尾——端口保留内核给出的顺序，不重排；后者是这些槽位上 indexer 自己的分数，未使用槽为 `-inf`）。
+4. 调用 SparseFlashMLA；`_SparseMLA` 只做 SMLA 前向与 SMLAG 反向（使用 `asc.sparse_attn.bwd`）。SMLAG 反向把算子旁路产出的 marginal `p`（`reduceG(softmax)/G`，`softmax_scale` 已在其中）交给这一层的 `IndexerLoss`：**日志值**用把 `-1` 槽清零后的副本算出并累加（`Z` 只统计可用支撑），而写到 `topk_scores` 梯度上的是**原样**的 `p` 乘 `coeff / 本步 token 数`——未使用槽位保留算子 tiling 的残留值，因为 indexer 的内核遇到第一个 `-1` 就停、从不读那些位置。`lightning_indexer.asc` 的 `_InnerIndexerTND.backward` 不再做任何归一化，直接把该梯度交给 `sparse_lightning_indexer_kl_loss_grad`。`sparse_attn.asc` 与 `lightning_indexer.asc` 必须成对启用。
 
 `cann_ops_transformer` 包负责内核的算子注册（schema、meta/fake 实现），本仓只在融合路径内做前反向桥接，不再自建 `torch.library` 封装。
 
 | 参数 | 来源 |
 | --- | --- |
 | `cu_seqlens_q` / `seqused_q` | `metadata.q`（CP 下是 chunk 前缀和；非 CP 是整行） |
-| `cu_seqlens_ori_kv` / `seqused_ori_kv` | `metadata.swa_k`（CP 下整行，`seqused` 是 reach） |
+| `cu_seqlens_ori_kv` / `seqused_ori_kv` | `metadata.swa_k`（CP 下是本 rank 的局部窗口，`seqused` 是每个窗口的完整长度；非 CP 时窗口即整行） |
 | `cu_seqlens_cmp_kv` / `seqused_cmp_kv` / `cmp_residual_kv` | `metadata.cmp_k` |
 | `layout_q` / `layout_kv` | 固定为 `TND` |
 | 四个 `*_metadata` 张量 | metadata 的 `asc`（融合 backend 的 config 在 metadata 边界预计算；CP 下按 rank-local frame 重建） |
@@ -158,7 +156,7 @@ CP 的 `cmp_k.residual = reach % ratio`；文档按 `cp × ratio` 对齐后 `rea
 | --- | --- |
 | `positions` | 必须提供 `[B, S]`，且每条序列从 0 连续递增 |
 | Padding | varlen 流必须覆盖本 rank 的全部 `B * S` 个 token，metadata 不表达 padding token |
-| Context Parallel | 支持（AscendC 融合路径，CLI 指定 `NGPU=2 bash examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh --parallelism.context-parallel-degree 2 --parallelism.spmd-backend spmd_types --parallelism.context-parallel-load-balancer doc_chunk --dataloader.per_doc_alignment 256`）；**静态 doc-chunk 布局**：`cp_shard` 在切之前按 `doc_chunk_permutation` 重排整行（零通信），所以输入（token / positions / labels / MTP 深度）一次就是「每篇文档的第 r 个 chunk」，本层 KV 侧再用 `cp.restore` 恢复到 slab，KV/压缩 KV 整行；布局与还原在 `models/deepseek_v4/cp_attention.py`（`doc_chunk_permutation` / `chunk_plan` / `to_slab`），两栈共用；ratio-4 carry 仍在 `models/deepseek_v4/cp_compressor.py` 的 `CarryExchange`（压缩器本身 CP-agnostic） |
+| Context Parallel | 支持（AscendC 融合路径，CLI 指定 `NGPU=2 bash examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh --parallelism.context-parallel-degree 2 --parallelism.spmd-backend spmd_types --parallelism.context-parallel-load-balancer doc_chunk --dataloader.per_doc_alignment 256`）；**静态 doc-chunk 布局**：`cp_shard` 在切之前按 `DocChunkCPLoadBalancer.generate_permutation()` 重排整行（零通信），所以输入（token / positions / labels / MTP 深度）一次就是「每篇文档的第 r 个 chunk」，本层 KV 侧再用 `xchg.cmp` 恢复到 flatten 段，压缩 KV 整行，SWA 仅交换窗口前缀；布局在 `models/deepseek_v4/cp_layout.py`，路由在 `metadata.py`，平坦化和 ratio-4 carry 由 `context_parallel.py` 的 CP compressor 执行（普通压缩器保持 CP-agnostic） |
 | Tensor Parallel | DSA 路径固定 TP=1（indexer score 对 head 维求和），TP 方案待 CP 之后另行设计 |
 | 空压缩流 | doc-packing 场景要求每条序列至少产生一个完整压缩块；融合路径在 metadata 边界对 `ratio > 1` 且无完整块直接报错（AscendC CSA/HCA 不接受空 `cmp_kv`） |
 | 运行环境 | 需要 `torch_npu`、CANN、HCCL、Ascend NPU，以及匹配的 `cann_ops_transformer` |

@@ -13,16 +13,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-
-# Use the command line `npu-smi info -t topo` to query the CPU affinity of the
-# NPU cards for configuration.
-export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,npu0:288-311,npu1:312-335,npu2:336-359,npu3:360-383,npu4:96-119,npu5:120-143,npu6:144-167,npu7:168-191}"
+# A5 dispatches MoE through DeepEP by default; USE_GOLDEN=1 keeps the reference
+# recipe (the standard dispatcher), matching the A3 script's own default config.
+if [[ "${USE_GOLDEN:-0}" == "1" ]]; then
+    export CONFIG="${CONFIG:-deepseek_v4_flash_43layers_16experts}"
+else
+    export CONFIG="${CONFIG:-deepseek_v4_flash_43layers_16experts_deepep}"
+fi
 
 # A5-only fused ops; USE_GOLDEN=1 keeps the pure reference list.
 if [[ "${USE_GOLDEN:-0}" != "1" ]]; then
     export CLI_OVERRIDES="${CLI_OVERRIDES:-torchtitan_npu.override.common.rope.asc_partial \
                                            torchtitan_npu.override.common.swiglu_group.asc \
-                                           torchtitan_npu.override.common.swiglu_group.asc_shared_experts}"
+                                           torchtitan_npu.override.common.swiglu_group.asc_shared_experts \
+                                           torchtitan_npu.override.common.token_dispatcher.asc_deepep}"
 fi
 
 # HiF8 (current tensor scaling) quantized training.

@@ -35,3 +35,10 @@ class QuantCompressor(torch.nn.Module):
             raise RuntimeError("A source compressor must return main KV")
         config = self._torchao_npu_module_swap_config
         return fake_quantize_mx_bf16(main_kv, quant_group_size=config.group_size), latent
+
+    def _post_rotate_main_kv(self, main_kv: torch.Tensor) -> torch.Tensor:
+        orig = getattr(self, "_torchao_npu_original_post_rotate", None)
+        if orig is not None:
+            main_kv = orig(main_kv)
+        config = self._torchao_npu_module_swap_config
+        return fake_quantize_mx_bf16(main_kv, quant_group_size=config.group_size)

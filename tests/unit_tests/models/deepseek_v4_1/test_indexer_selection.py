@@ -16,7 +16,7 @@ from itertools import pairwise
 import torch
 
 from torchtitan_npu.models.deepseek_v4_1.attention import CompressedSparseInnerAttention2
-from torchtitan_npu.models.deepseek_v4_1.indexer import FULL, Selector
+from torchtitan_npu.models.deepseek_v4_1.indexer import FULL, InnerIndexer
 
 # Three documents of 4, 8 and 2 tokens; at ratio 2 they pool 2, 4 and 1 entries.
 BOUNDS = [0, 4, 12, 14]
@@ -57,14 +57,14 @@ def _masks():
     positions = torch.cat([torch.arange(end - begin) for begin, end in pairwise(BOUNDS)]).unsqueeze(0)
     config = CompressedSparseInnerAttention2.Config(window_size=8, softmax_scale=0.5, compress_ratio=2)
     metadata = config.build_attention_metadata(positions)
-    torch.testing.assert_close(metadata.cu_seq_k, metadata.cu_seq_q // 2, rtol=0, atol=0)
-    assert metadata.cu_seq_k.tolist() == POOL
+    torch.testing.assert_close(metadata.cmp_k.cu_seqlens, metadata.q.cu_seqlens // 2, rtol=0, atol=0)
+    assert metadata.cmp_k.cu_seqlens.tolist() == POOL
     return metadata
 
 
 def _selector():
-    return Selector(
-        Selector.Config(
+    return InnerIndexer(
+        InnerIndexer.Config(
             mode=FULL,
             compress_ratio=2,
             num_index_heads=HEADS,

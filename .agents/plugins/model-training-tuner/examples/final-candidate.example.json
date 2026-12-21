@@ -1,0 +1,44 @@
+{
+  "id": "final-integration",
+  "hypothesis": "对全部保留优化的完整集成方案独立运行 3 次，验收第 11–20 步打屏 tps 均值。",
+  "evidence": [
+    "REPLACE_WITH_SCREENED_COMBINATION_AND_CODE_EVIDENCE"
+  ],
+  "config": {
+    "dataloader.num_workers": 1
+  },
+  "argv": [
+    "bash",
+    "scripts/run_train.sh",
+    "--training.steps",
+    "20",
+    "--training.global-batch-size",
+    "64",
+    "--training.local-batch-size",
+    "1",
+    "--training.seq-len",
+    "4096",
+    "--debug.seed",
+    "42",
+    "--debug.deterministic",
+    "--metrics.log-freq",
+    "1",
+    "--dataloader.num-workers",
+    "1",
+    "--hf-assets-path",
+    "/REPLACE/tokenizer",
+    "--dataloader.dataset-path",
+    "/REPLACE/data",
+    "--checkpoint.enable",
+    "--checkpoint.initial-load-path",
+    "/REPLACE/checkpoint",
+    "--checkpoint.initial-load-model-only"
+  ],
+  "numerical_change": false,
+  "dependencies": [
+    "data-prefetch"
+  ],
+  "conflicts": [],
+  "measurement_stage": "final",
+  "reference": "baseline"
+}

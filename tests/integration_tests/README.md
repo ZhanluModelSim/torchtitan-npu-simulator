@@ -4,7 +4,7 @@
 
 根据运行环境与执行规模的不同，仓内集成测试分为两种核心形态：
 1. **流水线典型用例冒烟测试（A3 4die环境）**：面向 PR 门禁与日常开发快速回归，在配备 1~4 卡（4-die）的开发机或流水线容器内运行，通过仓内集成的并行 Runner 执行典型短步数用例，支持 Deterministic 数值 Loss 精确逐值比对与核心算子冒烟；
-2. **集群 Nightly 全量用例测试**：面向真实的 A3 / A5 物理多机集群（单机 8P / 双机 16P / 八机 64P），覆盖生产级完整规格、跨机分布式通信拓扑与真实权重资产，通过内网 Lite Actions 调度系统排队执行。
+2. **集群 Nightly 全量用例测试**：面向真实的 A3 / A5 物理多机集群（单机 8P / 单机 16P / 双机 16P / 八机 128P），覆盖生产级完整规格、跨机分布式通信拓扑与真实权重资产，通过内网 Lite Actions 调度系统排队执行。
 
 ---
 
@@ -45,7 +45,7 @@ python -m tests.integration_tests.run_tests \
 4die 冒烟测试及专项验证包含以下 Suite：
 * **`models`**：DeepSeek-V4、DeepSeek-V4.1、DeepSeek-V3.2 多卡基础训练冒烟与 Loss 对齐校验；
 * **`deepseek_v4_checkpoint`**：DeepSeek-V4 分布式断点续训两阶段比对；
-* **`deepseek_v4_quantized`**：DeepSeek-V4 Block-FP8 量化（需 Ascend 950 芯片）；
+* **`deepseek_v4_quantized`**：DeepSeek-V4 Block-FP8/MXFP8 量化及 DeepEP 低精通信（需 Ascend 950 芯片）；
 * **`deepseek_v4_1`**：DeepSeek-V4.1 文本和图像 LoRA 训练与 PEFT 导出；同时纳入默认 `models` suite；
 * **`deepseek_v4_1_checkpoint`**：DeepSeek-V4.1 AdamW/Muon 断点续训验证，单独运行；
 * **`deepseek_v4_1_quantized`**：DeepSeek-V4.1 Block-FP8 LoRA 专项验证，需支持的设备和运行时；
@@ -53,14 +53,15 @@ python -m tests.integration_tests.run_tests \
 * **`deepseek_v4_1_fused`**：DeepSeek-V4.1 多模态打包/融合与 Muon 冒烟，需 vision fixture，单独运行；
 * **`deepseek_v4_1_engram_hf`**：DeepSeek-V4.1 Engram MXFP8 专项校验与 DCP/HF 权重回环测试。
 * **`qwen3_5_quantized`**：Qwen3.5 dense `W4A8_MXFP`/`W8A8_MXFP8` 量化训练冒烟，需支持的 A5 设备、运行时和 TorchAO-NPU。
+* **`gemma3`**：Gemma3 文本 SFT 的双卡 FSDP2、FullAC、HF 加载、训练更新和 DCP 保存；作为专用 suite 运行，不纳入默认 `models` suite。
 
 #### 核心用例清单矩阵
 
 | Case 名称 | 对应模型 | 并行配置 | 卡数 (ngpu) | Check Loss | 核心校验点与说明 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **`dsv4_golden_1rank`** | DeepSeek-V4 | 1 Rank 参考配置 | 1 | **是** | 严格 Deterministic 模式，精确逐值比对参考 Loss |
-| **`dsv4_golden_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2 | 2 | **是** | 分布式并行环境下的数值 Loss 精确比对 |
-| **`dsv41_golden_2p_ep2_fsdp2`** | DeepSeek-V4.1 | Golden recipe、EP2 + FSDP2、30 steps | 2 | **是** | V4.1 text debug model，30 步参考 Loss 精确逐值比对 |
+| **`dsv4_golden_1rank`** | DeepSeek-V4 | 1 Rank 参考配置、Muon | 1 | **是** | 严格 Deterministic 模式，精确逐值比对参考 Loss |
+| **`dsv4_golden_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2、Muon | 2 | **是** | 分布式并行环境下的数值 Loss 精确比对 |
+| **`dsv41_golden_2p_ep2_fsdp2`** | DeepSeek-V4.1 | Golden recipe、EP2 + FSDP2、Muon、30 steps | 2 | **是** | V4.1 text debug model，30 步参考 Loss 精确逐值比对 |
 | **`dsv4_checkpoint_resume_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2 + AdamW NovaSwap | 2 | **动态比对** | 两阶段连续训练 vs 断点恢复训练，逐步比对 Loss 与 Grad Norm |
 | **`dsv4_lora_ep2_fsdp2`** | DeepSeek-V4 LoRA | EP2 + FSDP2，训练 LoRA A/B | 2 | 否 | 校验基座参数冻结、Adapter 权重更新及 PEFT 导出完整性 |
 | **`dsv41_lora_engram_ep2_fsdp2`** | DeepSeek-V4.1 LoRA | EP2 + FSDP2、FullAC、AdamW | 2 | 否 | 校验基座与 Engram 冻结、adapter 更新及 PEFT 导出 |
@@ -71,9 +72,12 @@ python -m tests.integration_tests.run_tests \
 | **`dsv4_smla_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2，`aot_eager` | 2 | 否 | SMLA 算子在 EP+FSDP 分布式环境下的执行与 MoE Dispatcher 验证 |
 | **`dsv4_smla_cp2_ep2_fsdp2`** | DeepSeek-V4 | CP2 + EP2 + FSDP2 | 4 | 否 | 混合并行（Context Parallel + Expert Parallel）算子冒烟 |
 | **`dsv4_mtp_smla_cp2`** | DeepSeek-V4 MTP | CP2（连续切片） | 2 | 否 | 覆盖 MTP forward、chunked loss 及 backward 算子路径 |
+| **`dsv4_aclgraph_ep4_fsdp4`** | DeepSeek-V4 debug | EP4 + FSDP4，S=640，普通管线 + ACLGraph，关闭 EP overlap | 4 | 否 | 验证 ACLGraph 的 warmup、capture 和 replay 完成 |
 | **`dsv3_2_dsa_1rank`** | DeepSeek-V3.2 | 1 Rank，DSA 算子 | 1 | **是** | 校验 DSA attention override 并在 1-rank 下做数值 Loss 比对 |
 | **`dsv3_2_dsa_ep2_fsdp2`** | DeepSeek-V3.2 | DSA + EP2/FSDP2 | 2 | **是** | 校验分布式 DSA 算子 30-step 精度对齐 |
 | **`dsv3_2_dsa_cp2`** | DeepSeek-V3.2 | DSA + CP2 | 2 | 否 | 校验 DSA 在 CP2 模式下的训练触发与通信 |
+| **`qwen3_smoketest_cp2`** | Qwen3-32B smoke | contiguous CP2、`spmd_types`、full AC | 2 | 否 | 完成原生 K/V 聚合、Q／输出头交换及一次 F/B/O；也可由 `qwen3` suite 单独选择 |
+| **`qwen3_5_debugmodel_cp2`** | Qwen3.5 debug varlen | contiguous CP2、`spmd_types`、full AC | 2 | 否 | 覆盖 A5 TND forward/grad 与 GDN 头交换；由 `qwen3_5` suite 选择，默认 CI 与既有 GDN 用例一样等待 C++ 工具链修复 |
 | **`dsv4_ema_ep2_fsdp2`** | DeepSeek-V4 | Golden + EP2/FSDP2 + EMA CPU Offload | 2 | 否 | 校验 DCP Checkpoint Metadata 完整包含 `ema_optimizer.*` |
 
 ---
@@ -119,6 +123,16 @@ python -m tests.integration_tests.run_tests \
     --test_suite deepseek_v4_quantized \
     --test_name dsv4_lora_block_fp8_ep2_fsdp2 \
     --ngpu 2
+  ```
+
+* **DeepEP MXFP8 完整训练 (`deepseek_v4_quantized`)**：
+  同一量化套件还包含 `dsv4_deepep_mxfp8_ep2_fsdp2`。该用例需要 2 张 Ascend 950、TorchAO-NPU 以及支持 MXFP8 payload 的 CANN ElasticBuffer，使用仓内 C4/tokenizer 数据，执行 DeepSeek-V4 debug model 的两步 EP2/FSDP2 训练，检查四段通信、激活和 score 梯度、专家/router 权重更新以及有限的 loss/grad_norm。它验证训练完成性，不比较高精基线误差。
+
+  ```bash
+  python -m tests.integration_tests.run_tests ./test_reports/deepep \
+    --test_suite deepseek_v4_quantized \
+    --test_name dsv4_deepep_mxfp8_ep2_fsdp2 \
+    --ngpu 2 --no-parallel
   ```
 
 * **Qwen3.5 `W4A8_MXFP`/`W8A8_MXFP8` 量化场景 (`qwen3_5_quantized`)**：
@@ -188,116 +202,79 @@ python -m tests.integration_tests.run_tests /tmp/v41_muon_adapter_resume \
 
 ---
 
-## 二、集群 Nightly 全量用例测试（A3 / A5 真实集群）
+## 二、分层训练用例（Lite Actions）
 
-### 2.1 测试矩阵与规格定义
+Lite Actions 的用例清单由 [`.github/ci/suites.json`](../../.github/ci/suites.json) 管理，
+具体定义位于 [`training_cases/`](training_cases/)。当前接入 `base` 层和 A5 `pr` 增量层；
+`nightly` 层继续继承 `pr`，本阶段不新增用例。
 
-Nightly CI 用例专为真实物理集群设计，由内网 Lite Actions 调度机通过 SSH 远程拉起：
+| Suite | 当前内容 |
+| --- | --- |
+| `base` | 5 个 A3 基础用例 |
+| `pr` | 继承 `base`，新增 7 个 A5 单机用例，共 12 个 |
+| `nightly` | 继承 `pr`，无新增用例，共 12 个 |
 
-| Suite 名称 | Case ID | 硬件规格 | 优化器与训练配置 | 验证指标 |
-| :--- | :--- | :--- | :--- | :--- |
-| **`a3_8p_tests`** | `dsv4_flash_a3_8p_example` | A3 单机 8P | Muon，Eager，5 steps | Exit Code 0、TensorBoard 步数 |
-| **`a3_8p_tests`** | `dsv4_flash_a3_8p_adamw` | A3 单机 8P | AdamW + Virtual Optimizer，4K seq，5 steps | Exit Code 0、TensorBoard 步数 |
-| **`a3_16p_tests`** | `dsv4_flash_a3_16p_example` | A3 双机 16P | AdamW，EP16，Eager，双机各 8P，5 steps | Exit Code 0、跨机通信与步数 |
-| **`a5_64p_tests`** | `dsv4_pro_a5_64p` | A5 八机 64P | DeepSeek-V4 Pro，八机各 8P | 待硬件环境验收后开放 |
+### 2.1 当前用例
 
----
+| 编号 / Case ID | 设备与拓扑 | 组合特性 |
+| --- | --- | --- |
+| base_01 `dsv4_flash_a3_16p_cp2_ep8_eager` | A3，1 × 16P，CP2 / EP8 | DSV4 Flash 裁剪模型、Muon、eager |
+| base_02 `dsv4_flash_a3_16p_cp2_ep8_compile` | A3，1 × 16P，CP2 / EP8 | DSV4 Flash 裁剪模型、Muon、compile |
+| base_03 `dsv4_flash_a3_8p_cp1_ep8_graphtrainer` | A3，1 × 8P，CP1 / EP8 | DSV4 Flash 裁剪模型、GraphTrainer、`aot_fx_trace` |
+| base_04 `dsv41_flash_a3_8p_multimodal_cpt_eager` | A3，1 × 8P，EP8 | DSV4.1 Flash 裁剪多模态、图文 CPT、eager |
+| base_05 `dsv41_flash_a3_8p_multimodal_cpt_compile` | A3，1 × 8P，EP8 | DSV4.1 Flash 裁剪多模态、图文 CPT、compile |
+| pr_01 `dsv4_flash_a5_8p_cp2_ep8_eager` | A5，1 × 8P，CP2 / EP8 / DP shard4 | DSV4 Flash A5 DeepEP、Block-FP8、Muon、eager |
+| pr_02 `dsv4_flash_a5_8p_cp1_ep8_compile` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4 Flash A5 DeepEP、Block-FP8、Muon、compile |
+| pr_03 `dsv41_flash_a5_8p_cp1_ep8_eager` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4.1 Flash 24 experts 多模态、图文 CPT、Engram、DeepEP、eager |
+| pr_04 `dsv41_flash_a5_8p_cp1_ep8_compile` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4.1 Flash 24 experts 多模态、图文 CPT、Engram、DeepEP、compile |
+| pr_05 `dsv4_flash_a5_8p_cp1_ep8_graphtrainer` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4 Flash GraphTrainer、DeepEP MoE |
+| pr_06 `dsv41_flash_a5_8p_cp1_ep8_qat` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4.1 Flash MXFP4 QAT、Block-FP8、量化稀疏 attention、compile |
+| pr_07 `dsv4_flash_a5_8p_cp1_ep8_qat` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4 Flash MXFP4 QAT、Block-FP8、compile |
 
-### 2.2 本地极简调试入口（物理机手动直跑）
+`base` 层保留原有 5 个 A3 用例；`pr` 层新增 7 个 A5 单机用例；`nightly` 层当前不新增用例。
+DSV4 裁剪配置保留 43 层、16 experts；DSV4.1 A3 裁剪配置保留 40 层、16 experts，A5 多模态裁剪用例使用 40 层、24 experts；Engram 表均缩至 100000 行。
+pr_03、pr_04、pr_06 需要 CC12M 图文数据。
+每项检查均要求训练退出码为 0、TensorBoard 的 loss 和 grad_norm 有限、步数完整且不重复。
 
-若直接在配备 NPU 的物理机器上手动自测 Nightly 用例，无需通过 GitHub Actions，使用单行命令即可拉起：
+A5 用例不注入 `CONFIG`，直接沿用各 `*_a5.sh` 启动脚本的 `*_deepep` 默认配置与配套
+`CLI_OVERRIDES`，避免 `asc_deepep` 替换目标失配后退回参考 `AllToAllTokenDispatcher`；
+`CP`、`MBS`、`DP_SHARD` 同样保留各启动脚本的默认值，只有 pr_01 为 CP2 显式覆盖 `CP=2` 与 `DP_SHARD=4`。
 
-#### 单机 8P（单节点自测）
-单机用例无需指定跨机 IP，内部自动通过 `run_tests` 执行：
-```bash
-python3 -m tests.integration_tests.tools.lite_actions.entrypoint launch \
-  --test-id dsv4_flash_a3_8p_adamw \
-  --output-dir /tmp/test_8p
-```
+### 2.2 资产与运行入口
 
-#### 双机 16P（跨节点分布式自测）
-两台机器分别执行同一行命令，通过前置 `NODE_IPS` 指定两节点的通信 IP 即可：
-```bash
-NODE_IPS="192.168.1.3,192.168.1.4" python3 -m tests.integration_tests.tools.lite_actions.entrypoint launch \
-  --test-id dsv4_flash_a3_16p_example \
-  --output-dir /tmp/test_16p
-```
-> **提示**：脚本会自动根据本机 IP 匹配并确定 Master（Rank 0）与 Worker（Rank 1）角色；环境中的单节点卡数等参数已在用例定义内配好，无需额外 export。
-
----
-
-### 2.3 开发者实操：如何新增一个 Nightly 集成用例
-
-向 Nightly CI 系统添加新用例非常简单，**只需在模型仓修改 Python 代码，无需改动调度机配置**。
-
-#### 步骤一：找到用例定义文件
-Nightly 用例统一存放于：
-`tests/integration_tests/nightly_all_models_test/`
-
-根据用例的卡数规格，编辑对应文件（或新建文件并在 `__init__.py` 中暴露）：
-- 单机 8P 用例：`a3_8p_tests.py`
-- 双机 16P 用例：`a3_16p_tests.py`
-- 八机 64P 用例：`a5_64p_tests.py`
-
-#### 步骤二：编写 `OverrideDefinitions`
-每个用例都是一个 `OverrideDefinitions` 对象。核心字段说明如下：
-
-| 字段名称 | 类型 | 说明 |
-| :--- | :--- | :--- |
-| **`test_name`** | `str` | 用例唯一标识（不可重复，用于 GitHub Matrix 调度命名与结果报告） |
-| **`nnodes`** | `int` | 所需节点数（单机写 `1`，双机写 `2`） |
-| **`ngpu`** | `int` | 单节点卡数（通常为 `8`） |
-| **`override_args`** | `dict` | 传给训练启动脚本的命令行参数（覆盖默认 toml 配置） |
-| **`env_vars`** | `dict` | 运行时环境变量（CANN 脚本路径、模型权重路径、优化器覆盖等） |
-| **`expected_steps`** | `int` | 预期训练步数（用于 TensorBoard 与日志断言） |
-
-#### 步骤三：代码编写模板
-打开 `tests/integration_tests/nightly_all_models_test/a3_8p_tests.py`，在 `build_test_list()` 中添加新的用例定义：
-
-```python
-from torchtitan_npu.testing.framework import OverrideDefinitions
-
-def build_test_list():
-    tests = [
-        # 现有用例...
-
-        # 新增用例示例：
-        OverrideDefinitions(
-            test_name="dsv4_flash_a3_8p_my_feature",
-            nnodes=1,
-            ngpu=8,
-            override_args={
-                "--job.config_file": "torchtitan_npu/models/deepseek_v4/train_configs/dsv4_flash_8p.toml",
-                "--training.steps": "5",
-                "--training.batch_size": "1",
-            },
-            env_vars={
-                # 必填：执行机上的 CANN 环境配置脚本
-                "ASCEND_SET_ENV_PATH": "/mnt/share/Ascend/ascend-toolkit/latest/set_env.sh",
-                # 必填：Tokenizer 与模型资产路径
-                "HF_ASSETS_PATH": "/mnt/share/models/DeepSeek-V4-Flash-bf16",
-                # 必填：权重 Checkpoint 路径
-                "CKPT_INIT_LOAD_PATH": "/mnt/share/dsv4_ckpt_8rank",
-                # 可选：如果使用 Virtual Optimizer 优化 AdamW 显存占用
-                "OPTIMIZER_OVERRIDES": "torchtitan_npu.override.common.optimizer.virtual",
-                # 可选：设置共享 Hugging Face 缓存，防止 Docker 满盘
-                "HF_HOME": "/mnt/share/ci_tests/.lite-actions-hf-cache",
-            },
-            expected_steps=5,
-        ),
-    ]
-    return tests
-```
-
-#### 步骤四：本地静态语法与元数据解析自测（无需 NPU）
-在提交代码前，在普通的 CPU 开发机环境下执行 `inspect` 子命令，验证用例语法与参数是否合法：
+先从仓库根目录查看清单，无需 NPU：
 
 ```bash
-# 验证 8P suite 能够正确解析并包含你的新增用例
-python3 -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite a3_8p_tests
+python -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite base
+python -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite pr
+python -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite nightly
 ```
 
-输出将以 JSON 格式打印出所有用例的 `test_id`、`nnodes`、`ngpu` 及环境变量。确认你的 `test_name` 正确显示且无 Python 报错即可。
+运行节点需要已安装与当前分支匹配的 TorchTitan、torch_npu、CANN 及配方所需扩展。
+`required_env` 在启动前检查路径存在，具体资产内容仍由站点准备：
+
+| 环境变量 | 使用范围 | 内容 |
+| --- | --- | --- |
+| `ASCEND_SET_ENV_PATH` | 全部 | CANN `set_env.sh` |
+| `HF_ASSETS_PATH` | 全部 | 对应模型 tokenizer 资产目录 |
+| `DATASET_PATH` | base_04、base_05、pr_03、pr_04、pr_06 | CC12M 图文数据 |
+
+其余文本用例固定使用仓内 `tests/assets/c4_test`。单机 checkpoint 自动隔离到该用例的输出目录。
+
+单机示例：
+
+```bash
+# 在已准备 NPU 环境的 shell 中设置资产路径。
+export ASCEND_SET_ENV_PATH="${CANN_ROOT}/set_env.sh"
+export HF_ASSETS_PATH="${TOKENIZER_DIR}"
+python -m tests.integration_tests.tools.lite_actions.entrypoint launch \
+  --test-id dsv4_flash_a3_16p_cp2_ep8_compile --output-dir "${OUTPUT_DIR}"
+```
+
+`OUTPUT_DIR` 必须为空，并使用节点本地目录。
+
+一次 `launch` 已顺序执行该用例的全部训练阶段；调度器不需要另行循环 `phases`。
+单机 `launch` 内部完成 verify；跨机执行和结果汇总不在本阶段范围内。
 
 ---
 
@@ -314,23 +291,38 @@ python3 -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite
    - 执行机**完全不持有 GitHub Token**，仅内网调度机单点具有回写 Comment 权限。
 
 ### 3.2 手动调度（Maintainer 冒烟与调试）
-维护者亦可通过 GitHub Actions 网页界面或 GitHub CLI 手动发起调度：
+维护者可通过 `Training CI` 的 suite 下拉框或 GitHub CLI 手动发起调度，默认选择 `base`。
+PR 固定选择 `pr`，定时事件固定选择 `nightly`，不受手动输入影响。定时与手动 Nightly 共用并发组，不取消正在执行的任务。
 
 ```bash
-# 执行 A3 8P 全部用例（Muon + AdamW 独立 Matrix Case，资源不重叠即可并发）
-gh workflow run a3_8p_lite_actions.yml -R torchtitan-npu/torchtitan-npu --ref master \
-  -f 'test_cases=[{"suite":"a3_8p_tests"}]'
+# 基础核心用例；suite 也可选择 pr 或 nightly。
+gh workflow run training.yml -R torchtitan-npu/torchtitan-npu --ref master \
+  -f suite=base
 
-# 仅执行指定 16P 用例
-gh workflow run a3_16p_lite_actions.yml -R torchtitan-npu/torchtitan-npu --ref master \
-  -f 'test_cases=[{"test_id":"dsv4_flash_a3_16p_example"}]'
+# 仅检查调度器与 NPU 资源连接，不运行训练。
+gh workflow run dispatcher_smoke.yml -R torchtitan-npu/torchtitan-npu --ref master
 ```
+
+#### GitCode 原生 Smoke
+
+GitCode 的三个 `lite-ci-` 入口均由 `workflow_dispatch` 手动触发。Dispatcher Smoke 的 `profile` 为 `dispatch_smoke`，按顺序运行 Blue OS 探针、Yellow OS 探针、Blue A3 8P/16P/8P 与 Yellow A3 8P（`a3_shared_yellow`）共六个用例。Per-PR Alltest 和 Nightly Alltest 各自生成请求，分别默认选择 `pr` 和 `nightly`，也可选择 `base`、`pr` 或 `nightly`。选择决定本次发布的 `ci-request.json` 和等待端的预期用例。重跑按平台 attempt 发布 `lite-ci-request-<attempt>`，并只接收与该次调度匹配的回执。
+
+三条工作流均只需配置受信结果回写账号 `LITE_CI_RESULT_AUTHORS`（多个账号用逗号分隔）：默认配置维护在仓内 [`.ci/lite_actions.env`](../../.ci/lite_actions.env) 中，若仓库设置了 Actions 变量 `LITE_CI_RESULT_AUTHORS` 则优先使用仓库变量，无需在 GitCode 配置容器绑定名或内网资产路径变量。同时调度 Blue 和 Yellow 时，名单须包含两个 Worker 实际使用的账号。用例在 180 秒内既无 ACK 也无结果时会被标记为 Worker 离线，已收到 ACK 的用例继续等待最终结果。任一用例离线、执行失败、结果缺失或清理未确认都会使工作流失败，因此完整 Dispatcher Smoke 需要 Yellow OS 探针及 `a3_shared_yellow` 均在线。
+
+NPU 冒烟与 Alltest 用例默认在计划中发送 `"docker": null` 并省略 `ASCEND_SET_ENV_PATH` 与 `HF_ASSETS_PATH`（入口会在生成请求时强制剥离这两个站点变量，即使用例定义里误写了也不会下发），由内网 Blue/Yellow Worker 按目标池（A3 冒烟路由至 `blue`/`a3_shared_blue` 或 `yellow`/`a3_shared_yellow`，A3 训练路由至 `yellow`/`a3_shared_yellow`，A5 训练路由至 `yellow`/`a5_shared_yellow`）的默认容器绑定及 `case_environments` 自动补齐并做白名单校验。仓内数据集路径（如 `DATASET_PATH`）随训练用例定义维护。等待结果的默认上限为训练 280 分钟、纯 Smoke 180 分钟，可通过 `CI_WAIT_TIMEOUT_SECONDS` 覆盖。
+
+Dispatcher Smoke 还支持可选输入 `target_test_id`（格式为 `id<数字>` 或 `id<数字>a<attempt>`，例如 `id231241244` 或 `id231241244a1`，对应环境变量 `CI_TARGET_TEST_ID`），用于将请求中的 `worker` 路由至临时测试 Worker（`blue-test-id<数字>[a<attempt>]` / `yellow-test-id<数字>[a<attempt>]`），同时保持正式目标池 `a3_shared_blue` / `a3_shared_yellow` / `a5_shared_yellow` 不变，等待端仅接收目标测试 Worker 的 ACK 与结果回执；留空时保持默认 `blue` / `yellow` 路由。
 
 ### 3.3 CI 矩阵并发与动态端口分配
 
+请求内每个 case 携带 `device`（`a3` / `a5`）、`nnodes`、`ngpu`、`required_env` 与 `phases`，
+调度端必须按 case 的 `device` 路由硬件，不能只按 pipeline 选平台：`pr` 继承 `base` 后同时包含 A3 与 A5 用例。
+
 在 GitHub Actions CI 流水线中，每个 Matrix Case 是独立的调度与执行单元：
 * **并发调度**：Lite Actions 调度机会根据物理集群的空闲 NPU 资源池，将互不冲突的 Case 并发拉起执行（如单机 8P 各用例并发执行，或双机 16P 跨节点独立分配）。
-* **动态端口防冲突**：当同机或跨机并发拉起多个任务时，调度机会为每个任务动态分配互不冲突的通信端口（通过注入环境变量 `LITE_CI_MASTER_PORT`、`LITE_CI_HCCL_IF_BASE_PORT`、`LITE_CI_HCCL_HOST_PORT_RANGE` 与 `LITE_CI_HCCL_NPU_PORT_RANGE`）。仓内的 `nightly_all_models_test/runner.py` 会自动读取并映射这些变量，覆盖用例的默认端口。开发者编写用例时无需硬编码特殊端口，使用默认值即可。
+* **动态端口防冲突**：当同机或跨机并发拉起多个任务时，调度机会为每个任务动态分配互不冲突的通信端口（通过注入环境变量 `LITE_CI_MASTER_PORT`、`LITE_CI_HCCL_IF_BASE_PORT`、`LITE_CI_HCCL_HOST_PORT_RANGE` 与 `LITE_CI_HCCL_NPU_PORT_RANGE`）。仓内的 `tools/lite_actions/runner.py` 会自动读取并映射这些变量，覆盖用例的默认端口。开发者编写用例时无需硬编码特殊端口，使用默认值即可。
+
+Smoke 用例直接使用调度机分配的 `MASTER_PORT`、`HCCL_IF_BASE_PORT`、`HCCL_HOST_SOCKET_PORT_RANGE` 和 `HCCL_NPU_SOCKET_PORT_RANGE`；训练用例继续使用上述 `LITE_CI_` 变量映射。
 
 ### 3.4 硬件环境与调度故障排障
 若任务长时间卡在排队状态、远端 NPU 报告 Quarantine 或出现 SSH 连接异常，属于物理集群调度机层面的环境状态问题，请参阅 Lite Actions 调度系统运维说明或联系集群管理员排查。

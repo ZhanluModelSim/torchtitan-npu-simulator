@@ -64,6 +64,9 @@ def _npu_rms_norm(norm, x: torch.Tensor) -> torch.Tensor:
 
 
 class VisionMLP(nn.Module):
+    _min_bound: torch.Tensor
+    _max_bound: torch.Tensor
+
     def __init__(self, hidden_size: int, intermediate_size: int, swiglu_limit: float):
         super().__init__()
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=True)
@@ -216,7 +219,7 @@ class GlmVisionTower(Module):
         self.config = config
         self.patch_size = config.patch_size
         self.spatial_merge_size = config.spatial_merge_size
-        kernel = [config.temporal_patch_size, config.patch_size, config.patch_size]
+        kernel = (config.temporal_patch_size, config.patch_size, config.patch_size)
         self.patch_embed = nn.Conv3d(config.in_channels, config.hidden_size, kernel_size=kernel, stride=kernel)
         head_dim = config.hidden_size // config.num_heads
         inv_freq = 1.0 / (10000.0 ** (torch.arange(0, head_dim // 2, 2, dtype=torch.float) / (head_dim // 2)))
@@ -253,8 +256,9 @@ class GlmVisionTower(Module):
         for module in self.modules():
             if isinstance(module, (nn.Linear, nn.Conv2d, nn.Conv3d)):
                 nn.init.normal_(module.weight, mean=0.0, std=init_std)
-                if getattr(module, "bias", None) is not None:
-                    nn.init.zeros_(module.bias)
+                bias = module.bias
+                if bias is not None:
+                    nn.init.zeros_(bias)
             elif isinstance(module, nn.LayerNorm):
                 nn.init.ones_(module.weight)
                 nn.init.zeros_(module.bias)

@@ -14,6 +14,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -21,8 +22,12 @@ from torch.distributed import _functional_collectives as funcol
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.nn import functional as F
-from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.protocols.module import Module, ModuleList
+
+from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+
+if TYPE_CHECKING:
+    from .host_engram import OmniHostTable
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,22 +517,25 @@ class SWAttention(Module):
 class ChannelDispatcher(AllToAllTokenDispatcher):
     """Dispatch one channel count with each expert assignment."""
 
-    def _local_reorder(self, packed, scores, indices):
-        tokens, widths = packed.split([packed.size(1) - self.top_k, self.top_k], dim=1)
-        order = indices.reshape(-1).argsort(stable=True)
+    def _local_reorder(self, x_TD, topk_scores_TK, topk_expert_ids_TK):
+        tokens, widths = x_TD.split([x_TD.size(1) - self.top_k, self.top_k], dim=1)
+        order = topk_expert_ids_TK.reshape(-1).argsort(stable=True)
         rows = order // self.top_k
         payload = torch.cat((tokens[rows], widths.reshape(-1, 1)[order]), dim=1)
-        return payload, rows, scores.reshape(-1)[order]
+        return payload, rows, topk_scores_TK.reshape(-1)[order]
 
-    def _unpermute(self, output, input_shape, permuted_indices):
+    def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
         # The extra channel count is consumed on the owner, not sent back.
-        return super()._unpermute(output, (input_shape[0], output.size(1)), permuted_indices)
+        return super()._unpermute(routed_output_RD, (input_shape[0], routed_output_RD.size(1)), permuted_indices)
 
 
 class MoE(Module):
     """Coarse experts with nested channel groups. Loop 1: dynamic top-k (threshold, k_min..k_max).
     Later core loops: fixed top-`later_k`. Each token's channel budget k * G * width_avg groups is
     split across its experts by routing weight; expert e for that token uses the first g groups."""
+
+    route_bias: torch.Tensor
+    route_tau: torch.Tensor
 
     def __init__(self, cfg: TinyGeometry):
         super().__init__()
@@ -838,6 +846,10 @@ class ChannelGroupMoE(Module):
 
 
 class MemoryLayer(Module):
+    table: "nn.Parameter | OmniHostTable"
+    mult: torch.Tensor
+    add: torch.Tensor
+
     def __init__(self, cfg: TinyGeometry, idx: int):
         super().__init__()
         self.cfg, self.idx = cfg, idx
@@ -893,7 +905,7 @@ class MemoryLayer(Module):
                 valid_all.append(valid)
         idx = torch.stack(idx_all, -1)  # [B,T,O*Hm]
         valid = torch.stack(valid_all, -1)
-        emb = self.table(idx, valid) if isinstance(self.table, nn.Module) else F.embedding(idx, self.table)
+        emb = F.embedding(idx, self.table) if isinstance(self.table, nn.Parameter) else self.table(idx, valid)
         return (emb * valid[..., None].to(emb.dtype)).flatten(-2)
 
     # ---- per-session fast weights: exact delta rule, chunkwise-parallel (WY/UT) form ----------
@@ -1044,18 +1056,21 @@ class DecoderLayer(Module):
         self.attn_mix = StreamMix(cfg, 3 * idx)
         self.attn_norm = RMSNorm(cfg, cfg.d_model)
         self.ple_proj = Linear(cfg.ple_dim, cfg.d_model)
+        self.attn: DSAGlobalAttention | GlobalAttention | SWAttention
         if cfg.is_global(idx):
             self.attn = (
                 DSAGlobalAttention(cfg, idx) if isinstance(cfg, Omni100TDsaGeometry) else GlobalAttention(cfg, idx)
             )
         else:
             self.attn = SWAttention(cfg, idx)
+        self.mem: MemoryLayer | None
         if cfg.is_mem(idx):
             self.mem_mix = StreamMix(cfg, 3 * idx + 1)
             self.mem_norm = RMSNorm(cfg, cfg.d_model)
             self.mem = MemoryLayer(cfg, idx)
         else:
             self.mem = None
+        self.ffn: ChannelGroupMoE | MoE | SwiGLU | None
         if cfg.has_ffn(idx):
             self.ffn_mix = StreamMix(cfg, 3 * idx + 2)
             self.ffn_norm = RMSNorm(cfg, cfg.d_model)
@@ -1069,42 +1084,45 @@ class DecoderLayer(Module):
     def forward(
         self, x: torch.Tensor, ctx: StepCtx | LayerReplay, first_pass: bool, run_ffn: bool = True, *checkpoint_inputs
     ):
-        replay = ctx if isinstance(ctx, LayerReplay) else None
-        if replay is not None:
+        keys = ("gk", "gv") if self.cfg.is_global(self.idx) else ("k", "v")
+        if isinstance(ctx, LayerReplay):
+            replay = ctx
             # Replay must neither append to SWA state nor advance fast weights.
             pos, ids_ctx, ple, *shared = checkpoint_inputs
-            ctx = StepCtx(pos, SequenceState(), ids_ctx, ple, replay.cp_mesh)
-            keys = ("gk", "gv") if self.cfg.is_global(self.idx) else ("k", "v")
+            step_ctx = StepCtx(pos, SequenceState(), ids_ctx, ple, replay.cp_mesh)
             if not self.is_writer:
                 k, v, selection = shared
                 writer = self.attn.writer
-                ctx.cache.kv[writer] = dict(zip(keys, (k, v), strict=True))
-                ctx.cache.dsa_selection[writer] = selection
+                step_ctx.cache.kv[writer] = dict(zip(keys, (k, v), strict=True))
+                step_ctx.cache.dsa_selection[writer] = selection
         else:
-            ple = ctx.ple[:, :, self.idx]
+            replay = None
+            step_ctx = ctx
+            ple = step_ctx.ple[:, :, self.idx]
         # Keep the result local to this call so checkpoint replay cannot reuse stale rows.
-        rows = self.mem.prefetch(ctx, x.shape[1]) if self.mem is not None and first_pass else None
+        rows = self.mem.prefetch(step_ctx, x.shape[1]) if self.mem is not None and first_pass else None
         x = self.attn_mix(
             x,
             lambda y: self.attn(
                 self.attn_norm(y + self.ple_proj(ple)),
-                ctx,
+                step_ctx,
                 first_pass and self.is_writer,
             ),
         )
         if self.mem is not None and first_pass:
-            x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), ctx, True, prefetched=rows))
+            x = self.mem_mix(x, lambda y: self.mem(self.mem_norm(y), step_ctx, True, prefetched=rows))
         if isinstance(self.ffn, MoE) and run_ffn:
             x = self.ffn_mix(
-                x, lambda y: self.ffn(self.ffn_norm(y), later=not first_pass, replay=replay, cp_mesh=ctx.cp_mesh)
+                x,
+                lambda y: self.ffn(self.ffn_norm(y), later=not first_pass, replay=replay, cp_mesh=step_ctx.cp_mesh),
             )
         elif self.ffn is not None and run_ffn:
             x = self.ffn_mix(x, lambda y: self.ffn(self.ffn_norm(y)))
         if replay is not None:
             if not self.is_writer:
                 return (x,)
-            kv = ctx.cache.kv[self.idx]
-            return x, kv[keys[0]], kv[keys[1]], ctx.cache.dsa_selection.get(self.idx)
+            kv = step_ctx.cache.kv[self.idx]
+            return x, kv[keys[0]], kv[keys[1]], step_ctx.cache.dsa_selection.get(self.idx)
         return x
 
 

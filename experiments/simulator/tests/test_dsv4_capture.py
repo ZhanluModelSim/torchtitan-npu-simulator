@@ -53,6 +53,12 @@ def test_native_dsv4_mtp_capture_has_gradients_closed_graph_and_memory(kwargs):
         assert parameter in gradients
         assert gradients[parameter]["dtype"] == "torch.float32"
     nodes = {op_id: node for template in workload.step_templates.values() for op_id, node in template.nodes.items()}
+    if kwargs == {"world_size": 1}:
+        # Attention and FFN each use one mHC pre in four main blocks and one MTP block.
+        counts = Counter(node.annotations["raw_op_type"] for node in nodes.values())
+        expected_calls = 2 * (4 + 1)
+        assert counts["cann_ops_transformer.mhc_pre_sinkhorn.default"] == expected_calls
+        assert counts["cann_ops_transformer.mhc_pre_sinkhorn_backward.default"] == expected_calls
     assert all(template.is_acyclic for template in workload.step_templates.values())
     assert all(predecessor in nodes for node in nodes.values() for predecessor in node.predecessors)
     successors = defaultdict(list)
@@ -179,6 +185,54 @@ def test_native_dsv4_mtp_capture_has_gradients_closed_graph_and_memory(kwargs):
         ]
         assert pending_buffers
         assert all(lifetime.death_seq > lifetime.birth_seq and lifetime.num_bytes > 0 for lifetime in pending_buffers)
+    if kwargs.get("context_parallel_degree", 1) > 1:
+        cp_nodes = [
+            node
+            for node in nodes.values()
+            if node.attrs.get("collective_facts", {}).get("source") == "deepseek_v4_cp_routing_geometry_v2"
+        ]
+        assert cp_nodes
+        assert all("unresolved_fields" not in node.attrs["collective_facts"] for node in cp_nodes)
+        carry = [
+            node
+            for node in cp_nodes
+            if node.annotations.get("module_path", "").endswith(".attention.compressor")
+            and node.annotations.get("execution_kind") == "original_forward"
+            and node.inputs[0].shape == (4, 256)
+        ]
+        assert carry
+        assert all(list(node.attrs["collective_facts"]["recv_rows"][0]) == [0, 0] for node in carry)
+        assert all(list(node.attrs["collective_facts"]["rank_output_shapes"][0]) == [0, 256] for node in carry)
+
+
+def test_native_dsv4_cp_full_ac_captures_every_native_exchange():
+    workload = simulate(
+        SimulationConfig(
+            world_size=4,
+            context_parallel_degree=2,
+            seq_len=256,
+            num_mtp_modules=1,
+            activation_checkpoint_mode="full",
+        )
+    )
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    cp_nodes = [
+        node
+        for node in nodes
+        if node.attrs.get("collective_facts", {}).get("source") == "deepseek_v4_cp_routing_geometry_v2"
+    ]
+
+    assert Counter(node.annotations["execution_kind"] for node in cp_nodes) == {
+        "original_forward": 10,
+        "recompute": 9,
+        "backward": 8,
+    }
+    for node in cp_nodes:
+        facts = node.attrs["collective_facts"]
+        local = facts["ordered_group"].index(facts["capture_rank"])
+        assert "unresolved_fields" not in facts
+        assert list(facts["rank_input_shapes"][local]) == list(node.inputs[0].shape)
+        assert list(facts["rank_output_shapes"][local]) == list(node.outputs[0].shape)
 
 
 @pytest.mark.parametrize("logical_rank", [1, 8, 15])

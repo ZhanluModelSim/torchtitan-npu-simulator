@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm, RMSNorm
 from torchtitan.protocols.module import Module
@@ -69,9 +70,13 @@ class DSAIndexer(Module):
         self.kpool_always_select_tail = config.kpool_always_select_tail
         self.softmax_scale = config.index_head_dim**-0.5
 
+        assert config.wq_b is not None
         self.wq_b = config.wq_b.build()
+        assert config.wk is not None
         self.wk = config.wk.build()
+        assert config.k_norm is not None
         self.k_norm = config.k_norm.build()
+        assert config.weights_proj is not None
         self.weights_proj = config.weights_proj.build()
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(config.index_kpool, config.index_head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(config.index_head_dim, config.dim))
@@ -251,12 +256,19 @@ class DSAAttention(Module):
         self.qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
         self.scaling = self.qk_head_dim ** (-0.5)
 
+        assert config.q_a_proj is not None
         self.q_a_proj = config.q_a_proj.build()
+        assert config.q_a_layernorm is not None
         self.q_a_layernorm = config.q_a_layernorm.build()
+        assert config.q_b_proj is not None
         self.q_b_proj = config.q_b_proj.build()
+        assert config.kv_a_proj_with_mqa is not None
         self.kv_a_proj_with_mqa = config.kv_a_proj_with_mqa.build()
+        assert config.kv_a_layernorm is not None
         self.kv_a_layernorm = config.kv_a_layernorm.build()
+        assert config.kv_b_proj is not None
         self.kv_b_proj = config.kv_b_proj.build()
+        assert config.o_proj is not None
         self.o_proj = config.o_proj.build()
         self.indexer = config.indexer.build()
         # The lightning indexer is frozen by design: its forward runs under
@@ -321,9 +333,9 @@ class DSAAttention(Module):
         # Under TP the mixer input may arrive as a replicated DTensor; the
         # mask arithmetic and the sharded core run on plain local tensors
         # (qwen3_5 GDN pattern).
-        if isinstance(hidden_states, torch.distributed.tensor.DTensor):
+        if isinstance(hidden_states, DTensor):
             hidden_states = hidden_states.to_local()
-        if attention_masks is not None and isinstance(attention_masks, torch.distributed.tensor.DTensor):
+        if attention_masks is not None and isinstance(attention_masks, DTensor):
             attention_masks = attention_masks.to_local()
         batch_size, seq_length = hidden_states.shape[:-1]
         query_shape = (batch_size, seq_length, -1, self.qk_head_dim)

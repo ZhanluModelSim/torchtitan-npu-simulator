@@ -84,8 +84,8 @@ import importlib.util
 import sys
 import torchvision
 from pathlib import Path
-assert torchvision.__version__ in ('0.29.0+cpu', '0.30.0.dev20260918+cpu')
 assert torchvision.__file__ is not None and Path(torchvision.__file__).is_file()
+assert torchvision.extension._has_ops()
 from torchtitan_npu.models.qwen3_5.config_registry import qwen35_debugmodel
 qwen35_debugmodel()
 assert sys.modules['torchvision'] is torchvision

@@ -10,13 +10,7 @@ import torch
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
 from torchtitan_simulator.capture.saved_tensors import AutogradSavedTensorCapture
 from torchtitan_simulator.cli import main
-from torchtitan_simulator.compat.torchao_capture import mx_capture_routes_to_quant_matmul
 from torchtitan_simulator.memory.estimator import estimate_static_memory
-
-pytestmark = pytest.mark.skipif(
-    not mx_capture_routes_to_quant_matmul(),
-    reason="torchao-npu build degrades the meta-capture MX matmul to aten.mm; needs a capture-compatible build",
-)
 
 
 @pytest.mark.parametrize("flag", ["--mxfp8-fqns", "--simulation.mxfp8-fqns"])
@@ -229,10 +223,11 @@ def test_native_mxfp8_parallel_ac_preserves_quantized_storage_gradients_and_grap
     quantization = annotations["quantization_configuration"]
     assert quantization["enabled"] and quantization["recipe"] == "all_mxfp8"
     selected = quantization["quantized_parameters"]
-    assert len(selected) == 56
+    assert len(selected) == 58
     assert "layers.2.attention.indexer.wq_b.weight" in selected
     assert "mtp_layers.0.attention.wo_a.weight" in selected
-    assert "mtp_layers.0.e_proj.weight" not in selected
+    assert "mtp_layers.0.e_proj.weight" in selected
+    assert "mtp_layers.0.h_proj.weight" in selected
     assert len(annotations["gradient_validation"]) == len(annotations["parameter_layouts"]) == 143
     memory = annotations["memory_plan"]
     quant_ops = [event for event in memory.raw_events if "mx_quant" in event.raw_op_type]

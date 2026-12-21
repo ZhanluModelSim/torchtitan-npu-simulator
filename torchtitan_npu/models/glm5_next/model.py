@@ -21,7 +21,11 @@ from typing import ClassVar
 
 import torch
 from torch import nn
-from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.protocols.module import Module
 
 from torchtitan_npu.models.glm5_next.attention import DSAAttention
 from torchtitan_npu.models.glm5_next.hyper import HyperConnection
@@ -31,7 +35,7 @@ from torchtitan_npu.models.glm5_next.vision import GlmVisionTower
 logger = logging.getLogger(__name__)
 
 
-class Glm5NextBlock(TransformerBlock):
+class Glm5NextBlock(Module):
     """Decoder layer with two mHC sites (attention + ffn).
 
     The residual travels as ``hc_mult`` parallel streams ``[B, S, H, D]``:
@@ -47,8 +51,12 @@ class Glm5NextBlock(TransformerBlock):
     """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(TransformerBlock.Config):
+    class Config(Module.Config):
         attention: KDALinearAttention.Config | DSAAttention.Config | None = None
+        feed_forward: FeedForward.Config | None = None
+        moe: MoE.Config | None = None
+        attention_norm: RMSNorm.Config
+        ffn_norm: RMSNorm.Config
         layer_id: int = 0
         hc_mult: int = 4
         hc_sinkhorn_iters: int = 20
@@ -80,6 +88,7 @@ class Glm5NextBlock(TransformerBlock):
         self.is_linear_attention = isinstance(config.attention, KDALinearAttention.Config)
         self.hc_mult = config.hc_mult
 
+        assert config.attention is not None
         self.attention = config.attention.build()
         self.attention_norm = config.attention_norm.build()
         self.ffn_norm = config.ffn_norm.build()
@@ -93,7 +102,9 @@ class Glm5NextBlock(TransformerBlock):
         else:
             raise ValueError("Either feed_forward or moe must be specified")
 
+        assert config.attn_hc is not None
         self.attn_hc = config.attn_hc.build()
+        assert config.ffn_hc is not None
         self.ffn_hc = config.ffn_hc.build()
 
     def forward(
@@ -179,6 +190,7 @@ class Glm5NextModel(Decoder):
         self.vision_encoder = None
         if config.vision_encoder is not None:
             self.vision_encoder = config.vision_encoder.build()
+        self.image_token_id = config.image_token_id
 
     def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, float]:
         nparams = sum(p.numel() for p in model.parameters())
@@ -199,6 +211,7 @@ class Glm5NextModel(Decoder):
             pixel_values = pixel_values.full_tensor()
         if isinstance(grid_thw, DTensor):
             grid_thw = grid_thw.full_tensor()
+        assert self.vision_encoder is not None
         return self.vision_encoder(pixel_values, grid_thw)
 
     def forward(
@@ -214,7 +227,7 @@ class Glm5NextModel(Decoder):
         h = self.tok_embeddings(tokens)
         if pixel_values is not None and self.vision_encoder is not None:
             image_embeds = self._image_embeds(pixel_values, grid_thw)
-            image_mask = tokens == self.config.image_token_id
+            image_mask = tokens == self.image_token_id
             # The reference validates n_image_tokens * dim == numel(image_embeds)
             # by reading mask sums; under meta capture that read is illegal, so
             # the count check is delegated to the dataloader contract (the

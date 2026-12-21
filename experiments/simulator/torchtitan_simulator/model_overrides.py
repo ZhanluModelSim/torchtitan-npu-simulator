@@ -77,7 +77,7 @@ class ModelOverrides:
                 raise ValueError(f"model_overrides.{name} has an invalid value: {value}")
         if self.compress_ratios is not None and any(value not in {0, 1, 4, 128} for value in self.compress_ratios):
             raise ValueError(
-                "model_overrides.compress_ratios supports native ratios 1, 4, 128 and legacy 0 (mapped to 1)"
+                "model_overrides.compress_ratios supports native ratios 0, 4, 128 and legacy 1 (mapped to 0)"
             )
 
 
@@ -131,7 +131,7 @@ def describe_geometry(trainer, *, num_mtp_modules: int) -> _Geometry:
     attention = layer.attention
     compressed = next((item.attention for item in model.layers if item.attention.compress_ratio > 1), None)
     plain = next(
-        (item.attention for item in [*model.layers, *model.mtp_layers] if item.attention.compress_ratio <= 1), None
+        (item.attention for item in [*model.layers, *model.mtp_layers] if item.attention.compress_ratio == 0), None
     )
     indexer = next((item.attention.indexer for item in model.layers if item.attention.indexer is not None), None)
     if compressed is None or indexer is None:
@@ -157,9 +157,7 @@ def describe_geometry(trainer, *, num_mtp_modules: int) -> _Geometry:
         norm_eps=attention.norm_eps,
         index_n_heads=indexer.num_index_heads,
         index_head_dim=indexer.index_head_dim,
-        # Upstream nests the inner attention under compressed_sparse_attention;
-        # the pinned model layout keeps it directly on the attention config.
-        index_topk=getattr(compressed, "compressed_sparse_attention", compressed).inner_attention.index_topk,
+        index_topk=compressed.inner_attention.index_topk,
         moe_inter_dim=inter_dim,
         num_experts=moe.num_experts,
         num_shared_experts=0 if moe.shared_experts is None else moe.shared_experts.w1.out_features // inter_dim,
@@ -194,7 +192,7 @@ def resolve_geometry_overrides(base: dict, overrides: ModelOverrides) -> dict:
     if len(values["compress_ratios"]) < values["n_layers"]:
         raise ValueError("model_overrides.compress_ratios must cover every main layer")
     values["compress_ratios"] = tuple(
-        1 if ratio == 0 else ratio for ratio in values["compress_ratios"][: values["n_layers"]]
+        0 if ratio == 1 else ratio for ratio in values["compress_ratios"][: values["n_layers"]]
     )
     if values["n_heads"] % values["n_groups"]:
         raise ValueError("model_overrides.n_heads must be divisible by o_groups")

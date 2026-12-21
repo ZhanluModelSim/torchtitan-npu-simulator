@@ -2,11 +2,11 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Unified binder: rebind all four reserved thread types to planned cores.
+"""Unified binder: rebind the four reserved thread types to planned cores.
 
-For main: first call the official torch_npu API (sets kStartMainThreadBind),
-then syscall to the planned core. For acl/release/watchdog: find tid by comm
-name, then syscall to the planned core.
+main goes through the official torch_npu reset API first (arms the
+kStartMainThreadBind flag), then syscalls to the planned core; acl/release/
+watchdog are found by comm name and syscalled to theirs.
 """
 
 from __future__ import annotations
@@ -31,10 +31,6 @@ class BindResult:
     bound: dict[str, int]  # thread_type -> core
     failures: list[str]  # thread types that failed
     tids: dict[str, int] = field(default_factory=dict)  # thread_type -> tid
-
-
-def _current_mask() -> frozenset[int]:
-    return frozenset(os.sched_getaffinity(0))
 
 
 def _find_tid_by_comm(comm: str) -> int | None:
@@ -101,9 +97,16 @@ _COMM_MAP = {
 }
 
 
-def bind_main(info_cores: frozenset[int]) -> BindResult:
-    """Bind only the main thread (mode 1 assist)."""
-    _official_reset()
+def bind_main(info_cores: frozenset[int], *, official_reset: bool = True) -> BindResult:
+    """Bind only the main thread (mode 1 assist).
+
+    official_reset=False keeps torch_npu's native binding switch untouched —
+    the early phase must not enable it: CANN/HCCL/DeepEP threads born inside
+    upstream Trainer.__init__() would be claimed onto NUMA-blind native
+    slices instead of inheriting the domain mask.
+    """
+    if official_reset:
+        _official_reset()
     core = next(iter(info_cores)) if len(info_cores) == 1 else -1
     mask = info_cores if core < 0 else frozenset({core})
     ok = _bind_tid(0, mask, "main")
@@ -121,7 +124,6 @@ def bind_all(p: Plan) -> BindResult:
     tids: dict[str, int] = {}
     failures: list[str] = []
 
-    # main: official API first (arms torch_npu flag), then reposition
     _official_reset()
     main_core = p.assignments.get("main", -1)
     if main_core >= 0:
@@ -131,7 +133,6 @@ def bind_all(p: Plan) -> BindResult:
         else:
             failures.append("main")
 
-    # acl / release / watchdog: find tid by comm, syscall to planned core
     for thread_type in ("acl", "release", "watchdog"):
         core = p.assignments.get(thread_type, -1)
         if core < 0:
@@ -148,9 +149,13 @@ def bind_all(p: Plan) -> BindResult:
         else:
             failures.append(thread_type)
 
-    ok = len(failures) == 0
     logger.info(
         "[affinity] verified: %s",
         " ".join(f"{k}=[{v}]" for k, v in sorted(bound.items())),
     )
-    return BindResult(success=ok, bound=bound, failures=failures, tids=tids)
+    return BindResult(
+        success=not failures,
+        bound=bound,
+        failures=failures,
+        tids=tids,
+    )

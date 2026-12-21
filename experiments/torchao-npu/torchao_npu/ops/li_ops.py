@@ -49,6 +49,8 @@ def quant_lightning_indexer_metadata(
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_k: torch.Tensor,
     cmp_residual_k: torch.Tensor,
+    seqused_q: torch.Tensor,
+    seqused_k: torch.Tensor,
 ):
     """Build metadata paired with ``quant_lightning_indexer``."""
 
@@ -64,6 +66,8 @@ def quant_lightning_indexer_metadata(
         cmp_ratio=cmp_ratio,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
         cmp_residual_k=cmp_residual_k,
     )
 
@@ -85,8 +89,15 @@ def quant_lightning_indexer(
     cu_seqlens_k: torch.Tensor,
     cmp_residual_k: torch.Tensor,
     metadata: torch.Tensor,
+    seqused_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    return_value: bool = False,
 ):
-    """Run QuantLightningIndexerV2 on packed TND quantized Q/K tensors."""
+    """Run QuantLightningIndexerV2 on packed TND quantized Q/K tensors.
+
+    With ``return_value`` the op also returns the scores it selected at, ``-inf`` on an unused
+    slot -- the student side of the indexer's distillation objective.
+    """
 
     q_data, q_descale = quantize_lightning_indexer_input(q, q_config)
     k_data, k_descale = quantize_lightning_indexer_input(k, k_config)
@@ -101,11 +112,13 @@ def quant_lightning_indexer(
         quant_mode,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
         cmp_residual_k=cmp_residual_k,
         metadata=metadata,
         layout_q=layout_q,
         layout_k=layout_k,
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
-        return_value=0,
+        return_value=int(return_value),
     )

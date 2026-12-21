@@ -8,10 +8,8 @@ Scans /proc/self/task each round (1s warmup, then 5s). A thread is unmanaged
 when its mask is not where this extension placed or exempted it: floating on
 every core, stuck on the pinned main's core, matching a shape produced by
 the official per-type binding geometry, or narrowed since the previous
-round. Reserved threads (main/acl/release/watchdog/daemon), threads already
-on the pool, and deliberately narrow masks are left untouched. Threads that
-need rebinding for _BLACKLIST_THRESHOLD consecutive rounds are given up on
-(circuit breaker).
+round. Threads needing a rebind for _BLACKLIST_THRESHOLD consecutive
+rounds are given up on (circuit breaker).
 """
 
 from __future__ import annotations
@@ -48,11 +46,9 @@ class RebindRules:
 
 
 def is_unmanaged(rules: RebindRules, tid: int, mask: frozenset[int], prev: frozenset[int] | None) -> bool:
-    """True when the thread is not where this extension placed or exempted it.
-
-    unmanaged = floating on every core / stuck on main's core / matching a
-    known official binding shape / narrowed since the last round. The
-    disposition is uniform: rebind to the rank pool.
+    """True when the thread is not where this extension placed or exempted
+    it: floating on every core / stuck on main's core / matching a known
+    official binding shape / narrowed since the last round.
     """
     if tid == rules.main_tid or tid in rules.reserved_tids or mask == rules.pool:
         return False
@@ -85,7 +81,7 @@ class AffinityDaemon:
             patterns=frozenset(victim_masks),
         )
         self._stop_event = threading.Event()
-        self._blacklist: dict[int, int] = {}  # tid → consecutive-rescue strike count
+        self._blacklist: dict[int, int] = {}  # tid → consecutive-rescue strikes
         self._prev_masks: dict[int, frozenset[int]] = {}
         self._rescued_prev_round: set[int] = set()
         self._thread: threading.Thread | None = None
@@ -110,7 +106,7 @@ class AffinityDaemon:
 
     def _run(self) -> None:
         # get_native_id() is the kernel TID that /proc/self/task exposes;
-        # get_ident() is a Python-internal handle that never matches it.
+        # threading.get_ident() never matches it
         self._rules = replace(self._rules, reserved_tids=self._rules.reserved_tids | {threading.get_native_id()})
         rounds = 0
         while not self._stop_event.wait(_WARMUP_INTERVAL if rounds < _WARMUP_ROUNDS else _ROUND_INTERVAL):
@@ -121,10 +117,8 @@ class AffinityDaemon:
             rounds += 1
 
     def _one_round(self) -> None:
-        task_root = Path("/proc/self/task")
-
         try:
-            tids = [int(entry.name) for entry in task_root.iterdir() if entry.name.isdigit()]
+            tids = [int(entry.name) for entry in Path("/proc/self/task").iterdir() if entry.name.isdigit()]
         except OSError:
             return
 
@@ -141,11 +135,7 @@ class AffinityDaemon:
 
             if not is_unmanaged(self._rules, tid, mask, self._prev_masks.get(tid)):
                 continue
-
-            # circuit breaker: give up only after _BLACKLIST_THRESHOLD
-            # consecutive rounds of rescuing the same thread
-            strikes = self._blacklist.get(tid, 0)
-            if strikes >= _BLACKLIST_THRESHOLD:
+            if self._blacklist.get(tid, 0) >= _BLACKLIST_THRESHOLD:
                 continue
 
             try:
@@ -159,7 +149,7 @@ class AffinityDaemon:
             logger.debug("[affinity] rebind tid=%d mask=%s", tid, sorted(mask))
 
             if tid in self._rescued_prev_round:
-                strikes += 1
+                strikes = self._blacklist.get(tid, 0) + 1
                 self._blacklist[tid] = strikes
                 if strikes >= _BLACKLIST_THRESHOLD:
                     logger.warning(
@@ -170,7 +160,7 @@ class AffinityDaemon:
             else:
                 self._blacklist.pop(tid, None)
 
-        # prune per-round state: only keep threads that still exist
+        # keep per-round state only for threads that still exist
         self._prev_masks = current
         self._blacklist = {t: s for t, s in self._blacklist.items() if t in current}
         self._rescued_prev_round = bound_this_round

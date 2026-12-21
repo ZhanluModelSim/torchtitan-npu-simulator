@@ -13,6 +13,8 @@ each entry.
 
 __all__ = ["register_torchao_safetensors"]
 
+from typing import cast
+
 from torchao.prototype.safetensors import safetensors_utils
 
 from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
@@ -21,11 +23,14 @@ from torchao_npu.quantized_tensors import MXTensor
 
 def register_torchao_safetensors() -> None:
     """Add the NPU MX tensor and quant configs to torchao's safetensors allowlists."""
-    safetensors_utils.ALLOWED_CLASSES["MXTensor"] = MXTensor
+    # The upstream literal is inferred as a closed TypedDict, but its runtime
+    # contract is an explicitly extensible class-name registry.
+    allowed_classes = cast("dict[str, type[object]]", safetensors_utils.ALLOWED_CLASSES)
+    allowed_classes["MXTensor"] = MXTensor
 
     # Quant configs: stored as MXTensor attributes, looked up by name on load.
-    safetensors_utils.ALLOWED_CLASSES["MXQuantizeConfig"] = MXQuantizeConfig
-    safetensors_utils.ALLOWED_CLASSES["BlockMXQuantizeConfig"] = BlockMXQuantizeConfig
+    allowed_classes["MXQuantizeConfig"] = MXQuantizeConfig
+    allowed_classes["BlockMXQuantizeConfig"] = BlockMXQuantizeConfig
 
 
 # Register on import so ``import torchao_npu.serialization`` is sufficient.

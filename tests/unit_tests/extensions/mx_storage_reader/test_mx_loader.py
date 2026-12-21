@@ -7,7 +7,6 @@ import importlib.util
 import json
 import re
 import sys
-from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -39,34 +38,6 @@ def reader_module(monkeypatch):
 @pytest.fixture
 def ao_module(reader_module):
     return sys.modules["_mx_test_components.ao_hf_storage"]
-
-
-@pytest.fixture
-def cpu_npu_boundary(monkeypatch):
-    calls = []
-
-    def anti_quant(qdata, scale, *, axis, dst_type, src_type):
-        calls.append((qdata.shape, scale.shape, axis, dst_type, src_type))
-        if qdata.dtype == torch.uint8:
-            lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
-            values = lut[torch.stack((qdata & 15, qdata >> 4), dim=-1).long()].flatten(-2)
-        else:
-            values = qdata.float()
-        scales = torch.exp2(scale.flatten(-2).float() - 127).repeat_interleave(32, -1)
-        return values * scales[..., :values.shape[-1]]
-
-    event = SimpleNamespace(record=lambda stream: None, synchronize=lambda: None)
-    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
-    device_module = SimpleNamespace(
-        Stream=lambda **kw: stream, Event=lambda: event,
-        current_stream=lambda device: stream, stream=lambda stream: nullcontext(),
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda device: device_module)
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(
-        float4_e2m1fn_x2=object(), npu_anti_mx_quant=anti_quant,
-    ))
-    return calls
 
 
 class SlicePlanner(DefaultLoadPlanner):
@@ -161,13 +132,7 @@ _EXPORT_SCRIPT = (
 
 @pytest.fixture(scope="module")
 def export_module():
-    """Execute the export script for its tables, leaving global import state untouched.
-
-    Loading the script runs ``_bootstrap_sys_path``, which appends the repo's
-    ``experiments/torchao-npu`` tree to ``sys.path``; leaked, that flips other
-    tests' ``importorskip("torchao_npu")`` from skip to fail depending on order.
-    ``MonkeyPatch.context`` is the module-scope stand-in for the function fixture.
-    """
+    """Execute the export script for its tables, containing its ``sys.path`` / ``sys.modules`` writes."""
     root = _EXPORT_SCRIPT.parent
     with pytest.MonkeyPatch.context() as mpatch:
         mpatch.setattr(sys, "path", list(sys.path))
@@ -201,9 +166,12 @@ def test_export_reader_rename_tables_are_inverses(ao_module, export_module):
         assert logical != hf, f"{pattern.pattern!r} does not rename its sample"
         back = [re.sub(p, t, logical, count=1) for p, t in export_module._LOGICAL_TO_HF if re.match(p, logical)]
         assert back == [hf]
-    # the dense-quant recipe filter names exactly the logical side of the table
+    # The dense-quant recipe filter names the logical side of the table plus the
+    # Engram weights that need no rename; a dense suffix that is neither would be
+    # quantized and then rejected by ``_to_in_memory_layout``, and a rename row
+    # missing from the filter would export unquantized in recipe mode.
     suffixes = {_sample(p).removeprefix("layers.7") for p, _ in export_module._LOGICAL_TO_HF}
-    assert suffixes == set(export_module._DENSE_WEIGHT_SUFFIXES)
+    assert suffixes | set(export_module._ENGRAM_WEIGHT_SUFFIXES) == set(export_module._DENSE_WEIGHT_SUFFIXES)
 
 
 _AO_FQN = "model.layers.0.self_attn.q_a_proj.weight"

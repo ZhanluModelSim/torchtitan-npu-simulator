@@ -21,7 +21,7 @@ from torchao.quantization.quant_api import quantize_
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import GroupedExperts
 
-from torchtitan_npu.models.deepseek_v4.compressor import LightningIndexer as DeepSeekV4LightningIndexer
+from torchtitan_npu.models.deepseek_v4.compressor import InnerIndexer as DeepSeekV4InnerIndexer
 from torchtitan_npu.override.common.swiglu_group.ascendc import AscGroupedExperts, _ensure_cann_ops_loaded
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
@@ -64,8 +64,13 @@ UNIFIED_NPU_QUANTIZED_MODULES = (
     Linear.Config,
     BatchedLinear.Config,
     GroupedExperts.Config,
-    DeepSeekV4LightningIndexer.Config,
+    DeepSeekV4InnerIndexer.Config,
 )
+
+# The MTP block (``mtp_layers.N``) owns two dense projections, ``e_proj`` and
+# ``h_proj``, that the suffixes below miss; its attention / shared experts are
+# already covered by those suffixes, so only these two are MTP-specific.
+_MTP_PROJECTIONS = (".e_proj", ".h_proj")
 
 _DENSE = (
     ".attention.wq_a",
@@ -77,6 +82,7 @@ _DENSE = (
     ".moe.shared_experts.w1",
     ".moe.shared_experts.w2",
     ".moe.shared_experts.w3",
+    *_MTP_PROJECTIONS,
 )
 _ROUTED = (".moe.routed_experts.inner_experts",)
 
@@ -93,7 +99,7 @@ class V4FilterKeys:
 V4_FILTER_SPECS: dict[str, FilterSpec] = {
     V4FilterKeys.DENSE: {"suffixes": _DENSE},
     V4FilterKeys.ROUTED_EXPERT: {"suffixes": _ROUTED},
-    V4FilterKeys.LIGHTNING_INDEXER: {"suffixes": (".attention.lightning_indexer",)},
+    V4FilterKeys.LIGHTNING_INDEXER: {"suffixes": (".attention.indexer.inner_indexer",)},
 }
 
 V4_PREQUANTIZE_DEFAULT_FQNS: dict[str, tuple[str, ...]] = {
@@ -124,7 +130,11 @@ DEEPSEEK_V4_RECIPE_MATRIX = {
     ],
     "all_hif8": lambda filters, ctx: [
         ParamSwapSpec(
-            swap_config=_hif8_param_swap(ctx.enable_hif8_save_quant_codes),
+            swap_config=_hif8_param_swap(
+                ctx.enable_save_quant_codes,
+                ctx.hif8_scale_interval,
+                ctx.hif8_amax_history_len,
+            ),
             filter=any_config_filter(filters[V4FilterKeys.DENSE], filters[V4FilterKeys.ROUTED_EXPERT]),
         ),
     ],

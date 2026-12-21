@@ -18,6 +18,7 @@ multimodal = [
 ]
 torchft = [
     "torchft==0.2.0",
+    "psutil",
 ]
 
 [tool.setuptools.packages.find]
@@ -32,14 +33,22 @@ pythonpath = ["."]
 markers = [
     "cpu: CPU-only unit test",
     "smoke: NPU smoke test",
+    "triton_ascend: NPU smoke case requiring the Triton-Ascend Torch launcher",
     "static: source and declaration contract test",
     "tooling: repository tooling or skill self-test; excluded from product UT coverage",
 ]
 
 [tool.pyrefly]
-# The simulator is checked with its own pyproject.toml and source root.
-# Scanning it here creates a second experiments.simulator.* module identity.
-project-excludes = ["**/tests/**", "CI", "torchtitan_npu/ops/pypto", "torchtitan_npu/ops/triton", "scripts", "experiments/simulator"]
+project-excludes = [
+    # The simulator has its own pyproject.toml and source root.
+    "experiments/simulator",
+    "**/tests/**", "CI", "scripts",
+    # torch.compile debug dumps written by the rope-compile unit tests.
+    "torch_compile_debug",
+    # Kernel DSL tensor annotations are not Python type annotations.
+    "torchtitan_npu/ops/pypto", "torchtitan_npu/ops/pypto_pro",
+    "torchtitan_npu/ops/triton", "torchtitan_npu/ops/tilelang",
+]
 ignore-missing-imports = [
     "attn_gym",
     "attn_gym.*",

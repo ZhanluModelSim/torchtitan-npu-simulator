@@ -169,7 +169,10 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     # skipped under the capture's force-load-balance debug flag; the real
     # device path keeps it.
     assert "aten.bincount.default" not in counts
-    assert not any(raw.startswith("aten.nonzero") for raw in counts)
+    assert not any(
+        n.annotations["raw_op_type"].startswith("aten.nonzero") and any(tensor.device == "meta" for tensor in n.inputs)
+        for n in nodes
+    )
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     # Only the dense parameters carry the gradient contract; the two host
     # tables reach SparseAdam through their pending sparse gradients.
@@ -217,7 +220,7 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
     assert "aten.sign.default" not in counts
     assert counts["aten.remainder.Scalar"] == 11
     # Only the FlashAttention virtual boundary, the shared clamped-SwiGLU
-    # boundary, the shared MoE dispatch wrappers and the declared sparse
+    # boundary, mHC boundaries, the shared MoE dispatch wrappers and the declared sparse
     # update boundary declare tensor roles.
     assert all(
         "tensor_semantics" not in n.attrs
@@ -225,6 +228,8 @@ def test_sys2mot_capture_reaches_iteration_with_reference_operators():
         if not str(n.annotations["raw_op_type"]).startswith(
             (
                 "virt.vit_flash_attention",
+                "virt.mhc_collapse",
+                "virt.mhc_expand",
                 "virt.swiglu_clamp",
                 "virt.sparse_adam_update",
                 "torchtitan_npu.npu_moe_",

@@ -24,6 +24,8 @@ from typing import Any
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.deepseek_v3.mtp import MTPDecoder, roll_mtp_sequence
 
+from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_prefetch
+
 __all__ = ["apply"]
 
 
@@ -83,7 +85,8 @@ def forward(
             fill_value=0,
             return_valid_mask=True,
         )
-        mtp_input_embed = self.tok_embeddings(mtp_input_tokens)
+        with suppress_fsdp_forward_prefetch(self.tok_embeddings):
+            mtp_input_embed = self.tok_embeddings(mtp_input_tokens)
         prev_depth_hidden = layer(
             mtp_input_embed,
             prev_depth_hidden,

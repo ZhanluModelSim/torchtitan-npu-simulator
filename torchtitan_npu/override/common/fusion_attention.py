@@ -20,7 +20,9 @@ from torchtitan.config import derive, override
 from torchtitan_npu.models.system3.model import EncoderAttention
 
 
-def _encoder_fusion_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, head_num: int, scale: float) -> torch.Tensor:
+def _encoder_fusion_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, head_num: int, scale: float
+) -> torch.Tensor:
     """Single seam for the fused op; the simulator replaces it on Meta devices."""
     result = torch_npu.npu_fusion_attention(
         q,

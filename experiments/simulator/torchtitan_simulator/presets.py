@@ -157,8 +157,7 @@ def deepseek_v4_pro_20t(*, num_mtp_layers=0):
         q_lora_rank=2304,
         o_lora_rank=1536,
         n_groups=16,
-        # Legacy ratio 0 means no compressed stream; native layout uses 1.
-        compress_ratios=tuple([128, 4] * 47 + [128, 1]),
+        compress_ratios=(128, 4) * 47 + (128, 0),
         window_size=128,
         norm_eps=1e-6,
         index_n_heads=64,

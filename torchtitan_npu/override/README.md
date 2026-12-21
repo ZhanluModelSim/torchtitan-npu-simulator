@@ -30,15 +30,6 @@ python -m torchtitan_npu.train \
   'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":128}'
 ```
 
-NPU DeepEP dispatcher 与上游 `moe_comm_backend="deepep"` 配置绑定。模型配置选择
-`deepep` 后，显式启用以下 override 即可；`hidden_dim` 和
-`num_max_tokens_per_rank` 会由 `update_from_config()` 根据模型及训练形状填充。
-
-```bash
---override.imports \
-  torchtitan_npu.override.common.token_dispatcher.asc_deepep
-```
-
 也可以直接设置配置：
 
 ```python
@@ -59,7 +50,14 @@ override：
 5. 调用工厂函数生成 replacement config，再由后续 `build()` 构造组件。
 
 所有匹配都基于修改前的配置树收集。replacement 不会被再次遍历，因此条目顺序不会改变
-匹配结果。成功替换后，日志会记录工厂函数、配置节点 FQN 及替换前后的配置类型。
+匹配结果。包加载的配置观察扩展会将工厂名、替换前后配置类名及入口 `kwargs` 相同的逐节点
+`[Override]` 成功日志合并为一条（列出 `matched` 命中数与 `fqns`，其中连续/离散数字索引段会无损折叠为 `{start..end}` / `{a,b}`，按具体层号检索日志时需留意折叠区间），并保留
+`Applied N override(s)` 汇总。`[Override zero match]` 提供类型、FQN 筛选条件及候选配置；
+`[Override configured]` 按节点最终实现与几何参数汇总（仅表示构建前选定实现，不证明设备
+kernel 已执行）；`[Override quantization]` 记录量化配置；`[Override resolution failed]`
+与 `[Override conflict]` 分别标记解析失败和节点冲突。诊断接口或配置汇总不可用时会记录
+`[Override diagnostics unavailable]` 告警并回退到上游 `apply_overrides`，配置校验、冲突
+检查和工厂异常仍按上游规则执行。
 
 ## 目录规则
 
@@ -69,6 +67,7 @@ torchtitan_npu/override/
 ├── a3_workaround.py
 ├── common/
 │   ├── __init__.py
+│   ├── activation_checkpoint.py
 │   ├── optimizer.py
 │   ├── rms_norm.py
 │   ├── rope.py
@@ -92,7 +91,7 @@ torchtitan_npu/override/
 │   │   ├── ascendc.py
 │   │   ├── pypto.py
 │   │   └── pypto_pro.py
-│   ├── metadata.py
+│   ├── asc_metadata.py
 │   ├── mhc/
 │   │   ├── __init__.py
 │   │   ├── ascendc.py
@@ -104,6 +103,7 @@ torchtitan_npu/override/
 │       ├── __init__.py
 │       └── ascendc.py
 └── qwen3_5/
+    ├── fla.py
     ├── gated_delta.py
     ├── parallelize.py
     └── varlen_attention.py
@@ -122,12 +122,12 @@ torchtitan_npu/override/deepseek_v4_1/
 ├── lightning_indexer/
 │   ├── __init__.py
 │   └── ascendc.py
-├── metadata.py
 ├── mhc.py
 ├── sparse_attn/
 │   ├── __init__.py
 │   └── ascendc.py
 ├── tilelang.py
+├── vision_attn.py
 └── vision_language_dataloader.py
 ```
 
@@ -175,7 +175,7 @@ Replacement 类采用「variant + target」命名，并保留标准缩写的大�
 | AscendC 实现 | `AscRMSNorm`、`AscComplexRoPE` |
 | Workaround 实现 | `WorkaroundComplexRoPE` |
 | 行为实现 | `VirtualOptimizersContainer` |
-| 后端协议或元数据 | `AscV4Metadata`、`AscBlockLayoutMetadata` |
+| 后端协议或元数据 | `AscV4Metadata`、`AicpuMetadata` |
 
 不作为公开 override 入口的内部函数和类使用前导下划线。
 
@@ -243,7 +243,11 @@ Checkpoint manager 的 NPU 替换与文件级 SHA-256 manifest 校验不再是 o
 ```
 
 开启后保存会生成 `_checkpoint_hash_manifest.json`，加载会在物化 checkpoint state 前验证
-清单。数据流与限制见
+清单。校验启用时，缺少清单会抛出 `FileNotFoundError`；存在
+`_checkpoint_hash_manifest.pending` 标记时会抛出 `CheckpointManifestError`，
+不会继续加载该 checkpoint。
+
+数据流与限制见
 [Virtual Optimizer 特性说明](../../docs/feature_guides/virtual_optimizer.md)。
 
 ### Common
@@ -252,6 +256,7 @@ Checkpoint manager 的 NPU 替换与文件级 SHA-256 manifest 校验不再是 o
 
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
+| `activation_checkpoint.update_save_ops` | `SelectiveAC.Config` | `SelectiveACWithSaveOpEdits.Config` | 定制 selective activation checkpointing 保存策略：`edits` 在默认保存集合上按 `+`/`-` 增删算子；`save_mm_shapes_by_fqns` 按 `nn.Linear` FQN 子串推导权重形状并强制保存（属于附加白名单规则，若需跳过默认保存的 `aten.mm`/`aten.linear` 仍须配合 `edits` 移除，且与 `force_recompute_mm_shapes_by_fqns` 命中同一形状时抛 `ValueError`）；`save_moe_gmm_w1_w3` 开启后每层保存前两次 MoE grouped-matmul（`aten._grouped_mm` 或 HiF8 `npu.npu_grouped_matmul`）输出（W1/W3），可与前两者组合使用。参数均默认关闭（安装即 no-op），需与 `activation-checkpoint:selective` 子命令同时使用 |
 | `optimizer.virtual` | `OptimizersContainer.Config` | `VirtualOptimizersContainer.Config` | 将 Adam/AdamW 的 `exp_avg` 和 `exp_avg_sq` 放入 NPU swap memory |
 | `optimizer.cpu_offload` | `OptimizersContainer.Config` | `CpuOffloadOptimizersContainer.Config` | optimizer 规范状态保留在 CPU，更新在 NPU 上执行；要求 `--training.enable-cpu-offload` |
 | `optimizer.swap_optimizer` | `OptimizersContainer.Config` | `OptimizerStateSwapContainer.Config` | 统一 offload 策略入口：已设 `--training.enable-cpu-offload` 时转发 `cpu_offload`，否则将 optimizer state 放入 NPU swap memory |
@@ -273,8 +278,10 @@ Checkpoint manager 的 NPU 替换与文件级 SHA-256 manifest 校验不再是 o
 `rope.asc_half_rotation` 精确匹配 `HalfRotation.Config`，与上述 rope 入口分属不同
 target，可以在同一 recipe 中并用（V4.1 A3 脚本即视觉 `asc_half_rotation` + 文本
 `asc_complex`）。
-`AscComplexRoPE` 和 `AscCosSinRoPE` 当前都要求同一 batch 内各行的位置布局一致，
-并使用第一行位置构造 batch 共享的 cosine/sine 表。
+`AscComplexRoPE` 保留逐行 positions，并在位置表携带独立 batch 行时将 batch 折入 sequence 轴后调用融合算子。
+`AscCosSinRoPE` 当前要求同一 batch 内各行的位置布局一致，并使用第一行位置构造 batch 共享的 cosine/sine 表。
+
+`token_dispatcher.asc` / `token_dispatcher.asc_deepep` 不能同时启用；DeepEP 路径的 dispatch/combine见[DeepEP 特性说明](../../docs/feature_guides/deepep.md)。
 
 ### Common SwiGLU
 
@@ -337,13 +344,18 @@ torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc
 
 ### DeepSeek-V4
 
+配置更新阶段会检查 teacher 端口：`sparse_attn.asc` 必须与 `lightning_indexer.asc`、`lightning_indexer.pypto` 或 `lightning_indexer.pypto_pro` 中的一项一起请求，也可两侧都不启用。单边配置会在模型构建前抛出 `ValueError`。量化配方仍声明这对端口；converter 接管 exact BF16 节点导致的零命中不作为 teacher 缺失判据。
+
 以下入口省略 `torchtitan_npu.override.deepseek_v4.` 前缀：
 
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
 | `sparse_attn.asc` | `CompressedSparseInnerAttention.Config` | `AscCompressedSparseInnerAttention.Config` | SMLA/SMLAG；SMLAG 反向在 `topk_scores` 梯度上产出 indexer teacher |
-| `lightning_indexer.asc` | `LightningIndexer.Config` | `AscLightningIndexer.Config` | 融合 LI 选分与 SLIKG 反向；消费 `topk_scores` 上的 teacher |
-| `mhc.asc_hc_pre` | `HcPre.Config` | `AscHcPre.Config` | 使用 `torch_npu.npu_mhc_pre` + `torch_npu.npu_mhc_sinkhorn` |
+| `compressor.asc` | `CompressorImplementation.Config` | `AscCompressor.Config` | 使用 CANN 融合 DeepSeek-V4 compressor；A5 示例脚本默认启用 |
+| `lightning_indexer.asc` | `InnerIndexer.Config` | `AscInnerIndexer.Config` | 融合 LI 选分与 SLIKG 反向；消费 `topk_scores` 上的 teacher |
+| `lightning_indexer.pypto` | `InnerIndexer.Config` | `PyPTOInnerIndexer.Config` | 与 `lightning_indexer.asc` 同一契约的 PyPTO 实现；需额外安装与当前 CANN 匹配的 `pypto` runtime |
+| `lightning_indexer.pypto_pro` | `InnerIndexer.Config` | `PyPTOProInnerIndexer.Config` | PyPTO-Pro 实现的 LI 选分与 SLIKG 反向；同样需 `pypto` runtime |
+| `mhc.asc_hc_pre` | `HcPre.Config` | `AscHcPre.Config` | 使用融合算子 `cann_ops_transformer.mhc_pre_sinkhorn`（A3/A5 统一） |
 | `mhc.tilelang_hc_pre` | `HcPre.Config` | `TilelangHcPre.Config` | 使用外部 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` |
 | `mhc.asc_hc_post` | `HcPost.Config` | `AscHcPost.Config` | 使用 `cann_ops_transformer.ops.mhc_post` |
 | `mhc.triton_hc_pre` | `HcPre.Config` | `TritonHcPre.Config` | 使用 `mhc_pre_sinkhorn_op` + `mhc_pre_bmm_op` |
@@ -354,6 +366,7 @@ torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc
 | `moe.tilelang_swiglu_grouped` | `GroupedExperts.Config` | `TilelangGroupedExperts.Config` | 使用外部 `tile_kernels` SwiGLU forward/backward |
 | `moe.tilelang_swiglu_shared` | `FeedForward.Config` | `TilelangFeedForward.Config` | 使用外部 `tile_kernels` SwiGLU forward/backward |
 | `moe_router.tilelang` | `HashRouter.Config`（精确匹配） | `TilelangHashRouter.Config` | 非 hash 层使用 TileKernels `topk_gate`；hash 层保持原逻辑 |
+| `chat_dataloader.sft` | `AlignedHuggingfaceDataloader.Config`（`fqns=["dataloader"]`，精确匹配） | `DeepSeekV4ChatDataLoader.Config` | 使用结构化 DeepSeek-V4 chat 数据做 SFT（按文档对齐）；要求 `--dataloader.dataset-path` 指向 JSONL/JSON |
 
 `sparse_attn.asc` 支持记录几何参数（`num_heads`/`head_dim`/`index_num_heads`/`index_head_dim`
 默认 `64`/`512`/`64`/`128`，即 V4-Flash 的发布形状；debug/pro 等其它宽度在同一个入口上给出，例如
@@ -365,20 +378,21 @@ recipe 都不需要重复它。`window_size` 与 `index_topk` 不在这里：它
 
 `sparse_attn.asc` 与 `lightning_indexer.asc` / `lightning_indexer.pypto` 是两组独立的配置节点，
 训练 indexer 时必须成对启用（CANN 侧配 CANN，PyPTO 侧配 PyPTO）：前者产出 teacher，
-后者在 `_LightningIndexerTND.backward` 用 `sparse_lightning_indexer_kl_loss_grad` 消费这条边。
+后者在 `_InnerIndexerTND.backward` 用 `sparse_lightning_indexer_kl_loss_grad` 消费这条边。
 
 metadata 不再是独立入口：每个 microbatch、每个几何一份 entry，由被替换的
 `AscCompressedSparseInnerAttention.Config.build_attention_metadata` 直接构建
-（upstream PR #4897 的 backend-owned 接缝）：模型目录的 `build_v4_metadata` 给出整行的
+（upstream PR #4897 的 backend-owned 接缝）：模型目录的 `DeepSeekV4Metadata.from_positions` 给出整行的
 document 边界、按 ratio 折好的池网格与三个 kernel frame（`q`/`swa_k`/`cmp_k`），
 port 在其上补四个算子的记录。map key 是 `(端口类, compress_ratio)`，每层只读自己 ratio 的
 entry，因此没有跨几何查找、也没有 `plan_for` 之类的守卫。LI record 属于 selector：BF16 的
 由 port 在同一入口按 `AicpuGeometry` 构建；量化的 selector 是**另一个 backend**
 （`torchao_npu.quantized_modules.deepseek_v4.QuantizedV4SparseAttention`），它替换融合核的
-config、用 `quant_lightning_indexer_metadata` 构建自己的 entry，并拒绝 CP 重切（其记录契约
-不属于本 port）。`override/` 与 `models/` 都不知道量化存在。CP 下由
-`AscV4Metadata.prepare_cp_metadata` 调 `shard_compressed_varlen_metadata`
-按 rank-local 行重建 plan，再在其上重填记录（upstream PR #4617）；参考契约的 hook 直接拒绝 CP。
+config、用 `quant_lightning_indexer_metadata` 构建自己的 entry（其记录契约不属于本 port，CP
+下由它自己的 `prepare_cp_metadata` 按 rank-local frames 重建）。`override/` 与 `models/` 都不知道
+量化存在。CP 下由 `AscV4Metadata.prepare_cp_metadata` 调
+`attention_metadata.rebuild_cp_metadata` 按 rank-local 行重建 plan，再在其上重填记录
+（upstream PR #4617）；参考契约的 hook 直接拒绝 CP。
 compressor 的状态表由**融合 attention 的 metadata 构建器**在 eager 边界写进 plan（表宽随 batch 的
 文档走，不能在建图时构），因此选 `sparse_attn.asc` 就带上了它，不再有独立的 compressor 状态表入口。非融合的 attention backend（参考核）不建表，压缩器在 forward 里按当前 batch 自行构表（eager 下逐
 batch 正确；只有「参考 attention + 融合 compressor + 图训练」这一组合目前没有 recipe 使用）。CV 的 metadata 重切不再是一个配置节点：启用
@@ -390,7 +404,7 @@ MHC 的 `asc_hc_pre` / `asc_hc_post` 与 `triton_hc_pre` / `triton_hc_post` / `t
 `tilelang_hc_post` 与 `asc_hc_post` 声明同一 `HcPost.Config` 节点，两者互斥，只能启用其一；二者均可与 `asc_hc_pre` 共存。
 `tilelang_hc_pre` 与 `asc_hc_pre`、`triton_hc_pre` 作用于同一 `HcPre.Config` 节点，只能选择一个；它可以与作用于 `HcPost.Config` 的 `asc_hc_post` 同时启用。
 
-依赖的 tilelang/tile_kernels 暂时未开源，不随默认 requirements 安装。
+依赖的 `tilelang` 运行时与 `tile_kernels` 算子包均已开源，但仍属可选依赖：默认 requirements 不包含它们，需按目标机的 CANN 版本自行安装匹配版本。
 推荐直接使用 `examples/deepseek_v4/*.sh` wrapper；单机调试可使用
 [deepseek_v4_mini_1p_cpt_2k_a3.sh](../../examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh)，
 它会组装 `--override.imports` 并调用 `scripts/run_train.sh`：
@@ -443,11 +457,16 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
 | `sparse_attn.asc` | `CompressedSparseInnerAttention2.Config`（精确匹配） | `AscV41SparseAttention.Config` | AscendC attention 前后向；`topk_scores` 作为教师边。该 config 按**自己的 `compress_ratio`** 预计算 attention 与 indexer 的 metadata（每个几何每 microbatch 一次，全层共享同一份 entry），因此没有单独的 metadata 入口；kernel geometry 是该 config 自己的必需字段，由 override 参数一次写入，默认值为 V4.1-Flash 形状。本入口不声明任何量化：量化 selector 的 metadata 属于量化后的 attention backend，它替换本节点并自建 entry（见下文），本入口在那条路径上不生效 |
-| `lightning_indexer.asc` | `Selector.Config`（精确匹配） | `AscSelector.Config` | 融合 LI 选分与 SLIKG 反向；它的两条 AI_CPU metadata 由 `sparse_attn.asc` 的几何一并预计算，随同一份 map entry 下发 |
+| `lightning_indexer.asc` | `InnerIndexer.Config`（精确匹配） | `AscInnerIndexer.Config` | 融合 LI 选分与 SLIKG 反向；它的两条 AI_CPU metadata 由 `sparse_attn.asc` 的几何一并预计算，随同一份 map entry 下发 |
 | `mhc.asc_sinkhorn` | `HcPre.Config`（精确匹配） | `AscV41HcPre.Config` | 仅融合 Sinkhorn，保留调用方的 pre mix |
+| `mhc.asc_hc_premix` | `HcPre.Config`（精确匹配） | `AscV41HcPrePremix.Config` | 融合 Sinkhorn 与压流。（前向 `mhc_pre_sinkhorn`，反向 `mhc_pre_sinkhorn_backward_v2`）。**约束**：`hc_mult=4`、`sinkhorn_iters=20`，且 `c` 需 128 对齐、取值范围 [1, 100000]。与 `asc_sinkhorn` 同 target，互斥。 |
 | `mhc.asc_hc_post` | `HcPost.Config`（精确匹配） | `AscV41HcPost.Config` | `cann_ops_transformer.ops.mhc_post` |
+| `tilelang.tilelang_hc_pre` | `HcPre.Config`（精确匹配） | `TilelangV41HcPre.Config` | 单趟 mHC pre，由 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` 完成 |
+| `tilelang.tilelang_hc_post` | `HcPost.Config`（精确匹配） | `TilelangV41HcPost.Config` | 由外部 TileKernels `mhc_post` 算子完成 mHC post；与 `mhc.asc_hc_post` 同 target，互斥 |
 | `engram.host_offload` | `HostEngramTable.Config`（精确匹配） | `HostOffloadEngramTable.Config` | CANN EngramFetch/EngramFetchGrad |
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
+| `engram.shard_over_efsdp` | `HostEngramTable.Config`（精确匹配） | `HostEngramTable.Config` | 将 Host Engram 表与 SparseAdam 状态按 EFSDP 与 EP 联合分片 |
+| `vision_attn.asc` | `VisionInnerAttention.Config`（精确匹配） | `AscVisionInnerAttention.Config` | Ascend 950 ViT 注意力（`cann_ops_transformer.flash_attn`，全层共享一份 `flash_attn_metadata`） |
 | `vision_language_dataloader.sft` | `DeepSeekV41DataLoader.Config`（`fqns=["dataloader"]`） | V4.1 结构化多模态 SFT dataloader | 数据行不覆盖 `thinking_mode` 等策略字段 |
 
 ```text
@@ -456,9 +475,20 @@ torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc
 torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn
 ```
 
+`tilelang.tilelang_hc_pre` 与 `tilelang.tilelang_hc_post` 分别替换 `HcPre.Config` 与 `HcPost.Config`。
+同节点互斥关系：pre 侧 `tilelang_hc_pre` 与 `mhc.asc_sinkhorn` / `mhc.asc_hc_premix` 三者互斥；post 侧
+`tilelang_hc_post` 与 `mhc.asc_hc_post` 互斥。依赖外部 `tile_kernels`：V4.1 的这两个入口只用开源仓的 raw kernel
+（`tile_kernels.mhc.pre_split_mixes_kernel` / `pre_apply_mix_kernel` / `post_kernel`），安装开源 `TileKernels`
+即可满足；V4.0 的 `mhc.tilelang_hc_pre` 仍走旧布局 `tile_kernels.modeling.mhc.ops`，`mhc.tilelang_hc_head`
+只在 A5 分支依赖该布局（A3 用仓内 `head_compute_mix.py`，不需要 `tile_kernels`），因此只启用 V4.1 的入口时
+无需旧布局。安装方式见开源仓 <https://github.com/deepseek-ai/TileKernels>（包名 `tile_kernels`，
+`requires-python >= 3.12`，`tilelang>=0.1.15`）。
+
 `deepseek_v4_1/` 没有 `__init__.py`：导入该 package 不注册任何 V4.1 override，每个入口
-只在 `override.imports` 按完整 `module.function` 列名导入时注册。`mhc` 下的两个入口
-只替换单个阶段，`HcPost` 的 kernel 调用因此要求显式的 `[B, T, D]` 流；`engram` 下的两个
+只在 `override.imports` 按完整 `module.function` 列名导入时注册。`mhc` 下的入口中，
+`asc_sinkhorn` 只替换 Sinkhorn 一个阶段，`asc_hc_premix` 替换整个 `HcPre.forward`
+（`asc_sinkhorn` 与 `asc_hc_premix` 同 target，互斥），`HcPost` 的 kernel
+调用因此要求显式的 `[B, T, D]` 流；`engram` 下的两个
 入口都要求 `num_max_tokens_per_rank`，取值需覆盖该次运行的最大 batch。启用方式见
 [V4.1 独立训练基线](../../examples/deepseek_v4_1/readme.md)。
 
@@ -467,7 +497,7 @@ torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn
 SMLA 与 indexer 的 metadata 都是 AI_CPU 算子，只依赖本次 forward 的 frames 与静态几何，
 所以它们在 `build_attention_metadata`（每 microbatch 一次的 eager 边界）里预计算，随 map entry
 下发、全层共享。这份几何**不在参考 config 上**：参考核只读整行的 document 边界，以及后端在
-同一处按自己的 `compress_ratio` 折好的 `cu_seq_k`（池化轴），因此 kernel 几何属于端口，由
+同一处按自己的 `compress_ratio` 折好的 `cmp_k` frame（池化轴），因此 kernel 几何属于端口，由
 override 参数声明：
 
 ```text
@@ -517,8 +547,8 @@ frame 建出四份 metadata（SMLA 前后向、量化 selector 的两条 schedul
 ```text
 lightning_indexer
 + fwd            -> 打分层的 QLI schedule（建池与 pool-free 共用；与池宽度无关，宽度是 launch 参数）
-+ fwd_sparse     -> 搜候选池的 QSLI schedule（按几何建；非量化路径暂空，等带 candidate 的非量化算子）
-+ sparse_length  -> QSLI 的 per-row 候选数（同上，按几何建）
++ fwd_sparse     -> 搜候选池的 QSLI schedule（V4.1 独有；非量化路径暂空，等带 candidate 的非量化算子）
++ sparse_length  -> QSLI 的 per-row 候选数（V4.1 独有，同上）
 + bwd            -> sparse_lightning_indexer_kl_loss_grad（教师边，两条精度路径共用）
 ```
 
@@ -527,8 +557,8 @@ lightning_indexer
   的 schedule，量化 kernel 读它不是「稍差一点」而是垃圾索引；
 - 没有池（`candidate_topk_blocks <= 0`）时 `fwd` 仍然是量化 QLI 的那份（pool-free 层也要跑 QLI），
   只有 `fwd_sparse` / `sparse_length` 为空；
-- CP：非量化 entry 由 port 的 `prepare_cp_metadata` 按 rank-local frames 重建；量化 entry 目前
-  只支持 CP=1，其余情况显式报错。
+- CP：非量化 entry 由 port 的 `prepare_cp_metadata` 按 rank-local frames 重建；量化 entry 由量化
+  backend 自己的 `prepare_cp_metadata` 重建——V4 只换量化 selector 的 forward 记录，V4.1 重建整套。
 
 #### indexer 只在两个 override 同开时学习
 
@@ -565,6 +595,20 @@ CPU 测试用 eager 替身覆盖这条边：整模型前反向跑通后逐个断
 （`tests/unit_tests/override/deepseek_v4_1/test_lightning_indexer_fused.py`）。替身验证的
 是模型侧的搬运契约，SMLAG、SLIKG 和 LI 算子本身没有在 CPU 上执行过；NPU 上的数值和
 是否真的产生非零梯度仍需在设备上确认。
+
+### Qwen3.5
+
+以下入口省略 `torchtitan_npu.override.qwen3_5.` 前缀：
+
+| 入口 | Target | Replacement | 说明 |
+| --- | --- | --- | --- |
+| `fla.operators` | `GatedDeltaNet.Config`（精确匹配） | `FLAGatedDeltaNet.Config` / `ContextParallelGatedDeltaNet.Config` / `FLAConvContextParallelGatedDeltaNet.Config` | 使用官方 FLA 的 GDN 与可选卷积；`context_parallel` / `causal_conv1d` / `force_fp32` 三个关键字参数决定落到哪个 replacement。`force_fp32` 只提升算子输入的 dtype，参数与返回激活保持配置 dtype |
+| `gated_delta.triton` | `GatedDeltaKernel.Config`（精确匹配） | `TritonGatedDeltaKernel.Config` | 使用 Triton-Ascend GDN kernel |
+| `gated_delta.npu` | `GatedDeltaKernel.Config`（精确匹配） | `TritonGatedDeltaKernel.Config` | 不依赖 FLA 的 NPU GDN kernel，卷积换成 NPU 实现；replacement 与 `gated_delta.triton` 同类，二者按 kernel 二选一 |
+| `gated_delta.context_parallel` | `GatedDeltaNet.Config`（精确匹配） | `ContextParallelGatedDeltaNet.Config` | Triton GDN + Context Parallel；同时把 kernel 派生为 `TritonGatedDeltaKernel.Config` |
+| `varlen_attention.asc_cp` | `VarlenAttention.Config`（`fqns=["model_spec.model.layers.*.attention.inner_attention"]`，精确匹配） | `AscVarlenAttention.Config` | 使用 CANN TND attention 支持 Qwen3.5/3.6 Context Parallel |
+
+`gated_delta.triton` 与 `gated_delta.npu` 声明同一个 `GatedDeltaKernel.Config` 节点，不能同时启用。
 
 ## Override 与 package patch
 
