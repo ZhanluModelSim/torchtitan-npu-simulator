@@ -7,7 +7,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import tyro
 from torchtitan.components.optim import Optim, OptimizersContainer
@@ -193,10 +193,22 @@ class TrainingConfig(_BaseTrainingConfig):
 
     replica_placement_digest: str = field(default="", init=False, repr=False)
     enable_activation_offload: bool = False
-    """Offload FullAC layer-boundary activations to host memory."""
+    """Offload retained remat activations to host memory with backward prefetch."""
 
     activation_offload_min_bytes: int = 1 << 20
-    """Minimum activation size in bytes to offload."""
+    """Minimum activation storage size in bytes to offload."""
+
+    activation_offload_block_input: bool = True
+    """Offload checkpointed block inputs (CHECKPOINT_INPUT requiring grad)."""
+
+    activation_offload_regions: list[str] = field(default_factory=list)
+    """Retained remat regions to offload: [] or ['*'] (globs need torch_remat SavedTensorInfo.region)."""
+
+    activation_offload_keep_last_n_blocks: int = 1
+    """Number of trailing blocks kept resident on NPU (0 offloads all blocks including the last)."""
+
+    activation_offload_block_overrides: Annotated[list[Any], tyro.conf.Suppress] = field(default_factory=list)
+    """Optional recipe-level per-block BlockRematOverride policies."""
 
     extension: TrainingExtensionConfig = field(
         default_factory=TrainingExtensionConfig,

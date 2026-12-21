@@ -44,7 +44,7 @@ from .tools.profiler import CANNProfiler
 
 
 if TYPE_CHECKING:
-    from torchtitan_npu.extensions.cpu_offload.activation_offload import ActivationBoundaryOffload
+    from torchtitan_npu.extensions.cpu_offload.activation_offload import ActivationOffloadManager
 
 
 logger = logging.getLogger(__name__)
@@ -92,7 +92,7 @@ class TrainingEngineEx(TrainingEngine):
 
     anticipatory_schedule: AnticipatorySchedule | None = None
     _sdc: SDC | None = None
-    activation_offload: "ActivationBoundaryOffload | None" = None
+    activation_offload: "ActivationOffloadManager | None" = None
 
     def _non_pp_forward_backward_microbatch(self, **kwargs):
         if self.anticipatory_schedule is not None:
@@ -221,7 +221,7 @@ class TrainerEx(Trainer):
         if config.compile is not None and not config._supports_graph_compile:
             raise NotImplementedError("NPU model compilation is not supported in the eager upgrade")
         _validate_expert_replication(config)
-        self.activation_offload: ActivationBoundaryOffload | None = None
+        self.activation_offload: ActivationOffloadManager | None = None
         if getattr(config.training, "enable_activation_offload", False):
             from torchtitan_npu.extensions.cpu_offload.activation_offload import configure_offload
 

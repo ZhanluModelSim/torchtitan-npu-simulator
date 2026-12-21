@@ -243,10 +243,15 @@ def test_multimodal_parallelize_wraps_each_vision_block_before_fsdp(monkeypatch,
     assert events == ["parallelize", "vision_remat", "fsdp"]
 
 
-def test_multimodal_ac_extension_validates_policy_and_forwards_offload_hooks(monkeypatch, recipes):
-    from types import SimpleNamespace
+def test_multimodal_ac_extension_validates_policy_and_warns_on_offload(monkeypatch, recipes, caplog):
+    import logging
 
-    from torchtitan_npu.extensions.cpu_offload.activation_offload import OffloadedFullRemat
+    from torchtitan.distributed.activation_remat import FullActivationRematConfig
+
+    from torchtitan_npu.extensions.cpu_offload.activation_offload import (
+        ActivationOffloadManager,
+        OffloadedFullRemat,
+    )
 
     trainer = recipes.deepseek_v4_1_debugmodel_multimodal()
     model = build_cpu_model(trainer.model)
@@ -255,13 +260,7 @@ def test_multimodal_ac_extension_validates_policy_and_forwards_offload_hooks(mon
         model.apply_activation_checkpointing_extensions(object())  # type: ignore[arg-type]
 
     policy = OffloadedFullRemat()
-    hook_calls = []
-
-    def fake_hooks(block, fqn):
-        hook_calls.append((block, fqn))
-        return (lambda t: t, lambda t: t)
-
-    policy.manager = SimpleNamespace(hooks_for_block=fake_hooks)
+    policy.manager = ActivationOffloadManager()
     seen_hooks = []
 
     def record_checkpoint(*, region_name, saved_tensors_hooks=None, **kwargs):
@@ -269,12 +268,19 @@ def test_multimodal_ac_extension_validates_policy_and_forwards_offload_hooks(mon
         return lambda fn: fn
 
     monkeypatch.setattr(torch_remat, "checkpoint", record_checkpoint)
-    with pytest.raises(ValueError, match="additional saved tensor hooks"):
-        model.apply_activation_checkpointing_extensions(policy, saved_tensors_hooks=fake_hooks)
+    with caplog.at_level(logging.WARNING):
+        model.apply_activation_checkpointing_extensions(policy)
 
-    model.apply_activation_checkpointing_extensions(policy)
+    assert len(seen_hooks) == 32
+    assert all(hooks is None for _, hooks in seen_hooks)
+    assert any("vision_encoder" in rec.message and "not yet supported" in rec.message for rec in caplog.records)
 
-    assert len(hook_calls) == 32
+    seen_hooks.clear()
+
+    def explicit_hooks(_block, _fqn):
+        return (lambda t: t, lambda t: t)
+
+    model.apply_activation_checkpointing_extensions(FullActivationRematConfig(), saved_tensors_hooks=explicit_hooks)
     assert len(seen_hooks) == 32
     assert all(hooks is not None for _, hooks in seen_hooks)
 

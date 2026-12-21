@@ -618,12 +618,11 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         """Apply activation remat before sharding the vision tower."""
         if not isinstance(policy, ActivationRematConfig):
             raise TypeError(f"Vision activation remat requires ActivationRematConfig, got {type(policy).__name__}")
-        manager = getattr(policy, "manager", None)
-        policy_hooks = getattr(manager, "hooks_for_block", None)
-        if policy_hooks is not None:
-            if saved_tensors_hooks is not None:
-                raise ValueError("FullAC activation offload cannot replace additional saved tensor hooks")
-            saved_tensors_hooks = policy_hooks
+        if getattr(policy, "manager", None) is not None:
+            logger.warning(
+                "Activation offloading is not yet supported for DeepSeek V4.1 vision_encoder; "
+                "keeping vision tower activations resident on device."
+            )
         for name, block in self.vision_encoder.blocks.named_children():
             assert isinstance(block, Module)
             block.configure_remat_regions(policy.save_regions, policy.recompute_regions)

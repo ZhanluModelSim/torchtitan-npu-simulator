@@ -131,7 +131,7 @@ PY
 
 - **专家负载** 每个 microbatch 按 token 数把热点专家的部分计算分给副本。A3 all-to-all 分发与合并，LoRA 梯度经可微 all-to-all 返回 owner 更新。
 - **专家权重** 基座和副本缓存使用 MXFP4 与 E8M0 scale。启用副本路由的层在分发后选出有 token 的专家槽位，仅解码这些槽位的权重，再执行 BF16 grouped GEMM。`owner` 配方和 `five_replicas` 中布局为 `[]` 的层会解码整个本地专家分片。
-- **64K 激活** 文档按压缩粒度对齐，注意力分块处理。FullAC 在反向重算，NovaSwap 将选定的层边界激活卸载到 CPU，并在反向前预取。[激活卸载](activation_offload.md)
+- **64K 激活** 文档按压缩粒度对齐，注意力分块处理。FullAC 在反向重算，激活卸载通过独立双流（D2H/H2D）异步将选定的层边界激活卸载到 CPU 并在反向按层预取（下方历史 64K 测量数据基于早期 NovaSwap 方案采集）。[激活卸载](activation_offload.md)
 - **AdamW 状态** CPU 保存 FP32 主权重和一、二阶矩。NovaSwap 按桶将状态从 CPU 传到设备，逐个更新桶内参数，再将该桶状态传回 CPU。一个桶可以包含多个参数的状态，复制前校验字节数。
 
 #### 测量方法
