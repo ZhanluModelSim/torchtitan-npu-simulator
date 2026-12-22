@@ -79,7 +79,7 @@ class SimulationConfig:
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
-    quantization_recipe: Literal["all_mxfp8"] = "all_mxfp8"
+    quantization_recipe: Literal["all_mxfp8", "W4A8_MXFP", "W8A8_MXFP8"] = "all_mxfp8"
     model_overrides: ModelOverrides | None = None
     kimi_k31_short_sparse: bool = False
     muon_bucket_count: int | None = None
@@ -129,8 +129,11 @@ class SimulationConfig:
                 raise ConfigurationCheckError("precision", f"{name} must be one of {sorted(choices)}", name)
         if self.model_overrides is not None:
             self.model_overrides.validate()
-        if self.quantization_recipe != "all_mxfp8":
-            raise ValueError("This simulator stage supports only the native all_mxfp8 quantization recipe")
+        if self.quantization_recipe not in {"all_mxfp8", "W4A8_MXFP", "W8A8_MXFP8"}:
+            raise ValueError(
+                "This simulator stage supports the native all_mxfp8, W4A8_MXFP and "
+                "W8A8_MXFP8 quantization recipes (per-model recipe matrices gate availability)"
+            )
         if self.activation_checkpoint_mode not in ACTIVATION_CHECKPOINT_MODES:
             raise ValueError("activation_checkpoint_mode must be none, full, or selective")
         if self.selective_ac_save_ops is not None:
