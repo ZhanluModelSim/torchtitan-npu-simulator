@@ -72,11 +72,8 @@ stages:
           precommit_image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:x86_64-ubuntu22.04-cann9.3.0-beta.1-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src-r2
           codecheck_image_version: ${{ jobs.JOB_image.outputs.codecheck }}
       JOB_staticcheck_md_check:
-        permissions:
-          repository: read
-          id-token: write
         name: CodeCheck_staticcheck_md_check
-        uses: .gitcode/workflows/staticcheck_action.yml
+        uses: cann/.gitcode/.gitcode/workflows/staticcheck_action.yml@master
         with:
           check_type: 'md_check'
           image_version: ${{ jobs.JOB_image.outputs.staticcheck }}
