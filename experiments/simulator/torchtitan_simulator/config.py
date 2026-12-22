@@ -415,6 +415,9 @@ PRESET_FACTORIES = {
     "deepseek_v4_smoketest": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_debugmodel",
     "deepseek_v4_flash": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_flash",
     "deepseek_v4_pro": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_pro",
+    "deepseek_v4_pro_16layers_4experts": (
+        "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_pro_16layers_4experts"
+    ),
     "deepseek_v4_pro_20t": "torchtitan_simulator.presets.deepseek_v4_pro_20t",
     "qwen3_32b_smoketest": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b_smoketest",
     "omni20t_tiny": "torchtitan_npu.models.omni100t.config_registry.omni20t_tiny",
