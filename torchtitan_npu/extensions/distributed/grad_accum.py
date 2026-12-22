@@ -15,7 +15,7 @@ unchanged.
 
 Patching strategy
 -----------------
-Instead of rewriting upstream source text, three thin wrappers replace the
+Instead of rewriting upstream source text, four thin wrappers replace the
 upstream entry points and *delegate to the untouched originals* whenever CPU
 offload is disabled or not applicable, so non-offload training runs pristine
 upstream code:
@@ -27,17 +27,27 @@ upstream code:
 * ``foreach_reduce``: reduced shards that must be accumulated into a
   CPU-canonical gradient are added on the NPU (see ``accumulate_cpu_grad``)
   instead of through upstream's blocking D2H copy plus host add.
+* ``foreach_all_gather``: CPU-offloaded groups (any world size) stage their
+  parameters in direct-copy and storage-to-compute-cast subsets via
+  ``_batched_h2d``, bypassing per-parameter ``.to(device)`` inside
+  ``FSDPParam.all_gather_inputs`` and the D2D second hop through
+  ``all_gather_copy_in``.
 
-Each wrapper carries a marker attribute so installation is idempotent, keeps
-``__wrapped__`` pointing at the original for debugging, and the upstream
-signatures are validated at install time so incompatible PyTorch releases
-fail loudly instead of silently misbehaving.
+This module is the sole owner of the ``foreach_all_gather`` monkey-patch
+(activated explicitly via ``install()`` when ``CpuOffload*OptimizersContainer``
+is constructed and gated by ``register_cpu_offload_hooks()`` /
+``unregister_cpu_offload_hooks()``). Each wrapper carries a marker attribute so
+installation is idempotent and keeps ``__wrapped__`` pointing at the original.
+Core upstream signatures fail loudly at install time; the optional
+``foreach_all_gather`` optimization warns and skips installation on mismatch.
 """
 
 from __future__ import annotations
 
 import functools
+import logging
 import os
+import weakref
 from dataclasses import dataclass
 from inspect import signature
 from itertools import chain
@@ -66,6 +76,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import (
     _get_dim0_padded_size,
     _to_dtype_if_needed,
 )
+from torch.distributed.fsdp._fully_shard._fsdp_param import ShardedState
 from torch.distributed.tensor import DTensor
 from torch.profiler import record_function
 
@@ -75,6 +86,9 @@ from torchtitan_npu.patches.torch.distributed.fsdp import foreach_reduce as fore
 _PATCH_MARKER = "_torchtitan_npu_fsdp_grad_accum_v1"
 _CHUNK_BYTES = 64 * 1024 * 1024  # NPU bounce-buffer granularity for grad accumulation
 _PREFETCH_MARKER = "_torchtitan_npu_cpu_offload_prefetch_v2"
+
+_LOGGER = logging.getLogger(__name__)
+_BATCHED_COPY_IN_LOGGED: bool = False
 _CPU_OFFLOAD_ENABLED = False
 
 
@@ -250,9 +264,14 @@ def accumulate_cpu_grad(
 
 def clear() -> None:
     """Release process-local staging resources at shutdown or test teardown."""
+    global _BATCHED_COPY_IN_LOGGED, _DECLINE_LOGGED
     for pipeline in _PIPELINES_BY_DEVICE.values():
         pipeline.close()
     _PIPELINES_BY_DEVICE.clear()
+    _CAST_SCRATCH.clear()
+    _PINNED_CACHE.clear()
+    _BATCHED_COPY_IN_LOGGED = False
+    _DECLINE_LOGGED = 0
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +291,373 @@ def _is_single_rank_cpu_offload(group: Any) -> bool:
     )
 
 
+def _uses_cpu_param_offload(fsdp_params: list[Any], device: torch.device) -> bool:
+    """Whether this all-gather stages CPU-canonical (offloaded) parameters."""
+    return (
+        _cpu_offload_enabled()
+        and device.type == "npu"
+        and bool(fsdp_params)
+        and all(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
+    )
+
+
+# NPU-side scratch for storage→compute dtype conversions, per device and stream:
+# grow-only byte buffer whose aligned views hold cast sources and, for raw
+# mixed-dtype outputs, converted values before byte packing. FSDP may select
+# either its prefetch stream or the current stream for explicit unshard.
+# Separate buffers prevent cross-stream overwrite; FIFO ordering protects
+# reuse within a stream. Stream equality/hash identify the underlying stream,
+# including distinct Python wrappers for the same stream. Freed in ``clear()``.
+_CAST_SCRATCH: dict[tuple[torch.device, Any], torch.Tensor] = {}
+
+
+def _stream_cache_key(stream: Any) -> Any:
+    """Use the native stream handle when present to avoid pinning Stream wrappers."""
+    return getattr(stream, "npu_stream", stream)
+
+
+def _aligned_scratch_layout(
+    sizes: list[tuple[int, torch.dtype]],
+) -> tuple[list[tuple[int, int, torch.dtype]], int]:
+    """Return aligned ``(offset, nbytes, dtype)`` entries and total bytes."""
+    layout: list[tuple[int, int, torch.dtype]] = []
+    offset = 0
+    for numel, dtype in sizes:
+        alignment = dtype.itemsize
+        offset = (offset + alignment - 1) // alignment * alignment
+        nbytes = numel * alignment
+        layout.append((offset, nbytes, dtype))
+        offset += nbytes
+    return layout, offset
+
+
+def _cast_scratch_views(
+    device: torch.device,
+    sizes: list[tuple[int, torch.dtype]],
+    copy_in_stream: Any,
+) -> list[torch.Tensor]:
+    """Carve aligned typed views in scratch owned by this device and stream."""
+    key = (device, _stream_cache_key(copy_in_stream))
+    layout, size_bytes = _aligned_scratch_layout(sizes)
+    buffer = _CAST_SCRATCH.get(key)
+    if buffer is None or buffer.numel() < size_bytes:
+        if device.type != "cpu":
+            device_handle = _get_device_handle(device.type)
+            if device_handle is None:
+                raise RuntimeError(f"no device module is registered for {device.type}")
+            with device_handle.stream(copy_in_stream):
+                buffer = torch.empty(max(size_bytes, 1), dtype=torch.uint8, device=device)
+        else:
+            buffer = torch.empty(max(size_bytes, 1), dtype=torch.uint8, device=device)
+        _CAST_SCRATCH[key] = buffer
+    if layout and sum(nbytes for _, nbytes, _ in layout) == size_bytes:
+        chunks = torch.split_with_sizes(buffer.narrow(0, 0, size_bytes), [nbytes for _, nbytes, _ in layout])
+        return [chunk.view(dtype) for chunk, (_, _, dtype) in zip(chunks, layout, strict=True)]
+    return [buffer.narrow(0, offset, nbytes).view(dtype) for offset, nbytes, dtype in layout]
+
+
+def _foreach_copy_by_dtype(
+    dsts: list[torch.Tensor],
+    srcs: list[torch.Tensor],
+    *,
+    non_blocking: bool = False,
+) -> None:
+    """Group foreach copies by ``(src.dtype, dst.dtype)`` for NPU compatibility."""
+    if not dsts:
+        return
+    groups: dict[tuple[torch.dtype, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    for dst, src in zip(dsts, srcs, strict=True):
+        group = groups.setdefault((src.dtype, dst.dtype), ([], []))
+        group[0].append(dst)
+        group[1].append(src)
+    for group_dsts, group_srcs in groups.values():
+        torch._foreach_copy_(group_dsts, group_srcs, non_blocking)
+
+
+def _batched_h2d(
+    sources: list[torch.Tensor],
+    destination: torch.Tensor,
+    split_sizes: list[int],
+    destination_dtypes: list[torch.dtype],
+    *,
+    copy_in_stream: Any,
+) -> None:
+    """Stage CPU→NPU copy-in directly into the communication buffer or scratch.
+
+    * Direct async H2D (``copy_(..., non_blocking=True)``) writes same-dtype
+      parameters directly into ``destination`` and cast parameters into aligned
+      per-``(device, stream)`` NPU scratch, bypassing upstream per-parameter
+      ``.to(device)`` temporaries, the ``all_gather_copy_in`` D2D second hop,
+      and CANN 'aclrtMemcpyBatchAsync' fixed-latency overhead (~1.1 ms/call).
+    * Storage→compute dtype casts run on-device via ``_foreach_copy_by_dtype``
+      (one ``torch._foreach_copy_`` per distinct ``(src.dtype, dst.dtype)``
+      group). For raw ``uint8`` mixed-dtype buffers, pointer-aligned slices
+      cast directly into ``destination``; only unaligned slices convert into
+      aligned output scratch followed by one ``uint8`` D2D byte-pack foreach.
+    * Zero-numel pairs carry no data and are skipped.
+    """
+    direct_dsts: list[torch.Tensor] = []
+    direct_srcs: list[torch.Tensor] = []
+    aligned_cast_dsts: list[torch.Tensor] = []
+    aligned_cast_srcs: list[torch.Tensor] = []
+    unaligned_cast_byte_dsts: list[torch.Tensor] = []
+    unaligned_cast_dtypes: list[torch.dtype] = []
+    unaligned_cast_srcs: list[torch.Tensor] = []
+    if destination.dtype == torch.uint8:
+        size_dtype_pairs = zip(split_sizes, destination_dtypes, strict=True)
+        byte_sizes = [numel * dst_dtype.itemsize for numel, dst_dtype in size_dtype_pairs]
+        destinations = torch.split_with_sizes(destination, byte_sizes)
+        base_ptr = destination.data_ptr()
+        offset = 0
+        for byte_range, src, nbytes, dst_dtype in zip(
+            destinations, sources, byte_sizes, destination_dtypes, strict=True
+        ):
+            cur_offset = offset
+            offset += nbytes
+            if src.numel() == 0:
+                continue
+            if src.dtype == dst_dtype:
+                direct_dsts.append(byte_range)
+                direct_srcs.append(src if src.dtype == torch.uint8 else src.view(torch.uint8))
+            elif (base_ptr + cur_offset) % dst_dtype.itemsize == 0:
+                aligned_cast_dsts.append(byte_range.view(dst_dtype))
+                aligned_cast_srcs.append(src)
+            else:
+                unaligned_cast_byte_dsts.append(byte_range)
+                unaligned_cast_dtypes.append(dst_dtype)
+                unaligned_cast_srcs.append(src)
+    else:
+        destinations = torch.split_with_sizes(destination, split_sizes)
+        for dst, src in zip(destinations, sources, strict=True):
+            if src.numel() == 0:
+                continue
+            if src.dtype == dst.dtype:
+                direct_dsts.append(dst)
+                direct_srcs.append(src)
+            else:
+                aligned_cast_dsts.append(dst)
+                aligned_cast_srcs.append(src)
+    cast_srcs = aligned_cast_srcs + unaligned_cast_srcs
+    if cast_srcs:
+        source_sizes = [(src.numel(), src.dtype) for src in cast_srcs]
+        unaligned_pairs = zip(unaligned_cast_srcs, unaligned_cast_dtypes, strict=True)
+        output_sizes = [(src.numel(), dtype) for src, dtype in unaligned_pairs]
+        scratch = _cast_scratch_views(destination.device, source_sizes + output_sizes, copy_in_stream)
+        aligned_count = len(aligned_cast_srcs)
+        total_cast = len(cast_srcs)
+        source_scratch = scratch[:total_cast]
+        for dst, src in zip(source_scratch, cast_srcs, strict=True):
+            dst.copy_(src, non_blocking=True)
+        if aligned_cast_dsts:
+            _foreach_copy_by_dtype(aligned_cast_dsts, source_scratch[:aligned_count])
+        if unaligned_cast_byte_dsts:
+            output_scratch = scratch[total_cast:]
+            _foreach_copy_by_dtype(output_scratch, source_scratch[aligned_count:])
+            torch._foreach_copy_(
+                unaligned_cast_byte_dsts,
+                [tensor.view(torch.uint8) for tensor in output_scratch],
+            )
+    for dst, src in zip(direct_dsts, direct_srcs, strict=True):
+        dst.copy_(src, non_blocking=True)
+    global _BATCHED_COPY_IN_LOGGED
+    if not _BATCHED_COPY_IN_LOGGED:
+        _BATCHED_COPY_IN_LOGGED = True
+        _LOGGER.info(
+            "CPU-offload batched copy-in active (first group: %d direct + %d "
+            "cast params; direct H2D when present, cast H2D + device-side "
+            "cast when present%s)",
+            len(direct_dsts),
+            len(cast_srcs),
+            " + byte-pack" if unaligned_cast_byte_dsts else "",
+        )
+
+
+@dataclass(slots=True)
+class _AllGatherCopyInPlan:
+    """Shared dtype and buffer-layout contract for batched all-gather copy-in."""
+
+    sources: list[torch.Tensor]
+    param_dtypes: list[list[torch.dtype]]
+    param_numels: list[list[int]]
+    destination_dtypes: list[torch.dtype]
+    element_numels: list[int]
+    buffer_dtype: torch.dtype
+    input_split_sizes: list[int]
+    local_numel: int
+
+
+def _build_all_gather_copy_in_plan(
+    sources: list[torch.Tensor],
+    param_dtypes: list[list[torch.dtype]],
+    param_numels: list[list[int]],
+) -> _AllGatherCopyInPlan:
+    """Build the shared dtype and byte-layout plan for batched copy-in.
+
+    Uniform destination dtypes use element-count split sizes. Mixed
+    destination dtypes use a raw ``uint8`` communication buffer and byte-count
+    split sizes, matching the upstream all-gather copy-out contract.
+    """
+    destination_dtypes = list(chain.from_iterable(param_dtypes))
+    element_numels = list(chain.from_iterable(param_numels))
+    if not (len(sources) == len(destination_dtypes) == len(element_numels)):
+        raise AssertionError(
+            "CPU-offload all-gather metadata must describe one destination "
+            f"per source: sources={len(sources)}, dtypes={len(destination_dtypes)}, "
+            f"numels={len(element_numels)}"
+        )
+    if len(set(destination_dtypes)) == 1:
+        buffer_dtype = destination_dtypes[0]
+        input_split_sizes = element_numels
+    else:
+        buffer_dtype = torch.uint8
+        input_split_sizes = [
+            numel * destination_dtype.itemsize
+            for numel, destination_dtype in zip(element_numels, destination_dtypes, strict=True)
+        ]
+    return _AllGatherCopyInPlan(
+        sources=sources,
+        param_dtypes=param_dtypes,
+        param_numels=param_numels,
+        destination_dtypes=destination_dtypes,
+        element_numels=element_numels,
+        buffer_dtype=buffer_dtype,
+        input_split_sizes=input_split_sizes,
+        local_numel=sum(input_split_sizes),
+    )
+
+
+# Log the first few collector declines so a training run directly shows
+# which groups keep the upstream per-parameter path and why.
+_DECLINE_LOG_LIMIT = 8
+_DECLINE_LOGGED: int = 0
+
+
+def _decline(fsdp_params: list[Any], index: int, reason: str) -> None:
+    global _DECLINE_LOGGED
+    if _DECLINE_LOGGED >= _DECLINE_LOG_LIMIT:
+        return
+    _DECLINE_LOGGED += 1
+    param = fsdp_params[index] if 0 <= index < len(fsdp_params) else None
+    fqn = getattr(param, "_param_fqn", None) or "?"
+    _LOGGER.info(
+        "CPU-offload batched copy-in declined for group with %d params "
+        "(param #%d %r): %s — keeping upstream per-parameter path",
+        len(fsdp_params),
+        index,
+        fqn,
+        reason,
+    )
+
+
+_PINNED_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
+
+
+def _evict_pinned_cache(key: int, ref: weakref.ref[torch.Tensor]) -> None:
+    entry = _PINNED_CACHE.get(key)
+    if entry is not None and entry[0] is ref:
+        _PINNED_CACHE.pop(key, None)
+
+
+def _is_pinned(tensor: torch.Tensor) -> bool:
+    key = id(tensor)
+    entry = _PINNED_CACHE.get(key)
+    if entry is not None and entry[0]() is tensor:
+        return entry[1]
+    pinned = bool(tensor.is_pinned())
+    ref = weakref.ref(tensor)
+    _PINNED_CACHE[key] = (ref, pinned)
+    weakref.finalize(tensor, _evict_pinned_cache, key, ref)
+    return pinned
+
+
+def _collect_cpu_ag_inputs(
+    fsdp_params: list[Any],
+) -> _AllGatherCopyInPlan | None:
+    """Collect CPU-canonical all-gather inputs directly, bypassing the
+    per-parameter ``.to(device)`` H2D staging inside ``FSDPParam.all_gather_inputs``.
+
+    Upstream stages every offloaded parameter with an individual
+    ``.to(device)`` (one host dispatch and one NPU temporary per parameter)
+    and then copies the staged tensors into the communication buffer with a
+    second D2D foreach hop. Callers that can use the returned sources issue
+    batched direct H2D copies into the communication buffer and, when casts
+    are needed, batched H2D copies through NPU scratch followed by D2D casts
+    (see ``_batched_h2d``).
+
+    Returns a shared copy-in plan with the destination (compute) dtype and
+    split-size contract used by both singleton and multi-rank paths, or
+    ``None`` when the group must keep the upstream path (mixed offload,
+    pre-all-gather extensions, non-SHARDED states, or unavailable CPU
+    storage). Mixed destination dtypes use the plan's raw-byte buffer layout.
+    """
+    sources: list[torch.Tensor] = []
+    dtypes: list[list[torch.dtype]] = []
+    numels: list[list[int]] = []
+    for index, fsdp_param in enumerate(fsdp_params):
+        if not fsdp_param.offload_to_cpu:
+            return _decline(fsdp_params, index, "param not offloaded")
+        local_param_tensor = getattr(fsdp_param, "_sharded_local_tensor", None)
+        if local_param_tensor is not None and hasattr(local_param_tensor, "fsdp_pre_all_gather"):
+            return _decline(fsdp_params, index, "pre-all-gather extension")
+        if fsdp_param.sharded_state != ShardedState.SHARDED:
+            # SHARDED_POST_FORWARD data is device-resident (no H2D to save);
+            # other states have no all-gather inputs to stage.
+            return _decline(fsdp_params, index, f"sharded_state={fsdp_param.sharded_state}")
+        source = getattr(fsdp_param, "_sharded_param_data", None)
+        if source is None or source.device.type != "cpu":
+            return _decline(fsdp_params, index, "sharded param data not on CPU")
+        if type(source) is not torch.Tensor:
+            return _decline(fsdp_params, index, f"unsupported tensor subclass {type(source).__name__}")
+        if not source.is_contiguous():
+            return _decline(fsdp_params, index, "sharded param data not contiguous")
+        if not _is_pinned(source):
+            return _decline(fsdp_params, index, "sharded param data not pinned")
+        destination_dtype = fsdp_param.param_dtype
+        if destination_dtype is None:
+            destination_dtype = source.dtype
+        sources.append(source.view(-1))
+        dtypes.append([destination_dtype])
+        numels.append([source.numel()])
+    if not sources:
+        return _decline(fsdp_params, 0, "empty group")
+    # Mixed destination dtypes are fine: callers mirror upstream's uint8 byte
+    # path (e.g. non-floating-point parameters whose ``param_dtype`` FSDP
+    # clamps to ``None`` ride as raw bytes alongside the cast pairs).
+    return _build_all_gather_copy_in_plan(sources, dtypes, numels)
+
+
+def _allocate_and_stage_all_gather_input(
+    plan: _AllGatherCopyInPlan,
+    all_gather_comm: Any,
+    device: torch.device,
+    *,
+    world_size: int,
+    rank: int,
+    copy_in_stream: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate the all-gather output and stage this rank's planned input."""
+    if world_size < 1 or not 0 <= rank < world_size:
+        raise AssertionError(f"invalid all-gather rank layout: world_size={world_size}, rank={rank}")
+    output = all_gather_comm.allocate(
+        (plan.local_numel * world_size,),
+        dtype=plan.buffer_dtype,
+        device=device,
+    )
+    local_input = output.narrow(
+        0,
+        plan.local_numel * rank,
+        plan.local_numel,
+    )
+    _batched_h2d(
+        plan.sources,
+        local_input,
+        plan.element_numels,
+        plan.destination_dtypes,
+        copy_in_stream=copy_in_stream,
+    )
+    return output, local_input
+
+
 @torch.no_grad()
 def _copy_only_all_gather(
     fsdp_params: list[Any],
@@ -285,7 +671,10 @@ def _copy_only_all_gather(
     """Stage singleton CPU-offloaded parameters without issuing a collective.
 
     Copy-in section derived from PyTorch ``_fsdp_collectives.foreach_all_gather``
-    (BSD 3-Clause, Copyright (c) Facebook, Inc. and its affiliates).
+    (BSD 3-Clause, Copyright (c) Facebook, Inc. and its affiliates). Accepted
+    CPU-offloaded groups stage inputs via ``_batched_h2d`` (see its docstring
+    for direct/cast grouping and raw-byte packing); declined groups fall back
+    to the upstream-derived per-parameter path unchanged.
     """
     del async_op, all_gather_stream
     if group.size() != 1:
@@ -295,22 +684,36 @@ def _copy_only_all_gather(
     if device_handle is None:
         raise RuntimeError(f"no device module is registered for {device.type}")
     with device_handle.stream(all_gather_copy_in_stream):
-        param_inputs = _get_param_all_gather_inputs(fsdp_params)
-        input_dtypes, input_numels, dtype = _get_all_gather_input_metadatas(param_inputs)
-        if dtype == torch.uint8:
-            inputs = [tensor.view(torch.uint8) for tensors in param_inputs for tensor in tensors]
+        plan = _collect_cpu_ag_inputs(fsdp_params) if _uses_cpu_param_offload(fsdp_params, device) else None
+        if plan is not None:
+            output, _ = _allocate_and_stage_all_gather_input(
+                plan,
+                all_gather_comm,
+                device,
+                world_size=1,
+                rank=0,
+                copy_in_stream=all_gather_copy_in_stream,
+            )
+            input_dtypes = plan.param_dtypes
+            input_numels = plan.param_numels
+            input_split_sizes = plan.input_split_sizes
         else:
-            inputs = [*chain.from_iterable(param_inputs)]
-        input_split_sizes = [tensor.numel() for tensor in inputs]
-        input_numel = sum(input_split_sizes)
-        output = all_gather_comm.allocate((input_numel,), dtype=dtype, device=device)
-        _, output = torch.ops.fsdp.all_gather_copy_in(
-            inputs,
-            output,
-            input_split_sizes,
-            input_numel,
-            0,
-        )
+            param_inputs = _get_param_all_gather_inputs(fsdp_params)
+            input_dtypes, input_numels, dtype = _get_all_gather_input_metadatas(param_inputs)
+            if dtype == torch.uint8:
+                inputs = [tensor.view(torch.uint8) for tensor in chain.from_iterable(param_inputs)]
+            else:
+                inputs = [*chain.from_iterable(param_inputs)]
+            input_split_sizes = [tensor.numel() for tensor in inputs]
+            input_numel = sum(input_split_sizes)
+            output = all_gather_comm.allocate((input_numel,), dtype=dtype, device=device)
+            _, output = torch.ops.fsdp.all_gather_copy_in(
+                inputs,
+                output,
+                input_split_sizes,
+                input_numel,
+                0,
+            )
         ready_event = all_gather_copy_in_stream.record_event()
 
     return AllGatherResult(
@@ -326,7 +729,7 @@ def _copy_only_all_gather(
 def _is_copy_only_result(group: Any) -> bool:
     result = group._all_gather_result
     return bool(
-        _cpu_offload_enabled()
+        _is_single_rank_cpu_offload(group)
         and result is not None
         and result.all_gather_work is None
         and result.all_gather_input_split_sizes
@@ -418,6 +821,101 @@ def _patched_wait_for_unshard(self: Any) -> None:
         _wait_for_copy_only_unshard(self)
         return None
     return _ORIGINAL_WAIT_FOR_UNSHARD(self)
+
+
+# ---------------------------------------------------------------------------
+# Batched copy-in for multi-rank CPU-offloaded parameter groups
+# ---------------------------------------------------------------------------
+
+
+# Mirrors PyTorch _fsdp_collectives.foreach_all_gather (BSD 3-Clause).
+@torch.no_grad()
+def _cpu_offload_foreach_all_gather(
+    group: Any,
+    async_op: bool,
+    all_gather_copy_in_stream: Any,
+    all_gather_stream: Any,
+    device: torch.device,
+    all_gather_comm: Any,
+    *,
+    plan: _AllGatherCopyInPlan,
+) -> Any:
+    """Mirror upstream ``foreach_all_gather`` with ``_batched_h2d`` copy-in.
+
+    The rank-offset narrow matches upstream ``all_gather_copy_in``
+    (``narrow(0, all_gather_input_numel * rank, ...)``), delegating direct/cast
+    staging and raw-byte packing to ``_batched_h2d``.
+    """
+    world_size, rank = group.size(), group.rank()
+    device_handle = _get_device_handle(device.type)
+    if device_handle is None:
+        raise RuntimeError(f"no device module is registered for {device.type}")
+    with device_handle.stream(all_gather_copy_in_stream):
+        all_gather_output, all_gather_input = _allocate_and_stage_all_gather_input(
+            plan,
+            all_gather_comm,
+            device,
+            world_size=world_size,
+            rank=rank,
+            copy_in_stream=all_gather_copy_in_stream,
+        )
+    all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    with device_handle.stream(all_gather_stream):
+        all_gather_work = all_gather_comm(
+            output_tensor=all_gather_output,
+            input_tensor=all_gather_input,
+            group=group,
+            async_op=async_op,
+        )
+        all_gather_event = all_gather_stream.record_event()
+        return AllGatherResult(
+            all_gather_output,
+            all_gather_event,
+            all_gather_work,
+            plan.param_dtypes,
+            plan.param_numels,
+            plan.input_split_sizes,
+        )
+
+
+def _patched_foreach_all_gather(
+    fsdp_params: list[Any],
+    group: Any,
+    async_op: bool,
+    all_gather_copy_in_stream: Any,
+    all_gather_stream: Any,
+    device: torch.device,
+    all_gather_comm: Any,
+) -> Any:
+    """Wrap ``foreach_all_gather`` to batch the CPU-offload copy-in.
+
+    Groups that are not entirely CPU-offloaded, or that the collector
+    declines (extensions, non-SHARDED states, unpinned/non-contiguous/subclass
+    tensors, or unavailable CPU storage), keep the untouched upstream
+    implementation. Mixed destination dtypes use the collector's raw-byte path
+    instead of forcing a fallback.
+    """
+    if _uses_cpu_param_offload(fsdp_params, device):
+        plan = _collect_cpu_ag_inputs(fsdp_params)
+        if plan is not None:
+            return _cpu_offload_foreach_all_gather(
+                group,
+                async_op,
+                all_gather_copy_in_stream,
+                all_gather_stream,
+                device,
+                all_gather_comm,
+                plan=plan,
+            )
+    return _ORIGINAL_FOREACH_ALL_GATHER(
+        fsdp_params,
+        group,
+        async_op,
+        all_gather_copy_in_stream,
+        all_gather_stream,
+        device,
+        all_gather_comm,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -747,6 +1245,7 @@ _FOREACH_REDUCE_PARAMS = tuple(_FOREACH_REDUCE_SIGNATURE.parameters)
 _FOREACH_REDUCE_DEVICE_INDEX = _FOREACH_REDUCE_PARAMS.index("device") if "device" in _FOREACH_REDUCE_PARAMS else None
 _ORIGINAL_UNSHARD: Any = _param_group.FSDPParamGroup.unshard
 _ORIGINAL_WAIT_FOR_UNSHARD: Any = _param_group.FSDPParamGroup.wait_for_unshard
+_ORIGINAL_FOREACH_ALL_GATHER: Any = _collectives.foreach_all_gather
 
 _EXPECTED_FOREACH_REDUCE_PARAMS_LEGACY = (
     "fsdp_params",
@@ -783,6 +1282,16 @@ _EXPECTED_FOREACH_REDUCE_PARAMS = (
     "all_reduce_hook",
     "force_sum_reduction_for_comms",
     "prepare_reduce_scatter_inputs",
+)
+
+_EXPECTED_FOREACH_ALL_GATHER_PARAMS = (
+    "fsdp_params",
+    "group",
+    "async_op",
+    "all_gather_copy_in_stream",
+    "all_gather_stream",
+    "device",
+    "all_gather_comm",
 )
 
 
@@ -825,6 +1334,7 @@ def _wrap_metadata(wrapper: Any, original: Any, marker: str) -> None:
 
 _wrap_metadata(_patched_unshard, _ORIGINAL_UNSHARD, _PREFETCH_MARKER)
 _wrap_metadata(_patched_wait_for_unshard, _ORIGINAL_WAIT_FOR_UNSHARD, _PREFETCH_MARKER)
+_wrap_metadata(_patched_foreach_all_gather, _ORIGINAL_FOREACH_ALL_GATHER, _PATCH_MARKER)
 
 
 def install() -> None:
@@ -839,12 +1349,28 @@ def install() -> None:
     foreach_reduce_patched = foreach_reduce_owner.is_layer_active("cpu_offload")
     unshard_patched = getattr(_param_group.FSDPParamGroup.unshard, _PREFETCH_MARKER, False)
     wait_for_unshard_patched = getattr(_param_group.FSDPParamGroup.wait_for_unshard, _PREFETCH_MARKER, False)
-    if foreach_reduce_patched and unshard_patched and wait_for_unshard_patched:
+    foreach_all_gather_patched = getattr(_collectives.foreach_all_gather, _PATCH_MARKER, False) and getattr(
+        _param_group.foreach_all_gather, _PATCH_MARKER, False
+    )
+    if foreach_reduce_patched and unshard_patched and wait_for_unshard_patched and foreach_all_gather_patched:
         return
-    _validate_upstream_signatures()
+    if not (foreach_reduce_patched and unshard_patched and wait_for_unshard_patched):
+        _validate_upstream_signatures()
     if not foreach_reduce_patched:
         foreach_reduce_owner.set_layer("cpu_offload", _make_foreach_reduce_wrapper)
     if not unshard_patched:
         _param_group.FSDPParamGroup.unshard = _patched_unshard
     if not wait_for_unshard_patched:
         _param_group.FSDPParamGroup.wait_for_unshard = _patched_wait_for_unshard
+    if not foreach_all_gather_patched:
+        foreach_all_gather_params = tuple(signature(_ORIGINAL_FOREACH_ALL_GATHER).parameters)
+        if foreach_all_gather_params != _EXPECTED_FOREACH_ALL_GATHER_PARAMS:
+            _LOGGER.warning(
+                "Unsupported PyTorch FSDP foreach_all_gather signature %s; "
+                "skipping batched CPU-offload copy-in and keeping upstream fallback",
+                foreach_all_gather_params,
+            )
+        else:
+            _collectives.foreach_all_gather = _patched_foreach_all_gather
+            # ``_fsdp_param_group`` binds the function with a from-import.
+            _param_group.foreach_all_gather = _patched_foreach_all_gather

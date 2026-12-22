@@ -50,7 +50,7 @@ CPU Offload 是一套"CPU 常驻 + NPU 计算"的显存优化方案：
 ```
 --training.enable-cpu-offload
 ├── parallelize_fn → CPUOffloadPolicy → FSDPParam.offload_to_cpu = True
-│   ├── forward: unshard 时 CPU pinned 参数 → NPU（多 rank 使用上游路径，单 rank 走本仓 copy-only 预取补丁）
+│   ├── forward: unshard 时 CPU pinned 参数 → NPU（多 rank 亦由本仓批量 copy-in 补丁覆盖，单 rank 走 copy-only 预取补丁）
 │   └── backward: foreach_reduce → 梯度 reduce-scatter → D2H 落 CPU pinned
 │                                    → 第二个 microbatch 起在 NPU 分块累加（本仓补丁）
 │
@@ -70,8 +70,9 @@ CPU Offload 是一套"CPU 常驻 + NPU 计算"的显存优化方案：
 
 `CpuStaging` 提供 `submit_h2d_batch` 和 `submit_d2h_batch`。同一批次会按 dtype、设备和存储兼容性拆分 copy group，每个 group 使用一次 `torch._foreach_copy_` 和一个完成 event；pageable CPU tensor 仍通过 pinned bounce buffer 完成异步传输。调用 `wait()` 只等待 `track=True` 的批次 handle 并释放对应 bounce buffer；`track=False` 的批次由调用方自行 `wait()`，或在 `close()` / 4 槽环满时回收。
 
-优化器路径按以下方式使用批量传输：
+数据面与优化器路径按以下方式使用批量传输：
 
+- 前向 FSDP unshard（单 rank 与多 rank）对全 CPU pinned 参数组直接 copy-in：跳过逐参数 `.to(device)` 临时张量与 `all_gather_copy_in` 二次拷贝，同 dtype 参数直接异步 H2D 写入通信缓冲，需要 storage→compute dtype 转换的参数先异步 H2D 至按流隔离的 NPU `_CAST_SCRATCH`，再在 NPU 侧按 `(src.dtype, dst.dtype)` 批量 `torch._foreach_copy_` 转换（混合目标 dtype 下对齐切片直接转入通信缓冲，仅未对齐切片经输出 scratch + byte-pack）；`_CAST_SCRATCH` 为按 `(device, stream)` 只增不减缓存（常规/对齐路径上界约等于单组最大待转换源参数字节数 + 对齐填充；含未对齐混合目标切片时需额外容纳对应转换后输出张量，均乘以活跃 copy-in 流数），在 `grad_accum.clear()` 时释放。
 - AdamW 将有梯度的参数组织成多个有界子 batch，并通过两个乒乓 work 槽复用显存：计算当前子 batch 前先提交下一子 batch 的 H2D，当前子 batch 计算后将 D2H 提交到独立流（`_d2h_stream`），实现下一批 H2D、当前批计算与上一批 D2H 重叠；work buffer 总量上限约为 `2 * _BATCH_BYTES`（单个超过阈值的 entry 会更大）。clip 已缓存的 NPU gradient 会直接复用，不会再次申请梯度 work buffer。
 - Muon 按 FlexShard bucket 预取权重和 momentum：准备、通信、本地项与收尾拆分独立流（`_prep_stream` / `transfer_stream` / `_local_stream` / `_finalize_stream`），参数与 momentum 的 D2H 在每个 bucket finalize 末尾按 `(dtype, producer_stream)` 合并提交（`step()` 尾部仅做兜底收尾 flush）；CPU 常驻 `momentum_buffer` 分配在 `PinnedFlatPool("muon-momentum")`（最小 chunk 256 MiB），跳过 pageable bounce 拷贝。
 - 梯度累积继续按 `_CHUNK_BYTES = 64 MiB` 分块执行单张量 `submit_h2d` / `submit_d2h` 累加，避免因 reduce group 较大而申请整组大小的 NPU slab。
@@ -86,7 +87,7 @@ cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成�
 | `extensions/cpu_offload/runtime.py` | `GradientClipChannel`：clip→optimizer 显式交接 + `stage_gradient` |
 | `extensions/cpu_offload/cpu_offload_adamw.py` | `CpuOffloadAdamW`：公开算子实现，状态驻留面可选（CPU 常驻 / NPU 常驻原地更新）+ NPU 计算 |
 | `extensions/cpu_offload/cpu_offload_muon.py` | `CpuOffloadDistributedMuon`：FlexShard 双路径（local + redistribution），momentum 驻留面同上 |
-| `extensions/distributed/grad_accum.py` | 梯度累加 + 单 rank 参数预取（FSDP 集成） |
+| `extensions/distributed/grad_accum.py` | 梯度累加 + 参数批量 copy-in 预取（单 rank 与多 rank） |
 | `extensions/distributed/grad_clip.py` | clip 补丁：NPU 侧范数计算（cached / bounded 双模式） |
 | `patches/torch_npu/cpu_dtensor_init.py` | `Module._init_param` 包装：CPU DTensor 参数 NPU 初始化 |
 | `override/common/optimizer.py` | `CpuOffload*OptimizersContainer`：唯一 owner，显式安装/关闭；NPU-state 默认与 CPU-state（含 HostSparse）变体按 `swap_optimizer` 选择 |
@@ -96,7 +97,7 @@ cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成�
 | 并行模式 | 支持 | 说明 |
 |----------|------|------|
 | DP shard (FSDP) | ✅ | 主路径 |
-| HSDP (shard + replicate) | ✅ | 单 rank AG 组走预取补丁 |
+| HSDP (shard + replicate) | ✅ | 单 rank AG 组走 copy-only 预取，多 rank AG 组走批量 copy-in 补丁 |
 | EP (expert parallel) | ✅ | clip 支持跨 EP mesh 的范数归约 |
 | CP (context parallel) | ✅ | CP 维度参与范数归约 |
 | PP | ✅ | pp_mesh 参与 clip 总范数 all_reduce |
