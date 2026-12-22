@@ -47,7 +47,6 @@ collect_ignore = [
     # The stage-denominator AuxLoss patch was replaced by v0.4.0's inject(denominator=...).
     "patches/torchtitan/models/common/test_aux_loss.py",
     # Multimodal / Qwen runtime migration is deferred by the upgrade plan.
-    "models/deepseek_v4_1/test_vision_dataloader.py",
     "models/deepseek_v4_1/test_vision_language_sft.py",
     "models/deepseek_v4_1/test_grain_metadata.py",
     "models/qwen3_5/test_qwen3_5_npu_adapter.py",

@@ -19,9 +19,9 @@ from PIL import Image
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
+from torchtitan_npu.models.common.alignment import compression_alignment
 from torchtitan_npu.models.deepseek_v4_1.vision.data import IMAGE_END, IMAGE_START, ImagePatchProcessor
 from torchtitan_npu.models.deepseek_v4_1.vision.dataloader import _process_mm_sample, caption_dataloader_config
-from torchtitan_npu.models.common.alignment import compression_alignment
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_debugmodel_multimodal
 
 ASSETS = Path(__file__).resolve().parents[3] / "assets"
@@ -39,7 +39,17 @@ def tokenizer():
     return HuggingFaceTokenizer.Config().build(tokenizer_path=str(ASSETS / "deepseek_v3"))
 
 
-def _loader(tokenizer, *, rank=0, world=1, packing=0, infinite=False, alignment=2):
+def _loader(
+    tokenizer,
+    *,
+    rank=0,
+    world=1,
+    packing=0,
+    infinite=False,
+    alignment=2,
+    max_context_length=512,
+    num_tokens_per_microbatch=512,
+):
     return caption_dataloader_config(
         dataset="cc12m-test",
         dataset_path=str(ASSETS / "cc12m_test"),
@@ -50,8 +60,8 @@ def _loader(tokenizer, *, rank=0, world=1, packing=0, infinite=False, alignment=
         tokenizer=tokenizer,
         dp_rank=rank,
         dp_world_size=world,
-        max_context_length=512,
-        num_tokens_per_microbatch=512,
+        max_context_length=max_context_length,
+        num_tokens_per_microbatch=num_tokens_per_microbatch,
     )
 
 
@@ -242,3 +252,45 @@ def test_collator_emits_one_routing_objective(tokenizer):
     assert microbatch.loss_token_counts.ndim == 0
     assert microbatch.routing_token_counts.shape == (1,)
     assert int(microbatch.routing_token_counts[0]) == int((~microbatch.padding_mask).sum())
+
+
+@pytest.mark.parametrize("packing", [0, 4], ids=["single-image", "packed"])
+def test_padding_positions_wrap_within_max_context_length(tokenizer, single_rank_spmd, packing):
+    max_context_length, microbatch_tokens = 512, 1024
+    loader = _loader(
+        tokenizer,
+        packing=packing,
+        max_context_length=max_context_length,
+        num_tokens_per_microbatch=microbatch_tokens,
+    )
+    try:
+        batches = list(loader)
+    finally:
+        loader.close()
+
+    assert all(int(b.positions.max()) < max_context_length for b in batches)
+    microbatch = batches[-1]
+    positions = microbatch.positions
+    last_eos = int((microbatch.input == tokenizer.eos_id).nonzero().flatten()[-1])
+    tail_start = ((last_eos + 2) // 2) * 2
+    tail_len = microbatch_tokens - tail_start
+    assert tail_len > max_context_length
+    assert torch.equal(positions[tail_start:], torch.arange(tail_len) % max_context_length)
+    assert microbatch.padding_mask[tail_start:].all()
+    assert (microbatch.labels[last_eos:] == -100).all()
+
+    recipe = deepseek_v4_1_debugmodel_multimodal()
+    with torch.device("meta"):
+        model = recipe.model.build()
+    batch, labels = _unpack(microbatch)
+    batch.pop("num_valid_tokens")
+    _, _, kwargs, _ = model.preprocess_inputs(
+        {**batch, "labels": labels}, parallelism_context=single_rank_spmd, parallelism=recipe.parallelism
+    )
+    boundaries = torch.cat(((positions == 0).nonzero().flatten(), torch.tensor([microbatch_tokens]))).int()
+    assert (boundaries % 2 == 0).all() and (boundaries.diff() <= max_context_length).all()
+    for layer in recipe.model.layers:
+        attention = layer.attention.inner_attention
+        metadata = kwargs["attention_metadata"][attention.attention_metadata_key]
+        torch.testing.assert_close(metadata.cu_seq_q, boundaries, rtol=0, atol=0)
+        torch.testing.assert_close(metadata.cu_seq_k, boundaries // max(attention.compress_ratio, 1), rtol=0, atol=0)

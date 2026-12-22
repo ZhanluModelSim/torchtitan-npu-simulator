@@ -69,6 +69,11 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
 class _V41Collator:
     seq_len: int
     vocab_size: int
+    max_context_length: int
+
+    def __post_init__(self) -> None:
+        if self.max_context_length <= 0:
+            raise ValueError(f"max_context_length must be positive, got {self.max_context_length}")
 
     def __call__(self, batch) -> tuple[dict[str, Any], torch.Tensor]:
         # The current model uses one document-packed stream per DP rank.
@@ -80,10 +85,11 @@ class _V41Collator:
         sample_padding_mask = sample_padding_mask.clone()
         if real_length < ids.numel():
             sample_padding_mask[real_length:] = True
-        # Grain zero-fills the packed row tail. Reconstruct one padding segment
-        # from its segment IDs rather than treating every zero as a document.
+        # Grain zero-fills the packed row tail. Wrap tail padding positions modulo
+        # max_context_length so every padding segment stays within RoPE cache bounds
+        # and does not exceed max_context_length when seq_len > max_context_length.
         positions = positions.clone()
-        positions[real_length:] = torch.arange(ids.numel() - real_length)
+        positions[real_length:] = torch.arange(ids.numel() - real_length) % self.max_context_length
         starts = (positions[:real_length] == 0).nonzero().flatten().tolist()
         types = torch.full_like(ids, TEXT)
         indices = torch.full_like(ids, -1)
@@ -104,7 +110,12 @@ class _V41Collator:
         # BOS labels are already masked, so shifting a pack never supervises
         # EOS -> the next document's BOS. Padding is a separate document.
         targets = torch.nn.functional.pad(labels[1:], (0, pad + 1), value=-100)
-        positions = torch.cat((positions, torch.arange(ids.numel() - real_length, self.seq_len - real_length)))
+        positions = torch.cat(
+            (
+                positions,
+                torch.arange(ids.numel() - real_length, self.seq_len - real_length) % self.max_context_length,
+            )
+        )
         return {
             "input": tokens,
             "positions": positions,
@@ -123,7 +134,11 @@ class _GrainV41Collator(Collator):
 
     def __init__(self, config: Config, *, context):
         del config
-        self.collate = _V41Collator(context.num_tokens_per_microbatch, context.tokenizer.get_vocab_size())
+        self.collate = _V41Collator(
+            context.num_tokens_per_microbatch,
+            context.tokenizer.get_vocab_size(),
+            context.max_context_length,
+        )
 
     def __call__(self, rows):
         inputs, labels = self.collate(rows)

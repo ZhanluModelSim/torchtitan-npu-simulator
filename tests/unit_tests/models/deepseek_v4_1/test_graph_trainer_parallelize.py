@@ -162,7 +162,11 @@ def test_multimodal_graph_preprocessing_preserves_v040_loss_kwargs_and_image_gra
     tokens = torch.arange(128) % 64
     patches = torch.linspace(-1, 1, 9 * 588).reshape(1, 9, 588).requires_grad_()
     collator = _GrainV41Collator.Config().build(
-        context=SimpleNamespace(num_tokens_per_microbatch=128, tokenizer=SimpleNamespace(get_vocab_size=lambda: 64))
+        context=SimpleNamespace(
+            num_tokens_per_microbatch=128,
+            max_context_length=128,
+            tokenizer=SimpleNamespace(get_vocab_size=lambda: 64),
+        )
     )
     microbatch = collator(
         [
