@@ -382,11 +382,10 @@ def test_multimodal_graph_recipe_applies_vision_leaf_override(example_environmen
         module = "torchtitan_npu_recipes.graph_trainer.deepseek_v4_1"
     config = ConfigLoader().load(["--module", module, "--config", name])
     target = "torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa"
-    entries = [
-        entry
-        for entry in config.override.imports
-        if (entry[0] if isinstance(entry, tuple) else entry) == target
-    ]
+    entries = []
+    for entry in config.override.imports:
+        if (entry[0] if isinstance(entry, tuple) else entry) == target:
+            entries.append(entry)
     assert len(entries) == 1
     apply_overrides(OverrideConfig(imports=entries), config.model.vision_encoder)
     assert type(config.model.vision_encoder.unmasked_sdpa) is AscUnmaskedVisionSDPA.Config
@@ -410,3 +409,43 @@ def test_graph_recipe_preserves_base_extension_configuration(example_environment
     assert config.extension is base.extension
     assert config.extension.quantization.enable_quantized_training
     assert config.extension.quantization.recipe == "all_block_fp8"
+
+
+@pytest.mark.cpu
+def test_compiled_a5_block_fp8_recipe_uses_selective_remat_and_activation_offload(example_environment):
+    from torchtitan.distributed.activation_remat import ActivationRematConfig
+
+    from torchtitan_npu.extensions.cpu_offload.activation_offload import (
+        OffloadedActivationRemat,
+        configure_offload,
+    )
+
+    config = ConfigLoader().load(
+        [
+            "--module",
+            _EAGER_MODULE,
+            "--config",
+            "deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile",
+        ]
+    )
+    assert type(config.activation_remat) is ActivationRematConfig
+    assert config.activation_remat.save_regions == [
+        "*attention.wo_b.*",
+        "*attention.wq_a.*",
+        "*attention.wkv.*",
+        "*attention.compressor.*",
+        "*attention.indexer.*",
+        "*engram.gate.wkv.*",
+        "*shared_experts.w13.*",
+        "*shared_experts.w2.*",
+    ]
+    assert config.training.enable_activation_offload is True
+    assert config.training.activation_offload_block_input is True
+    assert config.training.activation_offload_regions == []
+    assert config.training.activation_offload_keep_last_n_blocks == 1
+
+    policy = configure_offload(config)
+    assert isinstance(policy, OffloadedActivationRemat)
+    assert policy.save_regions == config.activation_remat.save_regions
+    assert policy.manager.offload_block_input is True
+    assert policy.manager.offload_regions == ()

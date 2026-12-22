@@ -21,7 +21,7 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import CommConfig, OverrideConfig, derive
 from torchtitan.config.override import OverrideImport
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig, FullActivationRematConfig
 from torchtitan.distributed.flex_shard import BlockShard, BucketConfig, ComputeLayout
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.models.common.config_utils import decoder_vocab_size
@@ -658,14 +658,33 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.C
     return config
 
 
+# High-ROI light projections + shared experts + 8-layer indexer retained on HBM across all 40
+# layers (uniform single compiled graph), paired with async CPU offload of block inputs (L0..38).
+_A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS = (
+    "*attention.wo_b.*",
+    "*attention.wq_a.*",
+    "*attention.wkv.*",
+    "*attention.compressor.*",
+    "*attention.indexer.*",
+    "*engram.gate.wkv.*",
+    "*shared_experts.w13.*",
+    "*shared_experts.w2.*",
+)
+
+
 def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> TrainerEx.Config:
-    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with round-robin expert assignment."""
+    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with selective remat and block-input offload."""
     from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
 
     config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8()
     model = config.model
     assert isinstance(model, DeepSeekV41Model.Config)
     model.block_compile = ModelCompileConfig()
+    config.activation_remat = ActivationRematConfig(save_regions=list(_A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS))
+    config.training.enable_activation_offload = True
+    config.training.activation_offload_block_input = True
+    config.training.activation_offload_regions = []
+    config.training.activation_offload_keep_last_n_blocks = 1
     tokens = 2 * config.training.max_context_length
     config.training.num_tokens_per_microbatch_per_dp_rank = tokens
     config.training.steps = 40
