@@ -519,6 +519,9 @@ def test_multi_head_moe_opt_in_fusion_replaces_only_the_bsa_seam():
     assert not any(
         raw.startswith("aten.") and "masked_fill" in raw for raw in counts
     )  # the score masking now lives inside the fused boundary
+    # Fused RoPE consumes precomputed real cos/sin tables; no per-call
+    # complex-to-real views should leak into the capture graph.
+    assert "aten.view_as_real.default" not in counts
 
     # The fused ops carry declared tensor semantics; no eager node does.
     custom = [n for n in nodes if "tensor_semantics" in n.attrs]

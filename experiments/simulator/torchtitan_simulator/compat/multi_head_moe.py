@@ -152,12 +152,13 @@ def _bsa_bridge(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks):
     return bsa_attention(q_BHTD, k_BHTD, v_BHTD, block_mask_BHqq, selected_blocks)
 
 
-def _rotary_bridge(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
+def _rotary_bridge(x: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
     """Fused interleave RoPE via ``torch_npu.npu_rotary_mul``."""
     import torch_npu
 
-    cos = torch.repeat_interleave(freqs_cis.real, 2, dim=-1)
-    sin = torch.repeat_interleave(freqs_cis.imag, 2, dim=-1)
+    _, cos_half, sin_half = rotary_emb
+    cos = torch.repeat_interleave(cos_half, 2, dim=-1)
+    sin = torch.repeat_interleave(sin_half, 2, dim=-1)
     cos = cos.reshape(1, cos.shape[0], 1, -1).to(x.dtype)
     sin = sin.reshape(1, sin.shape[0], 1, -1).to(x.dtype)
     out = torch_npu.npu_rotary_mul(x.float(), cos, sin, rotary_mode="interleave")
