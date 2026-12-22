@@ -44,10 +44,20 @@ class ImageMarkerEmbeddings(Module):
         self.image_newline = torch.nn.Parameter(torch.empty(config.dim))
         self.image_end = torch.nn.Parameter(torch.empty(config.dim))
 
-    def forward(self, hidden, token_types):
-        for token_type, embedding in ((0, self.image_start), (2, self.image_newline), (3, self.image_end)):
-            hidden = torch.where(token_types.unsqueeze(-1) == token_type, embedding.to(hidden.dtype), hidden)
-        return hidden
+    def forward(self, hidden: torch.Tensor, token_types: torch.Tensor) -> torch.Tensor:
+        markers = torch.stack(
+            (
+                self.image_start.to(hidden.dtype),
+                self.image_newline.to(hidden.dtype),
+                self.image_end.to(hidden.dtype),
+                hidden.new_zeros(self.image_start.shape),
+            )
+        )
+        types = token_types.to(torch.long)
+        is_marker = types.eq(0).logical_or(types.eq(2)).logical_or(types.eq(3))
+        marker_indices = torch.where(is_marker, (types - 1).clamp_min(0), types.new_full((), 3))
+        selected = F.embedding(marker_indices, markers, padding_idx=3)
+        return torch.where(is_marker.unsqueeze(-1), selected, hidden)
 
 
 def _vision_rope_from_positions(hpos, wpos, rope_dim: int, theta: float):
@@ -64,16 +74,40 @@ def _vision_rope(n_h: int, n_w: int, rope_dim: int, theta: float, device):
     return _vision_rope_from_positions(hpos, wpos, rope_dim, theta)
 
 
-def _vision_rope_batch(grids: torch.Tensor, max_tokens: int, rope_dim: int, theta: float, device):
+def _vision_rope_batch(
+    grids: torch.Tensor,
+    max_tokens: int,
+    rope_dim: int,
+    theta: float,
+    device,
+    *,
+    valid: torch.Tensor | None = None,
+):
     """Build one 2D RoPE table per image instead of sharing the largest grid."""
-    tables = [_vision_rope(int(h), int(w), rope_dim, theta, device) for h, w in grids.tolist()]
-    cos = torch.ones((grids.shape[0], max_tokens, 1, rope_dim), device=device, dtype=torch.float32)
-    sin = torch.zeros((grids.shape[0], max_tokens, 1, rope_dim), device=device, dtype=torch.float32)
-    for index, ((image_cos, image_sin), (height, width)) in enumerate(zip(tables, grids.tolist(), strict=True)):
-        tokens = min(int(height) * int(width), max_tokens)
-        cos[index, :tokens] = image_cos[0, :tokens]
-        sin[index, :tokens] = image_sin[0, :tokens]
-    return cos, sin
+    batch = grids.shape[0]
+    if batch == 0 or max_tokens == 0:
+        return (
+            torch.ones((batch, max_tokens, 1, rope_dim), device=device, dtype=torch.float32),
+            torch.zeros((batch, max_tokens, 1, rope_dim), device=device, dtype=torch.float32),
+        )
+    grids_long = grids.to(device=device, dtype=torch.long)
+    heights = grids_long[:, 0]
+    widths = grids_long[:, 1]
+    positions = torch.arange(max_tokens, device=device, dtype=torch.long)
+    if valid is None:
+        valid = positions[None, :] < (heights * widths)[:, None]
+    safe_widths = widths.clamp_min(1)
+    hpos = (positions[None, :] // safe_widths[:, None]).masked_fill(~valid, 0)
+    wpos = (positions[None, :] % safe_widths[:, None]).masked_fill(~valid, 0)
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float32, device=device) / rope_dim))
+    freqs = (torch.stack((hpos, wpos), dim=-1).unsqueeze(-1).float() * inv_freq).flatten(2)
+    return freqs.cos().unsqueeze(2), freqs.sin().unsqueeze(2)
+
+
+def _vision_attention_mask(valid: torch.Tensor) -> torch.Tensor:
+    if valid.ndim == 4:
+        return valid
+    return valid[:, None, :, None] & valid[:, None, None, :]
 
 
 class PatchEmbed(Module):
@@ -154,7 +188,7 @@ class VisionAttention(Module):
         q = self.rotary(q, cos, sin).transpose(1, 2)
         k = self.rotary(k, cos, sin).transpose(1, 2)
         v = v.transpose(1, 2)
-        mask = valid[:, None, :, None] & valid[:, None, None, :]
+        mask = _vision_attention_mask(valid)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
         return self.wo(out.transpose(1, 2).reshape(n, p, dim))
 
@@ -248,43 +282,93 @@ class ImageAligner(Module):
             sharding_config=vision_invariant_linear_sharding_config(),
         ).build()
 
-    def forward(self, x, grids, *, patch_indices=None):
+    def _forward_uniform(self, x: torch.Tensor, height: int, width: int) -> torch.Tensor:
+        ratio = self.downsample_ratio
+        batch, _, dim = x.shape
+        sample = x[:, : height * width].reshape(batch, height, width, dim)
+        pad_h = (-height) % ratio
+        pad_w = (-width) % ratio
+        if pad_h or pad_w:
+            sample = F.pad(sample, (0, 0, 0, pad_w, 0, pad_h))
+        out_h, out_w = (height + pad_h) // ratio, (width + pad_w) // ratio
+        features = sample.reshape(batch, out_h, ratio, out_w, ratio, dim).permute(0, 1, 3, 5, 2, 4)
+        features = features.reshape(batch * out_h * out_w, dim * ratio * ratio)
+        return self.w2(F.gelu(self.w1(features))).view(batch, out_h * out_w, self.w2.out_features)
+
+    def forward(self, x, grids, *, patch_indices=None, grid_hw: tuple[int, int] | None = None):
         ratio = self.downsample_ratio
         if patch_indices is not None:
             # Match unfold's channel-major order and zero padding at grid edges.
-            patches = x.index_select(0, patch_indices.clamp_min(0).flatten())
-            patches = patches.view(*patch_indices.shape, x.shape[-1])
-            patches = patches.masked_fill(patch_indices.unsqueeze(-1) < 0, 0)
+            x_padded = torch.cat((x.new_zeros((1, x.shape[-1])), x), dim=0)
+            gather_idx = torch.where(patch_indices >= 0, patch_indices.to(torch.long) + 1, 0)
+            patches = F.embedding(gather_idx, x_padded, padding_idx=0)
             features = patches.transpose(1, 2).flatten(1)
             return self.w2(F.gelu(self.w1(features)))
-        if x.shape[0] == 1:
-            height, width = (int(value) for value in grids[0].tolist())
-            sample = x[0, : height * width].view(height, width, -1).permute(2, 0, 1)
-            sample = F.pad(sample, (0, -width % ratio, 0, -height % ratio))
-            sample = F.unfold(sample.unsqueeze(0), ratio, stride=ratio).squeeze(0).transpose(0, 1)
-            return self.w2(F.gelu(self.w1(sample))).unsqueeze(0)
 
-        outputs = []
-        max_tokens = 0
-        grid_values = grids.to(device="cpu").tolist()
-        for sample, (height, width) in zip(x, grid_values, strict=True):
-            height = int(height)
-            width = int(width)
-            sample = sample[: height * width].view(height, width, -1).permute(2, 0, 1)
-            pad_h = (-height) % ratio
-            pad_w = (-width) % ratio
-            if pad_h or pad_w:
-                sample = F.pad(sample, (0, pad_w, 0, pad_h))
-            out_h, out_w = sample.shape[-2] // ratio, sample.shape[-1] // ratio
-            sample = sample.view(sample.shape[0], out_h, ratio, out_w, ratio)
-            sample = sample.permute(1, 3, 0, 2, 4).reshape(out_h * out_w, -1)
-            sample = self.w2(F.gelu(self.w1(sample)))
-            outputs.append(sample)
-            max_tokens = max(max_tokens, sample.shape[0])
-        result = x.new_zeros((len(outputs), max_tokens, self.w2.out_features))
-        for idx, sample in enumerate(outputs):
-            result[idx, : sample.shape[0]] = sample
-        return result
+        batch, max_patches, dim = x.shape
+        in_dim = dim * ratio * ratio
+        if batch == 0:
+            empty = self.w2(F.gelu(self.w1(x.new_empty((0, in_dim)))))
+            return empty.view(0, 0, self.w2.out_features) + x.sum().to(empty.dtype) * 0
+        if batch == 1:
+            height, width = grid_hw if grid_hw is not None else tuple(int(value) for value in grids[0].tolist())
+            return self._forward_uniform(x, height, width)
+
+        grids_long = grids.to(device=x.device, dtype=torch.long)
+        heights = grids_long[:, 0]
+        widths = grids_long[:, 1]
+        out_h = (heights + ratio - 1) // ratio
+        out_w = (widths + ratio - 1) // ratio
+        out_counts = out_h * out_w
+        min_h, max_h, min_w, max_w, max_tokens, total_tokens = torch.stack(
+            (heights.min(), heights.max(), widths.min(), widths.max(), out_counts.max(), out_counts.sum())
+        ).tolist()
+        if total_tokens == 0:
+            empty = self.w2(F.gelu(self.w1(x.new_empty((0, in_dim)))))
+            return empty.new_zeros((batch, 0, self.w2.out_features)) + (x.sum().to(empty.dtype) * 0 + empty.sum() * 0)
+        if min_h == max_h and min_w == max_w:
+            return self._forward_uniform(x, min_h, min_w)
+
+        x_padded = torch.cat((x.new_zeros((1, dim)), x.reshape(batch * max_patches, dim)), dim=0)
+        offsets = torch.arange(ratio, device=x.device, dtype=torch.long)
+        if total_tokens == batch * max_tokens:
+            token_pos = torch.arange(max_tokens, device=x.device, dtype=torch.long)
+            oh = token_pos[None, :] // out_w[:, None]
+            ow = token_pos[None, :] % out_w[:, None]
+            rows = oh[:, :, None, None] * ratio + offsets[None, None, :, None]
+            cols = ow[:, :, None, None] * ratio + offsets[None, None, None, :]
+            in_bounds = (rows < heights[:, None, None, None]) & (cols < widths[:, None, None, None])
+            base = (torch.arange(batch, device=x.device, dtype=torch.long) * max_patches)[:, None, None, None]
+            raw_idx = base + rows * widths[:, None, None, None] + cols + 1
+            gather_idx = torch.where(in_bounds, raw_idx, 0).reshape(batch * max_tokens, ratio * ratio)
+            patches = F.embedding(gather_idx, x_padded, padding_idx=0)
+            features = patches.transpose(1, 2).flatten(1)
+            return self.w2(F.gelu(self.w1(features))).view(batch, max_tokens, self.w2.out_features)
+
+        ends = out_counts.cumsum(0)
+        starts = ends - out_counts
+        flat_t = torch.arange(total_tokens, device=x.device, dtype=torch.long)
+        img_idx = torch.searchsorted(ends, flat_t, right=True)
+        local_t = flat_t - starts.index_select(0, img_idx)
+        img_h = heights.index_select(0, img_idx)
+        img_w = widths.index_select(0, img_idx)
+        img_out_w = out_w.index_select(0, img_idx)
+        oh = local_t // img_out_w
+        ow = local_t % img_out_w
+        rows = oh[:, None, None] * ratio + offsets[None, :, None]
+        cols = ow[:, None, None] * ratio + offsets[None, None, :]
+        in_bounds = (rows < img_h[:, None, None]) & (cols < img_w[:, None, None])
+        raw_idx = (img_idx * max_patches)[:, None, None] + rows * img_w[:, None, None] + cols + 1
+        gather_idx = torch.where(in_bounds, raw_idx, 0).reshape(total_tokens, ratio * ratio)
+        patches = F.embedding(gather_idx, x_padded, padding_idx=0)
+        features = patches.transpose(1, 2).flatten(1)
+        aligned = self.w2(F.gelu(self.w1(features)))
+        dst_idx = img_idx * max_tokens + local_t
+        return (
+            aligned.new_zeros((batch * max_tokens, aligned.shape[-1]))
+            .index_copy(0, dst_idx, aligned)
+            .view(batch, max_tokens, aligned.shape[-1])
+        )
 
 
 class DeepSeekV41VisionEncoder(Module):
@@ -346,9 +430,10 @@ class DeepSeekV41VisionEncoder(Module):
             width = grids[0, 1]
             rope_dim = self.dim // self.num_heads // 2
             cos, sin = _vision_rope_from_positions(position // width, position % width, rope_dim, self.rope_theta)
+            cos, sin = cos.squeeze(0), sin.squeeze(0)
             valid = torch.ones_like(position, dtype=torch.bool)
             for block in self.blocks:
-                x = block(x, cos.squeeze(0), sin.squeeze(0), valid)
+                x = block(x, cos, sin, valid)
             return self.aligner(self.norm(x), grids, patch_indices=patch_indices)
 
         if patches.shape[0] == 1:
@@ -362,13 +447,15 @@ class DeepSeekV41VisionEncoder(Module):
             for block in self.blocks:
                 x = block(x, cos, sin, valid)
             x = self.norm(x)
-            return self.aligner(x.unsqueeze(0), grids).clone()
+            return self.aligner(x.unsqueeze(0), grids, grid_hw=(height, width))
 
         x = self.patch_embed(patches)
-        num_patches = (grids[:, 0] * grids[:, 1]).to(torch.long)
-        valid = torch.arange(x.shape[1], device=x.device)[None, :] < num_patches[:, None]
+        grids_long = grids.to(device=x.device, dtype=torch.long)
+        num_patches = grids_long[:, 0] * grids_long[:, 1]
+        valid = torch.arange(x.shape[1], device=x.device, dtype=torch.long)[None, :] < num_patches[:, None]
+        attn_mask = _vision_attention_mask(valid)
         rope_dim = self.dim // self.num_heads // 2
-        cos, sin = _vision_rope_batch(grids, x.shape[1], rope_dim, self.rope_theta, x.device)
+        cos, sin = _vision_rope_batch(grids_long, x.shape[1], rope_dim, self.rope_theta, x.device, valid=valid)
         for block in self.blocks:
-            x = block(x, cos, sin, valid)
-        return self.aligner(self.norm(x), grids)
+            x = block(x, cos, sin, attn_mask)
+        return self.aligner(self.norm(x), grids_long)

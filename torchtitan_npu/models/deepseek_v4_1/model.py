@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
+import torch.nn.functional as F
 import torch_remat as remat
 from torch import nn
 from torch._dynamo.decorators import mark_unbacked
@@ -696,8 +697,6 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         image_patch_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the tower and write its features into the token embeddings."""
-        from .vision.data import scatter_image_features
-
         if pixel_values.ndim == 4:
             pixel_values = pixel_values.flatten(0, 1)
         if image_grid.ndim == 3:
@@ -706,22 +705,31 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         if token_types is not None:
             hidden = self.image_marker_embeddings(hidden, token_types)
         visual = self.vision_encoder(pixel_values, image_grid, patch_indices=image_patch_indices)
+        has_feature = image_feature_indices >= 0
         if image_patch_indices is not None:
-            features = visual.index_select(0, image_feature_indices.clamp_min(0)).to(hidden.dtype)
-            return torch.where(image_feature_indices.unsqueeze(-1) >= 0, features, hidden)
-        ratio = self.vision_encoder.aligner.downsample_ratio
-        counts = ((image_grid[:, 0].to(torch.long) + ratio - 1) // ratio) * (
-            (image_grid[:, 1].to(torch.long) + ratio - 1) // ratio
-        )
-        flat_visual = (
-            torch.cat(
-                [features[: int(count)] for features, count in zip(visual, counts.tolist(), strict=True)],
-                dim=0,
-            )
-            if counts.numel()
-            else visual.new_empty((0, visual.shape[-1]))
-        )
-        return scatter_image_features(hidden, flat_visual, image_feature_indices)
+            visual_2d = visual
+            lookup = torch.where(has_feature, image_feature_indices.to(torch.long) + 1, 0)
+        elif visual.shape[0] == 0 or visual.shape[1] == 0:
+            return hidden + visual.sum().to(hidden.dtype) * 0
+        elif visual.shape[0] == 1:
+            visual_2d = visual[0]
+            lookup = torch.where(has_feature, image_feature_indices.to(torch.long) + 1, 0)
+        else:
+            ratio = self.vision_encoder.aligner.downsample_ratio
+            grid_long = image_grid.to(device=visual.device, dtype=torch.long)
+            counts = ((grid_long[:, 0] + ratio - 1) // ratio) * ((grid_long[:, 1] + ratio - 1) // ratio)
+            ends = counts.cumsum(0)
+            starts = ends - counts
+            clamped = image_feature_indices.to(device=visual.device, dtype=torch.long).clamp_min(0)
+            img_idx = torch.searchsorted(ends, clamped, right=True)
+            img_starts = starts.index_select(0, img_idx.reshape(-1)).view_as(img_idx)
+            padded_idx = img_idx * visual.shape[1] + (clamped - img_starts)
+            lookup = torch.where(has_feature, padded_idx + 1, 0)
+            visual_2d = visual.reshape(-1, visual.shape[-1])
+        visual_cast = visual_2d.to(hidden.dtype)
+        padded_visual = torch.cat((visual_cast.new_zeros((1, visual_cast.shape[-1])), visual_cast), dim=0)
+        features = F.embedding(lookup, padded_visual, padding_idx=0)
+        return torch.where(has_feature.unsqueeze(-1), features, hidden)
 
     def forward(  # pyrefly: ignore [bad-override]
         self,
