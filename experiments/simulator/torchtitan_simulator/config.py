@@ -380,10 +380,12 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
             optimizer.name = simulation.optimizer_name
         return
     if (
-        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1"}
+        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3"}
         or getattr(optimizer, "_muon_profile", None) is None
     ):
-        raise ValueError("Muon simulation requires a DeepSeek-V4 or DeepSeek-V4.1 recipe with a native Muon profile")
+        raise ValueError(
+            "Muon simulation requires a DeepSeek-V4, DeepSeek-V4.1 or Kimi-K3 recipe with a native Muon profile"
+        )
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:
