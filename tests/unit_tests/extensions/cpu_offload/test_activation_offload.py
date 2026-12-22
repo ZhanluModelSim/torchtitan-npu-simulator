@@ -814,3 +814,77 @@ def test_finish_group_skips_resharded_zero_storage_tensors(offload_module, compi
     assert tok_valid.name in backend.host
     assert tok_valid.name in manager._live_names
     manager.close()
+
+
+def test_collect_compiled_targets_prefers_llm_layers_over_vision_blocks(offload_module):
+    """Compiled target discovery selects decoder ``model.layers`` and excludes vision blocks."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, CheckpointWrapper
+
+    module, _ = offload_module
+
+    class _CompiledBlock(nn.Module):
+        def _compiled_call_impl(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _MultimodalModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleDict({str(i): _CompiledBlock() for i in range(4)})
+            self.vision_encoder = nn.ModuleList(
+                [
+                    CheckpointWrapper(
+                        _CompiledBlock(),
+                        checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                    )
+                    for _ in range(3)
+                ]
+            )
+            for block in self.vision_encoder:
+                block._compiled_call_impl = lambda x: x  # type: ignore[attr-defined]
+
+    model = _MultimodalModel()
+    targets = module.ActivationBoundaryOffload._collect_compiled_targets([model])
+    assert len(targets) == 4
+    assert targets == list(model.layers.values())
+
+
+def test_compiled_static_param_ptr_cache_hits_and_invalidates_on_storage_change(offload_module):
+    """Compiled offload caches layer parameter pointers and refreshes when storage changes."""
+    module, _ = offload_module
+
+    class _Layer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(4, 4))
+
+        def _compiled_call_impl(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.weight
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleDict({"0": _Layer()})
+
+    model = _Model()
+    layer = model.layers["0"]
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=True, compiled=True, skip_last_layers=0)
+    assert manager.install([model]) == 1
+
+    x = torch.randn(4, 4, requires_grad=True)
+    with manager.microbatch():
+        _ = layer._compiled_call_impl(x)
+    assert id(layer) in manager._static_module_ptrs_cache
+    old_key, old_ptrs = manager._static_module_ptrs_cache[id(layer)]
+    assert layer.weight.untyped_storage().data_ptr() in old_ptrs
+
+    # Replacing parameter tensor with new storage invalidates the cached pointer set.
+    layer.weight = nn.Parameter(torch.randn(4, 4))
+    with manager.microbatch():
+        _ = layer._compiled_call_impl(x)
+    new_key, new_ptrs = manager._static_module_ptrs_cache[id(layer)]
+    assert new_key != old_key
+    assert layer.weight.untyped_storage().data_ptr() in new_ptrs
+
+    manager.close()
+    assert not manager._static_module_ptrs_cache
+    assert not manager._active_static_ptrs

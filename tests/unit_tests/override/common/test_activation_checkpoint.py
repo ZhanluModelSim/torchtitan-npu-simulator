@@ -369,3 +369,69 @@ def test_save_mm_shapes_preserves_every_second_mm_parity_in_fwd_and_recompute(mo
             edits="+torch.ops.npu.npu_grouped_matmul.default",
             save_moe_gmm_w1_w3=True,
         )
+
+
+def test_update_save_ops_skip_last_layers_generic_and_passthrough():
+    """skip_last_layers works on arbitrary model.layers without affecting extension blocks."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
+
+    from torchtitan_npu.override.common.activation_checkpoint import _no_recompute_passthrough
+
+    class _CountingBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = torch.nn.Linear(4, 4, bias=False)
+            self.calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            return self.fc(x)
+
+    class _GenericModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            # Non-sequential / PP-style layer keys prove no hardcoded indexing assumption.
+            self.layers = torch.nn.ModuleDict(
+                {
+                    "10": _CountingBlock(),
+                    "11": _CountingBlock(),
+                    "stage_a": _CountingBlock(),
+                    "stage_b": _CountingBlock(),
+                }
+            )
+            self.aux_block = _CountingBlock()
+
+    with pytest.raises(ValueError, match="skip_last_layers must be >= 0"):
+        update_save_ops(SelectiveAC.Config(), skip_last_layers=-1)
+
+    model = _GenericModel()
+    cfg = update_save_ops(SelectiveAC.Config(), skip_last_layers=2)
+    policy = cfg.build()
+    policy.apply(model)
+
+    for key in ("10", "11"):
+        wrapped = model.layers[key]
+        assert isinstance(wrapped, CheckpointWrapper)
+        assert wrapped.checkpoint_fn.func is not _no_recompute_passthrough
+
+    for key in ("stage_a", "stage_b"):
+        wrapped = model.layers[key]
+        assert isinstance(wrapped, CheckpointWrapper)
+        assert wrapped.checkpoint_fn.func is _no_recompute_passthrough
+
+    # Forward + backward on skipped block executes only once (no recompute) and strips checkpoint kwargs.
+    x = torch.randn(2, 4, requires_grad=True)
+    tail_block = model.layers["stage_b"]
+    out = tail_block.checkpoint_fn(
+        tail_block._checkpoint_wrapped_module,
+        x,
+        use_reentrant=False,
+        respect_saved_tensors_hooks=True,
+    )
+    out.sum().backward()
+    assert tail_block._checkpoint_wrapped_module.calls == 1
+
+    # Post-apply extension block wrapping is unaffected (skip state cleared after apply()).
+    wrapped_aux = policy._wrap_block(model.aux_block, base_fqn="aux.blocks.0")
+    assert isinstance(wrapped_aux, CheckpointWrapper)
+    assert wrapped_aux.checkpoint_fn.func is not _no_recompute_passthrough

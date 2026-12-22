@@ -123,3 +123,121 @@ def test_trainer_counts_packed_flops_in_the_current_dp_window(monkeypatch):
     assert len(reductions) == 1
     assert 8 * (12 + 21) * cost > torch.iinfo(torch.int64).max
     assert trainer.metrics_processor.num_flops_per_token == 100 + (12 + 21) * cost // 12
+
+
+def test_trainer_fsdp_keep_unsharded_across_ga_and_generic_root(monkeypatch):
+    from torch.distributed.fsdp import FSDPModule
+
+    from torchtitan_npu.config.configs import TrainingConfig
+
+    class _FakeFSDP(torch.nn.Module, FSDPModule):
+        def __new__(cls, *args: Any, **kwargs: Any):
+            return object.__new__(cls)
+
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+            self.calls: list[bool] = []
+
+        def set_reshard_after_backward(self, reshard_after_backward: bool) -> None:
+            self.calls.append(reshard_after_backward)
+
+    block0, block1, emb = _FakeFSDP("b0"), _FakeFSDP("b1"), _FakeFSDP("emb")
+    child_fsdp = _FakeFSDP("b0_child")
+    block0.child = child_fsdp
+    emb_child = _FakeFSDP("emb_child")
+    emb.child = emb_child
+    transformer_model = types.SimpleNamespace(layers={"0": block0, "1": block1}, tok_embeddings=emb)
+    root_fsdp_model = _FakeFSDP("root")
+
+    trainer: Any = object.__new__(trainer_module.TrainerEx)
+    trainer.config = types.SimpleNamespace(
+        training=TrainingConfig(fsdp_keep_unsharded_across_ga=True, skip_guard_eval_after_step=0)
+    )
+    trainer.model_parts = [transformer_model, root_fsdp_model]
+    trainer.gradient_accumulation_steps = 3
+    trainer.anticipatory_schedule = None
+    trainer.activation_offload = None
+    trainer._sdc = types.SimpleNamespace(finalize_sdc_step=lambda: None)
+    trainer._ga_mb_idx = 0
+
+    monkeypatch.setattr(trainer_module.Trainer, "forward_backward_step", lambda self, *a, **kw: "ok")
+    for _ in range(3):
+        assert trainer.forward_backward_step() == "ok"
+
+    assert block0.calls == [False, False, True]
+    assert child_fsdp.calls == [False, False, True]
+    assert block1.calls == [False, False, True]
+    assert emb.calls == [False, False, True]
+    assert emb_child.calls == []
+    assert root_fsdp_model.calls == [False, False, True]
+    assert trainer._ga_mb_idx == 0
+
+
+def test_trainer_skip_guard_eval_after_step_scopes_train_step(monkeypatch):
+    from torchtitan_npu.config.configs import TrainingConfig
+
+    with pytest.raises(ValueError, match="skip_guard_eval_after_step must be >= 0"):
+        TrainingConfig(skip_guard_eval_after_step=-1)
+
+    events: list[str] = []
+
+    class _FakeStance:
+        def __init__(self, stance: str, *, skip_guard_eval_unsafe: bool = False) -> None:
+            events.append(f"init:{stance}:{skip_guard_eval_unsafe}")
+
+        def __enter__(self) -> None:
+            events.append("enter")
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            events.append("exit")
+
+    should_fail = {"flag": False}
+
+    def _fake_train_step(self, batches):
+        events.append("train_step")
+        if should_fail["flag"]:
+            raise RuntimeError("boom")
+        return "step_done"
+
+    monkeypatch.setattr(torch.compiler, "set_stance", _FakeStance)
+    monkeypatch.setattr(trainer_module.Trainer, "train_step", _fake_train_step)
+
+    trainer: Any = object.__new__(trainer_module.TrainerEx)
+    trainer.config = types.SimpleNamespace(training=TrainingConfig(skip_guard_eval_after_step=2))
+    trainer.anticipatory_schedule = None
+    trainer.model_config = None
+    trainer._ga_mb_idx = 1
+    trainer._completed_train_steps = 0
+    trainer._guard_skip_logged = False
+
+    # Steps 1 and 2 run without skip_guard_eval_unsafe.
+    trainer._run_upstream_train_step(iter(()))
+    assert trainer._ga_mb_idx == 0
+    trainer._run_upstream_train_step(iter(()))
+    assert events == ["train_step", "train_step"]
+
+    # Step 3 scopes set_stance strictly around train_step and restores on exit.
+    events.clear()
+    trainer._run_upstream_train_step(iter(()))
+    assert events == ["init:default:True", "enter", "train_step", "exit"]
+
+    # Exceptions inside train_step still exit the stance context cleanly.
+    events.clear()
+    should_fail["flag"] = True
+    with pytest.raises(RuntimeError, match="boom"):
+        trainer._run_upstream_train_step(iter(()))
+    assert events == ["init:default:True", "enter", "train_step", "exit"]
+    assert trainer._completed_train_steps == 3
+
+
+def test_trainer_hooks_tolerate_missing_config_on_partial_instance(monkeypatch):
+    trainer: Any = object.__new__(trainer_module.TrainerEx)
+    trainer.anticipatory_schedule = None
+    trainer.activation_offload = None
+    trainer._sdc = types.SimpleNamespace(finalize_sdc_step=lambda: None)
+    monkeypatch.setattr(trainer_module.Trainer, "forward_backward_step", lambda self, *a, **kw: "ok")
+    monkeypatch.setattr(trainer_module.Trainer, "train_step", lambda self, batches: "step_done")
+
+    assert trainer.forward_backward_step() == "ok"
+    assert trainer._run_upstream_train_step(iter(())) == "step_done"

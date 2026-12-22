@@ -406,6 +406,22 @@ class TrainingConfig(_BaseTrainingConfig):
     ``0`` disables caching; ``-1`` allows unlimited retention.
     """
 
+    fsdp_keep_unsharded_across_ga: bool = False
+    """Keep FSDP2 parameters unsharded across the first GA-1 microbatches.
+
+    Pair with ``--parallelism.fsdp-reshard-after-forward never`` to reduce
+    per-step weight all-gathers during gradient accumulation.
+    """
+
+    skip_guard_eval_after_step: int = 0
+    """Scope ``with torch.compiler.set_stance("default", skip_guard_eval_unsafe=True)``
+    around each ``train_step`` after this many completed training steps on fixed-shape
+    static graphs.
+
+    ``0`` (default) disables guard skipping; keep ``0`` for dynamic or
+    heterogeneous graphs.
+    """
+
     extension: TrainingExtensionConfig = field(
         default_factory=TrainingExtensionConfig,
     )
@@ -428,6 +444,8 @@ class TrainingConfig(_BaseTrainingConfig):
             )
         if self.novaswap_pinned_cache_gb < -1:
             raise ValueError(f"novaswap_pinned_cache_gb must be >= -1, got {self.novaswap_pinned_cache_gb}")
+        if self.skip_guard_eval_after_step < 0:
+            raise ValueError(f"skip_guard_eval_after_step must be >= 0, got {self.skip_guard_eval_after_step}")
 
 
 @dataclass(kw_only=True, slots=True)

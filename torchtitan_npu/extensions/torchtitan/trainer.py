@@ -7,6 +7,7 @@
 # this import before the remaining extension dependencies.
 # ruff: noqa: I001
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -265,6 +266,9 @@ class TrainerEx(Trainer):
         self._window_flops_tokens = 0
         self._flops_window_started_at: float | None = None
         self._parameter_flops_per_token: int | None = None
+        self._ga_mb_idx = 0
+        self._completed_train_steps = 0
+        self._guard_skip_logged = False
         self._sdc = config.sdc.build(
             trainer_config=config,
             model_parts=self.model_parts,
@@ -327,7 +331,55 @@ class TrainerEx(Trainer):
         scheduler.install(self.model_parts)
         return scheduler
 
+    @staticmethod
+    def _set_fsdp_reshard_after_backward(model_parts: list[Any], reshard: bool) -> int:
+        """Toggle FSDP2 ``reshard_after_backward`` on transformer blocks and embeddings."""
+        from torch.distributed.fsdp import FSDPModule
+
+        count = 0
+        seen: set[int] = set()
+
+        def _apply(module: Any, *, recurse: bool) -> None:
+            nonlocal count
+            targets = module.modules() if recurse and hasattr(module, "modules") else (module,)
+            for sub in targets:
+                if isinstance(sub, FSDPModule) and id(sub) not in seen:
+                    seen.add(id(sub))
+                    sub.set_reshard_after_backward(reshard)
+                    count += 1
+
+        for model in model_parts:
+            layers = getattr(model, "layers", None)
+            if layers is not None and hasattr(layers, "values"):
+                for block in layers.values():
+                    _apply(block, recurse=True)
+                tok_emb = getattr(model, "tok_embeddings", None)
+                if tok_emb is not None:
+                    _apply(tok_emb, recurse=False)
+            else:
+                _apply(model, recurse=True)
+        return count
+
+    def _skip_guard_eval_context(self) -> AbstractContextManager[Any]:
+        training_cfg = getattr(getattr(self, "config", None), "training", None)
+        after_step = int(getattr(training_cfg, "skip_guard_eval_after_step", 0))
+        completed = int(getattr(self, "_completed_train_steps", 0))
+        if after_step <= 0 or completed < after_step:
+            return nullcontext()
+        if not getattr(self, "_guard_skip_logged", False):
+            self._guard_skip_logged = True
+            logger.info("Enabled scoped skip_guard_eval_unsafe=True for train_step after step %d", completed)
+        return torch.compiler.set_stance("default", skip_guard_eval_unsafe=True)
+
     def forward_backward_step(self, *args: Any, **kwargs: Any) -> Any:
+        training_cfg = getattr(getattr(self, "config", None), "training", None)
+        if getattr(training_cfg, "fsdp_keep_unsharded_across_ga", False):
+            ga = int(getattr(self, "gradient_accumulation_steps", 1))
+            if ga > 1:
+                mb_idx = getattr(self, "_ga_mb_idx", 0)
+                is_last_mb = mb_idx >= (ga - 1)
+                self._set_fsdp_reshard_after_backward(self.model_parts, is_last_mb)
+                self._ga_mb_idx = (mb_idx + 1) % ga
         if self.anticipatory_schedule is not None:
             self.anticipatory_schedule.prepare_microbatch()
         activation_offload = getattr(self, "activation_offload", None)
@@ -344,10 +396,18 @@ class TrainerEx(Trainer):
         return result
 
     def _run_upstream_train_step(self, data_iterator):
-        if self.anticipatory_schedule is not None:
-            with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
-                return super().train_step(self.step_batches(batches))
-        return super().train_step(self.step_batches(data_iterator))
+        self._ga_mb_idx = 0
+        try:
+            with self._skip_guard_eval_context():
+                if self.anticipatory_schedule is not None:
+                    with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
+                        result = super().train_step(self.step_batches(batches))
+                else:
+                    result = super().train_step(self.step_batches(data_iterator))
+        finally:
+            self._ga_mb_idx = 0
+        self._completed_train_steps = getattr(self, "_completed_train_steps", 0) + 1
+        return result
 
     def train_step(self, data_iterator):
         estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)

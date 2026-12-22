@@ -171,7 +171,9 @@ class BaseTrainingWeightWrapperTensor(TorchAOBaseTensor):
             dtype=tensor.dtype,
             layout=tensor.layout,
             device=tensor.device,
-            pin_memory=tensor.is_pinned() if not isinstance(tensor, DTensor) else False,
+            pin_memory=tensor.is_pinned()
+            if (tensor.device.type == "cpu" and not isinstance(tensor, DTensor))
+            else False,
             requires_grad=tensor.requires_grad,
         )
         return self

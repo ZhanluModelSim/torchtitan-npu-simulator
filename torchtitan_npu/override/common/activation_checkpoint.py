@@ -25,6 +25,10 @@ supports:
   (BF16 / ``all_block_fp8`` / ``mxfp8``) and ``npu.npu_grouped_matmul.default``
   (``all_hif8``); raises ``ValueError`` if neither operator is registered or if
   ``edits`` also modifies a grouped-matmul operator.
+* ``skip_last_layers``: skip recomputation on the last N transformer blocks in
+  ``model.layers`` (wrapping them in a zero-recompute passthrough
+  ``CheckpointWrapper`` to keep block discovery aligned with activation
+  offload), without affecting auxiliary extension blocks.
 
 Each entry in ``edits`` must start with ``+`` or ``-`` followed by a fully
 qualified op overload such as ``torch.ops.aten.bmm.default``. Installing the
@@ -37,11 +41,15 @@ Import it through ``--override.imports`` together with
 """
 
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+    CheckpointImpl,
+    CheckpointWrapper,
+    checkpoint_wrapper,
+)
 from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from torchtitan.config import derive, override
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
@@ -238,6 +246,13 @@ class _FineGrainedSavePolicy:
         return CheckpointPolicy.PREFER_RECOMPUTE
 
 
+def _no_recompute_passthrough(module: nn.Module, *args: Any, **kwargs: Any) -> Any:
+    """Invoke ``module`` directly without activation recomputation."""
+    kwargs.pop("use_reentrant", None)
+    kwargs.pop("respect_saved_tensors_hooks", None)
+    return module(*args, **kwargs)
+
+
 class SelectiveACWithSaveOpEdits(SelectiveAC):
     """Selective AC whose save policy is customized through typed config options."""
 
@@ -246,6 +261,7 @@ class SelectiveACWithSaveOpEdits(SelectiveAC):
         save_op_edits: list[str] = field(default_factory=list)
         save_mm_shapes_by_fqns: list[str] = field(default_factory=list)
         save_moe_gmm_w1_w3: bool = False
+        skip_last_layers: int = 0
 
     def get_save_ops(self) -> set:
         save_ops = set(super().get_save_ops())
@@ -258,7 +274,27 @@ class SelectiveACWithSaveOpEdits(SelectiveAC):
                 save_ops.discard(op)
         return save_ops
 
+    def apply(self, model: nn.Module) -> None:
+        config = cast("SelectiveACWithSaveOpEdits.Config", self.config)
+        if config.skip_last_layers <= 0:
+            super().apply(model)
+            return
+        layers = model.get_submodule("layers")
+        children = list(layers.named_children())
+        ac_count = max(len(children) - config.skip_last_layers, 0)
+        self._skip_ac_fqns: frozenset[str] = frozenset(f"layers.{layer_id}" for layer_id, _ in children[ac_count:])
+        try:
+            super().apply(model)
+        finally:
+            self._skip_ac_fqns = frozenset()
+
     def _wrap_block(self, module, *, base_fqn=None):
+        if base_fqn is not None and base_fqn in getattr(self, "_skip_ac_fqns", ()):
+            return CheckpointWrapper(
+                module,
+                checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                checkpoint_fn=_no_recompute_passthrough,
+            )
         config = cast("SelectiveACWithSaveOpEdits.Config", self.config)
         if not config.save_mm_shapes_by_fqns and not config.save_moe_gmm_w1_w3:
             return super()._wrap_block(module, base_fqn=base_fqn)
@@ -315,7 +351,7 @@ class SelectiveACWithSaveOpEdits(SelectiveAC):
     target=SelectiveAC.Config,
     description=(
         "Customize selective activation-checkpointing save ops, FQN-selected matmul shapes, "
-        "and MoE grouped-matmul W1/W3 saving"
+        "MoE grouped-matmul W1/W3 saving, and optional tail-layer recompute skipping"
     ),
 )
 def update_save_ops(
@@ -323,13 +359,18 @@ def update_save_ops(
     edits: list[str] | str | None = None,
     save_mm_shapes_by_fqns: list[str] | str | None = None,
     save_moe_gmm_w1_w3: bool = False,
+    skip_last_layers: int = 0,
 ) -> SelectiveACWithSaveOpEdits.Config:
     """Install the editing policy; all options default to empty (a no-op).
 
     ``save_moe_gmm_w1_w3`` supports ``aten._grouped_mm.default`` (BF16 / MX /
     Block-FP8) and ``npu.npu_grouped_matmul.default`` (HiF8), and cannot be
     combined with ``edits`` targeting either grouped-matmul operator.
+    ``skip_last_layers`` skips recomputation on the trailing N layers of
+    ``model.layers`` while preserving ``CheckpointWrapper`` discovery.
     """
+    if skip_last_layers < 0:
+        raise ValueError(f"skip_last_layers must be >= 0, got {skip_last_layers}")
     parsed_edits = _parse_edits(edits)
     if save_moe_gmm_w1_w3 and any(entry[1:] in _GMM_OP_NAMES for entry in parsed_edits):
         raise ValueError(
@@ -342,4 +383,5 @@ def update_save_ops(
         save_op_edits=parsed_edits,
         save_mm_shapes_by_fqns=_parse_fqns(save_mm_shapes_by_fqns, param_name="save_mm_shapes_by_fqns"),
         save_moe_gmm_w1_w3=save_moe_gmm_w1_w3,
+        skip_last_layers=skip_last_layers,
     )

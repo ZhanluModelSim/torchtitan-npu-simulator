@@ -1,6 +1,6 @@
 # DeepSeek-V4 training examples
 
-本目录只保留少量稳定入口，模型规模、序列长度、并行策略和量化方式优先通过 CLI 覆盖，不为每一种组合新增独立脚本。
+本目录只保留少量稳定入口，模型规模、序列长度、并行策略和量化方式优先通过 CLI 覆盖，不为每一种组合新增独立脚本；性能与显存实测台账见 [BENCHMARK.md](BENCHMARK.md)。
 
 ## 入口关系
 
@@ -62,6 +62,16 @@ A5 debug 入口在 A3 基线上启用 block-FP8 量化与 selective activation c
 ```sh
 bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5.sh \
   --training.steps 10
+```
+
+A5 性能优化入口（`deepseek_v4_flash_8p_cpt_4k_a5_perf.sh`）基于 `4k_a5.sh` 封装，默认开启
+负载均衡 MoE 路由、`MBS=2`、`fsdp-reshard-after-forward never` + 跨 GA 权重复用、SelectiveAC 尾 6 层
+免重算（`skip_last_layers=6`）配合编译态 NovaSwap 激活卸载、DistMuon `swap_optimizer`（2 驻留组 /
+512 MiB 上限）及异步 DataLoader（常规自然路由训练与精度对齐请继续使用 `4k_a5.sh`）：
+
+```sh
+bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5_perf.sh \
+  --training.steps 12 --lr-scheduler.total-steps 12
 ```
 
 A3 入口的并行与训练参数可用环境变量覆盖（默认值不变）：`TP`、`PP`、`EP`、`CP`、`DP_SHARD`、`SEQ_LEN`、`MBS`、`GBS`、`STEPS`；A5 入口继承这些覆盖，默认 `MBS=2`，另提供 `AC_MODE`（默认 `selective`，可选 `full`、`memory-budget`、`none`）。QAT 变体复用 A5 入口并追加 MXFP4 QAT：

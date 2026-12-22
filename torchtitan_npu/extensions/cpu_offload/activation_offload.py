@@ -106,6 +106,8 @@ class ActivationBoundaryOffload:
         self._stats: Counter[str] = Counter()
         self._skips: Counter[str] = Counter()
         self._patched_forwards: list[tuple[CheckpointWrapper, Any, Any]] = []
+        self._static_module_ptrs_cache: dict[int, tuple[tuple[int, int, int, int, int, int], frozenset[int]]] = {}
+        self._active_static_ptrs: frozenset[int] = frozenset()
 
     @contextmanager
     def microbatch(self) -> Iterator[None]:
@@ -160,6 +162,8 @@ class ActivationBoundaryOffload:
                 if getattr(module, "_activation_boundary_offload", False):
                     delattr(module, "_activation_boundary_offload")
             self._patched_compiled.clear()
+            self._static_module_ptrs_cache.clear()
+            self._active_static_ptrs = frozenset()
             self._closed = True
 
     @staticmethod
@@ -202,6 +206,66 @@ class ActivationBoundaryOffload:
                 if isinstance(value, Tensor):
                     _add_ptrs(value)
 
+    @staticmethod
+    def _add_tensor_ptrs(tensor: Tensor, excl: set[int]) -> None:
+        flatten = getattr(tensor, "__tensor_flatten__", None)
+        if callable(flatten):
+            with suppress(RuntimeError, AttributeError, TypeError):
+                flattened = flatten()
+                if isinstance(flattened, tuple) and flattened and isinstance(flattened[0], (list, tuple)):
+                    for name in flattened[0]:
+                        if isinstance(name, str):
+                            inner = getattr(tensor, name, None)
+                            if isinstance(inner, Tensor) and inner is not tensor:
+                                ActivationBoundaryOffload._add_tensor_ptrs(inner, excl)
+        with suppress(RuntimeError, AttributeError):
+            ptr = tensor.untyped_storage().data_ptr()
+            if ptr:
+                excl.add(ptr)
+
+    @classmethod
+    def _first_tensor_ptr(cls, tensor: Tensor | None) -> int:
+        if tensor is None:
+            return 0
+        ptrs: set[int] = set()
+        cls._add_tensor_ptrs(tensor, ptrs)
+        return min(ptrs) if ptrs else 0
+
+    @classmethod
+    def _module_static_ptrs_key(cls, module: torch.nn.Module) -> tuple[int, int, int, int, int, int]:
+        params = tuple(module.parameters())
+        buffers = tuple(module.buffers())
+        first_p = cls._first_tensor_ptr(params[0]) if params else 0
+        last_p = cls._first_tensor_ptr(params[-1]) if len(params) > 1 else first_p
+        first_b = cls._first_tensor_ptr(buffers[0]) if buffers else 0
+        last_b = cls._first_tensor_ptr(buffers[-1]) if len(buffers) > 1 else first_b
+        return len(params), len(buffers), first_p, last_p, first_b, last_b
+
+    @classmethod
+    def _collect_module_static_ptrs(cls, module: torch.nn.Module) -> frozenset[int]:
+        ptrs: set[int] = set()
+        for tensor in (*module.parameters(), *module.buffers()):
+            cls._add_tensor_ptrs(tensor, ptrs)
+        return frozenset(ptrs)
+
+    @staticmethod
+    def _collect_output_keys(output: Any) -> tuple[bool, set[tuple[torch.device, int]]]:
+        """Flatten layer output once into (device, data_ptr) keys for O(1) alias checks."""
+        keys: set[tuple[torch.device, int]] = set()
+        try:
+            values = tree_flatten(output)[0]
+        except Exception:
+            return True, keys
+        for value in values:
+            if isinstance(value, Tensor):
+                try:
+                    keys.add((value.device, value.untyped_storage().data_ptr()))
+                except Exception:
+                    return True, keys
+            elif not isinstance(value, (type(None), bool, int, float, complex, str, bytes)):
+                return True, keys
+        return False, keys
+
     def _attach_backward_prefetch(self, out: Any) -> None:
         """Trigger H2D prefetch of the topmost offloaded layers as soon as backward starts."""
         if not self._groups:
@@ -227,17 +291,17 @@ class ActivationBoundaryOffload:
     def _collect_compiled_targets(model_parts: list[torch.nn.Module]) -> list[torch.nn.Module]:
         targets: list[torch.nn.Module] = []
         for model in model_parts:
-            for module in model.modules():
-                if isinstance(module, CheckpointWrapper) and callable(getattr(module, "_compiled_call_impl", None)):
-                    targets.append(module)
-        if targets:
-            return targets
-        for model in model_parts:
             layers = getattr(model, "layers", None)
             if isinstance(layers, torch.nn.ModuleDict):
                 for block in layers.values():
                     if isinstance(block, torch.nn.Module) and callable(getattr(block, "_compiled_call_impl", None)):
                         targets.append(block)
+        if targets:
+            return targets
+        for model in model_parts:
+            for module in model.modules():
+                if isinstance(module, CheckpointWrapper) and callable(getattr(module, "_compiled_call_impl", None)):
+                    targets.append(module)
         return targets
 
     @classmethod
@@ -257,11 +321,13 @@ class ActivationBoundaryOffload:
                 continue
             skip_offload = self._skip_last_layers > 0 and layer_idx >= len(targets) - self._skip_last_layers
             is_last = layer_idx == len(targets) - 1
+            mod_id = id(module)
 
             def wrapped_compiled_call(
                 *args: Any,
                 _orig: Callable[..., Any] = orig_compiled,
                 _module: torch.nn.Module = module,
+                _mod_id: int = mod_id,
                 _skip: bool = skip_offload,
                 _is_last: bool = is_last,
                 **kwargs: Any,
@@ -274,13 +340,31 @@ class ActivationBoundaryOffload:
                         self._attach_backward_prefetch(out)
                     return out
                 group = self._begin_group()
-                self._record_excluded_ptrs(_module, args, kwargs, group.excluded_ptrs)
+                key = self._module_static_ptrs_key(_module)
+                cached = self._static_module_ptrs_cache.get(_mod_id)
+                if cached is None or cached[0] != key:
+                    static_ptrs = self._collect_module_static_ptrs(_module)
+                    self._static_module_ptrs_cache[_mod_id] = (key, static_ptrs)
+                else:
+                    static_ptrs = cached[1]
+                self._active_static_ptrs = static_ptrs
+                if len(args) > 1 or kwargs:
+                    excl = group.excluded_ptrs
+                    for extra in (*args[1:], *kwargs.values()):
+                        if isinstance(extra, Tensor):
+                            self._add_tensor_ptrs(extra, excl)
+                        elif extra is not None and not isinstance(extra, (bool, int, float, str, bytes)):
+                            for value in tree_flatten(extra)[0]:
+                                if isinstance(value, Tensor):
+                                    self._add_tensor_ptrs(value, excl)
                 try:
                     with saved_tensors_hooks(self.pack, self.unpack):
                         output = _orig(*args, **kwargs)
                 except BaseException:
+                    self._active_static_ptrs = frozenset()
                     self._discard_group(group)
                     raise
+                self._active_static_ptrs = frozenset()
                 self._finish_group(group, output)
                 if _is_last:
                     self._attach_backward_prefetch(output)
@@ -439,12 +523,13 @@ class ActivationBoundaryOffload:
             reason = "too_small"
         elif not self._has_compact_activation_storage(value):
             reason = "unsafe_storage_or_parameter"
-        elif (
-            self._active_group
-            and self._active_group.excluded_ptrs
-            and value.untyped_storage().data_ptr() in self._active_group.excluded_ptrs
-        ):
-            reason = "excluded_param_or_shared_input"
+        elif self._active_group is not None:
+            static_ptrs = self._active_static_ptrs
+            dyn_ptrs = self._active_group.excluded_ptrs
+            if static_ptrs or dyn_ptrs:
+                ptr = value.untyped_storage().data_ptr()
+                if ptr in static_ptrs or ptr in dyn_ptrs:
+                    reason = "excluded_param_or_shared_input"
         if reason is not None:
             if self._generation == 1:
                 self._skips[reason] += 1
@@ -586,15 +671,19 @@ class ActivationBoundaryOffload:
             raise RuntimeError("activation checkpoint group is no longer active")
         self._active_group = None
         if self.compiled:
+            fail_closed, out_keys = self._collect_output_keys(output)
             pending = []
             for token in group.tokens:
                 tensor = token.tensor
-                if (
-                    tensor is None
-                    or token.duplicate
-                    or self._output_aliases(output, tensor)
-                    or not self._has_compact_activation_storage(tensor)
-                ):
+                if tensor is None or token.duplicate or fail_closed:
+                    self._remove_token(token)
+                    continue
+                try:
+                    t_key = (tensor.device, tensor.untyped_storage().data_ptr())
+                except Exception:
+                    self._remove_token(token)
+                    continue
+                if t_key in out_keys or not self._has_compact_activation_storage(tensor):
                     self._remove_token(token)
                     continue
                 pending.append(token)

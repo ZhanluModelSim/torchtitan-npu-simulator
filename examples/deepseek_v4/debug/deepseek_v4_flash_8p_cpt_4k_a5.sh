@@ -30,35 +30,17 @@ if [[ "${USE_GOLDEN:-0}" != "1" ]]; then
                                            torchtitan_npu.override.common.token_dispatcher.asc_deepep}"
 fi
 
-# Disable swap optimizer for better performance
-export OPTIMIZER_OVERRIDES=""
+# Disable swap optimizer by default
+export OPTIMIZER_OVERRIDES="${OPTIMIZER_OVERRIDES-}"
 
 # Activation Checkpoint strategy
 # Allowed values: selective | full | memory-budget | none (memory-budget requires compile).
 AC_MODE="${AC_MODE:-selective}"
 
-# A5 defaults to block-FP8 quantized training. Append
-# --extension.quantization.no-enable-quantized-training for BF16 training.
-#
-# fsdp-prequantize keeps the explicit whitelist below; weights are excluded
-# for one of two reasons:
-#   1) the dp-sharded dim0 breaks the 64-alignment the path requires (the
-#      runtime guard fails fast at startup);
-#   2) the FSDP mesh is size 1, so no all-gather runs: pre-quantizing saves no
-#      communication and only keeps an extra quantized copy of the weight
-#      resident. Here efsdp = dp_shard * cp * tp / ep = 1 (DP_SHARD=8, EP=8),
-#      which excludes the routed experts; add
-#      .moe.routed_experts.inner_experts back when an override makes efsdp > 1.
-#
-# At DP_SHARD=8 every listed entry is aligned (wkv dim0=512 -> 64 rows/rank);
-# at DP_SHARD=16 wkv shards to 32 rows, so drop the offending pattern from the
-# comma-joined argument (one argument, no spaces), e.g. excluding wkv:
-#   --extension.quantization.fsdp-prequantize-fqns \
-#   .attention.wq_a,.attention.wq_b,.attention.wo_a,.attention.wo_b,\
-#   .attention.indexer.wq_b,.moe.shared_experts.w1,.moe.shared_experts.w2,\
-#   .moe.shared_experts.w3,.moe.routed_experts.inner_experts
-# A user whitelist fails fast on any pattern absent from the model, so drop
-# the .moe.shared_experts.* entries on a model without shared experts.
+# Default to block-FP8 quantized training (append
+# --extension.quantization.no-enable-quantized-training for BF16).
+# fsdp-prequantize requires 64-aligned DP shards and FSDP mesh > 1
+# (excludes routed experts at DP_SHARD=EP=8; drop .attention.wkv at DP_SHARD=16).
 PREQUANTIZE_FQNS=(
     .attention.wq_a
     .attention.wq_b
@@ -84,28 +66,7 @@ QUANTIZATION_ARGS=(
     --extension.quantization.kv-norm-quantization.block-size 64
 )
 
-
-# To check performance under load-balanced MoE routing, uncomment the following block.
-#
-#
-# # Drop mm and bmm from the saved op list using update_save_ops override to avoid OOM
-# SELECTIVE_AC_SAVE_OP_EDITS=(
-#     -torch.ops.aten.bmm.default
-#     -torch.ops.aten.mm.default
-# )
-# if [[ "${AC_MODE}" == "selective" ]]; then
-#     SELECTIVE_AC_OVERRIDE="torchtitan_npu.override.common.activation_checkpoint.update_save_ops"
-#     if [[ ${#SELECTIVE_AC_SAVE_OP_EDITS[@]} -gt 0 ]]; then
-#         SELECTIVE_AC_SAVE_OP_EDITS_JOINED="$(IFS=,; printf '%s' "${SELECTIVE_AC_SAVE_OP_EDITS[*]}")"
-#         SELECTIVE_AC_OVERRIDE+="={\"edits\":\"${SELECTIVE_AC_SAVE_OP_EDITS_JOINED}\"}"
-#     fi
-#     CLI_OVERRIDES="${CLI_OVERRIDES:-} ${SELECTIVE_AC_OVERRIDE}"
-#     export CLI_OVERRIDES
-# fi
-#
-# export CLI_OVERRIDES="${CLI_OVERRIDES:-} --debug.moe-force-load-balance --training.local-batch-size 2"
-
-
+# For load-balanced MBS=2 performance benchmarking, use deepseek_v4_flash_8p_cpt_4k_a5_perf.sh.
 # Tyro treats activation-checkpoint:<mode> (AC_MODE) as a subcommand: it must
 # follow all regular options and override targets.
 exec bash "${SCRIPT_DIR}/deepseek_v4_flash_8p_cpt_4k_a3.sh" \
