@@ -494,18 +494,6 @@ def _simulate(simulation, timings: HostTimings):
             def forward_backward(*, input_dict, labels, global_valid_tokens):
                 with train_context():
                     with timings.measure(f"{execution}.forward"), compute_block("F"):
-                        predictions = model(**input_dict)
-                        if prepare_model_inputs is None:
-                            loss, _ = loss_fn(
-                                predictions,
-                                labels,
-                                global_valid_tokens,
-                                positions=input_dict["positions"],
-                                **teacher_loss_inputs,
-                            )
-                        else:
-                            loss = predictions
-
                         if family == "qwen3_5" and cp_mesh is not None:
                             # Native CP's forward pre-hook reads the positional
                             # token row, matching Trainer's model(tokens, ...) call.
@@ -515,13 +503,19 @@ def _simulate(simulation, timings: HostTimings):
                             )
                         else:
                             predictions = model(**input_dict)
-                        loss, _ = loss_fn(
-                            predictions,
-                            labels,
-                            global_valid_tokens,
-                            positions=input_dict["positions"],
-                            **teacher_loss_inputs,
-                        )
+                        if prepare_model_inputs is None:
+                            loss, _ = loss_fn(
+                                predictions,
+                                labels,
+                                global_valid_tokens,
+                                positions=input_dict["positions"],
+                                **teacher_loss_inputs,
+                            )
+                        else:
+                            # MotVLA-style models return the loss from their own
+                            # forward; prepare_simulation_inputs replaced the
+                            # synthetic batch above.
+                            loss = predictions
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
                 manifest, exemptions = _gradient_manifest(model, inactive_parameters)
