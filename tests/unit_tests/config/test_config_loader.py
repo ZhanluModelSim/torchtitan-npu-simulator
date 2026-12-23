@@ -8,11 +8,10 @@
 import sys
 import types
 
-import pytest
 from torchtitan.config import ConfigLoader
 from torchtitan.trainer import Trainer
 
-from torchtitan_npu.config import CompileConfig, OptimConfig, OptimizerConfig, TrainingConfig
+from torchtitan_npu.config import OptimConfig, OptimizerConfig, TrainingConfig
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 
 
@@ -29,14 +28,6 @@ def test_loader_converts_upstream_recipe_before_applying_launch_options(monkeypa
     assert isinstance(config.training, TrainingConfig)
     assert config.compile is None
     assert config.dump_folder == str(tmp_path)
-
-
-def test_trainer_rejects_model_compile_added_after_config_construction():
-    config = TrainerEx.Config(model=None)
-    config.compile = CompileConfig()
-
-    with pytest.raises(NotImplementedError, match="NPU model compilation"):
-        TrainerEx(config)
 
 
 def test_loader_preserves_upstream_ema_config(monkeypatch):

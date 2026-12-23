@@ -94,6 +94,36 @@ class TrainingEngineEx(TrainingEngine):
     _sdc: SDC | None = None
     activation_offload: "ActivationOffloadManager | None" = None
 
+    def _initialize_model(self, *, hf_assets_path: str, create_seed_checkpoint: bool = False) -> None:
+        compile_config = getattr(self.config, "compile", None)
+        if getattr(self.config, "_supports_graph_compile", False):
+            compile_config = None
+        if compile_config is not None:
+            # TODO: temporary bridge from config.compile.model to model.block_compile;
+            # the planned local compile path will supersede this approach.
+            if getattr(compile_config, "components", None):
+                raise ValueError(
+                    "Eager compile.components is unsupported; configure model.local_compile_regions instead."
+                )
+            model_compile = getattr(compile_config, "model", None)
+            if model_compile is not None and not create_seed_checkpoint:
+                if self.parallelism_context.pp_enabled:
+                    logger.warning("Eager model compile is not applied under pipeline parallelism; running eagerly.")
+                elif not hasattr(self.model_config, "block_compile"):
+                    logger.warning(
+                        "Eager model compile is not implemented for %s; running eagerly.",
+                        type(self.model_config).__name__,
+                    )
+                else:
+                    existing = getattr(self.model_config, "block_compile", None)
+                    if existing is not None and existing != model_compile:
+                        raise ValueError("Conflicting config.compile.model and model.block_compile configurations.")
+                    if existing is None:
+                        model_config = copy(self.model_config)
+                        setattr(model_config, "block_compile", model_compile)  # noqa: B010
+                        self.model_config = model_config
+        super()._initialize_model(hf_assets_path=hf_assets_path, create_seed_checkpoint=create_seed_checkpoint)
+
     def _non_pp_forward_backward_microbatch(self, **kwargs):
         if self.anticipatory_schedule is not None:
             self.anticipatory_schedule.prepare_microbatch()
@@ -149,8 +179,6 @@ class TrainerEx(Trainer):
 
                 if type(self.checkpointer) is native.TorchCheckpointingManager.Config:
                     self.checkpointer = derive(self.checkpointer, npu_native.TorchCheckpointingManager.Config)
-            if self.compile is not None and not self._supports_graph_compile:
-                raise NotImplementedError("NPU model compilation is not supported in the eager upgrade")
             # Single switch: ``--training.enable-cpu-offload`` drives both the
             # FSDP offload policy (read by parallelize) and, through this
             # carrier field, the optimizer-container selection in the
@@ -218,8 +246,6 @@ class TrainerEx(Trainer):
                         )
 
     def __init__(self, config: Config):
-        if config.compile is not None and not config._supports_graph_compile:
-            raise NotImplementedError("NPU model compilation is not supported in the eager upgrade")
         _validate_expert_replication(config)
         self.activation_offload: ActivationOffloadManager | None = None
         if getattr(config.training, "enable_activation_offload", False):

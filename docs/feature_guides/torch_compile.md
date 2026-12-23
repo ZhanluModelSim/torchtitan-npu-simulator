@@ -212,8 +212,10 @@ Dynamo 的 `use_recursive_dict_tags_for_guards`，加快已匹配子树的 guard
 ```
 
 `apply_local_compile()` 按进程绑定实现。训练中的 loss 函数和模型辅助函数使用同一注册机制，由各自的区域名
-独立启用。普通 `TrainerEx` 要求 `config.compile` 为 `None`，区域选择通过
-`config.model.local_compile_regions` 完成。GraphTrainer 使用独立的整步编译配置。
+独立启用。普通 `TrainerEx` 接受 `config.compile.model`，初始化时将其桥接到模型的 `block_compile`
+（DeepSeek-V4 / V4.1），在激活重算之后、FSDP 之前对 TransformerBlock 应用编译；函数级区域选择通过
+`config.model.local_compile_regions`
+完成。GraphTrainer 使用独立的整步编译配置。
 
 ### 5.3 AscendC AutoFuse 与 fallback
 
@@ -281,7 +283,7 @@ Dynamo 的 `use_recursive_dict_tags_for_guards`，加快已匹配子树的 guard
 | 本仓 | `torchtitan_npu/__init__.py` | 固定 patches、config、extensions 和 ops 的加载顺序 |
 | 本仓 | `torchtitan_npu/patches/torch_npu/device_copy.py` | NPU 异步 D2H 和 `device_put` 兼容 |
 | 本仓 | `torchtitan_npu/patches/torch_npu/inductor_runtime_estimation.py` | NPU runtime estimation 和 standalone compile 兼容 |
-| 本仓 | `torchtitan_npu/extensions/torchtitan/trainer.py` | NPU Trainer、量化转换与原生训练的 `config.compile` 校验 |
+| 本仓 | `torchtitan_npu/extensions/torchtitan/trainer.py` | NPU Trainer、量化转换与原生训练的 `config.compile` 应用 |
 | 上游 TorchTitan | `torchtitan.distributed.local_compile`、`torchtitan.models.base.model.BaseModel.parallelize` | 注册并绑定函数级编译区域 |
 | 外部依赖 | `torch_npu._inductor.ascendc` 与 CANN AutoFuse | NPU lowering、融合调度、tiling、Kernel 生成和编译 |
 
