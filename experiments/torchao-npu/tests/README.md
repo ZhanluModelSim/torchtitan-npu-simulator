@@ -11,8 +11,7 @@
 | `integration` | `integration_tests/` | MoE QAT 训练及 checkpoint 保存/恢复 | 手工执行，需要可用 NPU |
 | `npu` | 依次执行 `device_tests/`、`integration_tests/` | 上述两层 NPU 验证 | 手工执行，需要可用 NPU |
 
-主仓 UT 脚本依次运行主仓 `tests/unit_tests` 和实验包的 `cpu` 模式，两套测试均通过时作业才通过。设备和集成测试通过表中的手工入口运行。`_support/` 存放共享辅助代码。 [主仓 UT 脚本](../../../.ci/unit_test.sh)
-
+[主仓 UT 脚本](../../../.ci/unit_test.sh)在有 PR 清单时先运行实验包的 `cpu` 模式，再收集主仓单测。无清单时先运行主仓单测。两套测试均通过时作业才通过。单独运行本脚本的 `cpu` 模式时，可设置 `PR_FILELIST` 指定[变更文件清单](../../../docs/developer_guides/local_testing.md#按-pr-变更文件清单选择测试)。若清单未选中实验包单测且没有额外的 pytest 参数，脚本跳过安装，写入用例数为 0 的 JUnit 报告。仅当主仓 UT 脚本选中了会导入 TorchAO 的主仓单测时，空选的实验包入口仍会清理 CuTeDSL。设备和集成测试通过表中的手工入口运行。`_support/` 存放共享辅助代码。
 
 ## 环境准备
 

@@ -7,12 +7,13 @@
 # Run the selected integration suite. Pytest smoke runs in .ci/smoke_test.sh.
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/pr_filelist.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/setup_torchtitan.sh"
 _setup_npu_test_env
 
 # Both Qwen GDN cases require a Triton launcher that can compile the PyTorch headers with C++20.
 INTEGRATION_TESTS_START="$(date +%s)"
-"${PYTHON_BIN}" -m tests.integration_tests.run_tests \
+"${PYTHON_BIN}" -m tests.integration_tests.run_tests "${pr_args[@]}" \
     "${OUTPUT_DIR}" \
     --test_suite "${INTEGRATION_TEST_SUITE:-models}" \
     --exclude qwen3_5_debugmodel_1rank,qwen3_5_packed_sft_cp2 \

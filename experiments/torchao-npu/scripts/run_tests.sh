@@ -22,11 +22,12 @@ Modes:
 
 Environment:
   PYTHON_BIN               Python executable (default: python3.12)
+  PR_FILELIST              CPU change list, relative to the calling directory or absolute (optional)
   CANN_ENV_PATH            Optional CANN environment script (default: unset)
   TORCHAO_TEST_REPORT_DIR   Report directory (default: <repo>/test_reports/torchao-npu)
 
-Only this -h/--help entry skips setup. Mode arguments, including --collect-only,
-run after the experiment is installed and the environment is validated.
+Help and empty CPU PR selections without extra arguments skip setup.
+Explicit pytest options, including --collect-only, run after setup.
 See experiments/torchao-npu/tests/README.md for prerequisites and report handling.
 HELP
     exit 0
@@ -48,6 +49,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXPERIMENT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ROOT="$(cd "${EXPERIMENT_ROOT}/../.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python3.12}"
+if [[ "$MODE" == cpu && -n "${PR_FILELIST:-}" ]]; then
+    source "${PROJECT_ROOT}/.ci/pr_filelist.sh"
+fi
 cd "${PROJECT_ROOT}"
 # Record the final exit code even when dependency setup or device checks fail.
 REPORT_DIR="${TORCHAO_TEST_REPORT_DIR:-${PROJECT_ROOT}/test_reports/torchao-npu}"
@@ -77,6 +81,40 @@ trap _finish_test_run EXIT
 for suite in "${SUITES[@]}"; do
     rm -f -- "${REPORT_DIR}/${suite}.xml" "${REPORT_DIR}/${suite}.log"
 done
+
+# Main-repo TorchAO consumers need CuTeDSL cleanup even when this suite is empty.
+decision=RUN
+if [[ -n "${PR_FILELIST:-}" && "$MODE" == cpu && $# == 0 ]]; then
+    decision=$("${PYTHON_BIN}" - "$pr_filelist" <<'PY'
+import os
+import sys
+from tests.pr_test_mappings import FILE_SUITES, TORCHAO_ADAPTOR
+from tests.pr_test_selection import is_test, parse_filelist, select_for_changes
+
+paths = parse_filelist(sys.argv[1])
+root = FILE_SUITES["torchao_cpu"]
+files = {p.relative_to(root).as_posix() for p in root.rglob("*.py") if is_test(p)}
+decision, _ = select_for_changes("torchao_cpu", files, paths)
+if decision == "SKIP" and os.getenv("TORCHAO_MAIN_UT") == "1":
+    root = FILE_SUITES["unit"]
+    consumers = {p.relative_to(root).as_posix() for p in (root / TORCHAO_ADAPTOR).rglob("*.py") if is_test(p)}
+    consumers.update(("models/deepseek_v4/test_peft.py", "override/deepseek_v4/test_components.py"))
+    consumers.update(("extensions/mx_storage_reader/test_mx_loader.py", "extensions/experiment/moe_offload/test_packed_experts.py"))
+    if select_for_changes("unit", consumers, paths)[1]:
+        decision = "CLEAN_ONLY"
+print(decision)
+PY
+    )
+    if [[ "$decision" == SKIP || "$decision" == CLEAN_ONLY ]]; then
+        echo "PR file list selects no TorchAO CPU tests" | tee "${REPORT_DIR}/unit_tests.log"
+        echo '<testsuites><testsuite name="torchao_cpu" tests="0" failures="0" errors="0" skipped="0"/></testsuites>' > "${REPORT_DIR}/unit_tests.xml"
+        echo 'unit_tests=0' >> "${REPORT_DIR}/status-cpu.txt"
+        [[ "$decision" == CLEAN_ONLY ]] || exit 0
+    fi
+fi
+if [[ "$MODE" == cpu && -n "${PR_FILELIST:-}" ]]; then
+    set -- -p tests.conftest "${pr_args[@]}" "$@"
+fi
 
 # CI already sources CANN; manual runs can supply an environment-specific path.
 if [[ -n "${CANN_ENV_PATH:-}" ]]; then
@@ -116,6 +154,8 @@ if len(available) == 2:
     )
 print("CuTeDSL optional path disabled for TorchAO-NPU tests", flush=True)
 PY
+
+[[ "$decision" != CLEAN_ONLY ]] || exit 0
 
 # Install the checkout using the dependencies provided by the test environment.
 "${PYTHON_BIN}" -m pip install --no-deps --no-build-isolation -e "${EXPERIMENT_ROOT}"

@@ -4,10 +4,15 @@
 # LICENSE file in the root directory of this source tree.
 
 
-"""Shared pytest options and fixtures for smoke tests."""
+"""Shared pytest options, the PR file list collection hook, and fixtures for smoke tests."""
 
 import pytest
 import torch
+
+from tests.pr_test_mappings import FILE_SUITES
+from tests.pr_test_selection import REPO, parse_filelist, select_for_changes
+
+_DELIBERATE_SKIP = pytest.StashKey[bool]()
 
 
 def pytest_addoption(parser):
@@ -22,6 +27,36 @@ def pytest_addoption(parser):
         default=False,
         help="Run Triton smoke cases despite the known Torch >= 2.14 C++17/C++20 launcher incompatibility.",
     )
+    parser.addoption("--pr-filelist", type=parse_filelist, help="Select tests for a PR change list.")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Filter real pytest items after collect_ignore, import skips and CLI filters."""
+    paths = config.getoption("--pr-filelist")
+    if not paths:
+        return
+    deselected = []
+    for name, root in FILE_SUITES.items():
+        suite = REPO / root
+        collected = [item for item in items if item.path.is_relative_to(suite)]
+        if not collected:
+            continue
+        files = {item.path.relative_to(suite).as_posix() for item in collected}
+        decision, selected = select_for_changes(name, files, paths)
+        print(f"PR file list {name}: {decision}, retained {len(selected)}/{len(files)} files")
+        deselected.extend(item for item in collected if item.path.relative_to(suite).as_posix() not in selected)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        removed = set(deselected)
+        items[:] = [item for item in items if item not in removed]
+        config.stash[_DELIBERATE_SKIP] = not items
+
+
+def pytest_sessionfinish(session, exitstatus):
+    # Only an intentional SKIP of a nonempty collection is a successful empty run.
+    if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and session.config.stash.get(_DELIBERATE_SKIP, False):
+        session.exitstatus = pytest.ExitCode.OK
 
 
 @pytest.fixture(scope="session")

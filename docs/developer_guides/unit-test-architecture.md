@@ -35,4 +35,8 @@ tests/unit_tests/tooling/training_log_visualization/test_training_log_visualizat
 
 只要测试放在 `tests/unit_tests/`，现有 `.ci/unit_test.sh` 的 `pytest tests/unit_tests` 就能发现它；报告仍须单独标注 `tooling`，避免把 tooling 通过数写成产品覆盖。后续若保留其他目录外的测试，必须在对应 CI suite 显式列出执行路径，不能依赖开发者手工运行。
 
-`experiments/torchao-npu` 保留独立测试目录，通过 `scripts/run_tests.sh cpu` 显式接入主仓 UT CI；其设备和集成测试使用手工入口。环境准备、依赖安装副作用、分层执行及报告判读见 [TorchAO-NPU 测试使用说明](../../experiments/torchao-npu/tests/README.md)。
+PR 流水线按[变更文件清单](local_testing.md#按-pr-变更文件清单选择测试)筛选已收集的单测。[映射表](../../tests/pr_test_mappings.py)中，源码路径相对于仓库根目录，测试文件路径相对于各自的测试目录。目录规则以 `/` 结尾。新增跨模块依赖时，将所有相关组件登记在更具体的规则中。
+
+- 清单非空时，每个 CPU 套件运行直接改动且已收集的测试、组件匹配的测试和 `CPU_INPUTS` 指定的测试。改动 `tests/` 或 `experiments/torchao-npu/tests/` 下的 Python 文件，或删除映射表登记的输入时，主仓还会运行选例自测。没有匹配项时跳过该套件。
+- 新增或移动测试时，在 `CASES` 中登记对应的文件或目录。未登记的文件仍可因直接改动而运行，映射检查会报告缺失的规则。
+- 有 PR 清单时先运行 TorchAO-NPU 的 `cpu` 入口，主仓单测通过 `PYTHONPATH` 导入当前检出的实验包。若只有主仓测试需要 TorchAO，脚本先清理不兼容的 CuTeDSL，跳过实验包安装和实验包单测。设备和集成测试仍由手工入口运行。详见 [TorchAO-NPU 测试使用说明](../../experiments/torchao-npu/tests/README.md)。

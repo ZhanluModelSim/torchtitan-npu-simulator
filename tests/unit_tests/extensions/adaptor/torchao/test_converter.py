@@ -193,7 +193,6 @@ def test_bert_w8a8_wraps_only_ffn_weights(converter_module, task):
         config = converter_module.apply_quantization_converter(
             config,
             QuantizationExtensionConfig(enable_quantized_training=True, recipe="W8A8_INT"),
-            model_compile_enabled=False,
         )
         model = config.build()
     quantized = {name for name, param in model.named_parameters() if isinstance(param, Int8TrainingWeightWrapperTensor)}
@@ -217,7 +216,7 @@ def test_bert_bf16_retains_linear_wgrad_policy(converter_module):
     ]
     assert any(enabled for _, _, enabled in before)
     converted = converter_module.apply_quantization_converter(
-        config, QuantizationExtensionConfig(enable_quantized_training=False), model_compile_enabled=False
+        config, QuantizationExtensionConfig(enable_quantized_training=False)
     )
     after = [
         (fqn, type(node), node.inplace_wgrad_accum)
@@ -235,7 +234,6 @@ def test_deepseek_rejects_bert_w8a8_int_recipe(converter_module, model_type):
             enable_mxfp4_qat=False,
             dst_type_max=0.0,
             enable_fsdp_prequantize=False,
-            model_compile_enabled=False,
         )
 
 

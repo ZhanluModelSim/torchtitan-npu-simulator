@@ -140,3 +140,20 @@ python -m tests.integration_tests.run_tests ./test_reports/local-integration
 | golden loss 或续训指标不一致 | 对照固定配置和软件版本检查差异，按精度指南完成分析后再判断基线是否需要更新 |
 
 对照 CI 环境时，查看[单测脚本](../../.ci/unit_test.sh)如何启动 pytest。NPU 冒烟和集成测试共用[环境准备脚本](../../.ci/setup_torchtitan.sh)，集成测试的用例排除项见[集成脚本](../../.ci/integration_test.sh)。
+
+## 按 PR 变更文件清单选择测试
+
+默认情况下，`.ci/unit_test.sh`、`.ci/smoke_test.sh` 和 `.ci/integration_test.sh` 读取 CI 下载到仓库根目录的 `pr_filelist.txt`。也可设置 `PR_FILELIST`，相对路径从调用脚本时的工作目录算起。清单每行写一个相对于仓库根目录的文件路径。显式指定的清单无法读取，或条目包含绝对路径或 `..` 路径段时，入口报错退出。
+本地可以向 pytest 或集成测试入口传入同一份清单。下例在 CPU 上查看单测选择结果。
+
+```bash
+printf '%s\n' torchtitan_npu/models/deepseek_v4_1/vision/encoder.py > /tmp/pr-files.txt
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest --collect-only -q tests/unit_tests --pr-filelist /tmp/pr-files.txt
+```
+
+各 CI 作业共用[映射表](../../tests/pr_test_mappings.py)和[选择逻辑](../../tests/pr_test_selection.py)。默认清单不存在或清单为空时沿用原范围。清单非空时，主仓 CPU、TorchAO CPU、冒烟、A3 `models` 和 A5 `a5` 分别筛选，多个改动取并集。
+
+- `SOURCE_FEATURES` 把源码映射到组件，`CASES` 登记测试文件或用例覆盖的组件。精确文件优先，其次采用最近的目录规则。只要有一个组件相同，就选中该测试。没有匹配项的改动不增加测试，也不扩大其他改动的范围。已删除的源码仍按原路径匹配，已删除的测试不会被收集。清单只含普通文档或未匹配路径时跳过自动测试。
+- `CPU_INPUTS` 列出各 CPU 套件的公共入口。冒烟和集成优先使用 `NPU_TARGETS` 中的精确文件规则。比如只改 `.ci/unit_test.sh` 时选择两套 CPU 单测，同时改 `tests/integration_tests/lora_config.py` 时再选中 A3 的 V4 和 V4.1 LoRA 用例。
+- pytest 收集后保留匹配项和直接改动的测试文件。改动测试目录下的 Python 文件或删除已登记的输入时，主仓还会运行[选例自测](../../tests/unit_tests/tooling/test_pr_test_selection.py)，检查映射是否仍然完整。修改子目录的 `conftest.py` 时选中该目录及其子目录下已登记的测试。未登记的测试只在本次直接改动且已收集时运行。明确筛选为零项时返回 0，pytest 本身未收集到用例时保留退出码 5。详见[单测执行归属](unit-test-architecture.md#执行归属)。
+- 集成测试先按清单匹配已登记的用例名。没有匹配项时，在构建套件前返回。若排除项、环境要求或 `--ngpu` 限制使选中的用例均不可运行，则在探测设备池前返回。并行运行时，调度器再按实际可用卡数过滤所选用例。显式指定用例名和手动套件保持原有行为。

@@ -54,6 +54,8 @@ from tests.integration_tests.loss_compare import (
     read_losses_from_file,
 )
 from tests.integration_tests.qwen3_5 import build_qwen3_5_test_list
+from tests.pr_test_mappings import CASES
+from tests.pr_test_selection import parse_filelist, select_for_changes
 
 
 def build_models_test_list() -> list[OverrideDefinitions]:
@@ -651,6 +653,7 @@ def run_tests(
     config=None,
     *,
     parallel: bool = True,
+    selected_names: set[str] | None = None,
 ):
     """Run integration cases using Torchtitan's flow plus golden checks."""
 
@@ -660,6 +663,12 @@ def run_tests(
             f"Skipping test {test_flavor.test_name} that requires "
             f"{test_flavor.ngpu} gpus, because --ngpu arg is {args.ngpu}"
         )
+
+    if selected_names is not None:
+        runnable = [case for case in runnable if case.test_name in selected_names]
+        if not runnable:
+            log_print(f"No PR-selected case is runnable in {args.test_suite}")
+            return
 
     failed_tests: list[tuple[str, str]] = []
 
@@ -671,7 +680,6 @@ def run_tests(
         # inherited ASCEND_RT_VISIBLE_DEVICES allocation, else the CANN
         # runtime's device census) — never a fabricated id range.
         pool_ids = _resolve_npu_pool_ids(args.ngpu)
-        pool = GPUPool(pool_ids)
         # A pool smaller than --ngpu (runtime-capped, or a narrower CI
         # allocation) can strand a case that passed the --ngpu filter:
         # acquire() would block forever waiting for NPUs that do not exist.
@@ -683,6 +691,11 @@ def run_tests(
                 "are usable by the parallel scheduler"
             )
             runnable.remove(test_flavor)
+
+        if not runnable and selected_names is not None:
+            log_print(f"No PR-selected case fits the available NPU pool in {args.test_suite}")
+            return
+        pool = GPUPool(pool_ids)
         # Submit largest-first so the very first wave packs efficiently and
         # avoids head-of-line blocking by an oversized test arriving late.
         # NOTE: this only deterministically orders the *first* batch; once
@@ -782,6 +795,7 @@ def main() -> None:
     parser.add_argument("--test_name", default="all")
     parser.add_argument("--ngpu", type=int, default=8)
     parser.add_argument("--exclude", default=None)
+    parser.add_argument("--pr-filelist", type=parse_filelist, help="Select cases for a PR change list.")
     parser.add_argument(
         "--parallel",
         action=argparse.BooleanOptionalAction,
@@ -797,8 +811,15 @@ def main() -> None:
     if os.listdir(args.output_dir):
         raise RuntimeError("Please provide an empty output directory.")
 
-    test_list = _TEST_SUITES_FUNCTION[args.test_suite]()
-    run_tests(args, test_list, args.module, args.config, parallel=args.parallel)
+    # Building the models suite can itself probe PyPTO and the device type.
+    selected_names = None
+    if args.pr_filelist and args.test_name == "all" and args.test_suite in {"models", "a5"}:
+        _, selected_names = select_for_changes(args.test_suite, set(CASES[args.test_suite]), args.pr_filelist)
+        if not selected_names:
+            log_print(f"PR file list selects no cases in {args.test_suite}")
+            return
+    cases = _TEST_SUITES_FUNCTION[args.test_suite]()
+    run_tests(args, cases, args.module, args.config, parallel=args.parallel, selected_names=selected_names)
 
 
 if __name__ == "__main__":
