@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 _ORIGINAL_CLIP_GRAD_NORM = distributed_utils.clip_grad_norm_
 _PATCHED = "_torchtitan_npu_cpu_clip_patched"
 _CHUNK_BYTES = 64 * 1024 * 1024  # NPU bounce-buffer granularity for clip staging
+_CLIP_BATCH_BYTES = 256 * 1024 * 1024  # Per-batch byte cap for pinned clip H2D
+_CLIP_BATCH_MAX_TENSORS = 128  # Per-batch tensor cap for batched clip H2D
 
 
 @dataclass(slots=True)
@@ -193,34 +195,36 @@ def _finish_norm(
     return total, ready
 
 
-def _submit_gradient(
-    pipeline: _NormPipeline,
-    source: torch.Tensor,
-    destination: torch.Tensor,
-) -> tuple[TransferHandle, ...]:
-    flat_source = source.view(-1)
-    flat_destination = destination.view(-1)
-    chunk_numel = max(1, _CHUNK_BYTES // source.element_size())
-    return tuple(
-        pipeline.staging.submit_h2d(
-            flat_source[offset : offset + chunk_numel],
-            flat_destination[offset : offset + chunk_numel],
-            stream=pipeline.staging.stream,
-            track=False,
-        )
-        for offset in range(0, source.numel(), chunk_numel)
-    )
-
-
 def _cached_batches(
     parameter_gradients: list[tuple[torch.Tensor, DTensor]],
     pipeline: _NormPipeline,
     cache_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-) -> Iterator[list[TransferHandle]]:
-    batch: list[TransferHandle] = []
+) -> Iterator[TransferHandle]:
+    batch_sources: list[torch.Tensor] = []
+    batch_destinations: list[torch.Tensor] = []
     batch_bytes = 0
     batch_dtype: torch.dtype | None = None
-    chunk_bytes = _CHUNK_BYTES
+    batch_all_pinned = True
+    pageable_chunk_bytes = _CHUNK_BYTES
+    pinned_batch_bytes = _CLIP_BATCH_BYTES
+
+    def flush() -> TransferHandle | None:
+        nonlocal batch_sources, batch_destinations, batch_bytes, batch_dtype, batch_all_pinned
+        if not batch_sources:
+            return None
+        handle = pipeline.staging.submit_h2d_batch(
+            batch_sources,
+            batch_destinations,
+            stream=pipeline.staging.stream,
+            track=not batch_all_pinned,
+            assume_pinned=batch_all_pinned,
+        )
+        batch_sources = []
+        batch_destinations = []
+        batch_bytes = 0
+        batch_dtype = None
+        batch_all_pinned = True
+        return handle
 
     for parameter, gradient in parameter_gradients:
         _norm_group_key(gradient)  # Validate placements even for an empty local shard.
@@ -235,17 +239,46 @@ def _cached_batches(
         if cpu_gradient.numel() == 0:
             continue
 
-        size_bytes = cpu_gradient.numel() * cpu_gradient.element_size()
-        if batch and (batch_dtype != cpu_gradient.dtype or batch_bytes + size_bytes > chunk_bytes):
-            yield batch
-            batch = []
-            batch_bytes = 0
-        batch.extend(_submit_gradient(pipeline, transfer_source, npu_gradient))
-        batch_bytes += size_bytes
-        batch_dtype = cpu_gradient.dtype
+        size_bytes = transfer_source.numel() * transfer_source.element_size()
+        is_pinned = transfer_source.is_pinned()
+        if not is_pinned and size_bytes > pageable_chunk_bytes:
+            if (handle := flush()) is not None:
+                yield handle
+            flat_source = transfer_source.view(-1)
+            flat_destination = npu_gradient.view(-1)
+            chunk_numel = max(1, pageable_chunk_bytes // transfer_source.element_size())
+            for offset in range(0, transfer_source.numel(), chunk_numel):
+                end = offset + chunk_numel
+                yield pipeline.staging.submit_h2d(
+                    flat_source[offset:end],
+                    flat_destination[offset:end],
+                    stream=pipeline.staging.stream,
+                    track=True,
+                )
+            continue
 
-    if batch:
-        yield batch
+        batch_limit = pinned_batch_bytes if is_pinned else pageable_chunk_bytes
+        if (
+            batch_sources
+            and (
+                batch_dtype != transfer_source.dtype
+                or batch_all_pinned != is_pinned
+                or batch_bytes + size_bytes > batch_limit
+                or len(batch_sources) >= _CLIP_BATCH_MAX_TENSORS
+            )
+            and (handle := flush()) is not None
+        ):
+            yield handle
+
+        if not batch_sources:
+            batch_all_pinned = is_pinned
+        batch_sources.append(transfer_source.view(-1))
+        batch_destinations.append(npu_gradient.view(-1))
+        batch_bytes += size_bytes
+        batch_dtype = transfer_source.dtype
+
+    if (handle := flush()) is not None:
+        yield handle
 
 
 @torch.no_grad()
@@ -264,48 +297,50 @@ def _cached_local_norm(
     pipeline = _pipeline(device)
     cache_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     caller = torch_npu.npu.current_stream(device)
-    for batch in _cached_batches(parameter_gradients, pipeline, cache_entries):
-        for handle in batch:
+    try:
+        for handle in _cached_batches(parameter_gradients, pipeline, cache_entries):
             handle.wait_on(caller)
 
-    # Reuse upstream DTensor norm reductions, including their rounding order.
-    # Staging and the optimizer handoff still share the same NPU gradients.
-    gradients_by_mesh: dict[Any, list[DTensor]] = {}
-    for (_, gradient), (_, _, working) in zip(parameter_gradients, cache_entries, strict=True):
-        # Match upstream clipping by keeping the cached norm in the gradient's
-        # original dtype. HostSparse raises only the final scalar coefficient
-        # to FP32 below, so this path does not allocate an FP32 gradient copy.
-        staged = DTensor.from_local(
-            working,
-            gradient.device_mesh,
-            gradient.placements,
-            run_check=False,
-            shape=gradient.shape,
-            stride=gradient.stride(),
-        )
-        gradients_by_mesh.setdefault(gradient.device_mesh, []).append(staged)
-    norms = []
-    for gradients in gradients_by_mesh.values():
-        norm = torch.nn.utils.get_total_norm(gradients, norm_type, False, foreach)
-        if isinstance(norm, DTensor):
-            norm = norm.full_tensor()
-        norms.append(norm)
-    if len(norms) == 1:
-        total = norms[0]
-    elif math.isinf(norm_type):
-        total = torch.stack(norms).amax()
-    else:
-        total = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
-    if pp_mesh is not None and dist.is_initialized():
-        if math.isinf(norm_type):
-            dist.all_reduce(total, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
+        # Reuse upstream DTensor norm reductions, including their rounding order.
+        # Staging and the optimizer handoff still share the same NPU gradients.
+        gradients_by_mesh: dict[Any, list[DTensor]] = {}
+        for (_, gradient), (_, _, working) in zip(parameter_gradients, cache_entries, strict=True):
+            # Match upstream clipping by keeping the cached norm in the gradient's
+            # original dtype. HostSparse raises only the final scalar coefficient
+            # to FP32 below, so this path does not allocate an FP32 gradient copy.
+            staged = DTensor.from_local(
+                working,
+                gradient.device_mesh,
+                gradient.placements,
+                run_check=False,
+                shape=gradient.shape,
+                stride=gradient.stride(),
+            )
+            gradients_by_mesh.setdefault(gradient.device_mesh, []).append(staged)
+        norms = []
+        for gradients in gradients_by_mesh.values():
+            norm = torch.nn.utils.get_total_norm(gradients, norm_type, False, foreach)
+            if isinstance(norm, DTensor):
+                norm = norm.full_tensor()
+            norms.append(norm)
+        if len(norms) == 1:
+            total = norms[0]
+        elif math.isinf(norm_type):
+            total = torch.stack(norms).amax()
         else:
-            total **= norm_type
-            dist.all_reduce(total, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
-            total **= 1.0 / norm_type
-    ready = torch_npu.npu.Event()
-    ready.record(caller)
-    return total, ready, cache_entries
+            total = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
+        if pp_mesh is not None and dist.is_initialized():
+            if math.isinf(norm_type):
+                dist.all_reduce(total, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
+            else:
+                total **= norm_type
+                dist.all_reduce(total, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
+                total **= 1.0 / norm_type
+        ready = torch_npu.npu.Event()
+        ready.record(caller)
+        return total, ready, cache_entries
+    finally:
+        pipeline.staging.wait()
 
 
 @torch.no_grad()

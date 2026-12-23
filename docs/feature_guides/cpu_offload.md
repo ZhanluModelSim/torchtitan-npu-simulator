@@ -75,9 +75,10 @@ CPU Offload 是一套"CPU 常驻 + NPU 计算"的显存优化方案：
 - 前向 FSDP unshard（单 rank 与多 rank）对全 CPU pinned 参数组直接 copy-in：跳过逐参数 `.to(device)` 临时张量与 `all_gather_copy_in` 二次拷贝，同 dtype 参数直接异步 H2D 写入通信缓冲，需要 storage→compute dtype 转换的参数先异步 H2D 至按流隔离的 NPU `_CAST_SCRATCH`，再在 NPU 侧按 `(src.dtype, dst.dtype)` 批量 `torch._foreach_copy_` 转换（混合目标 dtype 下对齐切片直接转入通信缓冲，仅未对齐切片经输出 scratch + byte-pack）；`_CAST_SCRATCH` 为按 `(device, stream)` 只增不减缓存（常规/对齐路径上界约等于单组最大待转换源参数字节数 + 对齐填充；含未对齐混合目标切片时需额外容纳对应转换后输出张量，均乘以活跃 copy-in 流数），在 `grad_accum.clear()` 时释放。
 - AdamW 将有梯度的参数组织成多个有界子 batch，并通过两个乒乓 work 槽复用显存：计算当前子 batch 前先提交下一子 batch 的 H2D，当前子 batch 计算后将 D2H 提交到独立流（`_d2h_stream`），实现下一批 H2D、当前批计算与上一批 D2H 重叠；work buffer 总量上限约为 `2 * _BATCH_BYTES`（单个超过阈值的 entry 会更大）。clip 已缓存的 NPU gradient 会直接复用，不会再次申请梯度 work buffer。
 - Muon 按 FlexShard bucket 预取权重和 momentum：准备、通信、本地项与收尾拆分独立流（`_prep_stream` / `transfer_stream` / `_local_stream` / `_finalize_stream`），参数与 momentum 的 D2H 在每个 bucket finalize 末尾按 `(dtype, producer_stream)` 合并提交（`step()` 尾部仅做兜底收尾 flush）；CPU 常驻 `momentum_buffer` 分配在 `PinnedFlatPool("muon-momentum")`（最小 chunk 256 MiB），跳过 pageable bounce 拷贝。
-- 梯度累积继续按 `_CHUNK_BYTES = 64 MiB` 分块执行单张量 `submit_h2d` / `submit_d2h` 累加，避免因 reduce group 较大而申请整组大小的 NPU slab。
+- 梯度累积按 dtype 分组批量执行 H2D/D2H（双流分离，`_BATCH_ACCUM_CHUNK_BYTES = 256 MiB`，每 dtype 维护 2 个只增不减 slab，上界约为 `2 * 256 MiB = 512 MiB` 乘以活跃梯度 dtype 数，在 `grad_accum.clear()` 时释放；pinned 源走 `assume_pinned=True`），首 microbatch 满足 pinned/连续条件的槽位批量 D2H 落 CPU。
+- 梯度裁剪（cached 模式）按 dtype 与 pin 状态分批提交 H2D（pinned 批上限 `_CLIP_BATCH_BYTES = 256 MiB` / `_CLIP_BATCH_MAX_TENSORS = 128`，走 `assume_pinned=True`；小 pageable 批按 `_CHUNK_BYTES = 64 MiB` 分批、大 pageable 张量按 `64 MiB` 单张量分片，均以 `track=True` 在 `_cached_local_norm` 退出时回收 bounce）。
 
-cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成，因此峰值显存仍与全部参与 clip 的梯度规模相关；AdamW 和梯度累积的临时工作区则分别受子 batch 和 64 MiB chunk 限制。
+cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成，因此峰值显存仍与全部参与 clip 的梯度规模相关；AdamW、梯度累积（回退路径每 `(dtype, chunk)` 约 `2 * 64 MiB`，批量路径每 dtype 约 `2 * 256 MiB`）与 bounded clip（`64 MiB` chunk）的临时工作区则分别受对应上限约束。
 
 ## 组件清单
 
@@ -87,8 +88,8 @@ cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成�
 | `extensions/cpu_offload/runtime.py` | `GradientClipChannel`：clip→optimizer 显式交接 + `stage_gradient` |
 | `extensions/cpu_offload/cpu_offload_adamw.py` | `CpuOffloadAdamW`：公开算子实现，状态驻留面可选（CPU 常驻 / NPU 常驻原地更新）+ NPU 计算 |
 | `extensions/cpu_offload/cpu_offload_muon.py` | `CpuOffloadDistributedMuon`：FlexShard 双路径（local + redistribution），momentum 驻留面同上 |
-| `extensions/distributed/grad_accum.py` | 梯度累加 + 参数批量 copy-in 预取（单 rank 与多 rank） |
-| `extensions/distributed/grad_clip.py` | clip 补丁：NPU 侧范数计算（cached / bounded 双模式） |
+| `extensions/distributed/grad_accum.py` | 批量双流梯度累加 + 参数批量 copy-in 预取（单 rank 与多 rank）与批量 D2H |
+| `extensions/distributed/grad_clip.py` | clip 补丁：批量 H2D 与 NPU 侧范数计算（cached / bounded 双模式） |
 | `patches/torch_npu/cpu_dtensor_init.py` | `Module._init_param` 包装：CPU DTensor 参数 NPU 初始化 |
 | `override/common/optimizer.py` | `CpuOffload*OptimizersContainer`：唯一 owner，显式安装/关闭；NPU-state 默认与 CPU-state（含 HostSparse）变体按 `swap_optimizer` 选择 |
 
@@ -107,11 +108,11 @@ cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成�
 
 **cached clip 模式**（默认，有 consumer 时）：clip 时全量梯度 H2D 一次，NPU 上算范数后**驻留**，优化器直接消费——每个梯度每 step 只 H2D 一次，代价是 NPU 峰值显存 `O(全部梯度)`。
 
-AdamW 和梯度累积的临时工作区使用有界子 batch 和 64 MiB chunk；cached clip 的工作梯度仍按参与 clip 的梯度总量增长，实际可用显存需要结合模型规模和 clip 配置评估。
+AdamW（`64 MiB` 子 batch）与梯度累积（批量路径每 dtype 双槽 `2 * 256 MiB`，逐参数回退 `2 * 64 MiB`）的临时工作区均受有界上限约束；cached clip 的工作梯度仍按参与 clip 的梯度总量增长，实际可用显存需要结合模型规模和 clip 配置评估。
 
 **bounded fallback**（无 consumer 时自动退化）：64MB 分块算范数，NPU 峰值 `O(64MB)` 常数，代价是梯度 H2D 两次（clip 一次 + 优化器一次）。实测性能下降明显（全量梯度二次 H2D 为每步秒级），故未暴露为用户选项；如未来超大模型确有需求，可低成本启用。
 
-Chunk 大小（64 MiB）为内部调优常量，非用户配置。
+内部调优常量按模块划分：`64 MiB` 用于 AdamW 子 batch（`_BATCH_BYTES`）、梯度累积逐参数回退（`_CHUNK_BYTES`）及 bounded/pageable clip 分片；`256 MiB` 用于批量梯度累积（`_BATCH_ACCUM_CHUNK_BYTES`）与 pinned clip 批次上限（`_CLIP_BATCH_BYTES`），均为内部常量，非用户配置。
 
 ## 与其他特性的关系
 

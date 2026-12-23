@@ -17,6 +17,7 @@ disabled (pure delegation).
 import logging
 import os
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -27,11 +28,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import CPUOffloadPolicy
 
 from torchtitan_npu.extensions.distributed import grad_accum as fsdp_patch
 
-import pytest
-
-pytestmark = pytest.mark.skipif(
-    not torch_npu.npu.is_available(), reason='NPU not available'
-)
+pytestmark = pytest.mark.skipif(not torch_npu.npu.is_available(), reason="NPU not available")
 
 
 logging.basicConfig(level=logging.INFO, force=True)
@@ -63,6 +60,7 @@ def instrument(calls: dict) -> None:
 
     original_copy = fsdp_patch._copy_only_all_gather
     original_accumulate = fsdp_patch.accumulate_cpu_grad
+    original_accumulate_batch = fsdp_patch.accumulate_cpu_grads
 
     def counting_copy(*args, **kwargs):
         calls["copy_only"] += 1
@@ -73,8 +71,14 @@ def instrument(calls: dict) -> None:
         calls["sync_accumulate"] += bool(kwargs.get("synchronous"))
         return original_accumulate(*args, **kwargs)
 
+    def counting_accumulate_batch(entries, *args, **kwargs):
+        if entries:
+            calls["accumulate"] += len(entries)
+        return original_accumulate_batch(entries, *args, **kwargs)
+
     fsdp_patch._copy_only_all_gather = counting_copy
     fsdp_patch.accumulate_cpu_grad = counting_accumulate
+    fsdp_patch.accumulate_cpu_grads = counting_accumulate_batch
 
 
 def run_case(enabled: bool, calls: dict) -> None:

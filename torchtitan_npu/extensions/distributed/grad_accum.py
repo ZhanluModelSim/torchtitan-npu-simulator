@@ -10,8 +10,8 @@ FSDP owns the canonical gradient object and its host allocation. On the
 second and later microbatch, this module only changes where the addition is
 performed: a bounded scratch slice is filled from the pinned host gradient,
 updated with the NPU reduce-scatter result, and copied back to that same host
-slice. The upstream first-microbatch path and all DTensor metadata remain
-unchanged.
+slice. On the first microbatch, eligible pinned gradient destinations are
+collected into one batched D2H dispatch. DTensor metadata remains unchanged.
 
 Patching strategy
 -----------------
@@ -25,8 +25,11 @@ upstream code:
   parameters to the NPU through the all-gather copy-in stream, replacing
   upstream's synchronous copy in ``wait_for_unshard``.
 * ``foreach_reduce``: reduced shards that must be accumulated into a
-  CPU-canonical gradient are added on the NPU (see ``accumulate_cpu_grad``)
-  instead of through upstream's blocking D2H copy plus host add.
+  CPU-canonical gradient are added on the NPU (see ``accumulate_cpu_grads`` /
+  ``accumulate_cpu_grad``) instead of through upstream's blocking D2H copy
+  plus host add. The eligible first-microbatch pinned destinations in a
+  reduce-scatter group are also collected into batched ``torch._foreach_copy_``
+  D2H dispatches; ineligible destinations keep the per-parameter path.
 * ``foreach_all_gather``: CPU-offloaded groups (any world size) stage their
   parameters in direct-copy and storage-to-compute-cast subsets via
   ``_batched_h2d``, bypassing per-parameter ``.to(device)`` inside
@@ -85,6 +88,7 @@ from torchtitan_npu.patches.torch.distributed.fsdp import foreach_reduce as fore
 
 _PATCH_MARKER = "_torchtitan_npu_fsdp_grad_accum_v1"
 _CHUNK_BYTES = 64 * 1024 * 1024  # NPU bounce-buffer granularity for grad accumulation
+_BATCH_ACCUM_CHUNK_BYTES = 256 * 1024 * 1024  # Batch slab granularity for accumulate_cpu_grads
 _PREFETCH_MARKER = "_torchtitan_npu_cpu_offload_prefetch_v2"
 
 _LOGGER = logging.getLogger(__name__)
@@ -108,8 +112,28 @@ class _AccumPipeline:
 
         self.staging = CpuStaging(self.device, owner=f"grad-accum-rank{rank}")
         self.compute_stream = torch_npu.npu.Stream(device=self.device)
+        self.d2h_stream = torch_npu.npu.Stream(device=self.device)
         self._slots: dict[tuple[torch.dtype, int], tuple[_AccumSlot, _AccumSlot]] = {}
         self._next_slot: dict[tuple[torch.dtype, int], int] = {}
+        self._batch_slots: dict[torch.dtype, list[_AccumSlot]] = {}
+        self._batch_next: dict[torch.dtype, int] = {}
+
+    def batch_slot(self, dtype: torch.dtype, numel: int) -> _AccumSlot:
+        """Keep two grow-only slabs per dtype, not one allocation per parameter."""
+        slots = self._batch_slots.setdefault(dtype, [])
+        index = self._batch_next.get(dtype, 0)
+        self._batch_next[dtype] = (index + 1) % 2
+        if index == len(slots):
+            with torch_npu.npu.stream(self.staging.stream):
+                slots.append(_AccumSlot(torch.empty(numel, dtype=dtype, device=self.device)))
+        slot = slots[index]
+        if slot.release is not None:
+            slot.release.wait_on(self.staging.stream)
+        if slot.buffer.numel() < numel:
+            # All side streams have recorded their use before a slab is retired.
+            with torch_npu.npu.stream(self.staging.stream):
+                slot.buffer = torch.empty(numel, dtype=dtype, device=self.device)
+        return slot
 
     def slots(
         self, dtype: torch.dtype, chunk_numel: int
@@ -130,9 +154,26 @@ class _AccumPipeline:
         return index
 
     def close(self) -> None:
-        self.staging.close()
-        self._slots.clear()
-        self._next_slot.clear()
+        first_error: Exception | None = None
+        try:
+            for slots in (*self._slots.values(), *self._batch_slots.values()):
+                for slot in slots:
+                    if slot.release is not None:
+                        try:
+                            slot.release.wait()
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error = exc
+        finally:
+            try:
+                self.staging.close()
+            finally:
+                self._slots.clear()
+                self._next_slot.clear()
+                self._batch_slots.clear()
+                self._batch_next.clear()
+        if first_error is not None:
+            raise first_error
 
 
 _PIPELINES_BY_DEVICE: dict[torch.device, _AccumPipeline] = {}
@@ -164,6 +205,110 @@ def _pipeline_for(device: torch.device) -> _AccumPipeline:
         pipeline = _AccumPipeline(device)
         _PIPELINES_BY_DEVICE[device] = pipeline
     return pipeline
+
+
+@torch.no_grad()
+def accumulate_cpu_grads(
+    entries: list[tuple[Any, Tensor]],
+    compute_device: torch.device,
+    *,
+    stream: Any,
+) -> None:
+    """Batch one reduce group's pinned H2D, NPU addition and D2H per dtype."""
+    if not entries:
+        return
+    pipeline = _pipeline_for(compute_device)
+    h2d_stream = pipeline.staging.stream
+    compute = pipeline.compute_stream
+    d2h_stream = pipeline.d2h_stream
+    groups: dict[torch.dtype, list[tuple[Any, Tensor, Tensor]]] = {}
+    waited_events: set[int] = set()
+    for param, incoming in entries:
+        grad = getattr(getattr(param, "sharded_param", None), "grad", None)
+        if grad is None:
+            raise RuntimeError("FSDP gradient accumulation requires an existing canonical CPU gradient")
+        canonical = local_tensor(grad)
+        if not _is_pinned(canonical):
+            accumulate_cpu_grad(param, incoming, compute_device, stream=stream)
+            continue
+        if (
+            canonical.device.type != "cpu"
+            or incoming.device != torch.device(compute_device)
+            or canonical.dtype != incoming.dtype
+            or canonical.numel() != incoming.numel()
+            or not canonical.is_contiguous()
+            or not incoming.is_contiguous()
+        ):
+            raise RuntimeError("batched FSDP gradient accumulation requires matching contiguous CPU/NPU shards")
+        if not canonical.numel():
+            continue
+        previous = getattr(param, "grad_offload_event", None)
+        if previous is not None and id(previous) not in waited_events:
+            h2d_stream.wait_event(previous)
+            waited_events.add(id(previous))
+        groups.setdefault(canonical.dtype, []).append((param, canonical, incoming))
+    if not groups:
+        return
+    ready = torch_npu.npu.Event()
+    ready.record(stream)
+    compute.wait_event(ready)
+    for dtype, group in groups.items():
+        chunk_numel = max(1, _BATCH_ACCUM_CHUNK_BYTES // group[0][1].element_size())
+        canonical_views: list[Tensor] = []
+        incoming_views: list[Tensor] = []
+        params: list[Any] = []
+        total = 0
+
+        def submit_chunk(batch_dtype: torch.dtype = dtype) -> None:
+            nonlocal canonical_views, incoming_views, params, total
+            if not canonical_views:
+                return
+            slot = pipeline.batch_slot(batch_dtype, total)
+            work = list(slot.buffer[:total].split([tensor.numel() for tensor in canonical_views]))
+            h2d = pipeline.staging.submit_h2d_batch(
+                canonical_views,
+                work,
+                stream=h2d_stream,
+                track=False,
+                assume_pinned=True,
+            )
+            h2d.wait_on(compute)
+            with torch_npu.npu.stream(compute):
+                torch._foreach_add_(work, incoming_views)
+                slot.buffer.record_stream(compute)
+                for grad in incoming_views:
+                    grad.record_stream(compute)
+            done = pipeline.staging.submit_d2h_batch(
+                work,
+                canonical_views,
+                producer_stream=compute,
+                stream=d2h_stream,
+                track=False,
+                assume_pinned=True,
+            )
+            slot.release = done
+            for param in params:
+                param.grad_offload_event = done.event
+            canonical_views = []
+            incoming_views = []
+            params = []
+            total = 0
+
+        for param, cpu, grad in group:
+            cpu_flat = cpu.view(-1)
+            grad_flat = grad.view(-1)
+            offset = 0
+            while offset < cpu_flat.numel():
+                count = min(cpu_flat.numel() - offset, chunk_numel - total)
+                end = offset + count
+                canonical_views.append(cpu_flat[offset:end])
+                incoming_views.append(grad_flat[offset:end])
+                params.append(param)
+                total += count
+                offset = end
+                if total == chunk_numel:
+                    submit_chunk()
+        submit_chunk()
 
 
 @torch.no_grad()
@@ -211,7 +356,8 @@ def accumulate_cpu_grad(
     if synchronous or not canonical.is_pinned():
         if previous_offload is not None:
             previous_offload.synchronize()
-        canonical.add_(incoming.to(device="cpu"))
+        with torch_npu.npu.stream(stream):
+            canonical.add_(incoming.to(device="cpu"))
         return
 
     pipeline = _pipeline_for(compute)
@@ -470,6 +616,32 @@ def _batched_h2d(
             len(cast_srcs),
             " + byte-pack" if unaligned_cast_byte_dsts else "",
         )
+
+
+def _batched_d2h(sources: list[torch.Tensor], destinations: list[torch.Tensor]) -> None:
+    """Batched NPU→CPU swap via ``torch._foreach_copy_`` per dtype.
+
+    Sources and destinations are dtype-matched; zero-numel pairs carry no data
+    and are dropped (zero-length entries fail the batched-DMA parameter check).
+    Grouping by dtype preserves a single dispatch for uniform groups while
+    staying safe when Torch 2.15 mixes ``sharded_grad_dtype`` in one group.
+
+    This fast path requires backend support for mixed CPU/NPU foreach lists.
+    Backend errors propagate; no per-pair ``copy_`` fallback is attempted.
+    """
+    groups: dict[torch.dtype, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    for destination, source in zip(destinations, sources, strict=True):
+        if source.numel() <= 0:
+            continue
+        dsts, srcs = groups.setdefault(source.dtype, ([], []))
+        dsts.append(destination)
+        srcs.append(source)
+    for dsts, srcs in groups.values():
+        if len(dsts) <= 2:
+            for dst, src in zip(dsts, srcs, strict=True):
+                dst.copy_(src, non_blocking=True)
+        else:
+            torch._foreach_copy_(dsts, srcs, True)
 
 
 @dataclass(slots=True)
@@ -961,11 +1133,11 @@ def _cpu_offload_foreach_reduce(
 
     This mirrors
     ``torch.distributed.fsdp._fully_shard._fsdp_collectives.foreach_reduce``
-    with a single change in the post-reduce loop: a reduced shard that must be
-    accumulated into an existing CPU-canonical gradient is added on the NPU
-    through :func:`accumulate_cpu_grad` instead of upstream's blocking D2H copy
-    plus host-side add. Everything else, including the HSDP all-reduce,
-    all-reduce-hook, and partial-reduction paths, follows upstream.
+    with two post-reduce changes: an existing CPU-canonical gradient is
+    accumulated on the NPU through :func:`accumulate_cpu_grads` /
+    :func:`accumulate_cpu_grad`, and eligible first-microbatch pinned
+    destinations are collected into batched D2H dispatches. The HSDP
+    all-reduce, all-reduce-hook, and partial-reduction paths follow upstream.
     """
     grad_dtype = unsharded_grads[0].dtype
     reduce_dtype = reduce_dtype or grad_dtype
@@ -1124,6 +1296,11 @@ def _cpu_offload_foreach_reduce(
                     )
                 )
                 flat_grad_offset += padded_unsharded_size.numel() // world_size
+        # Collect eligible pre-carved D2H offloads and batched accumulations
+        # after the loop; parameters that do not meet the pooled/async
+        # conditions keep their per-parameter path.
+        pooled_offloads: list[tuple[Tensor, Tensor, Any]] = []
+        accumulated_offloads: list[tuple[Any, Tensor]] = []
         # View out and accumulate sharded gradients.
         for fsdp_param, new_sharded_grad in zip(fsdp_params, sharded_grads, strict=True):
             to_accumulate_grad = fsdp_param.sharded_param.grad is not None
@@ -1132,24 +1309,33 @@ def _cpu_offload_foreach_reduce(
             has_post_acc_grad_hook = bool(getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", None))
             if fsdp_param.offload_to_cpu:
                 if to_accumulate_grad:
-                    # Accumulate into CPU-canonical storage on the NPU:
-                    # chunked H2D, add, and D2H through pinned bounce
-                    # buffers, all stream ordered.
-                    accumulate_cpu_grad(
-                        fsdp_param,
-                        new_sharded_grad,
-                        device,
-                        stream=post_reduce_stream,
-                        synchronous=has_post_acc_grad_hook,
-                    )
+                    if has_post_acc_grad_hook:
+                        accumulate_cpu_grad(
+                            fsdp_param,
+                            new_sharded_grad,
+                            device,
+                            stream=post_reduce_stream,
+                            synchronous=True,
+                        )
+                    else:
+                        accumulated_offloads.append((fsdp_param, new_sharded_grad))
                 else:
-                    # First microbatch for this parameter: keep upstream's
-                    # D2H staging and install it as the canonical gradient.
+                    # First microbatch for this parameter: install a CPU-
+                    # canonical gradient. Eligible pooled destinations are
+                    # copied in a batch below; others use the per-parameter
+                    # upstream-derived staging path.
                     non_blocking = fsdp_param.pin_memory and not has_post_acc_grad_hook
                     grad_dest = getattr(fsdp_param, "_pooled_grad_dest", None)
+                    deferred = False
                     if (
                         non_blocking
                         and grad_dest is not None
+                        and type(grad_dest) is torch.Tensor
+                        and type(new_sharded_grad) is torch.Tensor
+                        and grad_dest.device.type == "cpu"
+                        and _is_pinned(grad_dest)
+                        and grad_dest.is_contiguous()
+                        and new_sharded_grad.is_contiguous()
                         and grad_dest.shape == new_sharded_grad.shape
                         and grad_dest.dtype == new_sharded_grad.dtype
                     ):
@@ -1157,11 +1343,14 @@ def _cpu_offload_foreach_reduce(
                         # per-gradient allocation inside ``.to(non_blocking=True)``,
                         # which the host pinned allocator rounds up to a
                         # power-of-two size class (~5 MB average per gradient).
-                        grad_dest.copy_(new_sharded_grad, non_blocking=True)
+                        # The copy itself is deferred to the batched foreach
+                        # below for the eligible pooled subset.
+                        pooled_offloads.append((grad_dest, new_sharded_grad, fsdp_param))
                         new_sharded_grad = grad_dest
+                        deferred = True
                     else:
                         new_sharded_grad = new_sharded_grad.to(torch.device("cpu"), non_blocking=non_blocking)
-                    if non_blocking:
+                    if non_blocking and not deferred:
                         # Record an event on which to block the CPU thread to
                         # ensure that the D2H copy finishes before the optimizer
                         fsdp_param.grad_offload_event = post_reduce_stream.record_event()
@@ -1177,6 +1366,26 @@ def _cpu_offload_foreach_reduce(
                 fsdp_param.sharded_param.grad = fsdp_param.to_sharded_dtensor(new_sharded_grad)
             for hook in (getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", {}) or {}).values():
                 hook(fsdp_param.sharded_param)
+        if accumulated_offloads:
+            accumulate_cpu_grads(accumulated_offloads, device, stream=post_reduce_stream)
+        if pooled_offloads:
+            # Batched D2H dispatch for the eligible pooled subset:
+            # destinations are pre-carved pinned slots (truly asynchronous)
+            # and sources are views of the flat reduce-scatter output. Backend
+            # support for mixed CPU/NPU foreach lists is required; this helper
+            # has no per-pair fallback.
+            _batched_d2h(
+                [source for _, source, _ in pooled_offloads],
+                [destination for destination, _, _ in pooled_offloads],
+            )
+            # The whole batch shares one completion event, replacing the
+            # per-parameter ``grad_offload_event``; the next microbatch's
+            # ``accumulate_cpu_grads`` still waits each parameter's event on
+            # the transfer stream, and no consumer depends on cross-parameter
+            # event ordering.
+            pooled_done = post_reduce_stream.record_event()
+            for _, _, fsdp_param in pooled_offloads:
+                fsdp_param.grad_offload_event = pooled_done
         post_reduce_event = post_reduce_stream.record_event()
     return (
         reduce_scatter_input,
