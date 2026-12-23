@@ -383,7 +383,7 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
             optimizer.name = simulation.optimizer_name
         return
     if (
-        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3"}
+        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3", "qwen3_5"}
         or getattr(optimizer, "_muon_profile", None) is None
     ):
         raise ValueError(
