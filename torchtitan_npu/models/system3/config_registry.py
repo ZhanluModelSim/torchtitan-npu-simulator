@@ -40,7 +40,9 @@ from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
 from torchtitan.config import derive
-from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned, Shard
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Shard
 from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
@@ -749,7 +751,7 @@ def _system3_muon_profile(model_config) -> MuonOptimizerProfile:
     )
 
 
-def _system3_optimizer_config(model_config=None) -> OptimizerConfig:
+def _system3_optimizer_config(model_spec=None) -> OptimizerConfig:
     """Official Engram training paradigm: SparseAdam for the host tables.
 
     The hash tables are CPU-resident and updated through owner-local sparse
@@ -767,8 +769,10 @@ def _system3_optimizer_config(model_config=None) -> OptimizerConfig:
         ),
         *adamw.param_groups,
     ]
+    muon_profile = _system3_muon_profile(model_spec.model) if model_spec is not None else None
     return HostSparseOptimizersContainer.Config(
         name="AdamW",
+        _muon_profile=muon_profile,
         param_groups=groups,
         implementation=adamw.implementation,
         optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
@@ -798,7 +802,7 @@ def _system3_trainer_config(
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-        optimizer=_system3_optimizer_config(),
+        optimizer=_system3_optimizer_config(model_spec),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,

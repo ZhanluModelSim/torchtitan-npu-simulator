@@ -27,6 +27,11 @@ from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer import LRSchedulersContainer, ParamGroupConfig, default_adamw
 from torchtitan.config import TrainingConfig
+from torchtitan.config import derive
+from torchtitan_npu.config import MuonOptimizerProfile
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torch.distributed.tensor import Shard
+from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.embedding import Embedding
@@ -576,7 +581,7 @@ def model_registry(flavor: str) -> ModelSpec:
     )
 
 
-def _sys2mot_muon_profile(model_config) -> MuonOptimizerProfile:
+def _sys2mot_muon_profile() -> MuonOptimizerProfile:
     """Muon recipe for Sys2Mot following the DSV4 class pattern.
 
     2-D matrices (attention qa/qb/oa/ob, indexer q/weights/key, compressor
@@ -625,7 +630,7 @@ def _sys2mot_muon_profile(model_config) -> MuonOptimizerProfile:
 
     per_layer = tuple(
         shardings_for_layer(f"layers.{layer_id}", lc)
-        for layer_id, lc in enumerate(model_config.layers)
+        for layer_id, lc in enumerate([None] * 40)
     )
     by_fqn = {fqn: cs for ls in per_layer for fqn, cs in ls.items()}
     marker = ".moe.routed_experts.inner_experts."
@@ -664,7 +669,7 @@ def _sys2mot_optimizer_config() -> HostSparseOptimizersContainer.Config:
     adamw = default_adamw(lr=3e-4, weight_decay=0.01)
     return HostSparseOptimizersContainer.Config(
         name="AdamW",
-        _muon_profile=_sys2mot_muon_profile(_make_model_config("student300b_multimodal")),
+        _muon_profile=_sys2mot_muon_profile(),
         param_groups=[
             EngramTableParamGroupConfig(
                 pattern=r".*\.engram\.table\.weight$",
