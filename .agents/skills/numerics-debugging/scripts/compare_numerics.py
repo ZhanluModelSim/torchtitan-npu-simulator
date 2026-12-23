@@ -103,6 +103,10 @@ class _HashValue:
     producers: str = ""
 
 
+_ENTRY_HEADER_RE = re.compile(r"^\[(.+)\]")
+_STAT_LINE_RE = re.compile(r"^\s+(Shape|L1 norm|L2 norm|Min|Max|Mean):\s+(.+)")
+
+
 def parse_log(path: str) -> tuple[list[OpEntry], set[str]]:
     """Parse an activation log file.
 
@@ -133,13 +137,13 @@ def parse_log(path: str) -> tuple[list[OpEntry], set[str]]:
     current: OpEntry | None = None
     with open(path) as f:
         for line in f:
-            m = re.match(r"^\[(.+)\]", line)
+            m = _ENTRY_HEADER_RE.match(line)
             if m:
                 if current:
                     entries.append(current)
                 current = OpEntry(key=m.group(1))
             elif current:
-                m2 = re.match(r"^\s+(Shape|L1 norm|L2 norm|Min|Max|Mean):\s+(.+)", line)
+                m2 = _STAT_LINE_RE.match(line)
                 if m2:
                     current.stats[m2.group(1)] = m2.group(2).strip()
                 elif "Location:" in line:
@@ -206,8 +210,8 @@ def _fuzzy_key(key: str) -> str:
 
 # Stat names recognized in the log and compared per-op. Must match the
 # stats written by activation_tracer.dump_captures_to_file. Adding a new
-# stat here also requires extending the parser regex in parse_log and
-# the table headers in generate_html.  L1 norm is intentionally absent —
+# stat here also requires extending _STAT_LINE_RE and the parser logic
+# in parse_log and the table headers in generate_html.  L1 norm is intentionally absent —
 # it duplicates ``output_hash`` (the DebugMode norm hash is L1 in
 # float64), so we render that column as "Output L1 norm" instead.
 STAT_FIELDS = ["Shape", "L2 norm", "Min", "Max", "Mean"]
