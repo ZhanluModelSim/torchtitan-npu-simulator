@@ -22,6 +22,8 @@ from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer import LRSchedulersContainer, default_adamw
 from torchtitan.config import TrainingConfig
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned, Shard
+from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.config_utils import decoder_vocab_size
@@ -32,6 +34,7 @@ from torchtitan.models.common.moe import GroupedExperts, LocalTokenDispatcher, R
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig, derive
 
 from .model import (
     BSAAttention,
@@ -367,7 +370,7 @@ def multi_head_moe_debugmodel() -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-        optimizer=default_adamw(lr=8e-4),
+                optimizer=MuonOptimizerProfile._attach(default_adamw(lr=8e-4), _mhm_muon_profile()),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,
@@ -401,7 +404,7 @@ def multi_head_moe_debugmodel_head_parallel() -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-        optimizer=default_adamw(lr=8e-4),
+                optimizer=MuonOptimizerProfile._attach(default_adamw(lr=8e-4), _mhm_muon_profile()),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,
@@ -465,6 +468,65 @@ def multi_head_moe_magi_extend_1t_head_parallel() -> Trainer.Config:
     return cfg
 
 
+def _mhm_muon_profile() -> MuonOptimizerProfile:
+    """Muon recipe for Multi-Head-MoE (BSA) following the DSV4 class pattern."""
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        MeshAxisName.FSDP.value,
+    )
+    owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
+    expert_sharding = ComputeLayout(
+        shardings_by_mesh_axis={
+            **{axis: Shard(0) for axis in dense_dp_axes},
+            MeshAxisName.EFSDP.value: Shard(0),
+            MeshAxisName.EP.value: Shard(0),
+        },
+        shard_order_by_tensor_dim={0: (MeshAxisName.EP.value, MeshAxisName.EFSDP.value)},
+    )
+    attn = ("to_q", "to_k", "to_v", "to_out")
+    routed = ("w1_EFD", "w2_EDF", "w3_EFD")
+    shared = ("w1", "w2", "w3")
+    dense_ffn = ("w1", "w2", "w3")
+
+    def shardings_for_layer(prefix: str) -> dict:
+        s = {f"{prefix}.attention.{p}.weight": owned for p in attn}
+        for p in routed:
+            s[f"{prefix}.moe.routed_experts.inner_experts.{p}"] = expert_sharding
+        s[f"{prefix}.moe.router.router"] = owned
+        for p in shared:
+            s[f"{prefix}.moe.shared_experts.{p}.weight"] = owned
+        ff = getattr(s.get("_layer_config"), "feed_forward", None)
+        return s
+
+    from torchtitan_npu.models.multi_head_moe.config_registry import multi_head_moe_2p5t as _ref
+    n_layers = 80
+    per_layer = tuple(shardings_for_layer(f"layers.{i}") for i in range(n_layers))
+    by_fqn = {fqn: cs for ls in per_layer for fqn, cs in ls.items()}
+    marker = ".moe.routed_experts.inner_experts."
+    buckets = []
+    for i, ls in enumerate(per_layer):
+        layer_name = f"layers.{i}"
+        routed = tuple(f for f in ls if marker in f)
+        dense = tuple(f for f in ls if marker not in f)
+        buckets.append(BucketConfig(name=layer_name, patterns=dense))
+        buckets.append(BucketConfig(name=f"{layer_name}.routed-experts", patterns=routed))
+    pattern = (
+        r"(?:"
+        rf"attention\.(?:{'|'.join(attn)})\.weight|"
+        rf"moe\.routed_experts\.inner_experts\.(?:{'|'.join(routed)})|"
+        r"moe\.router\.router|"
+        rf"moe\.shared_experts\.(?:{'|'.join(shared)})\.weight|"
+        rf"feed_forward\.(?:{'|'.join(dense_ffn)})\.weight"
+        r")$"
+    )
+    return MuonOptimizerProfile(
+        muon_pattern=pattern,
+        optimizer_factory_kwargs={"DistMuon": {"compute_sharding_by_fqn": by_fqn, "bucket_configs": tuple(buckets)}},
+    )
+
+
+
 def multi_head_moe_2p5t() -> Trainer.Config:
     model_spec = model_registry("2p5t")
     return Trainer.Config(
@@ -475,7 +537,7 @@ def multi_head_moe_2p5t() -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-        optimizer=default_adamw(lr=8e-4),
+                optimizer=MuonOptimizerProfile._attach(default_adamw(lr=8e-4), _mhm_muon_profile()),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,
