@@ -17,9 +17,14 @@ smoke stays outside the default pool: it needs the vision fixture data and is
 selected explicitly.
 """
 
+import importlib.util
 from dataclasses import replace
 
 from tests.integration_tests import OverrideDefinitions
+
+
+def _tile_kernels_available() -> bool:
+    return importlib.util.find_spec("tile_kernels") is not None
 
 
 def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
@@ -75,7 +80,38 @@ def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
         )],
         expected_steps=((1, 2),), ngpu=2, use_golden=False, check_loss=False,
     )
-    return [text, multimodal, zigzag]
+    # Optional-dependency smoke for the real NPU backward path through
+    # TilelangV41HcPre: skipped only when tile_kernels is not installed, so a
+    # runtime with the package gates the raw split/apply backward kernels.
+    tilelang_hc_pre = OverrideDefinitions(
+        test_name="dsv41_tilelang_hc_pre_ep2_fsdp2",
+        test_descr="DeepSeek-V4.1 TileLang mHC pre override forward/backward on NPU",
+        env_vars={
+            "MODULE": "torchtitan_npu.models.deepseek_v4_1",
+            "CONFIG": "deepseek_v4_1_debugmodel_text",
+        },
+        override_args=[(
+            "--override.imports",
+            "torchtitan_npu.override.common.rope.workaround",
+            "torchtitan_npu.override.deepseek_v4_1.tilelang.tilelang_hc_pre",
+            "--hf-assets-path=tests/assets/deepseek_v3",
+            "--training.steps=2", "--training.local-batch-size=1",
+            "--training.global-batch-size=2", "--training.seq-len=128",
+            "--parallelism.spmd-backend=spmd_types",
+            "--parallelism.data-parallel-shard-degree=2",
+            "--parallelism.data-parallel-replicate-degree=1",
+            "--parallelism.expert-parallel-degree=2",
+            "--parallelism.tensor-parallel-degree=1",
+            "--parallelism.context-parallel-degree=1",
+            "--parallelism.pipeline-parallel-degree=1",
+            "--optimizer.name=AdamW", "--checkpoint.no-enable",
+            "--debug.seed=42",
+        )],
+        expected_steps=((1, 2),), ngpu=2, use_golden=False, check_loss=False,
+        check_grad_norm=True, timeout=1800,
+        disabled=not _tile_kernels_available(),
+    )
+    return [text, multimodal, zigzag, tilelang_hc_pre]
 
 
 def build_deepseek_v4_1_checkpoint_test_list(

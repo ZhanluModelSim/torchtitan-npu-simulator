@@ -18,6 +18,7 @@ The split/apply adapters live here as well (``_load_split_v41`` /
 so V4.0's ``mhc_pre.py`` keeps its own adapters untouched.
 """
 
+import importlib
 from functools import lru_cache
 from typing import Any
 
@@ -25,10 +26,26 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 
-from .mhc_pre import _split_backward
-
 # The mHC4 split kernel walks the token dimension in fixed 64-token blocks.
 _SPLIT_TOKEN_BLOCK = 64
+
+
+def _load_tile_kernels_symbol(module_name: str, symbol_name: str):
+    """Import one raw kernel symbol, distinguishing missing installs from old versions."""
+    try:
+        module = importlib.import_module(module_name)
+    except (ImportError, OSError) as error:
+        raise RuntimeError(
+            "TileLang V4.1 HcPre requires the installed tile_kernels package and a loaded CANN "
+            f"environment (failed to import {module_name}: {error})"
+        ) from error
+    try:
+        return getattr(module, symbol_name)
+    except AttributeError as error:
+        raise RuntimeError(
+            f"TileLang V4.1 HcPre requires a tile_kernels version that exports "
+            f"{module_name}.{symbol_name}; the installed package does not provide it"
+        ) from error
 
 
 @lru_cache(maxsize=1)
@@ -41,12 +58,9 @@ def _load_split_v41():
     Ascend path ships upstream, so other ``hc_mult`` values are rejected.
     """
 
-    try:
-        from tile_kernels.mhc.pre_split_mixes_kernel import mhc_pre_split_mixes_fwd
-    except (ImportError, OSError) as error:
-        raise RuntimeError(
-            "TileLang V4.1 HcPre requires the installed tile_kernels package and a loaded CANN environment"
-        ) from error
+    mhc_pre_split_mixes_fwd = _load_tile_kernels_symbol(
+        "tile_kernels.mhc.pre_split_mixes_kernel", "mhc_pre_split_mixes_fwd"
+    )
 
     def split(
         input_mixes: torch.Tensor,
@@ -101,12 +115,7 @@ def _load_apply_v41():
     dtype) and restores the leading batch/sequence dims.
     """
 
-    try:
-        from tile_kernels.mhc.pre_apply_mix_kernel import mhc_pre_apply_mix_fwd
-    except (ImportError, OSError) as error:
-        raise RuntimeError(
-            "TileLang V4.1 HcPre requires the installed tile_kernels package and a loaded CANN environment"
-        ) from error
+    mhc_pre_apply_mix_fwd = _load_tile_kernels_symbol("tile_kernels.mhc.pre_apply_mix_kernel", "mhc_pre_apply_mix_fwd")
 
     def apply(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor:
         if x.dtype is not torch.bfloat16:
@@ -123,6 +132,92 @@ def _load_apply_v41():
         return out.reshape(*batch_shape, hidden).to(x.dtype)
 
     return apply
+
+
+@lru_cache(maxsize=1)
+def _load_split_bwd_v41():
+    """V4.1-only adapter over the TileKernels split-mixes backward kernel.
+
+    The kernel takes the forward ``post`` output plus the three upstream
+    gradients and writes ``input_mixes_grad`` / ``mhc_scale_grad`` /
+    ``mhc_base_grad`` into caller-owned buffers.  The wrapper reduces the
+    per-core partial sums itself, so the buffers hold final values.
+    """
+
+    mhc_pre_split_mixes_bwd = _load_tile_kernels_symbol(
+        "tile_kernels.mhc.pre_split_mixes_kernel", "mhc_pre_split_mixes_bwd"
+    )
+
+    def split_bwd(
+        pre_grad: torch.Tensor,
+        post_grad: torch.Tensor,
+        comb_grad: torch.Tensor,
+        input_mixes: torch.Tensor,
+        post_mix: torch.Tensor,
+        mhc_scale: torch.Tensor,
+        mhc_base: torch.Tensor,
+        mhc_post_mult_value: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hc_mult = comb_grad.shape[-1]
+        if hc_mult != 4:
+            raise RuntimeError(f"tile_kernels only ships the mhc_mult=4 split kernel, got mhc_mult={hc_mult}")
+        batch_shape = tuple(input_mixes.shape[:-1])
+        total_mix = 2 * hc_mult + hc_mult * hc_mult
+        tokens = input_mixes.numel() // total_mix
+        if tokens % _SPLIT_TOKEN_BLOCK:
+            raise RuntimeError(
+                f"tile_kernels mHC4 split kernel expects the token count to be a multiple of "
+                f"{_SPLIT_TOKEN_BLOCK}, got tokens={tokens}"
+            )
+        device = input_mixes.device
+        input_grad = torch.zeros((tokens, total_mix), dtype=torch.float32, device=device)
+        scale_grad = torch.zeros((3,), dtype=torch.float32, device=device)
+        base_grad = torch.zeros((total_mix,), dtype=torch.float32, device=device)
+        mhc_pre_split_mixes_bwd(
+            pre_layer_mix_grad=pre_grad.reshape(tokens, hc_mult).float().contiguous(),
+            post_layer_mix_grad=post_grad.reshape(tokens, hc_mult).float().contiguous(),
+            comb_res_mix_grad=comb_grad.reshape(tokens, hc_mult * hc_mult).float().contiguous(),
+            input_mixes=input_mixes.reshape(tokens, total_mix).float().contiguous(),
+            post_layer_mix=post_mix.reshape(tokens, hc_mult).float().contiguous(),
+            mhc_scale=mhc_scale.reshape(-1).float().contiguous(),
+            mhc_base=mhc_base.reshape(-1).float().contiguous(),
+            input_mixes_grad=input_grad,
+            mhc_scale_grad=scale_grad,
+            mhc_base_grad=base_grad,
+            mhc_post_mult_value=float(mhc_post_mult_value),
+        )
+        return input_grad.reshape(*batch_shape, total_mix), scale_grad, base_grad
+
+    return split_bwd
+
+
+@lru_cache(maxsize=1)
+def _load_apply_bwd_v41():
+    """V4.1-only adapter over the TileKernels pre-apply-mix backward kernel.
+
+    ``mhc_pre_apply_mix_bwd(o_grad, x, mix, x_grad)`` accumulates ``x_grad``
+    in place (bf16) and returns the fp32 ``mix_grad``; this closure allocates a
+    zero-initialised ``x_grad`` and restores the model shape.
+
+    ``x_grad`` stays bf16 to match upstream's kernel contract, so the caller's
+    addition of the fp32 RMSNorm gradient rounds ``grad_x_direct`` to bf16 first.
+    That extra rounding matches the upstream TileKernels backward and is intentional.
+    """
+
+    mhc_pre_apply_mix_bwd = _load_tile_kernels_symbol("tile_kernels.mhc.pre_apply_mix_kernel", "mhc_pre_apply_mix_bwd")
+
+    def apply_bwd(o_grad: torch.Tensor, x: torch.Tensor, mix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_shape = tuple(x.shape[:-2])
+        heads, hidden = x.shape[-2], x.shape[-1]
+        tokens = x.numel() // (heads * hidden)
+        x3 = x.reshape(tokens, heads, hidden).to(torch.bfloat16).contiguous()
+        mix2 = mix.reshape(tokens, heads).float().contiguous()
+        o_grad2 = o_grad.reshape(tokens, hidden).to(torch.bfloat16).contiguous()
+        x_grad = torch.zeros((tokens, heads, hidden), dtype=torch.bfloat16, device=x.device)
+        mix_grad = mhc_pre_apply_mix_bwd(o_grad=o_grad2, x=x3, mix=mix2, x_grad=x_grad)
+        return x_grad.reshape(*batch_shape, heads, hidden), mix_grad.reshape(*batch_shape, heads)
+
+    return apply_bwd
 
 
 @torch.library.custom_op(
@@ -262,9 +357,7 @@ def tilelang_mhc_pre_v41_bwd_op(
     B, S, nD = x_float.shape
     hc_mult = pre.shape[-2]
     x_unflatten = x_float.view(B, S, hc_mult, nD // hc_mult)
-    grad_y_f = grad_y.float()
-    grad_pre_mix = (grad_y_f.unsqueeze(-2) * x_unflatten).sum(-1)
-    grad_x_direct = grad_y_f.unsqueeze(-2) * pre_mix.unsqueeze(-1)
+    grad_x_direct, grad_pre_mix = _load_apply_bwd_v41()(grad_y, x_unflatten, pre_mix)
 
     if grad_pre is None:
         grad_pre = torch.zeros_like(pre)
@@ -279,15 +372,14 @@ def tilelang_mhc_pre_v41_bwd_op(
         sinkhorn_norm,
         sinkhorn_sum,
     )
-    grad_mixes, grad_scale, grad_base = _split_backward(
+    grad_mixes, grad_scale, grad_base = _load_split_bwd_v41()(
         grad_pre,
         grad_post,
         grad_comb_before_sinkhorn,
         mixes,
-        pre,
         post,
         hc_scale,
-        eps,
+        hc_base,
         2.0,
     )
 
