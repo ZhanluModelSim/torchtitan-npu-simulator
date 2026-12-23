@@ -59,6 +59,17 @@ _NON_BASE_WRAPPER_CASES = [
 _ALL_WRAPPER_CASES = _BASE_WRAPPER_CASES + _NON_BASE_WRAPPER_CASES
 
 
+# BlockMX overrides ``fsdp_post_all_gather`` with rebind semantics (``out._data = <gathered>``)
+# instead of the base contract's in-place ``copy_`` / storage-alias guard, so the existing-``out``
+# tests below do not apply to it; its ``out`` handling is covered in
+# ``test_block_mx_wrapper_tensor.py``.
+def _without_blockmx(cases: list[tuple]) -> list[tuple]:
+    return [c for c in cases if c[0] is not BlockMXTrainingWeightWrapperTensor]
+
+
+_NON_BASE_NON_BLOCKMX_WRAPPER_CASES = _without_blockmx(_NON_BASE_WRAPPER_CASES)
+
+
 @pytest.mark.parametrize("device", target_devices)
 @pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _ALL_WRAPPER_CASES)
 def test_wrapper_deepcopy(wrapper_cls, weight_config, act_config, device):
@@ -114,7 +125,7 @@ def test_pad_uneven_shard_dim0_packs_fp4_via_uint8(device):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("device", target_devices)
-@pytest.mark.parametrize("wrapper_spec", _NON_BASE_WRAPPER_CASES)
+@pytest.mark.parametrize("wrapper_spec", _NON_BASE_NON_BLOCKMX_WRAPPER_CASES)
 def test_fsdp_post_all_gather_existing_out_same_dtype_dtensor(wrapper_spec, dtype, device, mock_distributed_env):
     """out is DTensor with wrapped local_tensor -- configs restored on local_tensor."""
     wrapper_cls, weight_config, act_config = wrapper_spec
@@ -152,7 +163,7 @@ def test_fsdp_post_all_gather_existing_out_same_dtype_dtensor(wrapper_spec, dtyp
     ],
 )
 @pytest.mark.parametrize("device", target_devices)
-@pytest.mark.parametrize("wrapper_spec", _NON_BASE_WRAPPER_CASES)
+@pytest.mark.parametrize("wrapper_spec", _NON_BASE_NON_BLOCKMX_WRAPPER_CASES)
 def test_fsdp_post_all_gather_existing_out_cross_dtype_dtensor(
     wrapper_spec, in_dtype, out_dtype, device, mock_distributed_env
 ):

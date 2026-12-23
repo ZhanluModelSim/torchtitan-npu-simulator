@@ -66,6 +66,18 @@ _DEFAULT_WRAPPER_CASES = [
     (BlockMXTrainingWeightWrapperTensor, BlockMXQuantizeConfig(), MXQuantizeConfig()),
 ]
 
+
+# BlockMX overrides ``fsdp_post_all_gather`` with rebind semantics (``out._data = <gathered>``)
+# instead of the base contract's in-place ``copy_`` / storage-alias guard, so the existing-``out``
+# tests below do not apply to it; its ``out`` handling is covered in
+# ``test_block_mx_wrapper_tensor.py``.
+def _without_blockmx(cases: list[tuple]) -> list[tuple]:
+    return [c for c in cases if c[0] is not BlockMXTrainingWeightWrapperTensor]
+
+
+_NON_BLOCKMX_WRAPPER_CASES = _without_blockmx(_ALL_WRAPPER_CASES)
+_NON_BASE_NON_BLOCKMX_WRAPPER_CASES = _without_blockmx(_NON_BASE_WRAPPER_CASES)
+
 # =========================================================================
 # Test __init__
 # =========================================================================
@@ -308,7 +320,7 @@ def test_fsdp_post_all_gather_first_step(wrapper_cls, weight_config, act_config,
     assert result.activation_config is act_config
 
 
-@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _ALL_WRAPPER_CASES)
+@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _NON_BLOCKMX_WRAPPER_CASES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_fsdp_post_all_gather_existing_out_same_dtype(wrapper_cls, weight_config, act_config, dtype):
     """out is bare wrapper, same dtype: configs restored, storage pointer verified."""
@@ -343,7 +355,7 @@ def test_fsdp_post_all_gather_existing_out_same_dtype(wrapper_cls, weight_config
         (torch.float32, torch.bfloat16),
     ],
 )
-@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _ALL_WRAPPER_CASES)
+@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _NON_BLOCKMX_WRAPPER_CASES)
 def test_fsdp_post_all_gather_existing_out_cross_dtype(wrapper_cls, weight_config, act_config, in_dtype, out_dtype):
     """out is bare wrapper, different dtype: configs restored, out_data.copy_(data)."""
     w = torch.empty(2, 32, 64, device="meta")  # different shape/device -- must not be used

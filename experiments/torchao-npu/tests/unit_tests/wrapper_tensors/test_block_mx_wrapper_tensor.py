@@ -97,6 +97,26 @@ def test_prequantize_disabled_falls_back_to_hp_payload():
     assert payload[0].dtype is torch.bfloat16
 
 
+def test_disabled_prequantize_falls_back_to_padded_hp_payload():
+    """Uneven dim-0: base pads the HP payload; pre stashes the logical dim-0 for post."""
+    wrapper = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(1, 8, 16, dtype=torch.bfloat16),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    payload, metadata = wrapper.fsdp_pre_all_gather(
+        _SizeOnlyMesh(2),
+        torch.Size([3, 8, 16]),
+        (128, 16, 1),
+        None,
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+    )
+
+    assert payload[0].shape == (2, 8, 16)
+    assert metadata == {"_uneven_logical_dim0": 3}
+
+
 @pytest.mark.parametrize("num_components", [0, 4], ids=["none", "too_many"])
 def test_fsdp_post_all_gather_rejects_unsupported_payload_counts(num_components):
     """Only 1 (HP), 2 (MXFP4), and 3 (FP8) component payloads exist."""

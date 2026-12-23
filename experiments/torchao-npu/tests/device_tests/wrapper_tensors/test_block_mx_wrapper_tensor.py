@@ -528,6 +528,98 @@ def test_fsdp_post_all_gather_rejects_wrong_out_type(device):
         source.fsdp_post_all_gather(payload, metadata, torch.bfloat16, out=torch.empty(64, 128, device=device))
 
 
+@pytest.mark.parametrize("wrap_out", [False, True], ids=["bare", "dtensor"])
+def test_hp_post_all_gather_trims_to_stashed_logical_dim0_not_out_size(wrap_out, mock_distributed_env):
+    # ``out``'s dim-0 (6) exceeds the gathered padded dim-0 (4), bare or DTensor-wrapped.
+    gathered = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 2, 4)
+    out = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(6, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    if wrap_out:
+        out = DTensor.from_local(out, DeviceMesh("cpu", torch.arange(1)), [Shard(0)])
+    out_local = out._local_tensor if wrap_out else out
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    assert source.fsdp_post_all_gather((gathered,), {"_uneven_logical_dim0": 3}, torch.float32, out=out) is None
+    assert out_local._data.shape == (3, 2, 4)
+    assert torch.equal(out_local._data, gathered[:3])
+
+
+def test_hp_post_all_gather_rejects_gathered_dtype_mismatch():
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    out = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    with pytest.raises(AssertionError, match="param_dtype"):
+        source.fsdp_post_all_gather((torch.zeros(2, 2, 4, dtype=torch.bfloat16),), {}, torch.float32, out=out)
+
+
+@pytest.mark.parametrize("experts", [3, 4], ids=["uneven", "even"])
+def test_hp_post_all_gather_reused_out_preserves_logical_experts(experts):
+    # FSDP retains the padded payload on step 0, then hands post-gather a
+    # logical-size wrapper on subsequent steps. Padding must stay out of _data.
+    logical = torch.arange(experts * 8, dtype=torch.float32).reshape(experts, 2, 4)
+    padded = torch.cat((logical, torch.zeros(4 - experts, 2, 4)))
+    source = BlockMXTrainingWeightWrapperTensor(
+        logical[:2],
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    metadata = {"_uneven_logical_dim0": experts} if experts < 4 else ()
+    initial, buffers = source.fsdp_post_all_gather((padded,), metadata, torch.float32)
+
+    assert initial.shape == logical.shape
+    assert buffers[0] is padded
+    out = torch.as_strided(initial, logical.shape, logical.stride())
+    for step in (1, 2):
+        # FSDP2 overwrites the same gather buffer each step.
+        padded.copy_(torch.cat((logical + step, torch.zeros(4 - experts, 2, 4))))
+        source.fsdp_post_all_gather((padded,), metadata, torch.float32, out=out)
+        assert out.shape == out._data.shape == logical.shape
+        assert torch.equal(out._data, logical + step)
+        assert out._data.untyped_storage().data_ptr() == padded.untyped_storage().data_ptr()
+
+
+def test_hp_post_all_gather_size_one_mesh_keeps_full_weight():
+    # E-FSDP=1 gathers the full weight (040 has no empty-payload shortcut): the
+    # stash condition never fires at size 1 and dim-0 must stay intact.
+    full = torch.arange(24 * 8, dtype=torch.float32).reshape(24, 2, 4)
+    source = BlockMXTrainingWeightWrapperTensor(
+        full.clone(),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    payload, metadata = source.fsdp_pre_all_gather(
+        _SizeOnlyMesh(1), full.shape, full.stride(), None, MixedPrecisionPolicy(param_dtype=torch.float32)
+    )
+    assert metadata == ()
+
+    output, _ = source.fsdp_post_all_gather(payload, metadata, torch.float32)
+    assert output.shape == full.shape
+    assert torch.equal(output._data, full)
+
+    payload[0].copy_(full + 1)
+    out = torch.as_strided(output, full.shape, full.stride())
+    assert source.fsdp_post_all_gather(payload, metadata, torch.float32, out=out) is None
+    assert out._data.shape == full.shape
+    assert torch.equal(out._data, full + 1)
+
+
 # =========================================================================
 # Real NPU kernels: round trip, dispatch equivalence, autograd
 # =========================================================================

@@ -201,7 +201,15 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
 
             return all_gather_inputs, tensor_attrs
 
-        return super().fsdp_pre_all_gather(mesh, outer_size, outer_stride, module, mp_policy)
+        all_gather_inputs, all_gather_metadata = super().fsdp_pre_all_gather(
+            mesh, outer_size, outer_stride, module, mp_policy
+        )
+        # Stash only when dim 0 is actually FSDP-sharded (local dim-0 < outer
+        # dim-0); the base pre-hook pads dim 0 exactly then. A dim-1-sharded
+        # weight (e.g. shared_experts.w13) keeps its full dim 0 and is skipped.
+        if self._data.size(0) != outer_size[0]:
+            all_gather_metadata = {"_uneven_logical_dim0": outer_size[0]}
+        return all_gather_inputs, all_gather_metadata
 
     def fsdp_post_all_gather(
         self,
@@ -246,7 +254,13 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                         f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
                     )
             else:
-                return super().fsdp_post_all_gather(all_gather_outputs, metadata, param_dtype, out=out)
+                assert data.dtype == param_dtype, f"HP gather dtype {data.dtype} != param_dtype {param_dtype}"
+                # Trim the stashed dim-0 pad; the ``>`` guard skips the no-op when dim 0 wasn't sharded.
+                logical_dim0 = metadata.get("_uneven_logical_dim0") if isinstance(metadata, dict) else None
+                if logical_dim0 is not None and data.size(0) > logical_dim0:
+                    quantized = data.narrow(0, 0, logical_dim0)
+                else:
+                    quantized = data
 
         else:
             # Trim the zero pad tail that ``fsdp_pre_all_gather`` added under uneven
