@@ -101,6 +101,18 @@ class MotVLATraining(BaseModel):
         # selected build device, including the persistent MoE bias buffers.
         pass
 
+    def build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, load_balancer_type=None):
+        """Runner input-prep seam; the MotVLA override supplies real inputs.
+
+        The runner calls this before ``prepare_simulation_inputs``, whose
+        synthesized VLA batch replaces the returned tokens wholesale. CP is
+        rejected: the joint vision/action/text attention spans the full
+        sequence and the reference has no CP recipe.
+        """
+        if cp_mesh is not None:
+            raise NotImplementedError("MotVLA does not support context parallel")
+        return tokens, labels, dict(extra_inputs)
+
     def prepare_simulation_inputs(self, tokens, labels):
         b, t = tokens.shape
         cfg = self.config.geometry
