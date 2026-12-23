@@ -7,6 +7,8 @@
 
 # ruff: noqa: I001,F401
 
+from torch._inductor import config as inductor_config
+
 # `patches` contains code that should considered as upstream,
 # and therefore MUST be imported earlier than anything else.
 from torchtitan_npu import (
@@ -21,3 +23,5 @@ from torchtitan_npu import (
 from torchtitan_npu import (
     ops as _ops,
 )
+
+inductor_config.max_fusion_size = 5  # pyrefly: ignore [bad-assignment]
