@@ -21,7 +21,7 @@ from torchao_npu.quantization.quant_configs import (
     MXQuantizeConfig,
 )
 from torchao_npu.quantization.quant_primitives.block_mx import block_mx_quantize
-from torchao_npu.quantized_tensors import MXTensor
+from torchao_npu.quantized_tensors import DualAxisMXTensor, MXTensor
 
 # (shape, config_a, config_b, sqnr_threshold) cases shared by the forward and
 # gradient SQNR tests below.
@@ -1057,3 +1057,73 @@ def test_mxfp4_grouped_matmul_backward_equivalence(m, k, n, e, group_sizes):
 
     assert torch.equal(da_old, da_new), "da differs between old and new quantization paths"
     assert torch.equal(db_old, db_new), "db differs between old and new quantization paths"
+
+
+# =========================================================================
+# Pre-quantized MXTensor activations
+# =========================================================================
+
+
+@pytest.mark.parametrize(
+    "op, a_shape, weight_shape",
+    [
+        pytest.param(to_block_mx_then_mm, (128, 64), (256, 64), id="mm"),
+        pytest.param(to_block_mx_then_bmm, (2, 64, 128), (2, 64, 128), id="bmm"),
+    ],
+)
+def test_accepts_pre_quantized_activation(op, a_shape, weight_shape):
+    generator = torch.Generator(device="npu").manual_seed(0)
+    a = torch.randn(a_shape, device="npu", dtype=torch.bfloat16, generator=generator)
+    weight = torch.randn(weight_shape, device="npu", dtype=torch.bfloat16, generator=generator)
+    b = weight.transpose(-1, -2)
+    config_a = MXQuantizeConfig()
+    config_b = BlockMXQuantizeConfig()
+
+    a_ref = a.clone().requires_grad_(True)
+    b_ref = b.clone().requires_grad_(True)
+    out_ref = op(a_ref, b_ref, config_a, config_b)
+    out_ref.sum().backward()
+
+    mx_a = DualAxisMXTensor.from_hp(a, config_a).to_mx_tensor(quant_axis=-1)
+    mx_a.requires_grad_(True)
+    b_mx = b.requires_grad_(True)
+    out = op(mx_a, b_mx, config_a, config_b)
+    out.sum().backward()
+
+    assert torch.equal(out, out_ref)
+    assert torch.equal(mx_a.grad, a_ref.grad)
+    # Rebuilding the activation along M adds one quantization step to wgrad.
+    wgrad_sqnr = compute_error(b_mx.grad, b_ref.grad).item()
+    assert wgrad_sqnr > 20.0, f"wgrad SQNR {wgrad_sqnr:.2f} dB"
+
+
+def test_bmm_rejects_mx_activation_quantized_along_the_wrong_axis():
+    cfg = MXQuantizeConfig()
+    a = torch.ones(2, 64, 128, device="npu", dtype=torch.bfloat16)
+    b = torch.ones(2, 128, 64, device="npu", dtype=torch.bfloat16)
+    mx_a = MXTensor.from_hp(a, cfg, axis=-2)
+
+    with pytest.raises(ValueError, match="must be quantized along its last dim"):
+        to_block_mx_then_bmm(mx_a, b, cfg, BlockMXQuantizeConfig())
+
+
+@pytest.mark.parametrize(
+    "pre_config, call_config",
+    [
+        pytest.param(MXQuantizeConfig(block_size=64), MXQuantizeConfig(), id="block_size"),
+        pytest.param(MXQuantizeConfig(scale_alg=0), MXQuantizeConfig(scale_alg=1), id="scale_alg"),
+        pytest.param(
+            MXQuantizeConfig(elem_dtype=torch.float4_e2m1fn_x2, round_mode="floor"),
+            MXQuantizeConfig(elem_dtype=torch.float4_e2m1fn_x2, round_mode="rint"),
+            id="round_mode",
+        ),
+    ],
+)
+def test_mm_rejects_mx_activation_with_a_different_config(pre_config, call_config):
+    """A pre-quantized activation must have been quantized with ``config_A``."""
+    a = torch.randn(128, 64, device="npu", dtype=torch.bfloat16)
+    weight = torch.randn(256, 64, device="npu", dtype=torch.bfloat16)
+    mx_a = MXTensor.from_hp(a, pre_config, axis=-1)
+
+    with pytest.raises(ValueError, match="not consistent with ``config_A``"):
+        to_block_mx_then_mm(mx_a, weight.T, call_config, BlockMXQuantizeConfig())

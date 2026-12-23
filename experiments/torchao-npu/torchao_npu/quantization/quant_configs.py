@@ -97,6 +97,11 @@ class MXQuantizeConfig(FakeQuantizeConfigBase):
             )
 
 
+def _same_mx_quant_config(actual: MXQuantizeConfig, expected: MXQuantizeConfig) -> bool:
+    """Compare MX configs including the rounding and scale settings excluded from dataclass equality."""
+    return actual == expected and actual.round_mode == expected.round_mode and actual.scale_alg == expected.scale_alg
+
+
 @dataclass
 class FP8QuantizeConfig(FakeQuantizeConfigBase):
     """E4M3FN dynamic quantization configuration."""

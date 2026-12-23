@@ -10,7 +10,8 @@ Each op quantizes its high precision operands into the tensors of
 and multiplies those.
 
 Quantization scheme (non-grouped ``to_block_mx_then_mm`` / ``to_block_mx_then_bmm``):
-- A (activation):           a ``DualAxisMXTensor``
+- A (activation):           a ``DualAxisMXTensor``, or a pre-quantized ``MXTensor``
+                            quantized along its last dim
 - B ((transposed) weight):  a ``BlockMXTensor``
 - dY:                       a ``DualAxisMXTensor``
 
@@ -27,6 +28,7 @@ import torch
 from torchao_npu.quantization.quant_configs import (
     BlockMXQuantizeConfig,
     MXQuantizeConfig,
+    _same_mx_quant_config,
 )
 from torchao_npu.quantized_tensors import BlockMXTensor, DualAxisMXTensor, GroupedMXTensor, MXTensor
 from torchao_npu.quantized_tensors.base_quantized_tensor import BaseQuantizedTensor
@@ -51,8 +53,9 @@ def _maybe_quantize_weight_operand(
     - a pre-quantized ``MXTensor`` is converted with ``B.to_block_mx(config_B)``, after its
       ``quant_config`` and ``act_quant_config`` are validated against
       ``config_B.mxfp4_fake_quantize_config`` and ``config_A``;
-    - a pre-quantized ``BlockMXTensor`` is reused as-is after its ``quant_config`` and
-      ``act_quant_config`` are validated to be the caller's ``config_B`` and ``config_A``;
+    - a pre-quantized ``BlockMXTensor`` is reused as-is after its ``quant_config`` is
+      validated to be the caller's ``config_B`` and its ``act_quant_config`` to be
+      either ``None`` or ``config_A``;
     - a high-precision ``B`` is quantized with ``config_B`` -- an MXFP4 QAT config still
       applies its FP4 fake-quantization pre-pass -- recording ``config_A`` as its
       ``act_quant_config``.
@@ -114,39 +117,81 @@ def _maybe_quantize_operands_then_save_for_backward(
     """Quantize the operands unless already quantized, return the forward forms
     and save the backward forms.
 
-    A pre-quantized ``DualAxisMXTensor`` ``A`` is validated against ``config_A`` and
-    reused as-is; ``B`` goes through :func:`_maybe_quantize_weight_operand`. Saves
-    ``A``'s ``dim=-2`` and ``B``'s ``dim=-1`` form for backward, both as
+    A pre-quantized ``DualAxisMXTensor`` or ``MXTensor`` ``A`` is validated against
+    ``config_A`` and reused. The ``MXTensor`` must be quantized along its last dim
+    (the forward form); its ``dim=-2`` backward form is rebuilt by
+    :func:`_retrieve_backward_operands_and_maybe_requantize`. A ``DualAxisMXTensor``
+    saves its ``dim=-2`` form directly. ``B`` goes through
+    :func:`_maybe_quantize_weight_operand`. Saves ``A``'s backward form and ``B``'s
+    ``dim=-1`` form, both as
     :class:`~torchao_npu.quantized_tensors.mx_tensor.MXTensor`.
 
     Returns:
         ``A``'s ``dim=-1`` and ``B``'s ``dim=-2`` form.
+
+    Raises:
+        ValueError: If a pre-quantized ``A`` carries a different ``quant_config``,
+            or an ``MXTensor`` ``A`` is not quantized along its last dim.
     """
-    if isinstance(A, DualAxisMXTensor):
-        assert A.quant_config == config_A, (
+    if isinstance(A, (MXTensor, DualAxisMXTensor)) and not _same_mx_quant_config(A.quant_config, config_A):
+        raise ValueError(
             "The quantization configuration of the pre-quantized ``A`` is not consistent with ``config_A``, "
             f"``A.quant_config`` is {A.quant_config}, "
             f"``config_A`` is {config_A}."
         )
-        dual_axis_mx_A = A
+
+    if isinstance(A, MXTensor):
+        if A.quant_axis != A.ndim - 1:
+            raise ValueError(
+                "The pre-quantized ``MXTensor`` ``A`` must be quantized along its last dim, "
+                f"got quant_axis={A.quant_axis} for a {A.ndim}D tensor."
+            )
+        forward_a = A
+        backward_a = A
+
     else:
-        dual_axis_mx_A = DualAxisMXTensor.from_hp(A, config_A)
+        dual_axis_mx_a = A if isinstance(A, DualAxisMXTensor) else DualAxisMXTensor.from_hp(A, config_A)
+        forward_a = dual_axis_mx_a.to_mx_tensor(quant_axis=-1)
+        backward_a = dual_axis_mx_a.to_mx_tensor(quant_axis=-2)
 
-    forward_A = dual_axis_mx_A.to_mx_tensor(quant_axis=-1)
-    backward_A = dual_axis_mx_A.to_mx_tensor(quant_axis=-2)
+    forward_b, backward_b = _maybe_quantize_weight_operand(B, config_A, config_B, axis)
 
-    forward_B, backward_B = _maybe_quantize_weight_operand(B, config_A, config_B, axis)
+    ctx.save_for_backward(backward_a, backward_b)
 
-    ctx.save_for_backward(backward_A, backward_B)
+    return forward_a, forward_b
 
-    return forward_A, forward_B
+
+def _retrieve_backward_operands_and_maybe_requantize(ctx) -> tuple[MXTensor, MXTensor]:
+    """Return the saved ``A``/``B`` in the forms the backward GEMMs need.
+
+    A saved ``dim=-2`` form (the ``DualAxisMXTensor`` path) is reused as is. A saved
+    ``dim=-1`` form means ``A`` arrived pre-quantized as an ``MXTensor``: its
+    ``dim=-2`` form does not exist, so it is rebuilt by dequantizing along the last
+    dim and requantizing along ``dim=-2``.
+    """
+    backward_a, mx_b = ctx.saved_tensors
+
+    assert isinstance(backward_a, MXTensor), (
+        f"Expected the saved ``A`` to be an ``MXTensor``, got {type(backward_a).__name__}."
+    )
+    assert isinstance(mx_b, MXTensor), f"Expected the saved ``B`` to be an ``MXTensor``, got {type(mx_b).__name__}."
+
+    if backward_a.quant_axis == backward_a.ndim - 1:
+        dequant_a = backward_a.dequantize()
+        mx_a = MXTensor.from_hp(dequant_a, quant_config=backward_a.quant_config, axis=-2)
+    else:
+        mx_a = backward_a
+
+    return mx_a, mx_b
 
 
 class _BlockMXQuantMM(torch.autograd.Function):
-    """Block MX matrix multiply: ``A[M,K] @ B[K,N] = Y[M,N]``.
+    """Block MX matrix multiply: ``A[..., M, K] @ B[K, N] = Y[..., M, N]``.
 
-    - A can be either a high precision tensor or a DualAxisMXTensor
-    - B can be either a high precision tensor or a BlockMXTensor
+    - A can be a high precision tensor, a DualAxisMXTensor, or an MXTensor quantized
+      along its last dim
+    - B can be a high precision tensor, a BlockMXTensor, or a pre-quantized MXTensor
+      (converted to block MX)
 
     If either A or B is in high precision, it will be quantized first then multiplied.
 
@@ -188,29 +233,27 @@ class _BlockMXQuantMM(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dY: torch.Tensor):  # pyrefly: ignore [bad-override]
-        mx_A: MXTensor
-        mx_B: MXTensor
-        mx_A, mx_B = ctx.saved_tensors
+        mx_a, mx_b = _retrieve_backward_operands_and_maybe_requantize(ctx)
 
         # dY is quantized along both axes with the same config as A's, providing
         # both GEMMs' dY operands below.
-        dual_axis_mx_Y = DualAxisMXTensor.from_hp(
-            dY.reshape(-1, dY.shape[-1]), mx_A.quant_config, act_quant_config=mx_A.quant_config
+        dual_axis_mx_y = DualAxisMXTensor.from_hp(
+            dY.reshape(-1, dY.shape[-1]), mx_a.quant_config, act_quant_config=mx_a.quant_config
         )
 
         # dgrad: dA = dY @ B^T (contract over N) -- dY's -1 form against the saved
         # B form transposed.
-        dA = torch.mm(dual_axis_mx_Y.to_mx_tensor(quant_axis=-1), mx_B.transpose(-1, -2))
+        da = torch.mm(dual_axis_mx_y.to_mx_tensor(quant_axis=-1), mx_b.transpose(-1, -2))
 
         # wgrad: dB = (dY^T @ A)^T, contracting over M.
         # Match B = W.T so the outer transpose backward exposes contiguous dW.
-        dB = torch.mm(dual_axis_mx_Y.to_mx_tensor(quant_axis=-2).transpose(-1, -2), mx_A).transpose(-1, -2)
+        db = torch.mm(dual_axis_mx_y.to_mx_tensor(quant_axis=-2).transpose(-1, -2), mx_a).transpose(-1, -2)
 
         # Restore dA to original shape
         if dY.ndim != 2:
-            dA = dA.reshape(*dY.shape[:-1], *dA.shape[1:])
+            da = da.reshape(*dY.shape[:-1], *da.shape[1:])
 
-        return dA, dB, None, None
+        return da, db, None, None
 
 
 def to_block_mx_then_mm(
@@ -221,21 +264,25 @@ def to_block_mx_then_mm(
 ) -> torch.Tensor:
     """Block MX matrix multiply: ``A @ B`` with mixed-format quantization.
 
-    Neither operand has to be high precision: ``A`` may already be a
-    ``DualAxisMXTensor`` quantized with ``config_A``, ``B`` a ``BlockMXTensor``
-    quantized with ``config_B``, both validated against the configs here.
-    High-precision operands are quantized before multiplied.
+    - ``A`` may be n-dimensional (n >= 2): leading dimensions are flattened before
+      quantization and restored in the output. It may already be a
+      ``DualAxisMXTensor`` or an ``MXTensor`` quantized along its last dim, validated
+      against ``config_A``.
+    - ``B`` must be 2D. It may already be a ``BlockMXTensor`` or an ``MXTensor``
+      converted to block MX, validated against ``config_B``.
+
+    High-precision operands are quantized before the matmul.
 
     See ``_BlockMXQuantMM`` for details of the three GEMMs.
 
     Args:
-        A: Shape ``(M, K)``.
+        A: Shape ``(..., M, K)`` (n >= 2).
         B: Shape ``(K, N)``.
         config_A: Config for A's quantization.
         config_B: Config for B's quantization.
 
     Returns:
-        Output tensor, shape ``(M, N)``, dtype matching ``A``.
+        Output tensor, shape ``(..., M, N)``, dtype matching ``A``.
     """
     return _BlockMXQuantMM.apply(A, B, config_A, config_B)
 
@@ -472,8 +519,10 @@ def to_block_mx_then_grouped_mm(
 class _BlockMXQuantBMM(torch.autograd.Function):
     """Block MX batched matmul: ``A[B,M,K] @ B[B,K,N] = Y[B,M,N]``.
 
-    - A can be either a high precision tensor or a DualAxisMXTensor
-    - B can be either a high precision tensor or a BlockMXTensor
+    - A can be a high precision tensor, a DualAxisMXTensor, or an MXTensor quantized
+      along its last dim
+    - B can be a high precision tensor, a BlockMXTensor, or a pre-quantized MXTensor
+      (converted to block MX)
 
     If either A or B is in high precision, it will be quantized first then multiplied.
 
@@ -509,23 +558,21 @@ class _BlockMXQuantBMM(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dY: torch.Tensor):  # pyrefly: ignore [bad-override]
-        mx_A: MXTensor
-        mx_B: MXTensor
-        mx_A, mx_B = ctx.saved_tensors
+        mx_a, mx_b = _retrieve_backward_operands_and_maybe_requantize(ctx)
 
         # dY is quantized along both axes with the same config as A's, providing
         # both GEMMs' dY operands below.
-        dual_axis_mx_Y = DualAxisMXTensor.from_hp(dY, mx_A.quant_config, act_quant_config=mx_A.quant_config)
+        dual_axis_mx_y = DualAxisMXTensor.from_hp(dY, mx_a.quant_config, act_quant_config=mx_a.quant_config)
 
         # dgrad: dA = dY @ B^T (contract over N)
         # - dY's -1 form against the saved B form transposed.
-        dA = torch.bmm(dual_axis_mx_Y.to_mx_tensor(quant_axis=-1), mx_B.transpose(-1, -2))
+        da = torch.bmm(dual_axis_mx_y.to_mx_tensor(quant_axis=-1), mx_b.transpose(-1, -2))
 
         # wgrad: dB = (dY^T @ A)^T, contracting over M.
         # Match B = W.T so the outer transpose backward exposes contiguous dW.
-        dB = torch.bmm(dual_axis_mx_Y.to_mx_tensor(quant_axis=-2).transpose(-1, -2), mx_A).transpose(-1, -2)
+        db = torch.bmm(dual_axis_mx_y.to_mx_tensor(quant_axis=-2).transpose(-1, -2), mx_a).transpose(-1, -2)
 
-        return dA, dB, None, None
+        return da, db, None, None
 
 
 def to_block_mx_then_bmm(
@@ -538,10 +585,12 @@ def to_block_mx_then_bmm(
 
     Both operands are 3D and must share the leading batch dimension.
 
-    Neither operand has to be high precision: ``A`` may already be a
-    ``DualAxisMXTensor`` quantized with ``config_A``, ``B`` a ``BlockMXTensor``
-    quantized with ``config_B``, both validated against the configs here.
-    High-precision operands are quantized before multiplied.
+    - ``A`` may already be a ``DualAxisMXTensor`` or an ``MXTensor`` quantized along
+      its last dim, validated against ``config_A``.
+    - ``B`` may already be a ``BlockMXTensor`` or a pre-quantized ``MXTensor``,
+      validated against ``config_B``.
+
+    High-precision operands are quantized before the matmul.
 
     See ``_BlockMXQuantBMM`` for details of the three GEMMs.
 

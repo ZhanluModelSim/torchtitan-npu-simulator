@@ -7,7 +7,12 @@ import pytest
 import torch
 import torch_npu
 from torchao.float8.float8_utils import compute_error
-from torchao_npu.quantization.quant_configs import MXQuantizeConfig
+from torchao_npu.ops import mx_ops
+from torchao_npu.quantization.quant_configs import (
+    BlockMXQuantizeConfig,
+    MXQuantizeConfig,
+)
+from torchao_npu.quantized_tensors import BlockMXTensor, DualAxisMXTensor, MXTensor
 
 # =========================================================================
 # Tests for mxfp4_fake_quantize (autograd.Function wrapper)
@@ -346,3 +351,182 @@ def test_to_mx_then_bmm_backward(device, elem_dtype, b, m, k, n, sqnr_threshold)
     dB_sqnr = compute_error(weight.grad, weight_ref.grad).item()
     assert dA_sqnr > sqnr_threshold, f"dA SQNR {dA_sqnr:.1f} dB below {sqnr_threshold} dB for {elem_dtype}"
     assert dB_sqnr > sqnr_threshold, f"dB SQNR {dB_sqnr:.1f} dB below {sqnr_threshold} dB for {elem_dtype}"
+
+
+# =========================================================================
+# Pre-quantized MXTensor operands
+# =========================================================================
+
+
+def _mx_inputs(op, *, transpose_weight=False):
+    groups = ()
+    if op is mx_ops.to_mx_then_mm:
+        a_shape, b_shape = (128, 256), (256, 64)
+    elif op is mx_ops.to_mx_then_bmm:
+        a_shape, b_shape = (2, 64, 128), (2, 128, 64)
+    else:
+        a_shape, b_shape = (128, 64), (4, 64, 128)
+        groups = (_make_group_list(128, 4, "npu"),)
+    generator = torch.Generator(device="npu").manual_seed(0)
+    a = torch.randn(a_shape, device="npu", dtype=torch.bfloat16, generator=generator)
+    if transpose_weight:
+        b_shape = (*b_shape[:-2], b_shape[-1], b_shape[-2])
+    b = torch.randn(b_shape, device="npu", dtype=torch.bfloat16, generator=generator)
+    return a, b.transpose(-1, -2) if transpose_weight else b, groups
+
+
+def _mx_config_mismatch_cases():
+    return [
+        pytest.param(MXQuantizeConfig(block_size=64), MXQuantizeConfig(), id="block_size"),
+        pytest.param(MXQuantizeConfig(scale_alg=0), MXQuantizeConfig(), id="scale_alg"),
+        pytest.param(
+            MXQuantizeConfig(elem_dtype=torch.float4_e2m1fn_x2, round_mode="floor"),
+            MXQuantizeConfig(elem_dtype=torch.float4_e2m1fn_x2, round_mode="rint"),
+            id="round_mode",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "op, operand",
+    [
+        pytest.param(mx_ops.to_mx_then_mm, "activation", id="mm-activation"),
+        pytest.param(mx_ops.to_mx_then_mm, "weight", id="mm-weight"),
+        pytest.param(mx_ops.to_mx_then_mm, "dual_weight", id="mm-dual-weight"),
+        pytest.param(mx_ops.to_mx_then_bmm, "activation", id="bmm-activation"),
+        pytest.param(mx_ops.to_mx_then_bmm, "dual_activation", id="bmm-dual-activation"),
+        pytest.param(mx_ops.to_mx_then_bmm, "weight", id="bmm-weight"),
+        pytest.param(mx_ops.to_mx_then_grouped_mm, "activation", id="grouped_mm-activation"),
+        pytest.param(mx_ops.to_mx_then_grouped_mm, "weight", id="grouped_mm-weight"),
+    ],
+)
+def test_accepts_pre_quantized_operand(op, operand):
+    cfg = MXQuantizeConfig()
+    a, b, groups = _mx_inputs(op, transpose_weight=operand in ("weight", "dual_weight"))
+    a_ref = a.clone().requires_grad_(True)
+    b_ref = b.clone().requires_grad_(True)
+    out_ref = op(a_ref, b_ref, *groups, cfg, cfg)
+    out_ref.sum().backward()
+
+    mx_a, mx_b = a, b
+    if operand in ("weight", "dual_weight"):
+        mx_b = DualAxisMXTensor.from_hp(b, cfg)
+        if operand == "weight":
+            mx_b = mx_b.to_mx_tensor(quant_axis=-2)
+    elif op is mx_ops.to_mx_then_grouped_mm:
+        mx_a = MXTensor.from_hp(a, cfg, axis=-1)
+    else:
+        mx_a = DualAxisMXTensor.from_hp(a, cfg)
+        if operand == "activation":
+            mx_a = mx_a.to_mx_tensor(quant_axis=-1)
+    mx_a.requires_grad_(True)
+    mx_b.requires_grad_(True)
+    out = op(mx_a, mx_b, *groups, cfg, cfg)
+    out.sum().backward()
+
+    # Only a gradient that needs a reconstructed quantization axis may differ.
+    assert torch.equal(out, out_ref)
+    if operand == "weight":
+        dgrad_sqnr = compute_error(mx_a.grad, a_ref.grad).item()
+        assert dgrad_sqnr > 20.0, f"dgrad SQNR {dgrad_sqnr:.2f} dB"
+    else:
+        assert torch.equal(mx_a.grad, a_ref.grad)
+    if operand == "activation":
+        wgrad_sqnr = compute_error(mx_b.grad, b_ref.grad).item()
+        assert wgrad_sqnr > 20.0, f"wgrad SQNR {wgrad_sqnr:.2f} dB"
+    else:
+        assert torch.equal(mx_b.grad, b_ref.grad)
+
+
+@pytest.mark.parametrize(
+    "op, from_dual, grad_operand",
+    [
+        pytest.param(mx_ops.to_mx_then_mm, False, "activation", id="mm-single-axis"),
+        pytest.param(mx_ops.to_mx_then_bmm, True, "weight", id="bmm-dual-axis-slice"),
+        pytest.param(mx_ops.to_mx_then_grouped_mm, False, "weight", id="grouped_mm-single-axis"),
+    ],
+)
+def test_rejects_mx_weight_with_strided_quant_axis_before_backward(op, from_dual, grad_operand):
+    cfg = MXQuantizeConfig()
+    a, b, groups = _mx_inputs(op)
+    if from_dual:
+        mx_b = DualAxisMXTensor.from_hp(b, cfg).to_mx_tensor(quant_axis=-2)
+    else:
+        mx_b = MXTensor.from_hp(b, cfg, axis=-2)
+    a.requires_grad_(grad_operand == "activation")
+    mx_b.requires_grad_(grad_operand == "weight")
+    assert mx_b.qdata.stride(-2) != 1
+
+    with pytest.raises(ValueError, match="unit stride"):
+        op(a, mx_b, *groups, cfg, cfg)
+
+
+@pytest.mark.parametrize("grad_enabled", [False, True], ids=["no_grad", "frozen_inputs"])
+def test_mm_allows_strided_mx_weight_without_backward(grad_enabled):
+    cfg = MXQuantizeConfig()
+    a = torch.ones(128, 64, device="npu", dtype=torch.bfloat16)
+    b = torch.ones(64, 128, device="npu", dtype=torch.bfloat16)
+    mx_b = MXTensor.from_hp(b, cfg, axis=-2).requires_grad_(not grad_enabled)
+
+    with torch.set_grad_enabled(grad_enabled):
+        out = mx_ops.to_mx_then_mm(a, mx_b, cfg, cfg)
+
+    assert not out.requires_grad
+    assert torch.equal(out, a @ b)
+
+
+@pytest.mark.parametrize("op", [mx_ops.to_mx_then_mm, mx_ops.to_mx_then_grouped_mm])
+@pytest.mark.parametrize(
+    "pre_config, call_config",
+    _mx_config_mismatch_cases(),
+)
+def test_rejects_mx_activation_with_a_different_config(op, pre_config, call_config):
+    a, b, groups = _mx_inputs(op)
+    mx_a = MXTensor.from_hp(a, pre_config, axis=-1)
+    with pytest.raises(ValueError, match="not consistent with ``config_A``"):
+        op(mx_a, b, *groups, call_config, MXQuantizeConfig())
+
+
+@pytest.mark.parametrize("op", [mx_ops.to_mx_then_bmm, mx_ops.to_mx_then_grouped_mm])
+def test_rejects_mx_activation_quantized_along_the_wrong_axis(op):
+    a, b, groups = _mx_inputs(op)
+    mx_a = MXTensor.from_hp(a, MXQuantizeConfig(), axis=-2)
+    with pytest.raises(ValueError, match="must be quantized along its last dim"):
+        op(mx_a, b, *groups, MXQuantizeConfig(), MXQuantizeConfig())
+
+
+def test_mm_rejects_mx_weight_quantized_along_the_wrong_axis():
+    a, b, _ = _mx_inputs(mx_ops.to_mx_then_mm)
+    mx_b = MXTensor.from_hp(b, MXQuantizeConfig(), axis=-1)
+    with pytest.raises(ValueError, match="must be quantized along its second-to-last dim"):
+        mx_ops.to_mx_then_mm(a, mx_b, MXQuantizeConfig(), MXQuantizeConfig())
+
+
+@pytest.mark.parametrize("pre_config, call_config", _mx_config_mismatch_cases()[:2])
+def test_mm_rejects_mx_weight_with_a_different_config(pre_config, call_config):
+    a, b, _ = _mx_inputs(mx_ops.to_mx_then_mm)
+    mx_b = MXTensor.from_hp(b, pre_config, axis=-2)
+    with pytest.raises(ValueError, match="not consistent with ``config_B``"):
+        mx_ops.to_mx_then_mm(a, mx_b, call_config, call_config)
+
+
+def test_mm_rejects_pre_quantized_weight_of_another_class():
+    a, b, _ = _mx_inputs(mx_ops.to_mx_then_mm)
+    mx_b = BlockMXTensor.from_hp(b, BlockMXQuantizeConfig())
+    with pytest.raises(TypeError, match="B must be a high precision tensor, an ``MXTensor`` or a ``DualAxisMXTensor``"):
+        mx_ops.to_mx_then_mm(a, mx_b, MXQuantizeConfig(), MXQuantizeConfig())
+
+
+def test_bmm_rejects_pre_quantized_activation_of_another_class():
+    a, b, _ = _mx_inputs(mx_ops.to_mx_then_bmm)
+    mx_a = BlockMXTensor.from_hp(a, BlockMXQuantizeConfig())
+    with pytest.raises(TypeError, match="A must be a high precision tensor, an ``MXTensor`` or a ``DualAxisMXTensor``"):
+        mx_ops.to_mx_then_bmm(mx_a, b, MXQuantizeConfig(), MXQuantizeConfig())
+
+
+def test_grouped_mm_rejects_pre_quantized_activation_of_another_class():
+    """A ``DualAxisMXTensor`` cannot provide the group-aware wgrad form."""
+    a, b, groups = _mx_inputs(mx_ops.to_mx_then_grouped_mm)
+    mx_a = DualAxisMXTensor.from_hp(a, MXQuantizeConfig())
+    with pytest.raises(TypeError, match="A must be a high precision tensor or an MXTensor"):
+        mx_ops.to_mx_then_grouped_mm(mx_a, b, *groups, MXQuantizeConfig(), MXQuantizeConfig())
