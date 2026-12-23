@@ -85,7 +85,7 @@ TorchFT 通过现有 FT recipe 按需导入 `torchtitan_npu.extensions.torchtita
 
 `extensions/torchtitan/` 放镜像上游结构的 monkey-patch 激活模块；新增替换必须声明 owner 和顺序。现有 `MetricsProcessor.log`、`CheckpointManager` 与 `ConfigLoader._load_config` 的多层包装保留为历史例外，包装顺序由对应测试保护，本轮不合并其业务行为。`extensions/components/` 放带声明名称的自包含集成；当前 TrainerEx、checkpoint extension 和 DeepSeek-V4.1 配置仍存在组件顶层接线或反向使用，这是迁移债务，不是新组件约束。`extensions/compile/` 放 graph-pass 注册基础设施和具体 pattern。
 
-`extensions/` 当前还包含 `adaptor/`、`cpu_offload/`、`distributed/`、`mx_storage_reader/`、`novaswap/` 与 `experiment/`。其中仅包入口显式列出的模块自动加载；其余目录由调用路径按需导入。各目录的职责和加载方式见 [extensions 规则](../torchtitan_npu/extensions/AGENTS.md)。
+`extensions/` 当前还包含 `adaptor/`、`affinity/`、`cpu_offload/`、`distributed/`、`mx_storage_reader/`、`novaswap/` 与 `experiment/`。其中仅包入口显式列出的模块自动加载；其余目录由调用路径按需导入。`affinity/` 由 TrainerEx 初始化与关闭路径按需调用，启用方式和边界见 [CPU affinity 扩展](feature_guides/cpu_affinity.md)。各目录的职责和加载方式见 [extensions 规则](../torchtitan_npu/extensions/AGENTS.md)。
 
 ### override、models 与 ops
 

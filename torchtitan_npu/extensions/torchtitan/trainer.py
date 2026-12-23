@@ -246,6 +246,15 @@ class TrainerEx(Trainer):
                         )
 
     def __init__(self, config: Config):
+        # CPU affinity early phase: bind main and every existing thread to
+        # this rank's device domain BEFORE the quantization converter, the
+        # pinned pools, and upstream Trainer.__init__ (model, DeepEP-dedicated
+        # HCCL group) allocate memory — first-touch locality, and native
+        # binding stays off so born threads inherit the domain.
+        from torchtitan_npu.extensions.affinity import AffinityExtension
+
+        self.affinity: AffinityExtension | None = AffinityExtension.early_start()
+
         _validate_expert_replication(config)
         self.activation_offload: ActivationOffloadManager | None = None
         if getattr(config.training, "enable_activation_offload", False):
@@ -358,6 +367,19 @@ class TrainerEx(Trainer):
         self.anticipatory_schedule = AnticipatorySchedule(self) if config.anticipatory.enable else None
         engine.anticipatory_schedule = self.anticipatory_schedule
 
+        # CPU affinity final phase: every runtime thread it manages (acl /
+        # release / watchdog / CANN internals) is born by now, so binding
+        # here cannot propagate a narrow mask to threads that do not exist
+        # yet. Later arrivals are healed by the daemon. When the early phase
+        # ran, this rebinds precisely on top of the domain-wide first-touch
+        # bind; mode 1 keeps the early bind as its final state.
+        # No retry when early_start() returned None: it already reported why
+        # (disabled by default, or degraded) — re-running it would duplicate
+        # the disabled log on every default run and re-block startup on a
+        # failed probe (npu-smi timeouts) for no benefit.
+        if self.affinity is not None:
+            self.affinity = self.affinity.finalize()
+
     def _initialize_trainer(self, config: Config) -> None:
         """Build the trainer while allowing experiments to own data partitioning."""
         super().__init__(config)
@@ -382,8 +404,14 @@ class TrainerEx(Trainer):
     def close(self) -> None:
         offload = getattr(self, "activation_offload", None)
         optimizers = getattr(getattr(getattr(self, "engine", None), "optim", None), "optimizers", None)
+        affinity = getattr(self, "affinity", None)
         first_error: Exception | None = None
-        for close in (getattr(offload, "close", None), super().close, getattr(optimizers, "close", None)):
+        for close in (
+            getattr(offload, "close", None),
+            super().close,
+            getattr(affinity, "stop", None),
+            getattr(optimizers, "close", None),
+        ):
             if close is not None:
                 try:
                     close()
