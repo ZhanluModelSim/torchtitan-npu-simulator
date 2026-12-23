@@ -22,7 +22,8 @@ from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer import LRSchedulersContainer, default_adamw
 from torchtitan.config import TrainingConfig
-from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned, Shard
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torch.distributed.tensor import Shard
 from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
@@ -34,7 +35,8 @@ from torchtitan.models.common.moe import GroupedExperts, LocalTokenDispatcher, R
 from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
-from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig, derive
+from torchtitan.config import derive
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 
 from .model import (
     BSAAttention,
@@ -370,7 +372,12 @@ def multi_head_moe_debugmodel() -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-                optimizer=MuonOptimizerProfile._attach(default_adamw(lr=8e-4), _mhm_muon_profile()),
+                optimizer=derive(
+            default_adamw(lr=8e-4),
+            OptimizerConfig,
+            name="AdamW",
+            _muon_profile=_mhm_muon_profile(),
+        ),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,
@@ -404,7 +411,12 @@ def multi_head_moe_debugmodel_head_parallel() -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-                optimizer=MuonOptimizerProfile._attach(default_adamw(lr=8e-4), _mhm_muon_profile()),
+                optimizer=derive(
+            default_adamw(lr=8e-4),
+            OptimizerConfig,
+            name="AdamW",
+            _muon_profile=_mhm_muon_profile(),
+        ),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,
@@ -493,10 +505,10 @@ def _mhm_muon_profile() -> MuonOptimizerProfile:
         s = {f"{prefix}.attention.{p}.weight": owned for p in attn}
         for p in routed:
             s[f"{prefix}.moe.routed_experts.inner_experts.{p}"] = expert_sharding
-        s[f"{prefix}.moe.router.router"] = owned
         for p in shared:
             s[f"{prefix}.moe.shared_experts.{p}.weight"] = owned
-        ff = getattr(s.get("_layer_config"), "feed_forward", None)
+        for p in dense_ffn:
+            s[f"{prefix}.feed_forward.{p}.weight"] = owned
         return s
 
     from torchtitan_npu.models.multi_head_moe.config_registry import multi_head_moe_2p5t as _ref
@@ -515,7 +527,6 @@ def _mhm_muon_profile() -> MuonOptimizerProfile:
         r"(?:"
         rf"attention\.(?:{'|'.join(attn)})\.weight|"
         rf"moe\.routed_experts\.inner_experts\.(?:{'|'.join(routed)})|"
-        r"moe\.router\.router|"
         rf"moe\.shared_experts\.(?:{'|'.join(shared)})\.weight|"
         rf"feed_forward\.(?:{'|'.join(dense_ffn)})\.weight"
         r")$"
@@ -537,7 +548,12 @@ def multi_head_moe_2p5t() -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model_spec=model_spec,
-                optimizer=MuonOptimizerProfile._attach(default_adamw(lr=8e-4), _mhm_muon_profile()),
+                optimizer=derive(
+            default_adamw(lr=8e-4),
+            OptimizerConfig,
+            name="AdamW",
+            _muon_profile=_mhm_muon_profile(),
+        ),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=2,
             decay_ratio=0.8,
