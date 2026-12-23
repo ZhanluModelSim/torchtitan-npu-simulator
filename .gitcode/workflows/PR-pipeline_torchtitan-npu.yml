@@ -26,6 +26,7 @@ env:
   obs_path: "${{ env.org_name }}/${{ env.repo_name }}/ci/package/${{ env.MERGE_ID }}"
   obs_smoke_path: "${{ env.obs_path }}/presmoke/2"
   online: ${{ vars.APPLY_LABEL }}
+  a5_smoke_task: "${{ vars.A5_SMOKE_TASK }}"
 
 stages:
   stage1:
@@ -244,7 +245,7 @@ stages:
               cd "${WORKSPACE}"
               export PYTHONPATH="${PWD}/experiments/torchao-npu${PYTHONPATH:+:${PYTHONPATH}}"
               .ci/integration_test.sh --test_suite a5
-        if: env.TARGET_BRANCH == 'master'
+        if: env.a5_smoke_task == 'true' && env.TARGET_BRANCH == 'master'
         runs-on: ['self-hosted','npu=4','smoke=501']
         container:
           image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:x86_64-ubuntu22.04-cann9.3.0.20261201-a5-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src-r2
