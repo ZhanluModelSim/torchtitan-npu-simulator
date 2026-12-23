@@ -39,7 +39,10 @@ from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
-from torchtitan_npu.config import OptimizerConfig
+from torchtitan.config import derive
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned, Shard
+from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
 
 from .model import (
@@ -673,14 +676,87 @@ def model_registry(flavor: str) -> ModelSpec:
     )
 
 
-def _system3_optimizer_config() -> OptimizerConfig:
+def _system3_muon_profile(model_config) -> MuonOptimizerProfile:
+    """Muon recipe for System3 following the DSV4 class pattern.
+
+    2-D matrices (attention k/q_proj, indexer q/k_proj, alpha/beta gates,
+    da_proj, routed EFD matrices, router router_weight, latent projections,
+    shared experts) compute DistMuon; 1-D norms and mHC post-norm stay on
+    the AdamW fallback group.
+    """
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        MeshAxisName.FSDP.value,
+    )
+    owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
+    expert_sharding = ComputeLayout(
+        shardings_by_mesh_axis={
+            **{axis: Shard(0) for axis in dense_dp_axes},
+            MeshAxisName.EFSDP.value: Shard(0),
+            MeshAxisName.EP.value: Shard(0),
+        },
+        shard_order_by_tensor_dim={0: (MeshAxisName.EP.value, MeshAxisName.EFSDP.value)},
+    )
+    attn = ("k_proj", "q_proj")
+    indexer = ("q_proj", "k_proj")
+    gates = ("alpha_gate", "beta_gate", "da_proj")
+    routed = ("w_gate_EFD", "w_up_EFD", "w_down_EDF")
+    router_key = "router_weight"
+    latent = ("latent_up", "gate_down", "up_down")
+
+    def shardings_for_layer(prefix: str, layer_config) -> dict:
+        s = {}
+        for p in attn:
+            s[f"{prefix}.attention.{p}.weight"] = owned
+        for p in indexer:
+            s[f"{prefix}.attention.indexer.{p}.weight"] = owned
+        for p in gates:
+            s[f"{prefix}.attention.{p}.weight"] = owned
+        for p in routed:
+            s[f"{prefix}.moe.routed_experts.inner_experts.{p}"] = expert_sharding
+        s[f"{prefix}.moe.router.router_weight"] = owned
+        for p in latent:
+            s[f"{prefix}.moe.{p}.weight"] = owned
+        return s
+
+    per_layer = tuple(
+        shardings_for_layer(f"layers.{layer_id}", lc)
+        for layer_id, lc in enumerate(model_config.layers)
+    )
+    by_fqn = {fqn: cs for ls in per_layer for fqn, cs in ls.items()}
+    marker = ".moe.routed_experts.inner_experts."
+    buckets = []
+    for i, ls in enumerate(per_layer):
+        layer_name = f"layers.{i}"
+        routed = tuple(f for f in ls if marker in f)
+        dense = tuple(f for f in ls if marker not in f)
+        buckets.append(BucketConfig(name=layer_name, patterns=dense))
+        buckets.append(BucketConfig(name=f"{layer_name}.routed-experts", patterns=routed))
+    pattern = (
+        r"(?:"
+        rf"attention\.(?:{'|'.join(attn)})\.weight|"
+        rf"attention\.indexer\.(?:{'|'.join(indexer)})\.weight|"
+        rf"attention\.(?:{'|'.join(gates)})\.weight|"
+        rf"moe\.routed_experts\.inner_experts\.(?:{'|'.join(routed)})|"
+        rf"moe\.router\.{router_key}|"
+        rf"moe\.(?:{'|'.join(latent)})\.weight"
+        r")$"
+    )
+    return MuonOptimizerProfile(
+        muon_pattern=pattern,
+        optimizer_factory_kwargs={"DistMuon": {"compute_sharding_by_fqn": by_fqn, "bucket_configs": tuple(buckets)}},
+    )
+
+
+def _system3_optimizer_config(model_config=None) -> OptimizerConfig:
     """Official Engram training paradigm: SparseAdam for the host tables.
 
     The hash tables are CPU-resident and updated through owner-local sparse
     gradients (``HostSparseOptimizersContainer`` discovers them via the
     ``uses_host_offload`` marker); every other parameter keeps the reference
-    AdamW recipe. The table learning rate mirrors the reference dense recipe,
-    which trained the tables as ordinary parameters at the model lr.
+    AdamW recipe, which also trained the tables.  A Muon profile is attached
+    so CLI ``--optimizer.name Muon`` routes the 2D matrices to DistMuon.
     """
     adamw = default_adamw(lr=8e-4)
     groups = [
