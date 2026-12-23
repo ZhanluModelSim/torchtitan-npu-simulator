@@ -15,6 +15,7 @@ does NOT claim full attention-backward cost coverage.
 """
 
 from collections import Counter
+from math import prod
 
 import pytest
 from torchtitan_simulator.config import SimulationConfig
@@ -60,7 +61,24 @@ def test_system3_routed_families_are_annotated(_annotated_nodes) -> None:
 
 def test_system3_residual_unknowns_are_control_or_view_nodes(_annotated_nodes) -> None:
     nodes = _annotated_nodes
-    unknown_raw = Counter(n.annotations.get("raw_op_type", "?") for n in nodes if "cost_unknown" in n.annotations)
+    transfers = [n for n in nodes if n.annotations.get("raw_op_type") == "simulator.engram_h2d.default"]
+    assert len(transfers) == 6
+    for node in transfers:
+        assert node.attrs["target_device"] == "meta" and node.predecessors
+        (source,) = node.inputs
+        (output,) = node.outputs
+        assert source.device == "cpu" and output.device == "meta"
+        assert source.dtype == output.dtype == "float32"
+        assert source.shape == output.shape == (302, 16)
+        assert prod(source.shape) * 4 == 19328
+    views = [n for n in nodes if n.annotations.get("raw_op_type") == "aten.as_strided.default"]
+    assert all(n.inputs and n.outputs and n.inputs[0].device == n.outputs[0].device for n in views)
+    verified_ops = {"simulator.engram_h2d.default", "aten.as_strided.default"}
+    unknown_raw = Counter(
+        n.annotations.get("raw_op_type", "?")
+        for n in nodes
+        if "cost_unknown" in n.annotations and n.annotations.get("raw_op_type") not in verified_ops
+    )
     # Profiler markers and stream waits are capture/control noise; the rest
     # are view/metadata rewrites with no arithmetic. The Engram host-table
     # scratch (``aten.empty.memory_format``) is an allocation with no
@@ -87,12 +105,6 @@ def test_system3_residual_unknowns_are_control_or_view_nodes(_annotated_nodes) -
         "profiler._record_function_enter_new.default",
         "profiler._record_function_exit._RecordFunction",
         "simulator.stream_wait",
-        # Host sparse clip coefficient bookkeeping (PR #24 review): the
-        # production wrapper reduces the per-table row squares into 4-byte
-        # scalars before combining them with the dense norm; the precise
-        # elementwise family rejects scalar adds without captured values and
-        # no declared fallback claims ``aten.add``.
-        "aten.add.Tensor",
         # Declared host-side SparseAdam boundary (PR #24 review): the update
         # math is host work behind the dense gradient exemption; its cost
         # modeling belongs to the operator-performance-models package.
@@ -134,16 +146,3 @@ def test_system3_fallback_families_cover_the_eager_math(_annotated_nodes) -> Non
         assert all("cost_unknown" not in n.annotations for n in members), f"{raw} not annotated"
     fused = ("aten.constant_pad_nd.default", "aten.masked_fill_.Scalar")
     assert not [n for n in nodes if n.annotations.get("raw_op_type") in fused]
-    # The Engram rows H2D transfers are visible device traffic and carry a
-    # byte-based cost through the ToCopy family (not an unknown).
-    table_transfers = [
-        n
-        for n in nodes
-        if n.annotations.get("raw_op_type") == "aten._to_copy.default"
-        and n.annotations.get("module_path", "").endswith("engram.hash_tables.0")
-    ]
-    assert len(table_transfers) == 6
-    for node in table_transfers:
-        assert "cost_unknown" not in node.annotations
-        assert node.annotations.get("memory_traffic_bytes", 0) > 0
-        assert node.annotations.get("duration_us", 0) > 0

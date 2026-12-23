@@ -60,6 +60,37 @@ class PinnedCpuStorage:
     _exit_hook_registered = False
 
     @classmethod
+    def configure(
+        cls,
+        *,
+        max_cached_bytes: int | None = None,
+        log_stats: bool | None = None,
+    ) -> None:
+        """Configure process-wide pinned CPU slab retention via typed trainer config."""
+        with cls._lock:
+            base = cls._get_config_unlocked()
+            new_max = base.max_cached_bytes if max_cached_bytes is None else max_cached_bytes
+            if new_max < -1:
+                raise ValueError(f"max_cached_bytes must be >= -1, got {new_max}")
+            new_log = base.log_stats if log_stats is None else log_stats
+            cls._config = _CpuMemoryPoolConfig(
+                enabled=base.enabled,
+                max_cached_bytes=new_max,
+                slab_default_bytes=base.slab_default_bytes,
+                alignment_bytes=base.alignment_bytes,
+                log_stats=new_log,
+                log_all_ranks=base.log_all_ranks,
+            )
+            if cls._pool is not None:
+                with cls._pool._lock:
+                    cls._pool.max_cached_bytes = new_max
+                    cls._pool.slab_default_bytes = (
+                        min(base.slab_default_bytes, new_max) if new_max > 0 else base.slab_default_bytes
+                    )
+                    if new_max >= 0:
+                        cls._pool._evict_empty_slabs_unlocked(new_max)
+
+    @classmethod
     def allocate(cls, size_bytes: int, *, owner: str | None = None) -> torch.Tensor:
         """Allocate a pinned uint8 buffer with exactly ``size_bytes`` elements."""
         if size_bytes < 0:

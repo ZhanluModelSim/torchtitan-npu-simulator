@@ -14,6 +14,7 @@ expert pool, and the shared expert.
 
 from dataclasses import dataclass
 from functools import partial
+from typing import Any, cast
 
 import torch.nn as nn
 from torchtitan.components.checkpoint import CheckpointManager
@@ -262,7 +263,7 @@ def _make_model_config(
             num_embeddings=vocab_size,
             embedding_dim=dim,
         ),
-        norm=RMSNorm.Config(dim=dim, eps=norm_eps),
+        norm=cast("Any", RMSNorm.Config(dim=dim, eps=norm_eps)),
         lm_head=_LIN(in_features=dim, out_features=vocab_size, bias=False),
         layers=[
             _layer_config(

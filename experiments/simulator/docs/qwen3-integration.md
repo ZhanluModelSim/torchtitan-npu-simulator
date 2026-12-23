@@ -25,7 +25,7 @@ python -m pytest -q tests/test_qwen3_capture.py
 | 内容 | 归属 | 说明 |
 | --- | --- | --- |
 | 模型数学、几何、parallelize、sharding、HF checkpoint 适配 | 上游 `torchtitan.models.qwen3` | 本仓不复制几何 builder；`as_npu_config` 按字段重绑 Config，跟随上游字段演进 |
-| `build_attention_masks` 协议 | `torchtitan_npu/models/qwen3/model.py` | runner 要求的 repo-local 方法：原生 `get_attention_masks` 产 VarlenMetadata，CP 显式拒绝 |
+| `build_attention_masks`／原生 CP 输入协议 | `torchtitan_npu/models/qwen3/model.py` | 原生 `get_attention_masks` 产 VarlenMetadata；contiguous CP 分片 tokens/labels/positions，保留全序列文档 offsets |
 | 工厂签名与精度 | `torchtitan_npu/models/qwen3/config_registry.py` | `num_mtp_layers` 非零显式拒绝；FP32 原始参数 + BF16 计算（与 DSV4/Kimi 约定一致） |
 | dense GQA 融合 attention | `torchtitan_npu/override/common/varlen_attention.py` | `AscVarlenAttention`：真实 NPU kernel（见下节） |
 | Meta autograd 桥 | `torchtitan_simulator/compat/attention.py` | 复刻 [norm.py](../torchtitan_simulator/compat/norm.py) 模式：能力探针 → autograd.Function 桥 |
@@ -45,7 +45,7 @@ python -m pytest -q tests/test_qwen3_capture.py
 
 采纳结果：
 
-- **对齐原有实现**：与 qwen3.5 真实 NPU 训练路径（`override/qwen3_5/varlen_attention.py`）同一算子、同一 TND varlen 语义（`actual_seq_qlen` 为**不含前导 0** 的累加和，即 `cu_seq_q[1:]`）与 `sparse_mode=7` + 共享 causal mask 约定；区别仅是 dense 无 CP head 交换。
+- **对齐原有实现**：与 qwen3.5 真实 NPU 训练路径（`override/qwen3_5/varlen_attention.py`）同一算子、同一 TND varlen 语义（`actual_seq_qlen` 为**不含前导 0** 的累加和，即 `cu_seq_q[1:]`）与 `sparse_mode=7` + 共享 causal mask 约定；dense CP=2 另复用原生 sequence/head 交换，但保持 v3 融合边界。
 - **合理融合粒度**：捕获图中每层前向恰好 1 个 `npu.npu_fusion_attention_v3` 节点、反向 1 个 `npu.npu_fusion_attention_grad_v3` 节点；无 naive 分解、无 `_flash_attention_forward` 残留。GQA（64:8）由算子原生处理，q/k/v 先投影后按原生 VarlenAttention 契约转 BF16。
 - **桥接最小化**：厂商 Meta 前向直接复用（零兼容代码）；仅反向经 autograd.Function 桥——前向调用真实算子（节点进图），backward 调用真实 `grad_v3`（含前向返回的 softmax 统计量），保存值全部为真实张量。`install_meta_fusion_attention_autograd` 先探测原生能力，未来 torch_npu 补齐 Meta autograd 后自动回退 `native`。
 - rope 保留原生 CosSinRoPE 分解 + 通用 rotary 桥（qwen3.5 真实配方同样未启用 rope 融合 override）；若后续确认真实训练使用 `npu_rotary_mul`，再按 override 机制对齐。
@@ -64,7 +64,17 @@ python -m pytest -q tests/test_qwen3_capture.py
 
 ## 5. 明确不支持与未覆盖
 
-**明确拒绝**（有显式报错）：`num_mtp_layers>0`（无 MTP）；`cp_mesh`（`build_attention_masks` 显式 NotImplementedError；上游 varlen 后端对 CP 同样拒绝）；`load_balancer_type` 非 None；`AscVarlenAttention` 的非 causal window_size；EP（dense 无路由，`install_balanced_dispatch` 返回 `not-applicable-dense`）。
+**明确拒绝**（有显式报错）：`num_mtp_layers>0`（无 MTP）；非 contiguous CP、CP×TP/EP、非 `spmd_types` 的 dense CP；`AscVarlenAttention` 的非 causal window_size；dense CP 未选择 `varlen_attention.asc_cp` 时，parallelize 的全层能力检查仍会拒绝。EP=1 时 dense 无路由，`install_balanced_dispatch` 返回 `not-applicable-dense`。
+
+### CP=2 补充验证（2026-12-18）
+
+- `tests/test_qwen3_cp.py` 对 rank 0/1、full AC 分别执行完整 F/B/O。每层原始前向和重算均有 2 次 K/V AllGather、Q 的 1 次 sequence→head A2A 和输出的 1 次 head→sequence A2A；反向有 2 次 A2A 与 2 次 K/V ReduceScatter。所有 CP 事件 ranks 为 `[0,1]`，并逐层检查与 v3 forward/grad 的可达依赖。
+- 四层切片共有 4+4 个原始／重算 v3 forward 和 4 个 grad_v3，39 个 FP32 梯度完整；TND 输入为全局 16 token、本 rank 32 个 Q 头和 4 个 KV 头。grad 消费对应原始或重算 forward 的真实 output 与 softmax storage。
+- 另以完整 `qwen3_32b` 64 层、rank 1、full AC 运行：24,569 个节点无环，579 个梯度完整；CP 域有 384 次 A2A、256 次 K/V AllGather 和 128 次反向 ReduceScatter。该结果仍是 Meta 结构与静态存储验证。
+- 首版只覆盖 contiguous、`spmd_types`、TP=EP=1。CP 保留全局 VarlenMetadata 和 host offsets，不把每个 CP 分片误当成独立因果文档；headtail、非均匀 head 尾片、真机数值和 HCCL 性能未验证。
+- 固定平台 `f153ffe` 的 CP=1 full-AC 对照有 16 个既有 miss（`aten.all`／`_assert_async.msg`）。补齐 DTensor 原生事实与通信 adaptor 后，CP=2 也保持 16 个 miss、0 个 fail，新增的 24 次 `_dtensor` 均有传输预测。该入口仅覆盖 A2A transport，不是已校准的完整原生算子时延。
+- 四卡 rank 3 复核覆盖 CP×FSDP 与 CP×DP Replicate：CP 始终为 `[2,3]`；前者的 FSDP AG/RS 为 `[0,1,2,3]` 且首尾参数载荷满足 4 倍关系，后者的 DP AllReduce 为 `[1,3]`。捕获不再用数字组名或全 F/B 默认上下文覆盖原生 ProcessGroup，双卡 CP/FSDP 同组且语义有歧义时保留 raw 名。两种平台组合均保持 16 个既有 miss、fail=0。
+- 已在现有 integration runner 注册 `qwen3_smoketest_cp2`（2 卡、contiguous、`spmd_types`、full AC），可用 `qwen3` suite 选择。当前开发环境没有可见 NPU，只完成静态收集，真实训练尚未执行，不能据此关闭真机验收。
 
 **未验证/后续工作**（不因本文声称已支持）：
 

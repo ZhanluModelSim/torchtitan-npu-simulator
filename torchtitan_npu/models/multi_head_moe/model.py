@@ -20,11 +20,13 @@ Meta capture (``torchtitan_simulator.compat.multi_head_moe``).
 
 import dataclasses
 from dataclasses import dataclass
+from typing import cast
 
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
+from torchtitan.distributed.context_parallel import cp_shard
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.feed_forward import FeedForward
@@ -248,6 +250,10 @@ class BSAAttention(Module):
         num_blk = max(1, (seq_len + self.block_size - 1) // self.block_size)
         return min(num_blk, self.bsa_topk_blocks)
 
+    def _apply_qk_rope(self, x: torch.Tensor, rotary_emb: torch.Tensor, *, is_q: bool) -> torch.Tensor:
+        norm = self.norm_q if is_q else self.norm_k
+        return apply_rotary_emb(norm(x), rotary_emb)
+
     def forward(
         self,
         x_BSD: torch.Tensor,
@@ -258,8 +264,8 @@ class BSAAttention(Module):
         k = self.to_k(x_BSD).unflatten(2, (self.n_heads, self.head_dim))
         v = self.to_v(x_BSD).unflatten(2, (self.n_heads, self.head_dim))
 
-        q = apply_rotary_emb(self.norm_q(q), rotary_emb)
-        k = apply_rotary_emb(self.norm_k(k), rotary_emb)
+        q = self._apply_qk_rope(q, rotary_emb, is_q=True)
+        k = self._apply_qk_rope(k, rotary_emb, is_q=False)
 
         q_BHTD = q.transpose(1, 2)
         k_BHTD = k.transpose(1, 2)
@@ -489,6 +495,22 @@ class MultiHeadMoEModel(Decoder):
                             f"to divide moe_heads ({moe_heads}) on MoE layer {layer_id}"
                         )
             set_multi_head_moe_sharding_config(self, enable_ep=expert_parallel > 1)
+            cp_degree = parallelism.context_parallel_degree
+            if cp_degree > 1:
+                n_heads = self.layers[0].attention.n_heads
+                if n_heads % cp_degree != 0:
+                    raise ValueError(
+                        f"multi_head_moe context parallel requires n_heads ({n_heads}) "
+                        f"divisible by context_parallel_degree ({cp_degree})"
+                    )
+                if config.training.seq_len % cp_degree != 0:
+                    raise ValueError(
+                        f"multi_head_moe context parallel requires seq_len ({config.training.seq_len}) "
+                        f"divisible by context_parallel_degree ({cp_degree})"
+                    )
+                from .context_parallel import ContextParallelConverter
+
+                ContextParallelConverter.Config().build().convert(self)
             if self.head_parallel:
                 import dataclasses
 
@@ -541,14 +563,17 @@ class MultiHeadMoEModel(Decoder):
             return nparams, 6 * active * seq_len
 
     @torch.no_grad()
-    def precompute_freqs_cis(self, seq_len: int, device):
+    def precompute_freqs_cis(self, seq_len: int, device, positions: torch.Tensor | None = None):
         # Reference ``precompute_freqs_cis``; geometry comes from the (shared)
         # BSA attention config.
-        attn = next(iter(self.layers.values())).attention
+        attn = cast("BSAAttention", next(iter(self.layers.values())).attention)
         dim = attn.head_dim
         theta = attn.rope_theta
         freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))
-        t = torch.arange(seq_len, dtype=torch.float32, device=device)
+        if positions is not None:
+            t = positions[0].to(dtype=torch.float32, device=device)
+        else:
+            t = torch.arange(seq_len, dtype=torch.float32, device=device)
         freqs = torch.outer(t, freqs)
         return torch.polar(torch.ones_like(freqs), freqs)
 
@@ -560,9 +585,9 @@ class MultiHeadMoEModel(Decoder):
         *,
         attention_metadata=None,
     ) -> torch.Tensor:
-        del positions, attention_masks, attention_metadata  # maskless family; see docstring
+        del attention_masks, attention_metadata  # maskless family; see docstring
         x = self.tok_embeddings(tokens)
-        freqs_cis = self.precompute_freqs_cis(x.size(1), device=x.device)
+        freqs_cis = self.precompute_freqs_cis(x.size(1), device=x.device, positions=positions)
         for layer in self.layers.values():
             x = layer(x, rotary_emb=freqs_cis)
         x = self.norm(x) if self.norm is not None else x
@@ -571,15 +596,20 @@ class MultiHeadMoEModel(Decoder):
         return self.lm_head(x) if self.lm_head is not None else x
 
     def build_attention_masks(self, tokens, labels, extra_inputs, *, cp_mesh=None, load_balancer_type=None):
-        """BSA has no causal mask; positions pass through unchanged.
-
-        The runner's transitional input seam. CP is rejected: the BSA block
-        pooling and block selection span the full sequence, so a
-        sequence split needs a real CP recipe that this family does not
-        implement.
-        """
-        if cp_mesh is not None:
-            if load_balancer_type is not None:
-                raise NotImplementedError("multi_head_moe capture does not use a CP load balancer")
-            raise NotImplementedError("multi_head_moe does not support context parallel")
-        return tokens, labels, dict(extra_inputs)
+        """BSA has no causal mask; under CP, shard tokens/labels/positions along sequence dim."""
+        out_extra = dict(extra_inputs)
+        if cp_mesh is not None and cp_mesh.size() > 1:
+            positions = out_extra.get("positions")
+            if positions is None:
+                positions = torch.arange(tokens.size(1), device=tokens.device).unsqueeze(0).expand_as(tokens)
+            # BSA is bidirectional (maskless), so contiguous sequence sharding
+            # (load_balancer_type=None) has balanced workload across CP ranks.
+            (tokens, labels, positions), _ = cp_shard(
+                cp_mesh,
+                (tokens, labels, positions),
+                None,
+                load_balancer_type=None,
+                input_seq_dim=1,
+            )
+            out_extra["positions"] = positions
+        return tokens, labels, out_extra

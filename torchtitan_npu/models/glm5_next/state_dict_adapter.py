@@ -89,15 +89,23 @@ class Glm5NextStateDictAdapter(StateDictAdapter):
         return hf_state_dict
 
     @staticmethod
-    def from_hf(state_dict: dict[str, Any]) -> dict[str, Any]:
+    def from_hf(
+        hf_state_dict: dict[str, Any] | None = None,
+        *,
+        state_dict: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Official MindSpeed/HF naming -> torchtitan naming.
 
         Drops the MTP layers and the MTP shared head. Expert fused weights
         are split into the torchtitan grouped-GEMM layout; everything else is
         renamed per the table above. Values are passed through (device/dtype
         normalization is the caller's job)."""
+        if (hf_state_dict is None) == (state_dict is None):
+            raise TypeError("from_hf requires exactly one of hf_state_dict or state_dict")
+        source = hf_state_dict if hf_state_dict is not None else state_dict
+        assert source is not None
         titan_state_dict = {}
-        for key, value in state_dict.items():
+        for key, value in source.items():
             if _MTP_LAYER_RE.match(key) or key.startswith("shared_head."):
                 continue
             if key.startswith("model.visual."):

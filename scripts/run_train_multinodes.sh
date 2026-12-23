@@ -22,7 +22,9 @@ export ACL_DEVICE_SYNC_TIMEOUT="${ACL_DEVICE_SYNC_TIMEOUT:-7200}"
 
 export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
-export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1}"
+# turbo:auto enables the in-repo affinity extension with automatic topology detection.
+# Set CPU_AFFINITY_CONF=1 to restore native torch_npu affinity behavior.
+export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,turbo:auto}"
 export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-2}"
 export STREAMS_PER_DEVICE="${STREAMS_PER_DEVICE:-32}"
 export MULTI_STREAM_MEMORY_RESERVE="${MULTI_STREAM_MEMORY_RESERVE:-1}"

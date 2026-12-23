@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V4、DeepSeek-V4.1、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V3.2、DeepSeek-V4、DeepSeek-V4.1、GLM-5.2、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 ## 从哪里开始
 
@@ -11,6 +11,8 @@
 | 开发、环境核对与测试选择 | [开发导航](docs/developer-guide.md) |
 | Python／CLI 调用、草稿字段查询、批次预检与返回对象 | [同进程接入](docs/upstream-integration.md) |
 | 判断当前配置是否在支持范围 | [能力矩阵](docs/capability-matrix.md) |
+| DeepSeek-V3.2 稀疏注意力、全量几何与验证命令 | [DeepSeek-V3.2 接入说明](docs/deepseek-v3-2.md) |
+| GLM-5.2 索引共享、全量训练配置与验证命令 | [GLM-5.2 接入说明](docs/glm-5.2.md) |
 | Qwen3-32B dense 的路线决策、验证边界与未覆盖范围 | [Qwen3 接入说明](docs/qwen3-integration.md) |
 | Kimi K3.1 的 DSA、模型入口与参考实现边界 | [Kimi K3.1 接入说明](docs/kimi-k3-1.md) |
 
@@ -76,6 +78,10 @@ python -m torchtitan_simulator --config omni100t_dsa --training.seq-len 2048 \
 
 普通参数在完整 DP 组内分片。专家权重按连续专家划分，每个 owner 把专家矩阵按行展开，交给同一 EP 位置的 FSDP 组分片。第二个示例每个 owner 负责 16 个专家，专家分片组有 96 个 rank。FSDP 聚齐后才恢复本地三维矩阵。上面两个配置保留原始稠密记忆表，按层聚齐。即使常驻分片很小，整表和稠密梯度仍可能超过单卡容量。
 
+Omni100T DSA 多卡 Meta 捕获（EP > 1）可用 `--simulation.omni-absorb-router-scores` 或 `SimulationConfig(omni_absorb_router_scores=True)`。默认在 Combine 时加权。开启后，FP32 路由分数随 Dispatch 单独交换，经过与 token 相同的专家重排，在通道掩码后、Down 投影前相乘。Combine 只求和。反向增加分数梯度交换，省去为计算路由梯度保存完整专家输出的开销。BF16 舍入位置会变化。普通和融合 EP 都支持此选项。
+
+在 Omni100T DSA 的 Meta 捕获中，追加 `--simulation.enable-omni-fusion` 可将 Fast Weights 的整块递推捕获为一对虚拟前反向算子。投影、K 归一化和更新门保留在图中。每层从空状态开始，序列长度需为 `fw_chunk` 的整数倍（参考配置 64，Tiny 为 4）。有历史状态、尾块不完整或只读时保留原始计算。详见[张量语义](docs/custom-tensor-semantics.md#已覆盖边界)。
+
 要模拟主机驻留的记忆表，可选择 `omni100t_dsa_tiny_host` 或 `omni100t_dsa_host`。以下示例同时启用保存激活和普通优化器状态的卸载。两项开关不影响记忆表本身的分片和驻留。
 
 ```bash
@@ -83,6 +89,12 @@ python -m torchtitan_simulator --config omni100t_dsa_host --training.seq-len 204
   --simulation.world-size 16384 --parallelism.data-parallel-shard-degree 16384 \
   --parallelism.expert-parallel-degree 128 --simulation.memory-offload-ac-saved-tensors \
   --simulation.memory-offload-optimizer-states
+```
+
+Fast Weights 虚拟融合与 Engram 预取可以独立配置。在上面的训练命令中追加以下参数，可让同层 Attention 与查表分流执行，同时融合 Fast Weights 递推。将 `npu` 改为 `host` 可保留主机驻留和预取。显式指定驻留位置后，普通 DSA 和带 `_host` 后缀的配置都使用分片表。省略驻留选项时沿用原配置，稠密表不支持预取。
+
+```text
+--simulation.enable-omni-fusion --simulation.enable-omni-engram-prefetch --simulation.omni-engram-residency npu
 ```
 
 主机方案保留 Omni 的哈希、掩码、门控及 fast weights，查表使用全局行号。普通 FSDP 跳过表权重。每行仅有一个 owner，先在 EP 组内路由，再沿专家 FSDP 维度路由。主机表使用 SparseAdam 更新命中行，其余参数沿用 AdamW。此时表的优化器语义和参数名发生变化，不能按稠密 AdamW 的更新轨迹或检查点直接续训。CPU 单进程支持数值对照。分布式路径仅支持 Meta 捕获，假设请求均衡且不去重，详见[行路由与传输](docs/capture-runtime.md#omni100t-主机记忆表)。下游需支持训练 Engram 的双向传输并配置主机链路。
@@ -96,6 +108,8 @@ DeepSeek V4 的配置级分析可直接给出前向、反向、重算 FLOPs 和�
 运行时会在安装临时 patch 前检查所用 FSDP 私有调用边界；独立诊断及软件栈记录方法见[开发导航](docs/developer-guide.md#先核对环境)。该检查不替代真实负载捕获验证。
 
 模型 preset 与虚拟融合边界：Qwen3.5 文本捕获（`qwen3_5_debugmodel`／`qwen3_5_debugmodel_moe`）见 [Qwen3.5 接入](docs/qwen3-5-integration.md)；DeepSeek-V4.1 文本捕获（`deepseek_v4_1_debugmodel_text`／`deepseek_v4_1_flash_text`，默认 A5 融合算子栈、Host Engram EP 查表分解与 Muon 混合优化器）见 [模型接入工作流](docs/model-integration.md)与能力矩阵。
+
+DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel 文本 preset 提供类型化几何覆盖。各模型支持的字段、预检规则和示例见[模型几何配置](docs/upstream-integration.md#模型几何与-selective-ac)。
 
 ## 主要边界
 

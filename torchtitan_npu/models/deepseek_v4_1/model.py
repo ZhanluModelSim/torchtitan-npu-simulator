@@ -40,15 +40,15 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.rope import RoPE
 
-from torchtitan_npu.models.deepseek_v4.cp_layout import doc_chunk_permutation
-from torchtitan_npu.models.deepseek_v4.metadata import KernelFrame
-from torchtitan_npu.patches.torchtitan.distributed.context_parallel import document_starts
+from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata
 
 from .engram import Engram  # noqa: TC001
 from .indexer import IndexerMode
@@ -57,84 +57,50 @@ from .mhc import HcPost, HcPre
 if TYPE_CHECKING:
     from torchtitan.models.common.moe import MoE
 
-    from torchtitan_npu.models.deepseek_v4.cp_attention import CPMetadata
     from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import AttentionMetadataMap
 
     from .attention import Attention
     from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
-class DeepSeekV41Metadata:
-    """The packed row's frames, built by the attention backends' config.
+def _causal_pairs(document_lengths: list[int], ratio: int, *, limit: int | None = None) -> int:
+    """Sum capped, causally complete KV blocks over the queries of each document."""
+    pairs = 0
+    for length in document_lengths:
+        blocks = length // ratio
+        if limit is not None:
+            blocks = min(blocks, limit)
+        # Block j first becomes visible at query position ratio * j (one-based).
+        pairs += blocks * (length + 1) - ratio * blocks * (blocks + 1) // 2
+    return pairs
 
-    Upstream's pair of cumulative boundaries -- ``cu_seq_q`` for the queries and ``cu_seq_k`` for
-    the keys this entry addresses -- plus one :class:`KernelFrame` per addressed tensor (the
-    queries, the sliding-window keys and, for a geometry that pools, the compressed keys), the key
-    stream's own positions and, under context parallelism, its movement.  ``cu_seq_k`` is the
-    **pool grid**: an entry belongs to one compression ratio (the metadata map key carries it), so
-    the backend that builds the entry pools the row there and no consumer divides by its ratio at
-    call time.  A layer that pools at all but addresses the row itself (ratio 0 or 1) gets
-    ``cu_seq_k == cu_seq_q`` and still declares the two key frames.
 
-    A vendor backend extends this entry with the records its own kernels launch (the AscendC
-    entry adds ``aicpu_metadata``); the frames belong here, because they describe the tensors
-    rather than any kernel's operator outputs.  A kernel that cannot read a frame as stated --
-    arch22's TND kernels ignore ``seqused`` and anchor their mask at the frame's end -- restates it
-    at its own call site (``override/a3_workaround.py``) rather than here.
+@dataclass(kw_only=True, slots=True)
+class DeepSeekV41Metadata(DeepSeekV4Metadata):
+    """The V4.1 stack's row: V4's contract, plus a refusal its reference core states.
+
+    V4.1 pools at 0, 1 and 2, so ``cmp_k`` is present whenever the geometry addresses a compressed
+    axis and absent for a window-only one -- the frame, not a separate boundary pair, is what says
+    which.  The reference core hands one grid to both sides of the attention, so it cannot describe
+    a rank-local row; a context-parallel run stops here before any layer executes.
     """
 
-    cu_seq_q: torch.Tensor
-    """Packed document boundaries of the row (``int32``, ``n_documents + 1``): the offsets
-    Attention Gym's ``gather_attn`` takes as ``cu_seqlens`` and the kernels as ``cu_seqlens_*``."""
-
-    cu_seq_k: torch.Tensor
-    """The key side's boundaries this entry addresses: the row's own for a layer that does not
-    pool, its ``compress_ratio``-folded grid for one that does.  Precomputed by the backend that
-    knows the ratio, so the core reads a boundary set instead of dividing one per layer."""
-
-    position_k: torch.Tensor
-    """The key stream's own document-relative positions (``[B, C]``, ``C`` the row under one degree).
-
-    The queries rotate at the positions carried beside the input, which are the query frame's by
-    construction, so the entry states only the other side: the stream the key projections read.
-    At one degree that is the input's ``positions``; under CP it is the restored window's, so a
-    consumer never derives them and never learns that the stream moved.
-    """
-
-    ratio: int
-    """The compression ratio this entry describes; every consumer grids this ratio."""
-
-    q: KernelFrame
-    """The query frame: the row's boundaries at one degree, this rank's chunks under CP."""
-
-    swa_k: KernelFrame
-    """The sliding-window keys' frame: the whole row at every degree, with ``seqused`` the
-    per-document reach."""
-
-    cmp_k: KernelFrame | None
-    """The compressed pool's frame (``None`` for a geometry that does not pool)."""
-
-    cp: CPMetadata | None = None
-    """Under context parallelism the key side's movement: the input already holds this rank's
-    chunks, and the key projections read the slab this restores them onto.
-
-    The frames above are the entry's at every degree; only the movement is a property of context
-    parallelism, so it is one field and a consumer reads it through
-    :func:`~torchtitan_npu.models.deepseek_v4.metadata.restore_key_stream`."""
+    def _local_compressor_boundaries(self, width: int, rank: int) -> None:
+        # V4.1 pools directly from its compressed-key frame.
+        return None
 
     @staticmethod
     def prepare_cp_metadata(
-        attention_metadata: DeepSeekV41Metadata,
+        attention_metadata: DeepSeekV4Metadata,
         *,
         permutation: torch.Tensor | None,
-    ) -> DeepSeekV41Metadata:
+    ) -> DeepSeekV4Metadata:
         """Refuse context parallel: only the fused stack has a rank-local form.
 
         The row is the whole packed sequence, and this core hands one grid to both sides of the
         attention, so a rank that holds a chunk has no metadata it could attend with.  A CP run
-        therefore stops here, before any layer runs, and the fused entry (``AscV41Metadata``)
-        overrides this with the frames and records built from the rank's own chunks.
+        therefore stops here, before any layer runs, and the fused metadata (``AscV41Metadata``)
+        overrides this with the frames and AI_CPU metadata built from the rank's own chunks.
         """
         del attention_metadata, permutation
         raise ValueError(
@@ -144,28 +110,6 @@ class DeepSeekV41Metadata:
             "override.deepseek_v4_1.lightning_indexer.asc) to run with "
             "--parallelism.context-parallel-degree."
         )
-
-
-def build_v41_frames(
-    cu_seq_q: torch.Tensor,
-    cu_seq_k: torch.Tensor,
-    ratio: int,
-) -> tuple[KernelFrame, KernelFrame, KernelFrame | None]:
-    """The row's frames: boundary differences as the prefixes, the pool folded at this ratio."""
-    seqused = torch.diff(cu_seq_q).to(torch.int32)
-    q = KernelFrame(cu_seqlens=cu_seq_q, seqused=seqused)
-    swa_k = KernelFrame(cu_seqlens=cu_seq_q, seqused=seqused)
-    cmp_k = None
-    if ratio > 0:
-        cmp_k = KernelFrame(
-            cu_seqlens=cu_seq_k,
-            seqused=(seqused // ratio).to(torch.int32),
-            # A ratio of one addresses the row itself: the axis is not folded, so there is no
-            # trailing group and the frame keeps ``residual`` unset.  A3's kernels take zeros
-            # for it; A5's reject a value, so the frame's ``None`` passes through.
-            residual=None if ratio == 1 else (seqused % ratio).to(torch.int32),
-        )
-    return q, swa_k, cmp_k
 
 
 class DeepSeekV41TransformerBlock(TransformerBlock):
@@ -254,7 +198,7 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
 def _layer_attention_metadata(attention_metadata: AttentionMetadataMap, layer: nn.Module) -> DeepSeekV41Metadata:
     """The metadata one layer reads: its own map entry, keyed by its backend.
 
-    Upstream #4897 hands every layer the entry its own attention backend named, which is what
+    Upstream #4897 hands every layer the metadata its own attention backend named, which is what
     lets one stack carry several backends -- or, with a geometry key, several geometries of one
     backend -- at once.  The key is the layer's own, so a missing entry means the config built
     no metadata for a backend the layer runs: a failure, not a reason to hand the layer another
@@ -297,7 +241,7 @@ def _check_indexer_teacher_pair(fused_core: bool, fused_selector: bool) -> None:
 
     Neither half is a usable fallback:
 
-    - Selector without the fused core: ``topk_scores``' gradient is ``None``, so SLIKG
+    - InnerIndexer without the fused core: ``topk_scores``' gradient is ``None``, so SLIKG
       returns zero gradient and the indexer never updates.
     - Fused core without the fused selector: the reference selector does pick the teacher up
       off that edge, but it applies attention-level marginals to summed per-head indexer
@@ -349,18 +293,10 @@ class DeepSeekV41Model(Decoder):
         candidate_source_layer: int = 20
         candidate_topk_blocks: int = 2048
         candidate_block_size: int = 8
+        table_padding_multiple: int | None = None
 
         def update_from_config(self, *, config, **kwargs):
             parallelism = config.parallelism
-            if config.training.local_batch_size != 1:
-                # V4.1 packs one row per rank: the document boundaries, the compressor's
-                # group grid and the fused kernels' ragged layout are all defined on that
-                # single row.  The model relies on it, so it is checked here rather than
-                # left to each launcher.
-                raise ValueError(
-                    "DeepSeek V4.1 requires one packed row per rank "
-                    f"(training.local_batch_size=1), got {config.training.local_batch_size}"
-                )
             if parallelism.tensor_parallel_degree != 1:
                 raise NotImplementedError("DeepSeek V4.1 currently supports TP=1 only")
             pp = parallelism.pipeline_parallel_degree
@@ -371,6 +307,7 @@ class DeepSeekV41Model(Decoder):
             # traceable gather_attn reference implementation.
             fused_core, fused_selector = _requested_fused_attention(config.override)
             _check_indexer_teacher_pair(fused_core, fused_selector)
+            self._check_batch_size_contract(config, parallelism, fused_core)
             self._check_context_parallel(parallelism.context_parallel_degree, fused_core, fused_selector)
             Decoder.Config.update_from_config(self, config=config, **kwargs)
 
@@ -379,13 +316,54 @@ class DeepSeekV41Model(Decoder):
                     f"compress_ratios must match n_layers ({self.n_layers}), got {len(self.compress_ratios)}"
                 )
 
-            if hasattr(config, "training"):
-                from torchtitan.models.common.rope import RoPE
+            self._update_rope_lengths(config)
+            self._validate_engram_configs(config, parallelism)
 
-                seq_len = config.training.seq_len
-                for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
-                    setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
+            from .sharding import set_deepseek_v4_1_sharding_config
 
+            set_deepseek_v4_1_sharding_config(
+                self,
+                enable_sp=parallelism.enable_sequence_parallel,
+                enable_ep=parallelism.expert_parallel_degree > 1,
+            )
+            if parallelism.context_parallel_degree > 1:
+                from torchtitan_npu.models.deepseek_v4.context_parallel import ContextParallelConverter
+
+                ContextParallelConverter.Config().build().convert(self)
+
+        def _check_batch_size_contract(self, config, parallelism, fused_core) -> None:
+            if parallelism.context_parallel_degree > 1 and config.training.local_batch_size != 1:
+                raise ValueError(
+                    "DeepSeek V4.1 requires local_batch_size=1 when context parallelism is enabled; "
+                    f"got CP={parallelism.context_parallel_degree}, "
+                    f"local_batch_size={config.training.local_batch_size}"
+                )
+            if config.training.local_batch_size > 1:
+                quant = config.extension.quantization
+                if quant.enable_quantized_training and (
+                    quant.enable_sparse_attention_quantization or quant.li_quantization
+                ):
+                    raise ValueError("V4.1 quantized sparse attention and QLI/QSLI require local_batch_size=1")
+            if config.training.local_batch_size > 1 and not fused_core:
+                # The reference core hands attn-gym packed offsets for a batch-one row, and
+                # its selector's distillation pass squeezes the batch axis.  Multi-row
+                # batches are therefore only defined on the fused stack, which flattens the
+                # rows into one TND frame.
+                raise NotImplementedError(
+                    "DeepSeek V4.1 supports local_batch_size>1 on the fused attention only: "
+                    "request override.deepseek_v4_1.sparse_attn.asc and "
+                    "override.deepseek_v4_1.lightning_indexer.asc, or set "
+                    "training.local_batch_size=1."
+                )
+
+        def _update_rope_lengths(self, config) -> None:
+            if not hasattr(config, "training"):
+                return
+            seq_len = config.training.seq_len
+            for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
+                setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
+
+        def _validate_engram_configs(self, config, parallelism) -> None:
             engram_configs = [layer.engram for layer in self.layers if layer.engram is not None]
             ep_degree = max(1, parallelism.expert_parallel_degree)
             for engram_cfg in engram_configs:
@@ -400,10 +378,7 @@ class DeepSeekV41Model(Decoder):
                             "Engram tokenizer compression is required, but neither "
                             "table.token_id_map_path nor hf_assets_path is configured."
                         )
-                    table_cfg.tokenizer_path = os.path.join(
-                        config.hf_assets_path,
-                        "tokenizer.json",
-                    )
+                    table_cfg.tokenizer_path = os.path.join(config.hf_assets_path, "tokenizer.json")
                 if table_cfg.num_embeddings % ep_degree != 0:
                     raise ValueError(
                         f"Engram physical table size ({table_cfg.num_embeddings}) must "
@@ -411,14 +386,6 @@ class DeepSeekV41Model(Decoder):
                         "EngramArgs.table_padding_multiple without changing it "
                         "between checkpoints."
                     )
-
-            from .sharding import set_deepseek_v4_1_sharding_config
-
-            set_deepseek_v4_1_sharding_config(
-                self,
-                enable_sp=parallelism.enable_sequence_parallel,
-                enable_ep=parallelism.expert_parallel_degree > 1,
-            )
 
         def _check_context_parallel(self, context_parallel_degree: int, fused_core: bool, fused_selector: bool) -> None:
             """Reject a CP degree this stack cannot run.
@@ -455,6 +422,52 @@ class DeepSeekV41Model(Decoder):
                     "torchtitan_npu/override/README.md#deepseek-v41."
                 )
 
+        def attention_flops_for_documents(self, document_lengths: list[int]) -> int:
+            """Count logical attention and Indexer FLOPs for a packed token sequence."""
+
+            @cache
+            def count_pairs(ratio: int, limit: int | None) -> int:
+                return _causal_pairs(document_lengths, ratio, limit=limit)
+
+            flops = 0
+            sparse_flops_per_pair = 0
+            scores_need_grad = False
+            # Attribute each Reuse layer's sparse attention and score-gradient
+            # demand to the preceding Full or Reindex layer that selected its KV.
+            for layer in reversed(self.layers):
+                attention = layer.attention
+                inner = attention.inner_attention
+                attention_flops_per_pair = 12 * attention.n_heads * attention.head_dim
+                flops += attention_flops_per_pair * count_pairs(1, inner.window_size)
+                ratio = attention.compress_ratio
+                if ratio == 0:
+                    continue
+
+                sparse_flops_per_pair += attention_flops_per_pair
+                scores_need_grad |= inner.aux_loss is not None
+                indexer = attention.indexer
+                if indexer.mode is IndexerMode.REUSE:
+                    continue
+
+                # Count the configured logical candidate pool, including for
+                # backends that score a wider prefix before applying the mask.
+                inner_indexer = indexer.inner_indexer
+                candidate_limit = None
+                topk = indexer.index_topk
+                if indexer.mode is IndexerMode.REINDEX and inner_indexer.candidate_topk_blocks > 0:
+                    candidate_limit = inner_indexer.candidate_topk_blocks * inner_indexer.candidate_block_size
+                    topk = min(topk, candidate_limit)
+
+                topk_pairs = count_pairs(ratio, topk)
+                flops += sparse_flops_per_pair * topk_pairs
+                index_dim = indexer.num_index_heads * indexer.index_head_dim
+                flops += 2 * index_dim * count_pairs(ratio, candidate_limit)
+                if scores_need_grad:
+                    flops += 4 * index_dim * topk_pairs
+                sparse_flops_per_pair = 0
+                scores_need_grad = False
+            return flops
+
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             """Estimate V4.1 model FLOPs per token using TorchTitan's MFU convention.
 
@@ -462,8 +475,6 @@ class DeepSeekV41Model(Decoder):
             dense ``6P`` term. Hierarchical Reindex is charged for logical candidate
             work rather than eager-reference overcompute.
             """
-            from typing import cast
-
             from torchtitan.models.utils import get_moe_model_nparams_and_flops
 
             deepseek_v4_1_model = cast("DeepSeekV41Model", model)
@@ -485,40 +496,7 @@ class DeepSeekV41Model(Decoder):
             num_flops_per_token -= 6 * engram_table_nparams
 
             num_flops_per_token -= 6 * len(self.layers) * first_attention.n_heads * head_dims * seq_len
-            for layer in self.layers:
-                attention = layer.attention
-                num_flops_per_token += (
-                    6
-                    * attention.n_heads
-                    * (2 * attention.head_dim)
-                    * min(seq_len, attention.inner_attention.window_size)
-                )
-
-                if attention.compress_ratio > 0:
-                    compressed_seq_len = seq_len // attention.compress_ratio
-                    num_flops_per_token += (
-                        6
-                        * attention.n_heads
-                        * (2 * attention.head_dim)
-                        * min(attention.indexer.index_topk, compressed_seq_len)
-                    )
-
-                    indexer = attention.indexer
-                    if indexer.mode is not IndexerMode.REUSE:
-                        indexer_seq_len = compressed_seq_len
-                        # The pool's geometry lives on the selector -- the one node that
-                        # builds or searches it -- so the estimate is read off the same
-                        # config the layers read it from and cannot drift from it.  The
-                        # positivity test is the kernels' own, matching the module's
-                        # ``Selector.has_candidate_pool``.
-                        selector = indexer.selector
-                        if indexer.mode is IndexerMode.REINDEX and selector.candidate_topk_blocks > 0:
-                            # MFU counts the model's bounded candidate search, not
-                            # wider eager-reference scoring that is masked afterwards.
-                            candidate_seq_len = selector.candidate_topk_blocks * selector.candidate_block_size
-                            indexer_seq_len = min(indexer_seq_len, candidate_seq_len)
-
-                        num_flops_per_token += 6 * indexer.num_index_heads * indexer.index_head_dim * indexer_seq_len
+            num_flops_per_token += self.attention_flops_for_documents([seq_len]) // seq_len
             return nparams, num_flops_per_token
 
     def __init__(self, config: Config):
@@ -548,21 +526,16 @@ class DeepSeekV41Model(Decoder):
         document*.  Under context parallel those predecessors are not one window of the row: rank
         ``r`` holds chunk ``r`` of every document, so ``[lo - H, lo)`` of the global row is
         another document's tail, and one window cannot state a different set of predecessors per
-        row.  They are built here, before the shard, as ``[B, C, H]`` -- entry ``d - 1`` is the
-        ``d``-th token back for each of *this rank's* rows -- and the entry's own ``positions``
-        do the document mask, so a row whose document starts sooner reads none of them.  At one
-        degree there is nothing to build: the model's row is its local rows.
+        row.  They are built as ``[B, C, H]`` -- distance ``d`` is the ``d``-th token back for
+        each of *this rank's* rows -- from the row the shard started from, and the metadata's own
+        ``positions`` do the document mask, so a row whose document starts sooner reads none of
+        them.  At one degree there is nothing to build: the model's row is its local rows.
+
+        The history is gathered after the shard because the rows it describes are the shard's:
+        ``_cp_shard`` leaves the token order it applied on the decoder, so this reads that order
+        instead of deriving a second one from the row.
         """
-        positions = input_dict.get("positions")
-        if self.engram_history_size and parallel_dims.cp_enabled:
-            if positions is None:
-                raise ValueError("Engram's token history needs the row's document-relative positions.")
-            input_dict["engram_token_history"] = self._engram_row_history(
-                input_dict["input"],
-                positions,
-                parallel_dims,
-            )
-        return super().preprocess_inputs(  # pyrefly: ignore [not-callable]
+        inputs, labels, extra_kwargs = super().preprocess_inputs(  # pyrefly: ignore [not-callable]
             input_dict,
             labels,
             parallel_dims=parallel_dims,
@@ -570,33 +543,35 @@ class DeepSeekV41Model(Decoder):
             parallelism=parallelism,
             **kwargs,
         )
+        if self.engram_history_size and parallel_dims.cp_enabled:
+            permutation = getattr(self, "_cp_permutation", None)
+            if permutation is None:
+                raise ValueError("Engram's token history reads the shard's order: run with a document layout")
+            extra_kwargs["engram_token_history"] = self._engram_row_history(
+                input_dict["input"],
+                permutation,
+                parallel_dims.get_mesh("cp"),
+            )
+        return inputs, labels, extra_kwargs
 
-    def _engram_row_history(
-        self,
-        tokens: torch.Tensor,
-        positions: torch.Tensor,
-        parallel_dims,
-    ) -> torch.Tensor:
-        """Each of this rank's rows' predecessors, one entry per distance (``[B, C, H]``).
+    def _engram_row_history(self, tokens: torch.Tensor, permutation: torch.Tensor, cp_mesh) -> torch.Tensor:
+        """Each of this rank's rows' predecessors (``[B, C, H]``, one distance per slot).
 
-        ``doc_chunk_permutation`` states which row of the whole row each local row is, so this
-        gather is the permutation the shard itself applies: a local row's predecessor is the row
-        before it *in its document*, which the permutation has already placed the right number of
-        slots earlier.  Nothing moves, and no rank sees another rank's rows.
+        The permutation states which row of the whole row each local row is, so a local row's
+        predecessor is the row before it in its document, which the permutation has already placed
+        the right number of slots earlier.  Nothing moves, and no rank sees another rank's rows.
         """
-        cp_mesh = parallel_dims.get_mesh("cp")
-        cp_size, cp_rank = cp_mesh.size(), cp_mesh.get_local_rank()
-        slab_len = tokens.shape[1] // cp_size
-        rows = doc_chunk_permutation(document_starts(positions[0]), cp_size, slab_len)[0]
-        local_rows = rows[cp_rank * slab_len : (cp_rank + 1) * slab_len]
+        width = tokens.shape[1] // cp_mesh.size()
+        cp_rank = cp_mesh.get_local_rank()
+        local_rows = permutation.reshape(-1)[cp_rank * width : (cp_rank + 1) * width]
         history = torch.empty(
-            (tokens.shape[0], slab_len, self.engram_history_size),
+            (tokens.shape[0], width, self.engram_history_size),
             dtype=tokens.dtype,
             device=tokens.device,
         )
         for distance in range(1, self.engram_history_size + 1):
             # A row with fewer than ``distance`` predecessors in its document has none; clamping
-            # keeps the gather in range and the entry's positions mask the value out.
+            # keeps the gather in range and the metadata's positions mask the value out.
             history[:, :, distance - 1] = tokens[:, (local_rows - distance).clamp(min=0)]
         return history
 
@@ -638,9 +613,9 @@ class DeepSeekV41Model(Decoder):
         modality input: it is ``None`` on the text stack, which never has one, and the
         multimodal stack hands it the mask it derives from ``token_types``.
 
-        ``attention_metadata`` is the seam's per-layer map -- one entry per distinct
-        attention-backend key, built once per microbatch -- and every layer reads the entry
-        its own backend named.
+        ``attention_metadata`` is the seam's per-layer map -- one metadata per distinct
+        attention-backend key, built once per microbatch -- and every layer reads the one its own
+        backend named.
         """
         hidden = self._embedded_inputs(tokens, input_embeds=input_embeds)
         input_ids = tokens.detach().long()

@@ -1,53 +1,37 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Capture-compatibility probe for the optional TorchAO-NPU MX path.
+"""MX tensor subclass integration for dispatch and saved storage capture."""
 
-Meta capture prices quantized training by observing the dispatched ops: the
-MX quantized matmul must route to ``npu.npu_quant_matmul`` for the captured
-workload to carry the quantized operators the tests (and the cost model)
-assert on. Some torchao-npu builds fall back to the plain ``aten.mm`` path
-under meta dispatch instead, which silently degrades every mxfp8 capture to
-its unquantized spelling. ``mx_capture_routes_to_quant_matmul`` detects that
-with a one-shot smoke capture so tests can skip instead of asserting against
-a build that cannot honor them.
-"""
-
-from __future__ import annotations
-
-import functools
+import sys
+from functools import cache
 
 
-@functools.cache
-def mx_capture_routes_to_quant_matmul() -> bool:
-    """Return whether an MXTensor matmul dispatches to ``npu_quant_matmul``.
+def mx_tensor_types() -> tuple[type, ...]:
+    if "torchao_npu.quantized_tensors.mx_tensor" not in sys.modules:
+        return ()
+    return _loaded_mx_tensor_types()
 
-    The probe runs once per process on meta tensors (no device work). A
-    torchao-npu build that cannot import, or that degrades the matmul to
-    ``aten.mm``, reports ``False``.
-    """
-    try:
-        import torch
-        from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig
-        from torchao_npu.quantized_tensors.mx_tensor import MXTensor
-    except ImportError:
-        return False
 
-    ops: list[str] = []
+def mx_matmul_types() -> tuple[type, ...]:
+    if "torchao_npu.quantized_tensors.mx_tensor" not in sys.modules:
+        return ()
+    return _loaded_mx_matmul_types()
 
-    class _Recorder(torch.utils._python_dispatch.TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            ops.append(str(func))
-            return func(*args, **(kwargs or {}))
 
-    config = BlockMXQuantizeConfig(block_size=32)
-    try:
-        with _Recorder():
-            lhs = MXTensor.from_hp(torch.randn(8, 32, device="meta", dtype=torch.bfloat16), config, axis=-1)
-            rhs = MXTensor.from_hp(torch.randn(32, 8, device="meta", dtype=torch.bfloat16), config, axis=-2)
-            lhs @ rhs
-    except Exception:
-        return False
-    return any("quant_matmul" in op for op in ops)
+@cache
+def _loaded_mx_matmul_types() -> tuple[type, ...]:
+    from torchao_npu.quantized_tensors.grouped_mx_tensor import GroupedMXTensor
+    from torchao_npu.quantized_tensors.mx_tensor import MXTensor
+
+    return (MXTensor, GroupedMXTensor)
+
+
+@cache
+def _loaded_mx_tensor_types() -> tuple[type, ...]:
+    from torchao_npu.quantized_tensors.block_mx_tensor import BlockMXTensor
+    from torchao_npu.quantized_tensors.dual_axis_mx_tensor import DualAxisMXTensor
+
+    return (*_loaded_mx_matmul_types(), DualAxisMXTensor, BlockMXTensor)

@@ -14,10 +14,14 @@ from .model import (
     TransformerBlock,
     run_bsa_attention,
 )
+from .context_parallel import ContextParallelBSAAttention, ContextParallelConverter, CPInnerBlockBSA
 from .parallelize import parallelize_multi_head_moe
 
 __all__ = [
     "BSAAttention",
+    "CPInnerBlockBSA",
+    "ContextParallelBSAAttention",
+    "ContextParallelConverter",
     "InnerBlockBSA",
     "MultiHeadGate",
     "MultiHeadMoE",

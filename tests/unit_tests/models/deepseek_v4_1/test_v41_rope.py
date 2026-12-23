@@ -21,7 +21,8 @@ from torchtitan_npu.override.common.rope import (
     WorkaroundComplexRoPE,
 )
 from torchtitan_npu.override.common.swiglu_group import AscFeedForward, AscGroupedExperts
-from torchtitan_npu.override.deepseek_v4_1.mhc import AscV41HcPre
+from torchtitan_npu.override.deepseek_v4_1 import mhc as mhc_override
+from torchtitan_npu.override.deepseek_v4_1.mhc import AscV41HcPrePremix
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn.ascendc import AscV41SparseAttention
 
 
@@ -106,11 +107,13 @@ def test_rope_entries_are_mutually_exclusive(launcher_config):
         apply_overrides(both, cfg)
 
 
-def test_a5_launcher_selects_the_full_fused_stack(launcher_config):
-    """The A5 launcher's override list actually replaces every fused target:
-    partial text RoPE, SwiGLUGroup experts, sparse attention and Sinkhorn."""
+def test_a5_launcher_selects_the_full_fused_stack(launcher_config, monkeypatch):
+    """The A5 launcher replaces every fused target, including premix mHC."""
     trainer = launcher_config("a5")
     cfg = trainer.model_spec.model
+    # CANN operator probing is covered in test_mhc_adapters; this test checks
+    # launcher override selection independently of the host CANN build.
+    monkeypatch.setattr(mhc_override, "_require_premix_operator", lambda: None)
     apply_overrides(trainer.override, cfg)
 
     # Text rope: asc_partial replaces the A3 asc_complex choice; vision keeps
@@ -136,8 +139,8 @@ def test_a5_launcher_selects_the_full_fused_stack(launcher_config):
     # field preservation through derive() is covered by test_mhc_adapters;
     # here the recipe must actually select the fused targets
     for layer in cfg.layers[:6]:
-        assert type(layer.hc_attn_pre) is AscV41HcPre.Config
-        assert issubclass(AscV41HcPre, HcPre)
+        assert type(layer.hc_attn_pre) is AscV41HcPrePremix.Config
+        assert issubclass(AscV41HcPrePremix, HcPre)
 
 
 def test_a5_golden_launches_no_fused_defaults(launcher_config):

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.distributed import _functional_collectives as funcol
@@ -15,6 +15,8 @@ from torch.nn import functional as F
 from torchtitan.components.loss import IGNORE_INDEX
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from torch.distributed.device_mesh import DeviceMesh
 
 
@@ -26,13 +28,15 @@ class _ReplicaGrad(torch.autograd.Function):
     """Each replica routes its own requests. Sum the resulting gradient on matching owners."""
 
     @staticmethod
-    def forward(ctx, local, mesh, reduce_dtype):
+    def forward(*args: Any, **kwargs: Any) -> torch.Tensor:
+        ctx, local, mesh, reduce_dtype = cast("tuple[Any, torch.Tensor, DeviceMesh, torch.dtype]", args)
         ctx.mesh = mesh
         ctx.reduce_dtype = reduce_dtype
         return local
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[torch.Tensor, None, None]:
+        grad = cast("torch.Tensor", grad_outputs[0])
         return _reduce_replica_grad(grad.to(ctx.reduce_dtype), ctx.mesh).to(grad.dtype), None, None
 
 
@@ -83,7 +87,9 @@ def lookup_rows(weight: torch.Tensor, ids: torch.Tensor, vocab: int, meshes: tup
 _VOCAB_BANDS = 8
 
 
-def _bands(local, targets, vocab, mesh):
+def _bands(
+    local: torch.Tensor, targets: torch.Tensor, vocab: int, mesh: DeviceMesh
+) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]:
     world = mesh.size()
     shard = (vocab + world - 1) // world
     step = (shard + _VOCAB_BANDS - 1) // _VOCAB_BANDS
@@ -113,7 +119,11 @@ class _ShardedCrossEntropy(torch.autograd.Function):
     """Accumulate log-normalizers over disjoint bands. Recompute one band per backward step."""
 
     @staticmethod
-    def forward(ctx, x, local, targets, vocab, mesh, reduce_dtype, mm_dtype):
+    def forward(*args: Any, **kwargs: Any) -> torch.Tensor:
+        ctx, x, local, targets, vocab, mesh, reduce_dtype, mm_dtype = cast(
+            "tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, int, DeviceMesh, torch.dtype, torch.dtype | None]",
+            args,
+        )
         # Gather BF16 weight bands, but keep online softmax and accumulated
         # input gradients in FP32 even when all three matrix products use BF16.
         mm_dtype = mm_dtype or x.dtype
@@ -140,11 +150,12 @@ class _ShardedCrossEntropy(torch.autograd.Function):
         return (peak - selected + normalizer.log()).masked_fill(targets == IGNORE_INDEX, 0)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[torch.Tensor, torch.Tensor, None, None, None, None, None]:
+        grad = cast("torch.Tensor", grad_outputs[0])
         x, local, targets, peak, normalizer = ctx.saved_tensors
         grad = grad.masked_fill(targets == IGNORE_INDEX, 0)
         dx = torch.zeros_like(x)
-        shards = []
+        shards: list[torch.Tensor] = []
         projected = x.to(ctx.mm_dtype)
         band_weight = local.to(ctx.mm_dtype)
         for block, cols, hit, width in _bands(band_weight, targets, ctx.vocab, ctx.mesh):

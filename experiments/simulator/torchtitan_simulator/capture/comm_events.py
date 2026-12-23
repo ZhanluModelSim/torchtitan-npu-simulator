@@ -54,6 +54,10 @@ _default_collective_context: contextvars.ContextVar[tuple[str, object] | None] =
 )
 
 
+def _uses_default_group(group, group_name) -> bool:
+    return group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
+
+
 @contextmanager
 def default_collective_context(
     dimension: str,
@@ -296,9 +300,7 @@ def _resolve_world_size(group: Any) -> int:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     group_name = getattr(group, "group_name", None)
-    if active_context is not None and (
-        group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
         return _resolve_world_size(active_context[1])
     if group is None:
         return dist.get_world_size() if dist.is_initialized() else 1
@@ -333,9 +335,7 @@ def _group_name(group: object) -> str:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     raw_group_name = getattr(group, "group_name", None)
-    if active_context is not None and (
-        group is None or group is dist.group.WORLD or str(group) == "default" or str(raw_group_name) == "default"
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, raw_group_name):
         return active_context[0]
     if group is None:
         return "default"
@@ -366,9 +366,7 @@ def _resolve_comm_ranks(group: Any) -> list[list[int]]:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     group_name = getattr(group, "group_name", None)
-    if active_context is not None and (
-        group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
         return _resolve_comm_ranks(active_context[1])
     if group is None:
         ws = dist.get_world_size() if dist.is_initialized() else 1
@@ -533,6 +531,8 @@ def _record_comm_with_l0(
             native = capture._events[-1]
             event.src_exit_op = source_op_id or 0
             event.seq_idx = native.seq_idx
+            if not event.fsdp_group_id and (native.attrs or {}).get("native_spmd_axis") == "cp":
+                event.group_name = event.comm_dim = comm_dim = "cp"
             native.extra_annotations = {
                 **(native.extra_annotations or {}),
                 "fsdp_group_id": event.fsdp_group_id,

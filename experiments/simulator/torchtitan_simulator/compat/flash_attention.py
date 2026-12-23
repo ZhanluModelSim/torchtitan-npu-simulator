@@ -88,6 +88,11 @@ def _register_fake_ops() -> None:
     _FA_OPS_LIB = lib
 
 
+def _release_fake_ops() -> None:
+    global _FA_OPS_LIB
+    _FA_OPS_LIB = None
+
+
 class _FAMetaAutograd(torch.autograd.Function):
     """Fused attention forward + ``npu_fusion_attention_grad`` node pair.
 
@@ -134,6 +139,7 @@ def install_meta_flash_attention(scope):
     import spmd_types
     import torch_npu
 
+    scope.defer(_release_fake_ops)
     original = torch_npu.npu_fusion_attention
     with torch.enable_grad():
         query = torch.empty(1, 2, 4, 8, device="meta", requires_grad=True)

@@ -52,7 +52,9 @@ def _is_host_metadata(node: OpNode) -> bool:
     )
 
 
-def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
+def _blocks(
+    nodes: dict[int, OpNode], phase: str, *, input_producers: dict[str, set[int]] | None = None
+) -> list[ExecutionBlock]:
     groups: list[tuple[str, list[OpNode]]] = []
     for node in sorted(nodes.values(), key=lambda item: item.seq_idx):
         expected_comp = "F" if phase == "forward" else "B"
@@ -69,24 +71,38 @@ def _blocks(nodes: dict[int, OpNode], phase: str) -> list[ExecutionBlock]:
         if not groups or groups[-1][0] != layer:
             groups.append((layer, []))
         groups[-1][1].append(node)
-    # Root-scoped views and profiler markers between FSDP layers do not
-    # provide a compute window for D2H. Keep their original DAG edges and
-    # retain real non-layer work (e.g. the head before MTP) as a window.
-    return [
-        ExecutionBlock(layer, tuple(n.op_id for n in members), members[0].seq_idx, members[-1].seq_idx)
-        for layer, members in groups
-        if phase != "forward" or layer or not all(_is_host_metadata(node) for node in members)
-    ]
+    blocks = []
+    for index, (layer, members) in enumerate(groups):
+        if phase == "forward" and not layer:
+            work = [node for node in members if not _is_host_metadata(node)]
+            if not work:
+                continue
+            # Checkpoint input copies (e.g. Omni PLE) between decoder layers
+            # must not consume the next layer's D2H overlap window. Keep the
+            # copies in the DAG and count their real producers and readers.
+            if (
+                0 < index < len(groups) - 1
+                and groups[index - 1][0].startswith("layers.")
+                and groups[index + 1][0].startswith("layers.")
+                and input_producers is not None
+                and all(
+                    node.annotations.get("raw_op_type") == "aten.clone.default"
+                    and node.op_id in input_producers.get(groups[index + 1][0], set())
+                    for node in work
+                )
+            ):
+                continue
+        blocks.append(ExecutionBlock(layer, tuple(n.op_id for n in members), members[0].seq_idx, members[-1].seq_idx))
+    return blocks
 
 
-def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
+def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
     memory: MemoryPlan = workload.iteration.schedule.annotations["memory_plan"]
     if not memory.offload_ac_saved_tensors:
         return []
     source = workload.captured_workload or workload
     nodes = {key: node for step in source.step_templates.values() for key, node in step.nodes.items()}
-    forward = _blocks(nodes, "forward")
-    backward = _blocks(nodes, "backward")
+    input_producers: dict[str, set[int]] = {}
     lifetimes = {item.tensor_id: item for item in memory.tensor_lifetimes}
     payloads: dict[str, dict[str, int]] = {}
     producers: dict[str, set[int]] = {}
@@ -105,6 +121,10 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
             raise ValueError(f"Activation payload producer is absent from the captured graph: {lifetime.producer_op}")
         if lifetime.producer_op in nodes:
             producers.setdefault(layer, set()).add(lifetime.producer_op)
+            if record.role == "input":
+                input_producers.setdefault(layer, set()).add(lifetime.producer_op)
+    forward = _blocks(nodes, "forward", input_producers=input_producers)
+    backward = _blocks(nodes, "backward")
     # The last forward write suffices for the copy-after-write check. Do
     # not rescan every memory event and graph node for every payload.
     last_write: dict[str, int] = {}
@@ -156,6 +176,60 @@ def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTr
     return sorted(plans, key=lambda plan: plan.forward.start_seq)
 
 
+def _plan_with_budget(workload: WorkloadGraph) -> tuple[list[ActivationTransferPlan], MemoryPlan, list[str]]:
+    """Allow a copy to span a short Engram block and the following decoder when it fits."""
+    from torchtitan_simulator.memory.activation_transfer_budget import apply_activation_transfer_budget
+
+    annotations = workload.iteration.schedule.annotations
+    memory = annotations["memory_plan"]
+    plans = _neighbor_plans(workload)
+    if not plans:
+        return plans, memory, []
+    baseline = apply_activation_transfer_budget(memory, plans)
+    short_layers = set(annotations.get("model_configuration", {}).get("engram_without_ffn", ()))
+    if not short_layers:
+        return plans, baseline, []
+
+    # Move only the buffer reuse fence. The copy still starts at the original
+    # producer frontier. Never jump across a gap, head, MTP or phase drain.
+    expanded = plans.copy()
+    extended = []
+    for i, plan in enumerate(plans[:-1]):
+        neighbor = plans[i + 1]
+        window = plan.forward_wait
+        wait = neighbor.forward_wait
+        if (
+            plan.layer.startswith("layers.")
+            and neighbor.layer in short_layers
+            and plan.forward_window == neighbor.forward
+            and window is not None
+            and window.layer.startswith("layers.")
+            and neighbor.forward_window == window
+            and wait is not None
+            and wait.layer.startswith("layers.")
+        ):
+            expanded[i] = replace(plan, forward_window=window, forward_release_seq=window.end_seq, forward_wait=wait)
+            extended.append(plan.layer)
+    if not extended:
+        return plans, baseline, []
+
+    # The platform selects hardware and optional residency after capture.
+    # Reuse known F/B headroom without assuming any additional HBM capacity.
+    forward = baseline.steady_state_forward_peak_active_bytes
+    backward = baseline.steady_state_backward_peak_active_bytes
+    if forward is None or backward is None:
+        return plans, baseline, []
+    candidate = apply_activation_transfer_budget(memory, expanded)
+    peak = candidate.steady_state_forward_peak_active_bytes
+    if peak is None or peak > max(forward, backward):
+        return plans, baseline, []
+    return expanded, candidate, extended
+
+
+def build_activation_transfer_plan(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
+    return _plan_with_budget(workload)[0]
+
+
 def _block_frontiers(
     raw: dict[int, OpNode],
     blocks: set[ExecutionBlock],
@@ -190,7 +264,7 @@ def _block_frontiers(
 
 def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     """Insert modeled copies after FSDP projection; phase barriers drain copies."""
-    plans = build_activation_transfer_plan(workload)
+    plans, budget, extended = _plan_with_budget(workload)
     if not plans:
         return workload
     annotations = workload.iteration.schedule.annotations
@@ -311,13 +385,12 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         )
         for key, step in workload.step_templates.items()
     }
-    from torchtitan_simulator.memory.activation_transfer_budget import apply_activation_transfer_budget
-
     updated = dict(annotations)
-    updated["memory_plan"] = apply_activation_transfer_budget(annotations["memory_plan"], plans)
+    updated["memory_plan"] = budget
     updated["memory_summary"] = updated["memory_plan"].to_summary_dict()
     updated["activation_transfer_plan"] = {
         "policy": "neighbor_v1_phase_barrier",
+        "extended_d2h_layers": extended,
         "modeled_op_ids": modeled_ids,
         "layers": [plan.layer for plan in plans],
         "phase_drain_layers": [plan.layer for plan in plans if plan.ready_seq > plan.forward.end_seq],

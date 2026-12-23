@@ -455,14 +455,42 @@ def test_multi_head_moe_rejects_tensor_parallel_at_config_level():
         )
 
 
-def test_multi_head_moe_rejects_context_parallel():
-    with pytest.raises(NotImplementedError, match="context parallel"):
+@pytest.mark.parametrize("enable_bsa_fusion", [False, True], ids=["eager", "fused"])
+def test_multi_head_moe_cp2_dispatches_ulysses_all_to_all_and_reaches_iteration(enable_bsa_fusion):
+    workload = simulate(
+        SimulationConfig(
+            config="multi_head_moe_debugmodel",
+            seq_len=128,
+            world_size=2,
+            logical_rank=0,
+            context_parallel_degree=2,
+            enable_bsa_fusion=enable_bsa_fusion,
+        )
+    )
+    result = validate_workload(workload)
+    assert result["graph_acyclic"] and result["peak_storage_unique"]
+    nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
+    counts = Counter(n.annotations["raw_op_type"] for n in nodes)
+    # 8 BSA layers x 4 Ulysses all-to-alls (Q, K, V in + O out) forward + 4 backward = 64.
+    assert counts["c10d.alltoall_.default"] + counts["_c10d_functional.all_to_all_single.default"] == 64
+    if enable_bsa_fusion:
+        bsa_nodes = [n for n in nodes if n.annotations["raw_op_type"] == _BSA_FWD]
+        assert len(bsa_nodes) == 8
+        # CP=2 shards the 4 attention heads -> 2 heads/rank across the full seq_len=128.
+        assert tuple(bsa_nodes[0].inputs[0].shape) == (1, 2, 128, 64)
+        assert bsa_nodes[0].attrs["selected_blocks"] == 1
+    gradients = workload.iteration.schedule.annotations["gradient_validation"]
+    assert len(gradients) == _TOTAL_PARAM_TENSORS
+
+
+def test_multi_head_moe_cp_rejects_indivisible_heads():
+    with pytest.raises(ValueError, match="divisible by context_parallel_degree"):
         simulate(
             SimulationConfig(
                 config="multi_head_moe_debugmodel",
-                seq_len=16,
-                world_size=2,
-                context_parallel_degree=2,
+                seq_len=128,
+                world_size=8,
+                context_parallel_degree=8,
             )
         )
 

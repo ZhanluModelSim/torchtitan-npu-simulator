@@ -322,7 +322,8 @@ _PREVIEW40T_GEOMETRY_L20 = _Geometry(
     point3d_points=1024,
 )
 
-# Minimal structural unit of the full geometry: one joint ISA/engram period.# ISA recurs every 4 layers, engram every 6, so the joint period is lcm(4,6)=12
+# Minimal structural unit of the full geometry: one joint ISA/engram period.
+# ISA recurs every 4 layers and engram every 6, so the joint period is lcm(4, 6) = 12.
 # (base_depth must stay divisible by unit_size); one replay of the loop.
 # Node counts and per-period work scale linearly in base_depth * num_recursion,
 # so unit timings extrapolate to the full geometry with fixed terms separated.
@@ -774,9 +775,13 @@ def system3_preview40t_multimodal(*, num_mtp_layers: int = 0, seq_len: int = 204
     return _system3_trainer_config("preview40t_multimodal", num_mtp_layers=num_mtp_layers, seq_len=seq_len, steps=steps)
 
 
-def system3_preview40t_l20_multimodal(*, num_mtp_layers: int = 0, seq_len: int = 2048, steps: int = 10) -> Trainer.Config:
+def system3_preview40t_l20_multimodal(
+    *, num_mtp_layers: int = 0, seq_len: int = 2048, steps: int = 10
+) -> Trainer.Config:
     """The 40T preview multimodal flavor with the loop body reduced to 20 layers."""
-    return _system3_trainer_config("preview40t_l20_multimodal", num_mtp_layers=num_mtp_layers, seq_len=seq_len, steps=steps)
+    return _system3_trainer_config(
+        "preview40t_l20_multimodal", num_mtp_layers=num_mtp_layers, seq_len=seq_len, steps=steps
+    )
 
 
 def system3_unit_text(*, num_mtp_layers: int = 0, seq_len: int = 2048, steps: int = 10) -> Trainer.Config:

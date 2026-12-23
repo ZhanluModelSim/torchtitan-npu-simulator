@@ -41,6 +41,7 @@ from torchtitan.models.deepseek_v3.mtp import (
 from torchtitan.protocols.module import ModuleList
 
 from torchtitan_npu.models.deepseek_v4.linear import SharedLinear
+from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_prefetch
 from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import (  # noqa: TC001
     AttentionMetadataMap,
 )
@@ -478,7 +479,10 @@ class DeepSeekV4MTPDecoder(MTPDecoder):
             else:
                 mtp_tokens = mtp_batch.input_tokens[..., depth - 1]
                 valid_mask = mtp_batch.input_valid_mask[..., depth - 1]
-            with torch.no_grad() if self.mtp_isolate_gradients else nullcontext():
+            with (
+                torch.no_grad() if self.mtp_isolate_gradients else nullcontext(),
+                suppress_fsdp_forward_prefetch(state.tok_embeddings),
+            ):
                 mtp_embed = state.tok_embeddings(mtp_tokens)
             prev_hc_hidden, prediction_hidden = layer(
                 mtp_embed,

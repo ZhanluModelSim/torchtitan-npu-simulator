@@ -24,6 +24,7 @@ from torchtitan.models.common.param_init import depth_scaled_std
 from torchtitan.models.utils import validate_converter_order
 from torchtitan.protocols.model_spec import ModelSpec
 
+from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from .attention import Attention, CompressedSparseInnerAttention2
@@ -32,8 +33,8 @@ from .indexer import (
     FULL,
     REINDEX,
     REUSE,
-    HierarchicalIndexer,
-    Selector,
+    Indexer,
+    InnerIndexer,
 )
 from .mhc import HcPost, HcPre
 from .model import DeepSeekV41Model, DeepSeekV41MultimodalModel, DeepSeekV41TransformerBlock
@@ -47,6 +48,32 @@ _MARKER_INIT = {name: partial(nn.init.normal_, std=1.0) for name in ("image_star
 if TYPE_CHECKING:
     from torchtitan.models.common.moe import MoE
     from torchtitan.protocols.model import ModelConfigConverter
+
+
+@dataclass(frozen=True, kw_only=True)
+class V41MoeGeometry:
+    moe_inter_dim: int
+    num_experts: int
+    top_k: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or value < 1 for value in (self.moe_inter_dim, self.num_experts, self.top_k)):
+            raise ValueError("V4.1 MoE requires positive integer geometry fields.")
+        if self.top_k > self.num_experts:
+            raise ValueError("V4.1 MoE requires positive dimensions and 1 <= top_k <= num_experts.")
+
+
+def describe_text_moe_geometry(model_spec: ModelSpec) -> V41MoeGeometry | None:
+    model = model_spec.model
+    if model_spec.flavor not in _TEXT_MOE_GEOMETRY_FACTORIES or not isinstance(model, DeepSeekV41Model.Config):
+        return None
+    moe = model.layers[0].moe
+    assert moe is not None
+    return V41MoeGeometry(
+        moe_inter_dim=moe.routed_experts.inner_experts.hidden_dim,
+        num_experts=moe.num_experts,
+        top_k=moe.router.top_k,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -235,7 +262,7 @@ def _make_indexer_config(
     candidate_topk_blocks: int,
     candidate_block_size: int,
     rope: ComplexRoPE.Config | None,
-) -> HierarchicalIndexer.Config:
+) -> Indexer.Config:
     """The indexer config for one layer, in the mode its role implies.
 
     A layer that owns the compressed KV is Full Mode (it projects its own index keys); an
@@ -256,9 +283,9 @@ def _make_indexer_config(
     # only the source and the Reindex Mode layers after it carry a capacity.
     pool_capacity = candidate_topk_blocks if wants_pool else -1
     pool_block_size = candidate_block_size if wants_pool else -1
-    return HierarchicalIndexer.Config(
+    return Indexer.Config(
         mode=mode,
-        selector=Selector.Config(
+        inner_indexer=InnerIndexer.Config(
             mode=mode,
             compress_ratio=compress_ratio,
             num_index_heads=num_index_heads,
@@ -393,6 +420,9 @@ def _make_v41_attn_config(
         window_size=window_size,
         softmax_scale=softmax_scale,
         compress_ratio=compress_ratio,
+        # Every layer that pools consumes a selection -- its own, or one reused from the layer
+        # group's source -- so every one of them distils the indexer that produced it.
+        aux_loss=IndexerLoss.Config(coeff=1.0) if compress_ratio > 0 else None,
     )
     return Attention.Config(
         n_heads=n_heads,
@@ -751,6 +781,8 @@ def _debugmodel(
     non_blocking_capacity_factor: float | None = None,
     *,
     num_experts: int = 16,
+    moe_inter_dim: int = 256,
+    top_k: int = 6,
     vision: bool = True,
 ) -> DeepSeekV41Model.Config:
     config = _make_v41_config(
@@ -764,7 +796,7 @@ def _debugmodel(
         index_n_heads=8,
         index_head_dim=32,
         index_topk=32,
-        moe_inter_dim=256,
+        moe_inter_dim=moe_inter_dim,
         candidate_topk_blocks=4,
         vision_dim=128,
         vision_heads=8,
@@ -776,7 +808,7 @@ def _debugmodel(
         norm_eps=1e-20,
         hc_mult=4,
         num_shared_experts=1,
-        top_k=6,
+        top_k=top_k,
         route_scale=1.5,
         route_norm=True,
         load_balance_coeff=0.001,
@@ -806,6 +838,8 @@ def _deepseek_v4_1_flash(
     non_blocking_capacity_factor: float | None = None,
     *,
     num_experts: int = 384,
+    moe_inter_dim: int = 2304,
+    top_k: int = 6,
     vision: bool = True,
     max_seq_len: int = 1_048_576,
 ) -> DeepSeekV41Model.Config:
@@ -820,7 +854,7 @@ def _deepseek_v4_1_flash(
         index_n_heads=32,
         index_head_dim=128,
         index_topk=512,
-        moe_inter_dim=2304,
+        moe_inter_dim=moe_inter_dim,
         candidate_topk_blocks=2048,
         vision_dim=1024,
         vision_heads=16,
@@ -832,7 +866,7 @@ def _deepseek_v4_1_flash(
         norm_eps=1e-20,
         hc_mult=4,
         num_shared_experts=1,
-        top_k=6,
+        top_k=top_k,
         route_scale=1.5,
         route_norm=True,
         load_balance_coeff=0.001,
@@ -967,14 +1001,21 @@ def _attach_engram(config, engram):
         vocab_size=config.vocab_size,
         engram=engram,
     )
+    config.table_padding_multiple = engram.table_padding_multiple
     for layer_id, engram_config in configs.items():
         config.layers[layer_id].engram = engram_config
     return config
 
 
+_TEXT_MOE_GEOMETRY_FACTORIES = {
+    "deepseek_v4_1_flash_text": partial(_deepseek_v4_1_flash, vision=False),
+    "deepseek_v4_1_debugmodel_text": partial(_debugmodel, vision=False),
+}
+
+
 deepseek_v4_1_configs = {
     "deepseek_v4_1_flash": _deepseek_v4_1_flash,
-    "deepseek_v4_1_flash_text": partial(_deepseek_v4_1_flash, vision=False),
+    "deepseek_v4_1_flash_text": _TEXT_MOE_GEOMETRY_FACTORIES["deepseek_v4_1_flash_text"],
     "deepseek_v4_1_flash_40layers_16experts_vision": partial(
         _deepseek_v4_1_flash,
         num_experts=16,
@@ -994,7 +1035,7 @@ deepseek_v4_1_configs = {
         vision=False,
     ),
     "deepseek_v4_1_debugmodel": _debugmodel,
-    "deepseek_v4_1_debugmodel_text": partial(_debugmodel, vision=False),
+    "deepseek_v4_1_debugmodel_text": _TEXT_MOE_GEOMETRY_FACTORIES["deepseek_v4_1_debugmodel_text"],
     "deepseek_v4_1_stripped": _stripped,
 }
 
@@ -1005,15 +1046,37 @@ def model_registry(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     converters: list[ModelConfigConverter.Config] | None = None,
+    moe_geometry: V41MoeGeometry | None = None,
+    table_padding_multiple: int | None = None,
 ) -> ModelSpec:
     from .parallelize import parallelize_deepseek_v4_1
 
     if flavor not in deepseek_v4_1_configs:
         raise ValueError(f"Unknown deepseek_v4_1 flavor: {flavor}. Available: {list(deepseek_v4_1_configs.keys())}")
-    config = deepseek_v4_1_configs[flavor](
-        moe_comm_backend=moe_comm_backend,
-        non_blocking_capacity_factor=non_blocking_capacity_factor,
-    )
+    if moe_geometry is None:
+        config = deepseek_v4_1_configs[flavor](
+            moe_comm_backend=moe_comm_backend,
+            non_blocking_capacity_factor=non_blocking_capacity_factor,
+        )
+    else:
+        factory = _TEXT_MOE_GEOMETRY_FACTORIES.get(flavor)
+        if factory is None:
+            raise ValueError("V4.1 MoE geometry overrides require the Flash or debugmodel text flavor.")
+        config = factory(
+            moe_comm_backend=moe_comm_backend,
+            non_blocking_capacity_factor=non_blocking_capacity_factor,
+            num_experts=moe_geometry.num_experts,
+            moe_inter_dim=moe_geometry.moe_inter_dim,
+            top_k=moe_geometry.top_k,
+        )
+    if table_padding_multiple is not None:
+        if flavor != "deepseek_v4_1_flash_text":
+            raise ValueError("Engram table_padding_multiple requires the DeepSeek-V4.1 Flash text flavor.")
+        if type(table_padding_multiple) is not int or table_padding_multiple <= 0:
+            raise ValueError("Engram table_padding_multiple must be a positive integer.")
+        _attach_engram(
+            config, dataclasses.replace(_flash_engram_geometry(), table_padding_multiple=table_padding_multiple)
+        )
     if converters is not None:
         validate_converter_order(converters)
         for converter_cfg in converters:
@@ -1035,12 +1098,17 @@ def model_registry(
 
 
 def _register_step_pre_hooks(optimizers, model_parts, parallel_dims) -> None:
-    """Register the MoE balancing step hook."""
+    """Register the MoE balancing and auxiliary-loss step hooks."""
     from torchtitan.components.optimizer import register_moe_load_balancing_hook
+
+    from torchtitan_npu.patches.torchtitan.models.common.aux_loss import (
+        register_aux_loss_zero_hook,
+    )
 
     if any(getattr(model, "lora_config", None) is not None for model in model_parts):
         return
     register_moe_load_balancing_hook(optimizers, model_parts, parallel_dims)
+    register_aux_loss_zero_hook(optimizers, model_parts, parallel_dims)
 
 
 __all__ = [
@@ -1053,6 +1121,8 @@ __all__ = [
     "DeepSeekV41Model",
     "DeepSeekV41MultimodalModel",
     "DeepSeekV41StateDictAdapter",
+    "V41MoeGeometry",
     "deepseek_v4_1_configs",
+    "describe_text_moe_geometry",
     "model_registry",
 ]

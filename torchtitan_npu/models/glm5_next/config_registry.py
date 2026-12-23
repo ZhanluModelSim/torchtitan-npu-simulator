@@ -21,7 +21,7 @@ from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan_npu.config import OptimizerConfig, TrainingConfig
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 
-from . import model_registry
+from . import Glm5NextModel, model_registry
 from .parallelize import parallelize_glm5_next
 from .state_dict_adapter import Glm5NextStateDictAdapter
 
@@ -42,11 +42,13 @@ def model_spec_registry(flavor: str) -> ModelSpec:
 
 def _make_trainer_config(flavor: str, *, seq_len: int = _CAPTURE_SEQ_LEN) -> TrainerEx.Config:
     model_spec = model_spec_registry(flavor)
+    model_config = model_spec.model
+    assert isinstance(model_config, Glm5NextModel.Config)
     return TrainerEx.Config(
         model_spec=model_spec,
         training=TrainingConfig(local_batch_size=1, seq_len=seq_len, steps=1),
         loss=ChunkedLossWrapper.Config(
-            loss_fn=CrossEntropyLoss.Config(global_vocab_size=model_spec.model.vocab_size),
+            loss_fn=CrossEntropyLoss.Config(global_vocab_size=model_config.vocab_size),
         ),
         tokenizer=HuggingFaceTokenizer.Config(),
         dataloader=_text_dataloader_config(),
