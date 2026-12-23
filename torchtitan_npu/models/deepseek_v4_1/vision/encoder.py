@@ -5,6 +5,7 @@
 __all__ = ["DeepSeekV41VisionEncoder"]
 
 from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -12,7 +13,7 @@ from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.protocols.module import Module, ModuleList
 
-from torchtitan_npu.models.common.rope import HalfRotation
+from torchtitan_npu.models.deepseek_v4.rope import HalfRotation
 
 
 class ImageMarkerEmbeddings(Module):
@@ -75,6 +76,47 @@ class PatchEmbed(Module):
         return self.proj(patches)
 
 
+class VisionInnerAttention(Module):
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        pass
+
+    def __init__(self, config: Config | None = None):
+        del config
+        super().__init__()
+
+    def prepare_context(
+        self,
+        x: torch.Tensor,
+        grids: torch.Tensor,
+        valid: torch.Tensor,
+        *,
+        num_heads: int,
+        head_dim: int,
+        grad_enabled: bool,
+    ) -> Any:
+        del x, grids, valid, num_heads, head_dim, grad_enabled
+        return None
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        valid: torch.Tensor,
+        *,
+        unbatched: bool = False,
+        attn_context: Any = None,
+    ) -> torch.Tensor:
+        del attn_context
+        q_bnsd = q.transpose(1, 2)
+        k_bnsd = k.transpose(1, 2)
+        v_bnsd = v.transpose(1, 2)
+        mask = None if unbatched else (valid[:, None, :, None] & valid[:, None, None, :])
+        out = F.scaled_dot_product_attention(q_bnsd, k_bnsd, v_bnsd, attn_mask=mask, dropout_p=0.0)
+        return out.transpose(1, 2)
+
+
 class VisionAttention(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -82,10 +124,12 @@ class VisionAttention(Module):
         num_heads: int
 
         rotary: HalfRotation.Config = field(default_factory=HalfRotation.Config)
+        inner_attention: VisionInnerAttention.Config = field(default_factory=VisionInnerAttention.Config)
 
     def __init__(self, config: Config):
         super().__init__()
         self.rotary = config.rotary.build()
+        self.inner_attention = config.inner_attention.build()
         if config.dim % config.num_heads != 0:
             raise ValueError("vision dim must be divisible by vision heads")
         self.num_heads = config.num_heads
@@ -101,7 +145,7 @@ class VisionAttention(Module):
             bias=True,
         ).build()
 
-    def forward(self, x, cos, sin, valid):
+    def forward(self, x, cos, sin, valid, attn_context=None):
         unbatched = x.ndim == 2
         if unbatched:
             p, dim = x.shape
@@ -111,15 +155,12 @@ class VisionAttention(Module):
             q = q.view(p, self.num_heads, self.head_dim)
             k = k.view(p, self.num_heads, self.head_dim)
             v = v.view(p, self.num_heads, self.head_dim)
-            q = self.rotary(q, cos, sin)
-            k = self.rotary(k, cos, sin)
-            out = F.scaled_dot_product_attention(
-                q.transpose(0, 1),
-                k.transpose(0, 1),
-                v.transpose(0, 1),
-                dropout_p=0.0,
-            )
-            return self.wo(out.transpose(0, 1).reshape(p, dim))
+            q = self.rotary(q, cos, sin).unsqueeze(0)
+            k = self.rotary(k, cos, sin).unsqueeze(0)
+            v = v.unsqueeze(0)
+            # Keep the batch dimension so SDPA can select a fused attention backend.
+            out = self.inner_attention(q, k, v, valid, unbatched=True, attn_context=attn_context)
+            return self.wo(out.squeeze(0).reshape(p, dim))
 
         n, p, dim = x.shape
         qkv = self.wqkv(x)
@@ -128,21 +169,10 @@ class VisionAttention(Module):
         q = q.view(n, p, self.num_heads, self.head_dim)
         k = k.view(n, p, self.num_heads, self.head_dim)
         v = v.view(n, p, self.num_heads, self.head_dim)
-        q = self.rotary(q, cos, sin).transpose(1, 2)
-        k = self.rotary(k, cos, sin).transpose(1, 2)
-        v = v.transpose(1, 2)
-        mask = valid[:, None, :, None] & valid[:, None, None, :]
-        # The reference's tensor contract is [heads, patches, dim] with no batch
-        # dimension: passing an extra batch dimension or an all-true mask can
-        # select a different SDPA kernel and change BF16 rounding even though the
-        # result is mathematically the same.
-        if n == 1 and bool(valid[0].all()):
-            out = F.scaled_dot_product_attention(q[0], k[0], v[0], dropout_p=0.0)
-            return self.wo(out.transpose(0, 1).reshape(p, dim)).unsqueeze(0)
-        # On this backend F.scaled_dot_product_attention already dispatches to the
-        # Ascend fused attention kernel, so there is no separate fused call to make.
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
-        return self.wo(out.transpose(1, 2).reshape(n, p, dim))
+        q = self.rotary(q, cos, sin)
+        k = self.rotary(k, cos, sin)
+        out = self.inner_attention(q, k, v, valid, unbatched=False, attn_context=attn_context)
+        return self.wo(out.reshape(n, p, dim))
 
 
 class VisionMLP(Module):
@@ -183,16 +213,22 @@ class VisionBlock(Module):
         norm: RMSNorm.Config = field(default_factory=lambda: RMSNorm.Config(normalized_shape=1))
 
         rotary: HalfRotation.Config = field(default_factory=HalfRotation.Config)
+        inner_attention: VisionInnerAttention.Config = field(default_factory=VisionInnerAttention.Config)
 
     def __init__(self, config: Config):
         super().__init__()
         self.norm1 = replace(config.norm, normalized_shape=config.dim, eps=config.norm_eps).build()
-        self.attn = self.attention_type.Config(dim=config.dim, num_heads=config.num_heads, rotary=config.rotary).build()
+        self.attn = self.attention_type.Config(
+            dim=config.dim,
+            num_heads=config.num_heads,
+            rotary=config.rotary,
+            inner_attention=config.inner_attention,
+        ).build()
         self.norm2 = replace(config.norm, normalized_shape=config.dim, eps=config.norm_eps).build()
         self.mlp = VisionMLP.Config(dim=config.dim, inter_dim=config.inter_dim).build()
 
-    def forward(self, x, cos, sin, valid):
-        x = x + self.attn(self.norm1(x), cos, sin, valid)
+    def forward(self, x, cos, sin, valid, attn_context=None):
+        x = x + self.attn(self.norm1(x), cos, sin, valid, attn_context=attn_context)
         return x + self.mlp(self.norm2(x))
 
 
@@ -259,6 +295,7 @@ class DeepSeekV41VisionEncoder(Module):
         norm: RMSNorm.Config = field(default_factory=lambda: RMSNorm.Config(normalized_shape=1))
 
         rotary: HalfRotation.Config = field(default_factory=HalfRotation.Config)
+        inner_attention: VisionInnerAttention.Config = field(default_factory=VisionInnerAttention.Config)
 
     def __init__(self, config: Config):
         super().__init__()
@@ -275,6 +312,7 @@ class DeepSeekV41VisionEncoder(Module):
                     norm_eps=config.norm_eps,
                     norm=config.norm,
                     rotary=config.rotary,
+                    inner_attention=config.inner_attention,
                 ).build()
                 for _ in range(config.num_layers)
             ]
@@ -286,25 +324,42 @@ class DeepSeekV41VisionEncoder(Module):
             downsample_ratio=config.downsample_ratio,
         ).build()
 
+    def _prepare_attention_context(self, x: torch.Tensor, grids: torch.Tensor, valid: torch.Tensor) -> Any:
+        if not self.blocks:
+            return None
+        first_block = cast("VisionBlock", self.blocks[0])
+        grad_enabled = torch.is_grad_enabled() and (
+            x.requires_grad or any(param.requires_grad for param in self.blocks.parameters())
+        )
+        return first_block.attn.inner_attention.prepare_context(
+            x,
+            grids,
+            valid,
+            num_heads=self.num_heads,
+            head_dim=self.dim // self.num_heads,
+            grad_enabled=grad_enabled,
+        )
+
     def forward(self, patches: torch.Tensor, grids: torch.Tensor) -> torch.Tensor:
-        if patches.shape[0] == 1:
+        single_image = patches.shape[0] == 1
+        rope_dim = self.dim // self.num_heads // 2
+        if single_image:
             height, width = (int(value) for value in grids[0].tolist())
             patch_count = height * width
             x = self.patch_embed(patches[0, :patch_count])
-            rope_dim = self.dim // self.num_heads // 2
             cos, sin = _vision_rope(height, width, rope_dim, self.rope_theta, x.device)
             cos, sin = cos.squeeze(0), sin.squeeze(0)
             valid = torch.ones(patch_count, dtype=torch.bool, device=x.device)
-            for block in self.blocks:
-                x = block(x, cos, sin, valid)
-            x = self.norm(x)
-            return self.aligner(x.unsqueeze(0), grids).clone()
+        else:
+            x = self.patch_embed(patches)
+            num_patches = (grids[:, 0] * grids[:, 1]).to(torch.long)
+            valid = torch.arange(x.shape[1], device=x.device)[None, :] < num_patches[:, None]
+            cos, sin = _vision_rope_batch(grids, x.shape[1], rope_dim, self.rope_theta, x.device)
 
-        x = self.patch_embed(patches)
-        num_patches = (grids[:, 0] * grids[:, 1]).to(torch.long)
-        valid = torch.arange(x.shape[1], device=x.device)[None, :] < num_patches[:, None]
-        rope_dim = self.dim // self.num_heads // 2
-        cos, sin = _vision_rope_batch(grids, x.shape[1], rope_dim, self.rope_theta, x.device)
+        attn_context = self._prepare_attention_context(x, grids, valid)
         for block in self.blocks:
-            x = block(x, cos, sin, valid)
-        return self.aligner(self.norm(x), grids)
+            x = block(x, cos, sin, valid, attn_context)
+        x = self.norm(x)
+        if single_image:
+            return self.aligner(x.unsqueeze(0), grids).clone()
+        return self.aligner(x, grids)

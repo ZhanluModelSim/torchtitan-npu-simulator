@@ -89,7 +89,7 @@ def _official_demo_forward_reference(engram, hidden, input_ids, positions):
     memory = F.embedding(hashes, table.weight).flatten(2)
     D, M = engram.gate.hidden_size, engram.gate.num_branches
     # the fused projection holds each branch's key first, then the shared value
-    key_rows, value_rows = engram.gate.wkv.split([M * D, D], dim=0)
+    key_rows, value_rows = engram.gate.wkv.weight.split([M * D, D], dim=0)
     values = F.linear(memory, value_rows)
 
     gated = []
@@ -123,6 +123,28 @@ def test_hash_resets_ngram_context_at_packed_document_boundary():
     document_positions = torch.tensor([[0, 1]], dtype=torch.int64)
     document_hashes = table.hash(second_document, document_positions)
     torch.testing.assert_close(packed_hashes[:, 2:], document_hashes, rtol=0, atol=0)
+
+
+def test_per_row_history_and_one_window_state_the_same_rows():
+    """Two history contracts, one meaning: the tokens before the local rows.
+
+    ``[B, H]`` states one window shared by every local row (what a contiguous shard hands over);
+    ``[B, L, H]`` states each row's own predecessors (what a document-parallel layout produces).
+    Where both can express the same rows they must hash identically.
+    """
+    table = _build_engram().table
+    ids = torch.tensor([[9, 10]], dtype=torch.int64)
+    positions = torch.tensor([[0, 1]], dtype=torch.int64)
+
+    # Two n-gram orders, so a row looks two tokens back: the window carries both distances.
+    window = table.hash(ids, positions, token_history=torch.tensor([[9, 9]], dtype=torch.int64))
+    per_row = table.hash(ids, positions, token_history=torch.tensor([[[9, 9], [9, 9]]], dtype=torch.int64))
+    torch.testing.assert_close(window, per_row, rtol=0, atol=0)
+
+    # The first row starts its document, so its entries are masked either way; giving it another
+    # document's tail changes nothing, which is the mask the per-row contract relies on.
+    other_tail = table.hash(ids, positions, token_history=torch.tensor([[[5, 5], [9, 9]]], dtype=torch.int64))
+    torch.testing.assert_close(window, other_tail, rtol=0, atol=0)
 
 
 def test_forward_backward_matches_official_demo_dataflow():
@@ -166,7 +188,7 @@ def test_bfloat16_gate_keeps_normalization_and_residual_in_fp32():
 
     actual = engram(hidden, input_ids)
     memory = F.embedding(_numpy_hash_reference(reference.table, input_ids), reference.table.weight).flatten(2)
-    kv = F.linear(memory.to(hidden.dtype), reference.gate.wkv).float()
+    kv = F.linear(memory.to(hidden.dtype), reference.gate.wkv.weight).float()
     keys, value = kv.split([32, 8], dim=-1)
     gated = []
     for branch, key in enumerate(keys.split(8, dim=-1)):
@@ -198,8 +220,8 @@ def test_zero_dot_gate_uses_positive_clamped_sqrt():
     engram = _build_engram()
     with torch.no_grad():
         engram.table.weight.fill_(1)
-        engram.gate.wkv.zero_()
-        engram.gate.wkv[-8:].fill_(1 / engram.gate.wkv.shape[1])
+        engram.gate.wkv.weight.zero_()
+        engram.gate.wkv.weight[-8:].fill_(1 / engram.gate.wkv.weight.shape[1])
         engram.gate.q_weight.zero_()
     hidden = torch.zeros(1, 2, 4, 8, requires_grad=True)
 
@@ -228,7 +250,7 @@ def test_debug_flavor_enables_engram_and_selects_sparse_adam():
 
 def test_released_v41_geometry_builds_published_logical_tables():
     """Official row totals exercise prime allocation across both complete layers."""
-    full = model_registry("deepseek_v4_1_flash_40layers_16experts_vision")
+    full = model_registry("deepseek_v4_1_flash_40layers_24experts_multimodal")
     layers = [(i, layer.engram) for i, layer in enumerate(full.model.layers) if layer.engram is not None]
     # Source: deepseek-ai/DeepSeek-V4.1-Flash, revision 2bc89ac, text_config.
     assert [i for i, _ in layers] == [1, 14]
@@ -257,7 +279,7 @@ def test_image_tokens_reset_hash_history_and_receive_no_residual_gradient():
     torch.testing.assert_close(output[mask], hidden[mask], rtol=0, atol=0)
     output[mask].sum().backward()
     torch.testing.assert_close(hidden.grad[mask], torch.ones_like(hidden.grad[mask]))
-    assert torch.count_nonzero(engram.gate.wkv.grad) == 0
+    assert torch.count_nonzero(engram.gate.wkv.weight.grad) == 0
     assert torch.count_nonzero(engram.table.pending_sparse_grad().values()) == 0
 
 

@@ -11,13 +11,18 @@ from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConf
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 from torchtitan_npu.config import manager as config_manager
-from torchtitan_npu.config.configs import OptimizerConfig, TrainingConfig
+from torchtitan_npu.config.configs import OptimizerConfig, ParallelismConfig, TrainingConfig
 from torchtitan_npu.config.converters import TrainerConfigConverter
 from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
 
 from ...tools.profiler import CANNProfiler
 from ...trainer import TrainerEx
-from . import auto_overlap
+from . import auto_overlap, ep_overlap_deepep_guard
+
+
+def _load_graph_pass_components(pass_pipeline: str) -> None:
+    if pass_pipeline == "mutation-functionalization+aclgraph":
+        from . import aclgraph as aclgraph
 
 
 def _apply_auto_overlap_runtime_context_patch(config) -> None:
@@ -40,6 +45,11 @@ class GraphTrainerEx(TrainerEx, GraphTrainer):
         )
 
     def __init__(self, config: Config) -> None:
+        # DeepEP has no all-to-all token exchanges, so the EP overlap
+        # stack (graph chunking + NPU auto-overlap scheduling) cannot
+        # apply and would fail the graph build; drop it up front.
+        ep_overlap_deepep_guard.disable_ep_overlap_for_deepep(config)
+        _load_graph_pass_components(config.compile.pass_pipeline)
         # This patch must wrap GraphTrainer before its first trace.
         _apply_auto_overlap_runtime_context_patch(config)
         super().__init__(config)
@@ -54,6 +64,7 @@ config_manager.register_config_converter(
             "checkpoint": CheckpointManager.Config,
             "profiler": CANNProfiler.Config,
             "training": TrainingConfig,
+            "parallelism": ParallelismConfig,
         },
     ),
 )

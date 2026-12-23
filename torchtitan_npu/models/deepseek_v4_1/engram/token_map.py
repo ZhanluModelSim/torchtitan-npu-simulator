@@ -9,9 +9,13 @@
 from __future__ import annotations
 
 import functools
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from tokenizers import Regex, Tokenizer, normalizers
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # A private-use character, so a token that is exactly one space survives Strip()
 # instead of collapsing to the empty string and merging with unrelated tokens.
@@ -28,7 +32,8 @@ def _normalizer() -> normalizers.Normalizer:
     combining class keeps the marks ``StripAccents`` removes whose canonical
     combining class is zero.
     """
-    return normalizers.Sequence(
+    sequence = cast("Callable[[list[normalizers.Normalizer]], normalizers.Sequence]", normalizers.Sequence)
+    return sequence(
         [
             normalizers.NFKC(),
             normalizers.NFD(),

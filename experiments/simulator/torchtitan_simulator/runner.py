@@ -7,7 +7,9 @@
 
 import json
 import logging
-from contextlib import nullcontext
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Literal
 
 import torch
@@ -27,7 +29,17 @@ from torchtitan_simulator.step import run_simulation_step
 from torchtitan_simulator.warmup import warmup_training_iteration
 
 
-def _gradient_manifest(model, *, allowed_missing=frozenset()):
+def _uses_sparse_gradient(parameter) -> bool:
+    return bool(getattr(parameter, "_engram_host_offload", False) or getattr(parameter, "_engram_device_sparse", False))
+
+
+def _has_pending_host_gradient(table):
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import _table_has_pending_grad
+
+    return _table_has_pending_grad(table)
+
+
+def _gradient_manifest(model, inactive_parameters=()):
     manifest = {}
     exemptions = []
     missing = []
@@ -39,8 +51,8 @@ def _gradient_manifest(model, *, allowed_missing=frozenset()):
     for name, parameter in logical_named_parameters(model):
         if not parameter.requires_grad:
             continue
-        if getattr(parameter, "_engram_host_offload", False):
-            # Host-offload sparse table: gradients reach SparseAdam through
+        if _uses_sparse_gradient(parameter):
+            # On both host and device, table gradients reach SparseAdam through
             # the pending sparse-grad path, never as a dense parameter grad.
             # The exemption is only valid with captured sparse work behind
             # it (PR #19 review): every table must hold a pending sparse
@@ -48,16 +60,19 @@ def _gradient_manifest(model, *, allowed_missing=frozenset()):
             table = host_tables.get(id(parameter))
             if table is None:
                 raise RuntimeError(f"Host-offload parameter {name} has no owning Engram table module")
-            if table.pending_sparse_grad() is None:
+            if not _has_pending_host_gradient(table):
                 raise RuntimeError(
                     f"Host-offload table {name} produced no pending sparse gradient; the dense "
                     "gradient-contract exemption requires captured sparse work"
                 )
-            exemptions.append(name + getattr(parameter, "_engram_checkpoint_suffix", ""))
+            # Master's cross-EP-topology checkpoint scheme (!1092) keeps the
+            # optimizer on stable canonical FQNs: EP shard identity lives in
+            # CheckpointableTensor metadata, not in the parameter name.
+            exemptions.append(name)
             continue
         gradient = parameter.grad
         if gradient is None:
-            if name not in allowed_missing:
+            if name not in inactive_parameters:
                 missing.append(name)
             continue
         if gradient.shape != parameter.shape or gradient.dtype != parameter.dtype:
@@ -129,12 +144,12 @@ def _sparse_optimizer_validation(optimizers, model):
     }
     validation = {}
     for name, parameter in logical_named_parameters(model):
-        if not getattr(parameter, "_engram_host_offload", False):
+        if not _uses_sparse_gradient(parameter):
             continue
         table = host_tables.get(id(parameter))
         record = {
             "state_keys": state_keys_by_param.get(id(parameter), []),
-            "pending_consumed": table.pending_sparse_grad() is None if table is not None else False,
+            "pending_consumed": table is not None and not _has_pending_host_gradient(table),
         }
         if not record["state_keys"]:
             raise RuntimeError(
@@ -144,10 +159,11 @@ def _sparse_optimizer_validation(optimizers, model):
             raise RuntimeError(
                 f"Host-offload table {name} did not consume its pending sparse gradient in the optimizer step"
             )
-        # Same checkpoint-shard naming convention the SparseAdam groups use
-        # (``_engram_checkpoint_suffix``), so the evidence set reconciles
-        # against the dense gradient exemptions at EP degree > 1.
-        validation[name + getattr(parameter, "_engram_checkpoint_suffix", "")] = record
+        # Stable canonical FQN, matching the SparseAdam group naming (master's
+        # cross-EP-topology checkpoint scheme keeps shard identity in tensor
+        # metadata), so the evidence set reconciles against the dense gradient
+        # exemptions at any EP degree.
+        validation[name] = record
     return validation
 
 
@@ -167,6 +183,35 @@ def simulate(simulation):
         )
 
 
+@contextmanager
+def _isolated_aux_loss_state():
+    """Scope framework-wide auxiliary-loss registers to one simulation."""
+    from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+
+    previous_state = (AuxLoss._step_denominator, AuxLoss._group_counts, AuxLoss.group_acc)
+    AuxLoss._step_denominator = None
+    AuxLoss._group_counts = defaultdict(int)
+    AuxLoss.group_acc = {}
+    try:
+        yield AuxLoss
+    finally:
+        AuxLoss._step_denominator, AuxLoss._group_counts, AuxLoss.group_acc = previous_state
+
+
+@contextmanager
+def _isolated_optimizer_step():
+    """Prevent PyTorch's class-level step wrapper from nesting across sessions."""
+    from torchtitan.components.optimizer import OptimizersContainer
+
+    original = OptimizersContainer.step
+    if getattr(original, "hooked", False):
+        OptimizersContainer.step = original.__wrapped__
+    try:
+        yield
+    finally:
+        OptimizersContainer.step = original
+
+
 def _simulate(simulation, timings: HostTimings):
     with timings.measure("configuration"):
         prepared = prepare_capture_config(simulation)
@@ -174,7 +219,11 @@ def _simulate(simulation, timings: HostTimings):
     config = prepared.trainer
     with meta_runtime() as runtime:
         runtime.configure_model(prepared)
-        with logical_world(prepared, runtime, rank=simulation.logical_rank) as dims:
+        with (
+            logical_world(prepared, runtime, rank=simulation.logical_rank) as dims,
+            _isolated_aux_loss_state() as aux_loss,
+            _isolated_optimizer_step(),
+        ):
             with timings.measure("model_build"):
                 model = build_meta_model(prepared)
             quantized_parameters = []
@@ -190,6 +239,54 @@ def _simulate(simulation, timings: HostTimings):
                     raise RuntimeError("Native all_mxfp8 recipe selected no MX training weights")
             original_shapes = {name: tuple(parameter.shape) for name, parameter in logical_named_parameters(model)}
             from torchtitan_simulator.compat.meta_initialization import meta_initialization
+
+            bind_cp_permutation = None
+            if config.model_spec.name in {"deepseek_v4", "deepseek_v4_1"} and dims.get_optional_mesh("cp") is not None:
+                from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
+
+                bind_cp_permutation = observe_deepseek_v4_cp_exchange(runtime.patches)
+
+            teacher = None
+            teacher_shapes = {}
+            if getattr(config.loss, "distill", False):
+                # The reference distillation runs a frozen teacher VLA per step
+                # (backbone forward only: embed_prefix + layers + finish with
+                # logits) and distills logits KL + hidden MSE. The teacher is
+                # a meta model of the same capture config (widths equal, so the
+                # Distiller projection is Identity; the reference loads the
+                # real teacher size from a checkpoint the file does not carry).
+                # Production distillation shards the teacher in-loop with the
+                # same FSDP2+EP recipe as the student: the teacher is a second
+                # independent FSDP tree (same one-process two-tree shape as
+                # qwen3_vl's vision tower + decoder), so its forward all-
+                # gathers and EP all-to-alls are captured natively. Frozen +
+                # no_grad keeps it out of backward and the optimizer.
+                with timings.measure("teacher_build"):
+                    teacher = build_meta_model(prepared)
+                    teacher.eval()
+                    teacher.requires_grad_(False)
+                    teacher_shapes = {
+                        name: tuple(parameter.shape) for name, parameter in logical_named_parameters(teacher)
+                    }
+                with timings.measure("teacher_parallelize"), meta_initialization():
+                    # No AC and no compile on the frozen tree; the dense FSDP2
+                    # and EP wiring match the student exactly.
+                    teacher = config.model_spec.parallelize_fn(
+                        teacher,
+                        parallel_dims=dims,
+                        training=config.training,
+                        parallelism=config.parallelism,
+                        compile_config=replace(config.compile, enable=False),
+                        ac_config=None,
+                        dump_folder=config.dump_folder,
+                    )
+                # FSDP2 unshard rides the ROOT module's __call__ pre-hook; the
+                # root unit owns the vision stem, so the teacher entry must be
+                # a module call. Bind the instance forward to the backbone
+                # path (the loss-side contract) instead of bypassing __call__
+                # via backbone_forward, which would leave the root-sharded
+                # vision conv weight a DTensor inside aten.convolution.
+                teacher.forward = teacher.backbone_forward
 
             with timings.measure("parallelize"), meta_initialization():
                 model = config.model_spec.parallelize_fn(
@@ -225,9 +322,22 @@ def _simulate(simulation, timings: HostTimings):
                     uniform_geometry_source="simulator_uniform_synthetic_spmd_v1",
                 )
             )
+            from torchtitan_simulator.compat.routing import install_head_parallel_facts
+
+            runtime.capabilities.update(install_head_parallel_facts(runtime.patches, model))
             loss_fn = config.loss.build(compile_config=config.compile)
-            loss_fn.set_lm_head(model.lm_head)
-            model._skip_lm_head = True
+            from torchtitan.components.loss import ChunkedLossWrapper
+
+            chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
+            # Upstream chunked wrappers and our model-family losses (e.g.
+            # sys2mot, whose forward drops "hidden" unless _skip_lm_head) both
+            # require the wired head; other upstream losses must stay unwired.
+            if chunked_head or hasattr(loss_fn, "set_lm_head"):
+                loss_fn.set_lm_head(model.lm_head)
+                model._skip_lm_head = True
+            if teacher is not None:
+                loss_fn.set_teacher(teacher)
+                model._distill_capture = True
             from torchtitan_npu.extensions.torchtitan.distributed.flex_shard.planning import collect_planning_timings
 
             with collect_planning_timings() as planning_timings:
@@ -252,36 +362,77 @@ def _simulate(simulation, timings: HostTimings):
             source = torch.arange(batch_size * (seq_len + 1)).reshape(batch_size, seq_len + 1)
             source %= config.model_spec.model.vocab_size
             tokens, labels = source[:, :-1].contiguous(), source[:, 1:].contiguous()
+            closed_document = config.model_spec.name == "omni100t" and config.loss.closed_document
+            if closed_document:
+                from torchtitan_simulator.compat.omni100t import document_labels
+
+                labels = document_labels(tokens)
             valid_tokens = int((labels != -100).sum().item())
             positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
             cp_mesh = dims.get_optional_mesh("cp")
-            host_splits = []
-            if cp_mesh is not None:
-                from torch.distributed.device_mesh import DeviceMesh
-
-                if config.model_spec.name == "deepseek_v4":
-                    from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
-
-                    host_splits = observe_deepseek_v4_cp_exchange(runtime.patches)
-
-                # Plan construction is pure host math. Retain the same group,
-                # coordinates and native CP planner while keeping its scalar
-                # geometry readable before transferring metadata to Meta.
-                cp_mesh = DeviceMesh.from_group(
-                    cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+            family = config.model_spec.name
+            if family in {"deepseek_v3_2", "deepseek_v4", "deepseek_v4_1", "glm5_2"} or (
+                family == "qwen3" and cp_mesh is not None
+            ):
+                # The native backend builds metadata from concrete positions.
+                # Capture uses plain Meta tensors after host preprocessing.
+                host_parallelism = (
+                    config.parallelism
+                    if family == "qwen3"
+                    else replace(config.parallelism, spmd_backend="partial_dtensor")
                 )
-            tokens, labels, kwargs = model.build_attention_masks(
-                tokens,
-                labels,
-                {"positions": positions},
-                cp_mesh=cp_mesh,
-                load_balancer_type=config.parallelism.context_parallel_load_balancer,
-            )
-            inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs, host_splits=host_splits)}
+                tokens, labels, kwargs = model.preprocess_inputs(
+                    {"input": tokens, "positions": positions},
+                    labels,
+                    parallel_dims=dims,
+                    device=tokens.device,
+                    parallelism=host_parallelism,
+                )
+                if cp_mesh is not None and family in {"deepseek_v4", "deepseek_v4_1"}:
+                    permutation = getattr(model, "_cp_permutation", None)
+                    if permutation is None:
+                        raise RuntimeError("Native CP preprocessing did not retain its token permutation")
+                    assert bind_cp_permutation is not None
+                    bind_cp_permutation(permutation)
+            else:
+                if cp_mesh is not None:
+                    from torch.distributed.device_mesh import DeviceMesh
+
+                    cp_mesh = DeviceMesh.from_group(
+                        cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                    )
+                tokens, labels, kwargs = model.build_attention_masks(
+                    tokens,
+                    labels,
+                    {"positions": positions},
+                    cp_mesh=cp_mesh,
+                    load_balancer_type=config.parallelism.context_parallel_load_balancer,
+                )
+            inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs)}
             labels = labels.to("meta")
+            # Offline distillation consumes the teacher's precomputed outputs as
+            # explicit loss inputs. The runner supplies deterministic stand-ins
+            # shaped to the student side; building them HERE keeps the
+            # synthesis outside the captured graph, so the step matches a real
+            # offline training step (KD/hidden math on loaded tensors only).
+            # Full contiguous Meta storages -- NOT stride-0 expand views: the
+            # step registers these as initial-memory inputs, and a stride-0
+            # view's underlying storage would misreport the loaded input bytes.
+            teacher_loss_inputs: dict[str, torch.Tensor] = {}
+            if getattr(config.loss, "distill_offline", False):
+                teacher_loss_inputs["teacher_logits"] = torch.zeros(
+                    (batch_size, seq_len, config.model_spec.model.vocab_size), dtype=torch.float32, device="meta"
+                )
+                teacher_loss_inputs["teacher_hidden"] = torch.zeros(
+                    (batch_size, seq_len, config.model_spec.model.dim), dtype=torch.float32, device="meta"
+                )
+            declare_inactive = getattr(model, "inactive_gradient_parameters", None)
+            inactive_parameters = declare_inactive(seq_len) if declare_inactive is not None else ()
             gradient_manifest = {}
             optional_gradients = getattr(model, "conditionally_unused_gradient_parameters", None)
-            expected_inactive = optional_gradients(seq_len) if optional_gradients is not None else frozenset()
+            expected_inactive = set(inactive_parameters)
+            optional_inactive = optional_gradients(seq_len) if optional_gradients is not None else ()
+            expected_inactive.update(optional_inactive)
             dense_gradient_exemptions = set()
             from torchtitan.distributed.utils import clip_grad_norm_, get_spmd_context
 
@@ -292,11 +443,25 @@ def _simulate(simulation, timings: HostTimings):
             def forward_backward(*, input_dict, labels, global_valid_tokens):
                 with train_context():
                     with timings.measure(f"{execution}.forward"), compute_block("F"):
-                        predictions = model(**input_dict)
-                        loss, _ = loss_fn(predictions, labels, global_valid_tokens, positions=input_dict["positions"])
+                        if family == "qwen3_5" and cp_mesh is not None:
+                            # Native CP's forward pre-hook reads the positional
+                            # token row, matching Trainer's model(tokens, ...) call.
+                            predictions = model(
+                                input_dict["tokens"],
+                                **{key: value for key, value in input_dict.items() if key != "tokens"},
+                            )
+                        else:
+                            predictions = model(**input_dict)
+                        loss, _ = loss_fn(
+                            predictions,
+                            labels,
+                            global_valid_tokens,
+                            positions=input_dict["positions"],
+                            **teacher_loss_inputs,
+                        )
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
-                manifest, exemptions = _gradient_manifest(model, allowed_missing=expected_inactive)
+                manifest, exemptions = _gradient_manifest(model, inactive_parameters=expected_inactive)
                 gradient_manifest.update(manifest)
                 dense_gradient_exemptions.update(exemptions)
                 return loss
@@ -325,7 +490,16 @@ def _simulate(simulation, timings: HostTimings):
                     ep_enabled=dims.ep_enabled,
                 )
 
-            global_valid_tokens = float(valid_tokens * batch_degree * gradient_accumulation)
+            num_global_valid_tokens = valid_tokens * batch_degree * gradient_accumulation
+            if num_global_valid_tokens <= 0:
+                raise ValueError("A simulation step requires at least one valid target token")
+            token_count: torch.Tensor | None = None
+            global_valid_tokens: float | torch.Tensor = float(num_global_valid_tokens)
+            if aux_loss._group_counts:
+                # Synthetic DP ranks and microbatches have identical label geometry.
+                # The native trainer uses an on-device integer token count.
+                token_count = torch.scalar_tensor(num_global_valid_tokens, dtype=torch.int64, device=labels.device)
+                global_valid_tokens = token_count
             tp_mesh = dims.get_optional_mesh("tp")
 
             def warmup_microbatch():
@@ -333,6 +507,8 @@ def _simulate(simulation, timings: HostTimings):
                     forward_backward(input_dict=inputs, labels=labels, global_valid_tokens=global_valid_tokens)
 
             logging.getLogger(__name__).info("Warming training state with %d microbatches", gradient_accumulation)
+            if token_count is not None:
+                aux_loss.set_step_denominator(token_count)
             with timings.measure("warmup"):
                 warmup_training_iteration(
                     gradient_accumulation=gradient_accumulation,
@@ -342,18 +518,43 @@ def _simulate(simulation, timings: HostTimings):
                     zero_grad=optimizers.zero_grad,
                 )
             gradient_manifest.clear()
+            if teacher is not None:
+                # The frozen teacher tree carries its own sharded parameters
+                # (persistent storage, no optimizer states). Collect them
+                # AFTER warmup so the recorded sizes match the steady state
+                # the memory estimator snapshots: FSDP2 never runs a backward
+                # for the teacher, so the root and the never-resharded
+                # [norm, lm_head] unit stay unsharded on device across steps
+                # while the remaining units reshard after every forward.
+                for name, parameter in logical_named_parameters(teacher):
+                    local = getattr(parameter, "_local_tensor", parameter)
+                    mesh = getattr(parameter, "device_mesh", None)
+                    parameter_layouts[f"teacher.{name}"] = {
+                        "original_shape": teacher_shapes[name],
+                        "local_shape": tuple(local.shape),
+                        "dtype": str(parameter.dtype),
+                        "storage_bytes": local.numel() * local.element_size(),
+                        "mesh_dim_names": tuple(mesh.mesh_dim_names) if mesh is not None else (),
+                        "mesh_shape": tuple(mesh.shape) if mesh is not None else (),
+                        "placements": str(getattr(parameter, "placements", ())),
+                    }
             # Install observers only after native lazy state has been initialized.
             # torch_npu may install its final FSDP layer on first fully_shard.
             install_fsdp_residency_hooks(runtime.patches, model)
             buffers_before = _buffer_signature(model)
             execution = "capture"
+            if token_count is not None:
+                aux_loss.set_step_denominator(token_count)
+            aux_denominator = aux_loss._step_denominator
             with timings.measure("capture_step"):
                 workload = run_simulation_step(
-                    model_parts=[model],
+                    model_parts=[model, teacher] if teacher is not None else [model],
                     parallel_dims=dims,
                     forward_backward_step=forward_backward,
                     input_dict=inputs,
                     labels=labels,
+                    extra_loss_inputs=teacher_loss_inputs or None,
+                    extra_initial_tensors=[aux_denominator] if aux_denominator is not None else None,
                     optimizer_step=optimizers.step,
                     optimizer_zero_grad=optimizers.zero_grad,
                     lr_scheduler_step=scheduler.step,
@@ -408,7 +609,7 @@ def _simulate(simulation, timings: HostTimings):
             annotations["batch_configuration"] = {
                 **prepared.batch_configuration,
                 "captured_microbatches": 1,
-                "global_valid_tokens": valid_tokens * batch_degree * gradient_accumulation,
+                "global_valid_tokens": num_global_valid_tokens,
                 "memory_scope": (
                     "post-warmup single microbatch and optimizer update; static storage budget, not GA replay"
                 ),
@@ -444,24 +645,45 @@ def _simulate(simulation, timings: HostTimings):
                 ),
                 "num_mtp_layers": len(getattr(config.model_spec.model, "mtp_layers", ())),
             }
+            if config.model_spec.name in {"deepseek_v3_2", "glm5_2", "deepseek_v4_1"}:
+                from torchtitan_simulator.model_overrides import describe_model_override_defaults
+
+                geometry = describe_model_override_defaults(config, num_mtp_modules=simulation.num_mtp_modules)
+                if geometry is not None:
+                    annotations["model_configuration"]["geometry"] = geometry
+            elif config.model_spec.name == "omni100t" and config.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                geometry = config.model_spec.model.geometry
+                annotations["model_configuration"]["engram_without_ffn"] = [
+                    f"layers.{i}" for i in range(geometry.n_layers) if geometry.is_mem(i) and not geometry.has_ffn(i)
+                ]
             annotations["quantization_configuration"] = {
                 "enabled": simulation.enable_quantized_training,
                 "recipe": simulation.quantization_recipe if simulation.enable_quantized_training else None,
-                "selection_source": "native TorchAO-NPU recipe; simulator FQN overrides unavailable",
+                "selection_source": (
+                    "simulator Kimi K3 expert selection using native TorchAO-NPU converter"
+                    if config.model_spec.name == "kimi_k3" and simulation.enable_quantized_training
+                    else "native TorchAO-NPU recipe; simulator FQN overrides unavailable"
+                ),
                 "quantized_parameters": quantized_parameters,
             }
             annotations["gradient_validation"] = gradient_manifest
             annotations["dense_gradient_exemptions"] = sorted(dense_gradient_exemptions)
             if expected_inactive:
-                annotations["conditionally_unused_gradient_parameters"] = sorted(
+                annotations["inactive_gradient_parameters"] = sorted(
                     expected_inactive - gradient_manifest.keys()
                 )
             annotations["runtime_capabilities"] = dict(runtime.capabilities)
             annotations["simulation_assumptions"] = prepared.adaptations
-            annotations["input_source"] = "synthetic single-document positions and valid next-token labels"
+            annotations["input_source"] = (
+                "synthetic closed text document, T-1 next-token targets with ignored terminal label"
+                if closed_document
+                else "synthetic single-document positions and valid next-token labels"
+            )
             annotations["loss_execution"] = (
                 "F owns native model/loss forward including interleaved chunked-head backward; "
                 "B owns decoder backward. Per-op phase and execution_kind retain actual autograd execution."
+                if chunked_head
+                else "F owns native model, head and loss forward; B owns their full autograd backward."
             )
     from torchtitan_simulator.validation import validate_workload
 
@@ -494,6 +716,12 @@ def _simulate(simulation, timings: HostTimings):
     if simulation.output_formats:
         with timings.measure("export"):
             export_result(workload, simulation)
+    # Session-scoped cleanup: drop the balanced-dispatch router hooks so they
+    # do not outlive the capture session on long-lived module objects.
+    handles = runtime.capabilities.get("router_hook_handles")
+    if handles:
+        for handle in handles:
+            handle.remove()
     return workload
 
 

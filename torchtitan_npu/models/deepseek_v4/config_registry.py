@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import fields
@@ -14,7 +15,7 @@ from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer import LRSchedulersContainer, default_adamw
-from torchtitan.config import CompileConfig, ParallelismConfig
+from torchtitan.config import CompileConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.distributed.flex_shard import (
     BlockShard,
@@ -28,7 +29,6 @@ from torchtitan.experiments.graph_trainer.configs import (
     to_graph_trainer_config as _to_graph_trainer_config,
 )
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
-from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
@@ -37,13 +37,16 @@ from torchtitan.trainer import Trainer
 from torchtitan_npu.config import (
     MuonOptimizerProfile,
     OptimizerConfig,
+    ParallelismConfig,
     TrainingConfig,
 )
 from torchtitan_npu.extensions.torchtitan.tools.profiler import CANNProfiler
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+from torchtitan_npu.models.deepseek_v4.cp_layout import DOC_CHUNK_LAYOUT
 from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import (
     functionalize_recompute_mutations as _functionalize_mutations,
 )
+from torchtitan_npu.patches.torchtitan.hf_datasets.text_datasets import AlignedHuggingfaceDataloader
 
 from . import (
     memory_policy,  # noqa: F401
@@ -261,6 +264,16 @@ def _dsv4_optimizer_config(
     )
 
 
+def _per_doc_alignment(model_spec: ModelSpec) -> int:
+    """The pooling granularity the loader pads every packed document to (V4: 128).
+
+    The least common multiple of the ratios this stack pools with: a document whose length is not a
+    multiple of each of them would get a group straddling its edge.
+    """
+    ratios = model_spec.model.compress_ratios  # pyrefly: ignore [missing-attribute]
+    return math.lcm(*(ratio for ratio in ratios if ratio > 0))
+
+
 def _make_trainer_config(
     flavor: str,
     *,
@@ -268,8 +281,14 @@ def _make_trainer_config(
     seq_len: int,
     num_mtp_layers: int = 0,
     converters: list[ModelConfigConverter.Config] | None = None,
+    moe_comm_backend: str = "standard",
 ) -> Trainer.Config:
-    model_spec = model_registry(flavor, num_mtp_layers=num_mtp_layers, converters=converters)
+    model_spec = model_registry(
+        flavor,
+        num_mtp_layers=num_mtp_layers,
+        converters=converters,
+        moe_comm_backend=moe_comm_backend,
+    )
     if num_mtp_layers > 0:
         loss = MTPChunkedLossWrapper.Config(
             mtp_scale=0.3,
@@ -293,7 +312,10 @@ def _make_trainer_config(
         ),
         metrics=MetricsProcessor.Config(log_freq=1),
         model_spec=model_spec,
-        dataloader=HuggingFaceTextDataLoader.Config(dataset="c4_test"),
+        dataloader=AlignedHuggingfaceDataloader.Config(
+            dataset="c4_test",
+            per_doc_alignment=_per_doc_alignment(model_spec),
+        ),
         optimizer=_dsv4_optimizer_config(model_spec, lr=1e-5),
         lr_scheduler=LRSchedulersContainer.Config(
             warmup_steps=20,
@@ -317,6 +339,11 @@ def _make_trainer_config(
             interval=100,
         ),
     )
+    # V4's rank-local attention frames describe the doc-chunk layout only, so every V4 config
+    # states it: an unstated layout would inherit the upstream default (headtail), which the CP
+    # entry refuses, and naming it here keeps one source for the model, its MTP depths and the
+    # shard.
+    config.parallelism.context_parallel_load_balancer = DOC_CHUNK_LAYOUT
     if getattr(model_spec.model, "lora", None) is not None:
         from .peft import DeepSeekV4PEFTCheckpointManager
 
@@ -354,8 +381,29 @@ def deepseek_v4_flash(
     )
 
 
+def deepseek_v4_flash_deepep(
+    *,
+    num_mtp_layers: int = 0,
+    converters: list[ModelConfigConverter.Config] | None = None,
+) -> Trainer.Config:
+    return _make_trainer_config(
+        "deepseek_v4_flash",
+        local_batch_size=1,
+        seq_len=4096,
+        num_mtp_layers=num_mtp_layers,
+        converters=converters,
+        moe_comm_backend="deepep",
+    )
+
+
 def deepseek_v4_flash_lora() -> Trainer.Config:
     return deepseek_v4_flash(
+        converters=[DeepSeekV4LoRAConverter.Config(rank=16, alpha=32, rank_experts=16)],
+    )
+
+
+def deepseek_v4_flash_lora_deepep() -> Trainer.Config:
+    return deepseek_v4_flash_deepep(
         converters=[DeepSeekV4LoRAConverter.Config(rank=16, alpha=32, rank_experts=16)],
     )
 
@@ -374,6 +422,21 @@ def deepseek_v4_flash_43layers_16experts(
     )
 
 
+def deepseek_v4_flash_43layers_16experts_deepep(
+    *,
+    num_mtp_layers: int = 0,
+    converters: list[ModelConfigConverter.Config] | None = None,
+) -> Trainer.Config:
+    return _make_trainer_config(
+        "deepseek_v4_flash_43layers_16experts",
+        local_batch_size=1,
+        seq_len=4096,
+        num_mtp_layers=num_mtp_layers,
+        converters=converters,
+        moe_comm_backend="deepep",
+    )
+
+
 def _torchft_flash_config(
     base: Trainer.Config,
     *,
@@ -384,8 +447,9 @@ def _torchft_flash_config(
     # Check the optional dependency before importing upstream TorchFT modules.
     import_module("torchtitan_npu.extensions.torchtitan.experiments.torchft")
 
-    from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
-
+    from torchtitan_npu.extensions.torchtitan.experiments.torchft.last_words.checkpoint import (
+        LastWordsCheckpointManager,
+    )
     from torchtitan_npu.extensions.torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainerEx
     from torchtitan_npu.extensions.torchtitan.experiments.torchft.trainer import FaultTolerantTrainerEx
 
@@ -395,9 +459,9 @@ def _torchft_flash_config(
         }
 
     values = config_values(base, FaultTolerantTrainerEx.Config)
-    checkpoint_values = config_values(base.checkpoint, TorchFTCheckpointManager.Config)
+    checkpoint_values = config_values(base.checkpoint, LastWordsCheckpointManager.Config)
     checkpoint_values.update(enable=True, enable_ft_dataloader_checkpoints=True)
-    values["checkpoint"] = TorchFTCheckpointManager.Config(**checkpoint_values)
+    values["checkpoint"] = LastWordsCheckpointManager.Config(**checkpoint_values)
     values["optimizer"] = TorchFTOptimizersContainerEx.Config(
         **config_values(base.optimizer, TorchFTOptimizersContainerEx.Config)
     )
@@ -457,6 +521,21 @@ def deepseek_v4_pro(
     )
 
 
+def deepseek_v4_pro_deepep(
+    *,
+    num_mtp_layers: int = 0,
+    converters: list[ModelConfigConverter.Config] | None = None,
+) -> Trainer.Config:
+    return _make_trainer_config(
+        "deepseek_v4_pro",
+        local_batch_size=1,
+        seq_len=4096,
+        num_mtp_layers=num_mtp_layers,
+        converters=converters,
+        moe_comm_backend="deepep",
+    )
+
+
 def deepseek_v4_pro_61layers_32experts(
     *,
     num_mtp_layers: int = 0,
@@ -471,6 +550,21 @@ def deepseek_v4_pro_61layers_32experts(
     )
 
 
+def deepseek_v4_pro_61layers_32experts_deepep(
+    *,
+    num_mtp_layers: int = 0,
+    converters: list[ModelConfigConverter.Config] | None = None,
+) -> Trainer.Config:
+    return _make_trainer_config(
+        "deepseek_v4_pro_61layers_32experts",
+        local_batch_size=1,
+        seq_len=4096,
+        num_mtp_layers=num_mtp_layers,
+        converters=converters,
+        moe_comm_backend="deepep",
+    )
+
+
 def deepseek_v4_pro_61layers_12experts(
     *,
     num_mtp_layers: int = 0,
@@ -482,6 +576,21 @@ def deepseek_v4_pro_61layers_12experts(
         seq_len=4096,
         num_mtp_layers=num_mtp_layers,
         converters=converters,
+    )
+
+
+def deepseek_v4_pro_61layers_12experts_deepep(
+    *,
+    num_mtp_layers: int = 0,
+    converters: list[ModelConfigConverter.Config] | None = None,
+) -> Trainer.Config:
+    return _make_trainer_config(
+        "deepseek_v4_pro_61layers_12experts",
+        local_batch_size=1,
+        seq_len=4096,
+        num_mtp_layers=num_mtp_layers,
+        converters=converters,
+        moe_comm_backend="deepep",
     )
 
 
@@ -567,10 +676,30 @@ def graph_trainer_deepseek_v4_flash() -> GraphTrainer.Config:
     return config
 
 
+def graph_trainer_deepseek_v4_flash_deepep() -> GraphTrainer.Config:
+    """GraphTrainer config for the DeepSeek V4 Flash model with DeepEP MoE dispatch"""
+    config = to_graph_trainer_config(
+        deepseek_v4_flash_deepep(num_mtp_layers=0),
+        _graph_trainer_model_registry,
+    )
+    config.compile = _graph_trainer_compile_config()
+    return config
+
+
 def graph_trainer_deepseek_v4_flash_43layers_16experts() -> GraphTrainer.Config:
     """GraphTrainer config for the DeepSeek V4 Flash 43 Layers 16 experts model"""
     config = to_graph_trainer_config(
         deepseek_v4_flash_43layers_16experts(num_mtp_layers=0),
+        _graph_trainer_model_registry,
+    )
+    config.compile = _graph_trainer_compile_config()
+    return config
+
+
+def graph_trainer_deepseek_v4_flash_43layers_16experts_deepep() -> GraphTrainer.Config:
+    """GraphTrainer config for the DeepSeek V4 Flash 43 Layers 16 experts model with DeepEP MoE dispatch"""
+    config = to_graph_trainer_config(
+        deepseek_v4_flash_43layers_16experts_deepep(num_mtp_layers=0),
         _graph_trainer_model_registry,
     )
     config.compile = _graph_trainer_compile_config()

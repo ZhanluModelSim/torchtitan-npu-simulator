@@ -16,7 +16,7 @@ from torchao.quantization.transform_module import register_quantize_module_handl
 from torchao_npu.configs.module_swap import ModuleSwapConfig
 
 
-@dataclass(kw_only=True, slots=True)
+@dataclass(kw_only=True)
 class DeepSeekV41QuantSparseAttentionConfig(ModuleSwapConfig):
     """Install FP8 SWA fake quantization; main KV is supplied by QuantCompressor."""
 
@@ -26,7 +26,7 @@ def _quantized_forward(
     q,
     swa_k,
     attn_sink,
-    attention_masks,
+    attention_metadata,
     *,
     cmp_k=None,
     topk_indices=None,
@@ -44,7 +44,7 @@ def _quantized_forward(
         q,
         swa_k,
         attn_sink,
-        attention_masks,
+        attention_metadata,
         cmp_k=cmp_k,
         topk_indices=topk_indices,
         topk_scores=topk_scores,

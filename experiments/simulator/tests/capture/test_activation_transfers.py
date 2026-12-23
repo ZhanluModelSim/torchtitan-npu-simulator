@@ -5,10 +5,15 @@
 """Hand-computed dependency and storage oracles for activation transfer policy."""
 
 from dataclasses import replace
+from random import Random
 
 import pytest
-from torchtitan_simulator.capture.activation_transfers import insert_activation_transfers
-from torchtitan_simulator.capture.fsdp_communication_view import project_fsdp_communication_view
+from torchtitan_simulator.capture.activation_transfers import (
+    ExecutionBlock,
+    _block_frontiers,
+    insert_activation_transfers,
+)
+from torchtitan_simulator.capture.fsdp_communication_view import _frontiers, project_fsdp_communication_view
 from torchtitan_simulator.capture.step_boundary import build_step_graphs
 from torchtitan_simulator.capture.workload_builder import build_workload_graph
 from torchtitan_simulator.ir.op_node import OpNode
@@ -149,6 +154,108 @@ def test_transfers_use_full_dependency_frontiers_and_wait_before_recompute():
     assert result.iteration.schedule.annotations["native_dispatch_op_ids"] == list(range(1, 13))
 
 
+@pytest.mark.parametrize(
+    ("workspace", "decoder_tail", "target", "release", "forward_peak"),
+    [(9, True, 5, 4, 57), (10, True, 6, 5, 67), (10, False, 5, 4, 57)],
+)
+def test_engram_window_respects_peak_budget_and_decoder_boundary(
+    workspace, decoder_tail, target, release, forward_peak
+):
+    raw = _workload()
+    annotations = raw.iteration.schedule.annotations
+    annotations["model_configuration"] = {"engram_without_ffn": ["layers.1"]}
+    memory = annotations["memory_plan"]
+    if decoder_tail:
+        _nodes(raw)[6].annotations.update(module_path="layers.3", execution_kind="forward")
+        memory.raw_events[5] = replace(memory.raw_events[5], module_path="layers.3", execution_kind="forward")
+    # Baseline uses 7 + 20 + 30 in F and adds workspace in B. Keeping a0
+    # across layer 2 costs 10 more in F, so exactly 10 bytes of slack suffice.
+    memory.tensor_lifetimes.append(TensorLifetime("temp", "activation", workspace, 7, 11, 7, storage_key="temp"))
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    nodes = _nodes(result)
+    copy = _copies(result)["d2h", "layers.0"]
+    assert copy.predecessors == [1, 3]
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert wait.successors == [target]
+    updated = result.iteration.schedule.annotations
+    assert updated["activation_transfer_plan"]["extended_d2h_layers"] == (["layers.0"] if target == 6 else [])
+    budget = updated["memory_plan"]
+    (saved,) = [item for item in budget.activation_buffer_lifetimes if item.storage_key == "a0" and item.birth_seq == 1]
+    assert saved.death_seq == release
+    assert budget.steady_state_forward_peak_active_bytes == forward_peak
+    assert budget.steady_state_backward_peak_active_bytes == budget.steady_state_peak_active_bytes == 57 + workspace
+    assert not memory.activation_buffer_lifetimes
+    assert all(step.is_acyclic for step in result.step_templates.values())
+
+
+@pytest.mark.parametrize(
+    ("raw_op", "stream", "wait_target", "release_seq"),
+    [
+        ("aten.view.default", None, 5, 4),
+        ("aten.clone.default", 0, 4, 3),
+        ("aten.view.default", 0, 4, 3),
+    ],
+)
+def test_forward_offload_window_requires_more_than_root_metadata(raw_op, stream, wait_target, release_seq):
+    raw = _workload()
+    memory = raw.iteration.schedule.annotations["memory_plan"]
+    # Decoder 0 -> root profiler + view/copy -> decoder 1 -> decoder 2.
+    for key, name, stream_id in ((2, "profiler._record_function_enter_new.default", None), (3, raw_op, stream)):
+        node = _nodes(raw)[key]
+        node.op_type = "unknown"
+        node.annotations.update(module_path="model", raw_op_type=name)
+        if stream_id is None:
+            node.annotations.pop("stream_id")
+        else:
+            node.annotations["stream_id"] = stream_id
+        memory.raw_events[key - 1] = replace(
+            memory.raw_events[key - 1], module_path="model", raw_op_type=name, op_type=node.op_type
+        )
+
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    nodes = _nodes(result)
+    copy = _copies(result)["d2h", "layers.0"]
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert wait.successors == [wait_target]
+    assert nodes[2].predecessors == [1]
+    assert nodes[3].predecessors == [2]
+    if wait_target == 5:
+        assert nodes[4].predecessors == [3]
+    buffers = result.iteration.schedule.annotations["memory_plan"].activation_buffer_lifetimes
+    (saved,) = [item for item in buffers if item.storage_key == "a0" and item.birth_seq == 1]
+    assert saved.death_seq == release_seq
+    assert all(step.is_acyclic for step in result.step_templates.values())
+
+
+@pytest.mark.parametrize(("input_layer", "wait_target", "release_seq"), [(1, 5, 4), (2, 4, 3)])
+def test_only_next_decoder_input_clone_extends_offload_window(input_layer, wait_target, release_seq):
+    raw = _workload()
+    memory = raw.iteration.schedule.annotations["memory_plan"]
+    clone = _nodes(raw)[3]
+    clone.op_type = "clone"
+    clone.annotations.update(module_path="model", raw_op_type="aten.clone.default")
+    memory.raw_events[2] = replace(
+        memory.raw_events[2], module_path="model", raw_op_type="aten.clone.default", op_type="clone"
+    )
+    # The clone is either the next decoder's input or a later layer's input.
+    index = input_layer + 1
+    memory.tensor_lifetimes[index] = replace(memory.tensor_lifetimes[index], birth_seq=3, producer_op=3)
+
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    nodes = _nodes(result)
+    copies = _copies(result)
+    copy = copies["d2h", "layers.0"]
+    (wait,) = [nodes[key] for key in copy.successors if nodes[key].op_type == "stream_wait"]
+    assert wait.successors == [wait_target]
+    assert nodes[3].annotations["raw_op_type"] == "aten.clone.default"
+    assert 3 in nodes[4].predecessors
+    assert 3 in copies["d2h", f"layers.{input_layer}"].predecessors
+    buffers = result.iteration.schedule.annotations["memory_plan"].activation_buffer_lifetimes
+    (saved,) = [item for item in buffers if item.storage_key == "a0" and item.birth_seq == 1]
+    assert saved.death_seq == release_seq
+    assert all(step.is_acyclic for step in result.step_templates.values())
+
+
 def test_first_backward_consumer_without_head_has_explicit_entry_copy():
     result = insert_activation_transfers(project_fsdp_communication_view(_workload(backward_head=False)))
     nodes, copies = _nodes(result), _copies(result)
@@ -251,3 +358,30 @@ def test_entry_restore_budget_overlaps_unattributed_backward_prelude():
     # Entry restore 30 + a short-lived 100-byte prelude + 7 persistent bytes.
     assert budget.steady_state_backward_peak_active_bytes == 137
     assert any(item.storage_key == "a2" and item.birth_seq == 7 for item in budget.activation_buffer_lifetimes)
+
+
+@pytest.mark.parametrize("entry", [True, False])
+def test_batched_block_frontiers_match_independent_contraction(entry):
+    # Non-monotone ids, disconnected branches, hidden nodes and >64 blocks.
+    rng = Random(919)
+    keys = rng.sample(range(10_000), 450)
+    raw = {i: OpNode(i, "mm", [], [], {}, [], []) for i in reversed(keys)}
+    for i, node_id in enumerate(keys):
+        parents = rng.sample(keys[:i], min(i, rng.randrange(6)))
+        raw[node_id].predecessors.extend(parents)
+        for parent in parents:
+            raw[parent].successors.append(node_id)
+    hidden = set(keys[::5])
+    before = _frontiers(raw, hidden)
+    after = _frontiers(raw, hidden, reverse=True)
+    blocks = {ExecutionBlock(str(i), tuple(keys[i::83]), i, i + 400) for i in range(73)}
+    order, anchors = (before, after) if entry else (after, before)
+    actual = _block_frontiers(raw, blocks, order, anchors, entry=entry)
+    for block in blocks:
+        contracted = _frontiers(raw, raw.keys() - set(block.node_ids), reverse=not entry)
+        expected = set()
+        for key in block.node_ids:
+            peers = raw[key].predecessors if entry else raw[key].successors
+            if not any(contracted[parent] for parent in peers):
+                expected.update(anchors[key])
+        assert actual[block] == expected

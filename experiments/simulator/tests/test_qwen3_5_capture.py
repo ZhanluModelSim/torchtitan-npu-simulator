@@ -53,6 +53,110 @@ def test_qwen3_5_param_formula_matches_native_geometry():
     assert _TOTAL_PARAM_TENSORS == 133
 
 
+@pytest.mark.parametrize("rank", [0, 1], ids=["host-first", "host-last"])
+def test_qwen3_5_cp_host_input_preserves_packed_document_offsets(rank, tmp_path):
+    from types import MethodType, SimpleNamespace
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+    from torchtitan.models.common.attention import VarlenMetadata
+    from torchtitan.models.common.decoder import Decoder
+    from torchtitan_simulator.compat.qwen3_5 import (
+        _build_attention_masks,
+        _build_sequence_metadata_meta,
+    )
+    from torchtitan_simulator.metadata import to_meta_metadata
+
+    from torchtitan_npu.override.qwen3_5.parallelize import (
+        _install_qwen_cp_shard,
+        build_sequence_metadata,
+    )
+    from torchtitan_npu.patches.torchtitan.distributed.varlen_cp import CPVarlenMetadata
+
+    class HostModel:
+        config = SimpleNamespace(first_attention=None)
+
+        def get_attention_masks(self, positions):
+            assert positions.tolist() == [[0, 1, 2, 0, 1, 2, 3, 4]]
+            offsets = torch.tensor([0, 3, 8], dtype=torch.int32)
+            masks = VarlenMetadata(offsets, offsets, 3, 5, (0, 3, 8))
+            return {"quadratic_attention": masks, "deltanet": masks}
+
+    dist.init_process_group("fake", init_method=f"file://{tmp_path / 'group'}", rank=rank, world_size=2)
+    try:
+        mesh = DeviceMesh.from_group(dist.group.WORLD, "cpu")
+        model = HostModel()
+        model._cp_shard = MethodType(Decoder._cp_shard, model)
+        _install_qwen_cp_shard(model)
+        tokens = torch.arange(8).unsqueeze(0)
+        labels = tokens + 20
+        positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]])
+        original = (tokens.clone(), labels.clone(), positions.clone())
+
+        local_tokens, local_labels, extra = _build_attention_masks(
+            model,
+            tokens,
+            labels,
+            {"positions": positions},
+            cp_mesh=mesh,
+            load_balancer_type=None,
+        )
+
+        shard = slice(rank * 4, (rank + 1) * 4)
+        torch.testing.assert_close(local_tokens, original[0][:, shard])
+        torch.testing.assert_close(local_labels, original[1][:, shard])
+        torch.testing.assert_close(extra["positions"], original[2][:, shard])
+        assert tokens.equal(original[0]) and labels.equal(original[1]) and positions.equal(original[2])
+        assert set(extra["attention_masks"]) == {"quadratic_attention", "deltanet"}
+        for metadata in extra["attention_masks"].values():
+            assert isinstance(metadata, CPVarlenMetadata)
+            assert metadata._sim_qwen_cp_offsets == (0, 3, 8)
+            assert metadata.cu_seq_q.tolist() == ([0, 3, 4] if rank == 0 else [0, 4])
+            assert metadata.cu_seq_k.tolist() == ([0, 3, 4] if rank == 0 else [0, 5])
+            lifted = to_meta_metadata(metadata)
+            assert lifted._sim_qwen_cp_offsets == (0, 3, 8)
+            assert lifted.cu_seq_q.device.type == "meta"
+            assert lifted.cu_seq_q._sim_host_attention_values == tuple(metadata.cu_seq_q.tolist())
+            assert lifted.cu_seq_k._sim_host_attention_values == tuple(metadata.cu_seq_k.tolist())
+
+            meta_mesh = DeviceMesh.from_group(dist.group.WORLD, "meta")
+            capture = OpDispatchCapture(record_memory=False)
+            with capture:
+                result = _build_sequence_metadata_meta(lifted, meta_mesh, 1, 4, original=build_sequence_metadata)
+            assert result.cu_seqlens.device.type == "meta"
+            assert result.cu_seqlens.shape == (3,)
+            assert result.cu_seqlens_cpu.tolist() == [0, 3, 8]
+            assert result.actual_seq_qlen.tolist() == [3, 8]
+            assert result.actual_seq_qlen_host == [3, 8]
+            nodes = capture.build_nodes().values()
+            # Host offsets are returned to consumers without adding CPU work to the device graph.
+            assert all(output.device != "cpu" for node in nodes for output in node.outputs)
+            ag = next(
+                node
+                for node in nodes
+                if node.annotations["raw_op_type"] == "_c10d_functional.all_gather_into_tensor.default"
+            )
+            assert [tuple(value.shape) for value in ag.inputs] == [(1, 4)]
+            assert [tuple(value.shape) for value in ag.outputs] == [(2, 4)]
+            assert ag.attrs["collective_facts"]["ordered_group"] == [0, 1]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_qwen3_5_meta_builder_delegates_non_meta_to_explicit_original():
+    from types import SimpleNamespace
+
+    from torchtitan_simulator.compat.qwen3_5 import _build_sequence_metadata_meta
+
+    expected = object()
+
+    def original(*args):
+        return expected
+
+    varlen = SimpleNamespace(cu_seq_q=torch.tensor([0, 1]))
+    assert _build_sequence_metadata_meta(varlen, None, 1, 1, original=original) is expected
+
+
 @pytest.mark.parametrize(
     "world,replicate,rank,ac",
     [
@@ -81,8 +185,8 @@ def test_qwen3_5_capture_reaches_iteration_with_gdn_and_native_causal_attention(
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
     for op in (
-        "qwen3_5_sim.gated_delta_rule.default",
-        "qwen3_5_sim.gated_delta_rule_grad.default",
+        "virt.gated_delta_rule.default",
+        "virt.gated_delta_rule_grad.default",
         "npu.npu_fusion_attention_v3.default",
         "npu.npu_fusion_attention_grad_v3.default",
     ):
@@ -98,8 +202,8 @@ def test_qwen3_5_capture_reaches_iteration_with_gdn_and_native_causal_attention(
     assert memory.optimizer_state_bytes == local_params * 8 + _TOTAL_PARAM_TENSORS * 4
     custom = [n for n in nodes if "tensor_semantics" in n.attrs]
     assert {n.annotations["raw_op_type"] for n in custom} == {
-        "qwen3_5_sim.gated_delta_rule.default",
-        "qwen3_5_sim.gated_delta_rule_grad.default",
+        "virt.gated_delta_rule.default",
+        "virt.gated_delta_rule_grad.default",
     }
     assert all(
         "tensor_semantics" not in n.attrs
@@ -117,7 +221,7 @@ def test_qwen3_5_capture_reaches_iteration_with_gdn_and_native_causal_attention(
             assert [item["index"] for item in node.attrs["tensor_semantics"][key]] == list(range(len(tensors)))
             for item in node.attrs["tensor_semantics"][key]:
                 assert len(item["axes"]) == len(tensors[item["index"]].shape)
-    gdn_forward = next(n for n in custom if n.annotations["raw_op_type"] == "qwen3_5_sim.gated_delta_rule.default")
+    gdn_forward = next(n for n in custom if n.annotations["raw_op_type"] == "virt.gated_delta_rule.default")
     roles = [item["role"] for item in gdn_forward.attrs["tensor_semantics"]["inputs"]]
     # The fixed-length path still materializes a per-document reset mask from
     # cu_seqlens; the direct-dispatch test covers the absent-reset branch.
@@ -131,6 +235,203 @@ def test_qwen3_5_capture_reaches_iteration_with_gdn_and_native_causal_attention(
         assert node.attrs["sparse_mode"] == 3
         assert node.inputs[bindings["atten_mask"]].dtype == "bool"
         assert dict(node.attrs["attention_geometry"])["query_lens"] == (16,)
+
+
+def _ancestors(nodes_by_id, node):
+    seen = set()
+    pending = list(node.predecessors)
+    while pending:
+        op_id = pending.pop()
+        if op_id not in seen:
+            seen.add(op_id)
+            pending.extend(nodes_by_id[op_id].predecessors)
+    return seen
+
+
+def _assert_qwen35_cp_layer_dependencies(nodes, events_by_op):
+    nodes_by_id = {node.op_id: node for node in nodes}
+
+    def model_path(node):
+        return node.annotations.get("module_path", "").replace("._checkpoint_wrapped_module", "")
+
+    for layer in range(8):
+        full = layer in (3, 7)
+        kernel_path = f"layers.{layer}.attn.inner_attention" if full else f"layers.{layer}.attn.kernel"
+        kernel_name = "npu.npu_fusion_attention.default" if full else "virt.gated_delta_rule.default"
+        grad_name = "npu.npu_fusion_attention_grad.default" if full else "virt.gated_delta_rule_grad.default"
+        kernels = [
+            node
+            for node in nodes
+            if model_path(node) == kernel_path and node.annotations["raw_op_type"] in {kernel_name, grad_name}
+        ]
+        exchanges = [
+            node
+            for node in nodes
+            if node.annotations["raw_op_type"] == "_dtensor.shard_dim_alltoall.default"
+            and model_path(node).startswith(f"layers.{layer}.attn")
+        ]
+        assert Counter(node.annotations["execution_kind"] for node in exchanges) == {
+            "original_forward": 2,
+            "recompute": 2,
+            "backward": 2,
+        }
+        for exchange in exchanges:
+            event = events_by_op[exchange.op_id]
+            assert event["comm_ranks"] == [[0, 1]]
+            assert event["world_size"] == 2
+            assert event["raw_group_name"]
+        for execution in ("original_forward", "recompute"):
+            kernel = next(
+                node
+                for node in kernels
+                if node.annotations["raw_op_type"] == kernel_name and node.annotations["execution_kind"] == execution
+            )
+            before = [
+                node
+                for node in exchanges
+                if node.annotations["execution_kind"] == execution and node.seq_idx < kernel.seq_idx
+            ]
+            after = [
+                node
+                for node in exchanges
+                if node.annotations["execution_kind"] == execution and node.seq_idx > kernel.seq_idx
+            ]
+            assert len(before) == len(after) == 1
+            assert before[0].op_id in _ancestors(nodes_by_id, kernel)
+            assert kernel.op_id in _ancestors(nodes_by_id, after[0])
+        backward = next(
+            node
+            for node in kernels
+            if node.annotations["raw_op_type"] == grad_name and node.annotations["execution_kind"] == "backward"
+        )
+        backward_exchanges = sorted(
+            (node for node in exchanges if node.annotations["execution_kind"] == "backward"),
+            key=lambda node: node.seq_idx,
+        )
+        assert backward_exchanges[0].op_id in _ancestors(nodes_by_id, backward)
+        assert backward.op_id in _ancestors(nodes_by_id, backward_exchanges[1])
+
+
+@pytest.mark.parametrize("rank", [0, 1], ids=["cp-first", "cp-last"])
+def test_qwen3_5_cp_capture_preserves_full_sequence_heads_and_backward_dependencies(rank):
+    workload = simulate(
+        SimulationConfig(
+            config="qwen3_5_debugmodel",
+            seq_len=16,
+            world_size=2,
+            logical_rank=rank,
+            context_parallel_degree=2,
+            activation_checkpoint_mode="full",
+        )
+    )
+    validation = validate_workload(workload)
+    assert validation["graph_acyclic"] and validation["peak_storage_unique"]
+    annotations = workload.iteration.schedule.annotations
+    assert len(annotations["gradient_validation"]) == _TOTAL_PARAM_TENSORS
+    memory = annotations["memory_plan"]
+    assert memory.persistent_param_bytes == (_TOTAL_PARAMS // 2) * 4
+    assert memory.optimizer_state_bytes == (_TOTAL_PARAMS // 2) * 8 + _TOTAL_PARAM_TENSORS * 4
+    nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
+    counts = Counter(node.annotations["raw_op_type"] for node in nodes)
+    assert counts["npu.npu_fusion_attention.default"] == 4  # two original + two recompute
+    assert counts["npu.npu_fusion_attention_grad.default"] == 2
+    assert counts["virt.gated_delta_rule.default"] == 12  # six original + six recompute
+    assert counts["virt.gated_delta_rule_grad.default"] == 6
+    assert counts["virt.flex_attention.default"] == 0
+    events_by_op = {event["op_id"]: event for event in annotations["communication_events"]}
+    _assert_qwen35_cp_layer_dependencies(nodes, events_by_op)
+    nodes_by_id = {node.op_id: node for node in nodes}
+    reset_ag = [
+        node
+        for node in nodes
+        if node.annotations["raw_op_type"] == "_c10d_functional.all_gather_into_tensor.default"
+        and node.inputs[0].dtype == "bool"
+    ]
+    assert Counter(node.annotations["execution_kind"] for node in reset_ag) == {"original_forward": 2}
+    for node in reset_ag:
+        assert [tuple(value.shape) for value in node.inputs] == [(1, 8)]
+        assert [tuple(value.shape) for value in node.outputs] == [(2, 8)]
+        event = events_by_op[node.op_id]
+        assert event["comm_ranks"] == [[0, 1]]
+        assert event["world_size"] == 2
+        assert event["raw_group_name"]
+        facts = node.attrs["collective_facts"]
+        assert facts["ordered_group"] == [0, 1]
+        assert facts["tensor_contract"] == {
+            "dense": True,
+            "uniform_across_ranks": True,
+            "source": "native_collective_contract_v1",
+        }
+        assert facts["buffer_relation"] == "distinct"
+        assert "unresolved_fields" not in facts
+        # Native DTensor completion is the wrap/consumer chain, not a synthetic
+        # stream_wait or an orphan host-only metadata value.
+        wraps = [
+            candidate
+            for candidate in nodes
+            if candidate.annotations["raw_op_type"] == "_c10d_functional._wrap_tensor_autograd.default"
+            and node.op_id in candidate.predecessors
+        ]
+        assert len(wraps) == 1
+        assert any(
+            candidate.annotations["raw_op_type"] == "aten.cat.default"
+            and tuple(candidate.outputs[0].shape) == (2,)
+            and wraps[0].op_id in _ancestors(nodes_by_id, candidate)
+            for candidate in nodes
+        )
+
+    attention = [node for node in nodes if node.annotations["raw_op_type"] == "npu.npu_fusion_attention.default"]
+    attention_grad = [
+        node for node in nodes if node.annotations["raw_op_type"] == "npu.npu_fusion_attention_grad.default"
+    ]
+    for node in attention:
+        assert [tuple(value.shape) for value in node.inputs] == [
+            (16, 2, 64),
+            (16, 1, 64),
+            (16, 1, 64),
+            (2048, 2048),
+        ]
+        assert [tuple(value.shape) for value in node.outputs] == [
+            (16, 2, 64),
+            (16, 2, 8),
+            (16, 2, 8),
+            (0,),
+        ]
+        assert node.attrs["input_layout"] == "TND"
+        assert node.attrs["actual_seq_qlen"] == [16]
+        assert node.attrs["actual_seq_kvlen"] == [16]
+        assert node.attrs["sparse_mode"] == 7
+        assert node.attrs["pre_tockens"] == 16
+        assert node.attrs["next_tockens"] == 0
+    raw_events = {event.op_id: event for event in memory.raw_events}
+    for grad in attention_grad:
+        bindings = dict(grad.attrs["input_tensor_bindings"])
+        path = grad.annotations["module_path"]
+        candidates = [node for node in attention if node.annotations["module_path"] == path]
+        grad_event = raw_events[grad.op_id]
+        candidate_storage = [
+            {raw_events[node.op_id].outputs[index].storage_key for node in candidates} for index in range(3)
+        ]
+        assert grad_event.inputs[bindings["attention_in"]].storage_key in candidate_storage[0]
+        assert grad_event.inputs[bindings["softmax_max"]].storage_key in candidate_storage[1]
+        assert grad_event.inputs[bindings["softmax_sum"]].storage_key in candidate_storage[2]
+        assert [tuple(value.shape) for value in grad.outputs[:3]] == [
+            (16, 2, 64),
+            (16, 1, 64),
+            (16, 1, 64),
+        ]
+
+    gdn = [node for node in nodes if node.annotations["raw_op_type"] == "virt.gated_delta_rule.default"]
+    for node in gdn:
+        assert [tuple(value.shape) for value in node.inputs] == [
+            (1, 16, 1, 64),
+            (1, 16, 1, 64),
+            (1, 16, 2, 64),
+            (1, 16, 2),
+            (1, 16, 2),
+            (1, 16),
+        ]
+        assert tuple(node.outputs[0].shape) == (1, 16, 2, 64)
 
 
 @pytest.mark.parametrize(
@@ -164,7 +465,7 @@ def test_qwen3_5_virtual_fusion_saves_actual_inputs_and_preserves_backward_ident
         assert leaf.grad is not None and leaf.grad.shape == value.shape
         assert leaf.grad.dtype == value.dtype
     forward_name = str(op._opoverload)
-    backward_raw = f"qwen3_5_sim.{backward_name}.default"
+    backward_raw = f"virt.{backward_name}.default"
     memory = capture.memory_events()
     forward = next(event for event in memory if event.raw_op_type == forward_name)
     backward = next(event for event in memory if event.raw_op_type == backward_raw)
@@ -199,8 +500,8 @@ def test_qwen3_5_fusion_semantics_declare_roles_and_skip_absent_reset():
         flex_out.backward(torch.empty_like(flex_out))
 
     nodes = {node.annotations["raw_op_type"]: node for node in capture.build_nodes().values()}
-    gdn = nodes["qwen3_5_sim.gated_delta_rule.default"]
-    gdn_backward = nodes["qwen3_5_sim.gated_delta_rule_grad.default"]
+    gdn = nodes["virt.gated_delta_rule.default"]
+    gdn_backward = nodes["virt.gated_delta_rule_grad.default"]
     expected_gdn_inputs = (
         {"index": 0, "role": "query", "axes": ("batch", "sequence", "head", "key_head_dim")},
         {"index": 1, "role": "key", "axes": ("batch", "sequence", "head", "key_head_dim")},
@@ -224,8 +525,8 @@ def test_qwen3_5_fusion_semantics_declare_roles_and_skip_absent_reset():
         "decay_gate_gradient",
         "update_gate_gradient",
     ]
-    flex = nodes["qwen3_5_sim.flex_attention.default"]
-    flex_backward = nodes["qwen3_5_sim.flex_attention_grad.default"]
+    flex = nodes["virt.flex_attention.default"]
+    flex_backward = nodes["virt.flex_attention_grad.default"]
     expected_flex_inputs = (
         {"index": 0, "role": "query", "axes": ("batch", "head", "q_len", "head_dim")},
         {"index": 1, "role": "key", "axes": ("batch", "head", "kv_len", "head_dim")},
@@ -274,7 +575,7 @@ def test_qwen3_5_flex_fusion_keeps_blockmask_payload_connected():
         )
         out.backward(torch.empty_like(out))
     nodes = {node.annotations["raw_op_type"]: node for node in capture.build_nodes().values()}
-    forward = nodes["qwen3_5_sim.flex_attention.default"]
+    forward = nodes["virt.flex_attention.default"]
     roles = {item["role"]: item["index"] for item in forward.attrs["tensor_semantics"]["inputs"]}
     # The block-structure tensors are real dependency inputs of the captured
     # forward and backward nodes, with declared mask semantics (PR #19
@@ -292,8 +593,8 @@ def test_qwen3_5_flex_fusion_keeps_blockmask_payload_connected():
     assert tuple(forward.inputs[roles["key_block_count_mask"]].shape) == (1, 1, 1)
     assert tuple(forward.inputs[roles["key_block_index_mask"]].shape) == (1, 1, 1, 4)
     memory = capture.memory_events()
-    forward_event = next(e for e in memory if e.raw_op_type == "qwen3_5_sim.flex_attention.default")
-    backward_event = next(e for e in memory if e.raw_op_type == "qwen3_5_sim.flex_attention_grad.default")
+    forward_event = next(e for e in memory if e.raw_op_type == "virt.flex_attention.default")
+    backward_event = next(e for e in memory if e.raw_op_type == "virt.flex_attention_grad.default")
     mask_ids = {
         capture.tensor_id(tensor)
         for tensor in (kv_num_blocks, kv_indices, q_num_blocks, q_indices, full_kv_num_blocks, full_kv_indices)

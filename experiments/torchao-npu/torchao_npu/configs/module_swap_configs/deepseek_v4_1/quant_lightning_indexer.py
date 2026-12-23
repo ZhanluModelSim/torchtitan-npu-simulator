@@ -16,17 +16,17 @@ from torchao.quantization.transform_module import register_quantize_module_handl
 from torchao_npu.configs.module_swap import ModuleSwapConfig
 
 
-@dataclass(kw_only=True, slots=True)
+@dataclass(kw_only=True)
 class DeepSeekV41QuantLightningIndexerConfig(ModuleSwapConfig):
     """Install the ds41 MXFP4 QLI/QSLI selector with its SLIKG backward."""
 
 
 def _quantized_forward(
     self,
-    idx_q_BLHiDi,
-    idx_k_BNDi,
-    weights_BLHi,
-    attention_masks,
+    idx_q,
+    idx_k,
+    weights,
+    attention_metadata,
     *,
     candidates_BL1C,
 ):
@@ -34,10 +34,10 @@ def _quantized_forward(
 
     return QuantV41LightningIndexer.forward(
         self,
-        idx_q_BLHiDi,
-        idx_k_BNDi,
-        weights_BLHi,
-        attention_masks,
+        idx_q,
+        idx_k,
+        weights,
+        attention_metadata,
         candidates_BL1C=candidates_BL1C,
     )
 

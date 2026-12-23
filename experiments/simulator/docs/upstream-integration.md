@@ -31,12 +31,18 @@ assert workload.step_templates and workload.schedule_plan is not None
 ```python
 from torchtitan_simulator.cli import main
 
-workload = main([
-    "--config", "kimi_k3_smoketest",
-    "--training.seq-len", "16",
-    "--simulation.world-size", "4",
-    "--parallelism.expert-parallel-degree", "2",
-])
+workload = main(
+    [
+        "--config",
+        "kimi_k3_smoketest",
+        "--training.seq-len",
+        "16",
+        "--simulation.world-size",
+        "4",
+        "--parallelism.expert-parallel-degree",
+        "2",
+    ]
+)
 ```
 
 `main(argv)` 完整模式返回图，`--build-only` 返回构建报告。shell 使用 `python -m torchtitan_simulator`；当前 setuptools 的 `torchtitan-simulate` 直接绑定返回对象的 `cli.main`，可能把返回对象传给 `sys.exit` 而退出为非零，不将其作为推荐 shell 入口。该已知入口问题不影响模块入口或 Python API。
@@ -62,16 +68,29 @@ workload = main([
 | `memory_parameter_storage_dtype` | `--simulation.memory-parameter-storage-dtype` | 仅投影常驻本地参数 shard 字节 |
 | `memory_offload_ac_saved_tensors` | `--simulation.memory-offload-ac-saved-tensors` | 激活卸载执行图及静态预算 |
 | `memory_offload_optimizer_states` | `--simulation.memory-offload-optimizer-states` | AdamW／DSV4 Muon 独立状态卸载；整段并行近似及工作缓冲口径见[优化器卸载](optimizer-offload.md) |
-| `enable_sla2_fusion` | `--simulation.enable-sla2-fusion` | multi_head_moe 的 SLA2 虚拟融合开关，默认关（模型跑参考实现的 eager 算子）；仅影响 multi_head_moe 捕获 |
+| `enable_bsa_fusion` | `--simulation.enable-bsa-fusion` | multi_head_moe 的 BSA 虚拟融合开关，默认关（模型跑参考实现的 eager 算子）；仅影响 multi_head_moe 捕获 |
 | `output_dir`／`output_formats` | `--simulation.output-dir`／`--simulation.output-formats mem` | 可选显存导出位置／格式 |
-| `model_overrides` | `--model-overrides.*` | 类型化 DSV4 几何覆盖，重建完整配置树 |
+| `model_overrides` | `--model-overrides.*` | 类型化模型几何覆盖，按 preset 重建原生配置树 |
 | `override_imports` | 无对应通用 CLI | Python 显式替换默认 override 列表；并非追加，慎用空列表 |
 
 默认参数和约束应读当前代码，不根据环境 `WORLD_SIZE`／`RANK`／`NGPU` 自动推导。`world_size = DP replicate × DP shard × TP × CP`，shard=-1 自动推导；EP 须整除 DP shard × TP × CP。PP、FP8 通信及 A5 当前明确拒绝，不能删除校验制造假支持。
 
 ### 模型几何与 selective AC
 
-`ModelOverrides`、`MoEOverrides` 的字段、CLI 注册和重建逻辑归 [model_overrides.py](../torchtitan_simulator/model_overrides.py)。当前仅内置 DSV4 预设支持该平铺覆盖；Kimi 或自定义 factory 自己维护完整原生配置树，不能直接修改最终对象的几个维度而留下旧投影矩阵配置。`compress_ratios` 在 Python 中为 tuple，CLI 为多值列表；几何完整性由重建后的原生配置校验。
+`ModelOverrides` 与 `MoEOverrides` 使用同一套 Python、CLI 和字段查询入口。内置 DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel 文本 preset 各自公开支持的字段。V4.1 文本支持 `moe_inter_dim`、`moe_args.num_experts` 和 `moe_args.top_k`。Flash 文本预设还支持 `table_padding_multiple`，默认 2048。该值只对齐 Engram 物理表行数，哈希空间保持原样。须确保每张表的补齐行数可被 EP 整除。已有 checkpoint 续训应沿用原对齐值。自定义 factory 维护自己的原生配置树。捕获准备先重建模型及依赖的 loss 或优化器配置，再应用原生并行、精度和算子 override。`compress_ratios` 与 `index_share_pattern` 在 Python 中使用 tuple，在 CLI 中使用空格分隔的多值列表。
+
+DeepSeek-V3.2 和 GLM-5.2 支持 `dim`、`n_layers`、`vocab_size`、`n_heads`、`n_dense_layers`、`inter_dim`、`moe_inter_dim`、`q_lora_rank`、`kv_lora_rank`、`qk_nope_head_dim`、`qk_rope_head_dim`、`v_head_dim`、`index_n_heads`、`index_head_dim`、`index_topk`，以及 `moe_args` 下的 `num_experts`、`num_shared_experts`、`top_k`、`route_norm`、`route_scale`。GLM-5.2 另支持 `index_share_pattern`。省略 `n_dense_layers` 时，缩短主干会将超过新深度的默认 dense 层数截到新深度。配置预检调用原生模型校验并行与几何的组合。字段与原生配置间的映射见 [model_overrides.py](../torchtitan_simulator/model_overrides.py)。
+
+上述两个 DSA 系列的 Meta 捕获要求词表可由 TP 均分。启用 sequence parallelism 时，CP 本地序列长度也须可由 TP 均分。内置 preset 采用默认分块数与本地序列长度的最大公约数。自定义工厂的分块数须整除本地序列长度。
+
+V4.1 的专家数需满足 EP 切分，`top_k` 需在专家数范围内。改变上述三个字段会重新建立专家矩阵、共享专家宽度、路由和 Muon 配置。原生注意力层角色与 Engram 由各自的 preset 工厂生成。示例使用 A5 逻辑捕获目标。
+
+```bash
+python -m torchtitan_simulator --config deepseek_v4_1_debugmodel_text \
+  --simulation.target-npu-device-type a5 --training.seq-len 128 \
+  --model-overrides.moe-inter-dim 128 \
+  --model-overrides.moe-args.num-experts 12 --model-overrides.moe-args.top-k 4
+```
 
 Selective AC 的合法集合与组合规则归 [selective_ac.py](../torchtitan_simulator/selective_ac.py)。当前 token 包括 `full`、`none`、`default`、`compute-intensive`、`attention`、`linear`、`mm`、`gmm`、`quant-mm`、`comm`、`all-to-all`、`max`，但合法名字不意味着所有组合都支持；`none` 独占，额外 `all-to-all` 扩展当前拒绝。默认原生 collective 策略不等于额外扩展。只有 selective 模式接受 save-set。
 
@@ -104,7 +123,7 @@ F 内可能交错 lm_head/loss backward，不能只按 `phase` 切 F/B。原始 
 
 `torchtitan_simulator.configuration_metadata.describe_configuration()` 从 `SimulationConfig`、已登记的原生 preset 工厂和 DeepSeek-V4 几何读取逻辑生成表单元数据。返回相对训练配置的 `model_reset_paths`、公共 `fields` 和 `models`；字段的 `default`、选项和赋值使用 Python 原生值，由平台统一编码 TOML literal。`None` 表示没有可用默认提示，不代表 TOML 值。
 
-每个模型条目的 `identity` 只包含 `config`；`assignments` 另设置默认 MTP 数量。选择模型时只重置 `config`、`model_overrides` 和结构字段 `num_mtp_modules`，保留精度、并行、输入、优化器和卸载配置。缺失字段继承原生默认，提示值不要求写入任务。DeepSeek-V4 的几何提示复用 override 的同一读取逻辑；Qwen3 和 Kimi K3 保留现有不支持 flat `model_overrides` 的限制。
+每个模型条目的 `identity` 只包含 `config`；`assignments` 另设置默认 MTP 数量。选择模型时只重置 `config`、`model_overrides` 和结构字段 `num_mtp_modules`，保留精度、并行、输入、优化器和卸载配置。缺失字段继承原生默认，提示值无需写入任务。支持几何覆盖的 preset 从原生配置树读取字段和默认值。对有效 DSA 草稿查询未填写的 `n_dense_layers` 或 `index_share_pattern` 时，字段提示取重建后的有效值。实际捕获在 `model_configuration.geometry` 记录 DSA 和 V4.1 的有效几何字段。
 
 目录生成会导入框架配置，但不创建模型、不执行 override、不抓图，不加载任意用户 `module.factory`。普通 `torchtitan_simulator` 导入仍不加载 Torch。目录不是运行时预检或捕获成功证明。
 

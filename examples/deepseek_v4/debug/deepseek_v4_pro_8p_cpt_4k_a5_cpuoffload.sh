@@ -13,15 +13,19 @@ export ACL_DEVICE_SYNC_TIMEOUT="${ACL_DEVICE_SYNC_TIMEOUT:-2147480}"
 export HCCL_EVENT_TIMEOUT="${HCCL_EVENT_TIMEOUT:-2147480}"
 # Disable the HCCL watchdog for long checkpoint loading on the A5 setup.
 export HCCL_ASYNC_ERROR_HANDLING="${HCCL_ASYNC_ERROR_HANDLING:-0}"
-# Use the command line `npu-smi info -t topo` to query the CPU Affinity of the NPU cards for configuration.
-export CPU_AFFINITY_CONF=1,npu0:288-311,npu1:312-335,npu2:336-359,npu3:360-383,npu4:96-119,npu5:120-143,npu6:144-167,npu7:168-191
 
 NGPU="${NGPU:-8}"
 WORLD_SIZE="${NGPU}"
 
 # Model
 MODULE="${MODULE:-torchtitan_npu.models.deepseek_v4}"
-CONFIG="${CONFIG:-deepseek_v4_pro_61layers_12experts}"
+# A5 dispatches MoE through DeepEP by default; USE_GOLDEN=1 keeps the reference
+# recipe on the standard dispatcher.
+if [[ "${USE_GOLDEN:-0}" == "1" ]]; then
+    CONFIG="${CONFIG:-deepseek_v4_pro_61layers_12experts}"
+else
+    CONFIG="${CONFIG:-deepseek_v4_pro_61layers_12experts_deepep}"
+fi
 
 # Dataloader & Checkpoint
 DATASET="${DATASET:-c4_test}"
@@ -48,7 +52,6 @@ STEPS="${STEPS:-100}"
 # Debug
 USE_GOLDEN="${USE_GOLDEN:-0}"
 DEBUG_ARGS="
-    --debug.no-moe-force-load-balance
     --debug.print-config
 "
 
@@ -60,6 +63,7 @@ HF_ASSETS_ARGS="
 # Dataloader
 DATALOADER_ARGS="
     --dataloader.dataset ${DATASET}
+    --dataloader.per_doc_alignment $((128 * CP))
     --dataloader.dataset-path ${DATASET_PATH}
 "
 
@@ -71,6 +75,7 @@ PARALLELISM_ARGS="
     --parallelism.expert-parallel-degree ${EP}
     --parallelism.tensor-parallel-degree ${TP}
     --parallelism.context-parallel-degree ${CP}
+    --parallelism.context-parallel-load-balancer doc_chunk
     --parallelism.pipeline-parallel-degree ${PP}
 "
 
@@ -133,7 +138,6 @@ OPTIMIZER_OVERRIDES="
 if [[ "${USE_GOLDEN}" == "1" ]]; then
     NPU_OPS_OVERRIDES=(
         torchtitan_npu.override.common.rope.workaround
-        torchtitan_npu.override.deepseek_v4.sparse_attn.golden
     )
 else
     NPU_OPS_OVERRIDES=(
@@ -141,24 +145,22 @@ else
         torchtitan_npu.override.common.rms_norm.asc
         torchtitan_npu.override.common.rope.asc_partial
         torchtitan_npu.override.deepseek_v4.compressor.asc
-        torchtitan_npu.override.deepseek_v4.compressor.asc_metadata
 
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li_metadata
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li
+        torchtitan_npu.override.deepseek_v4.lightning_indexer.asc
 
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc
+        'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":128}'
         # MHC
         torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre
         torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post
         # MoE token dispatcher
-        torchtitan_npu.override.common.token_dispatcher.asc
+        torchtitan_npu.override.common.token_dispatcher.asc_deepep
         # MoE SwiGLU Group
         torchtitan_npu.override.common.swiglu_group.asc
         torchtitan_npu.override.common.swiglu_group.asc_shared_experts
     )
 fi
 
+# To check performance under load-balanced MoE routing, append --debug.moe-force-load-balance.
 MODULE="${MODULE}" \
 CONFIG="${CONFIG}" \
 NGPU="${NGPU}" \

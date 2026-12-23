@@ -19,9 +19,7 @@ from torchtitan_npu.extensions.cpu_offload.cpu_offload_adamw import CpuOffloadAd
 from torchtitan_npu.extensions.cpu_offload.staging import CpuStaging
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 
-requires_npu = pytest.mark.skipif(
-    not torch_npu.npu.is_available(), reason="NPU not available"
-)
+requires_npu = pytest.mark.skipif(not torch_npu.npu.is_available(), reason="NPU not available")
 
 
 def _muon_factory_kwargs(*, enable_hsdp_replica_dedup: bool) -> dict[str, object]:
@@ -67,7 +65,14 @@ def test_cpu_offload_muon_factory_consumes_disabled_replica_dedup(monkeypatch) -
     monkeypatch.setattr(cpu_offload_muon, "CpuOffloadDistributedMuon", FakeMuon)
     monkeypatch.setattr(cpu_offload_muon, "LocalPrefetchRuntime", FakeLocalPrefetchRuntime)
 
-    staging = type("FakeStaging", (), {"stream": object()})()
+    local_stream = object()
+
+    def create_stream(*, device):
+        captured["stream_device"] = device
+        return local_stream
+
+    monkeypatch.setattr(cpu_offload_muon.torch_npu.npu, "Stream", create_stream)
+    staging = type("FakeStaging", (), {"stream": object(), "device": torch.device("npu:2")})()
     optimizer = cpu_offload_muon.build_cpu_offload_distributed_muon(
         [],
         staging=staging,
@@ -77,6 +82,9 @@ def test_cpu_offload_muon_factory_consumes_disabled_replica_dedup(monkeypatch) -
 
     assert isinstance(optimizer, FakeMuon)
     assert "enable_hsdp_replica_dedup" not in captured
+    assert captured["stream_device"] == torch.device("npu:2")
+    assert captured["local_stream"] is local_stream
+    assert captured["local_stream"] is not staging.stream
 
 
 def test_cpu_offload_muon_factory_rejects_enabled_replica_dedup() -> None:
@@ -93,9 +101,7 @@ def test_cpu_offload_muon_factory_rejects_enabled_replica_dedup() -> None:
         )
 
 
-def _step_sequence(
-    offload_states: bool, grads: list[torch.Tensor]
-) -> tuple[torch.Tensor, torch.Tensor, set[int], str]:
+def _step_sequence(offload_states: bool, grads: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, set[int], str]:
     torch.manual_seed(0)
     parameter = torch.nn.Parameter(torch.randn(4, 6))
     device = torch.device("npu", torch_npu.npu.current_device())
@@ -204,8 +210,13 @@ def test_adamw_restore_continues_on_compute_device() -> None:
         parameter = torch.nn.Parameter(torch.randn(4, 6))
         staging = CpuStaging(device, owner="test-restore")
         optimizer = CpuOffloadAdamW(
-            [parameter], lr=1e-2, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1,
-            staging=staging, offload_states=False,
+            [parameter],
+            lr=1e-2,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            weight_decay=0.1,
+            staging=staging,
+            offload_states=False,
         )
         return optimizer, parameter
 
@@ -244,8 +255,23 @@ def test_adamw_restore_continues_on_compute_device() -> None:
     assert state["exp_avg_sq"].device.type == "npu"
 
 
+@pytest.fixture
+def _muon_cpu_mesh(tmp_path):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    owns_process_group = not dist.is_initialized()
+    if owns_process_group:
+        dist.init_process_group("gloo", init_method=(tmp_path / "muon-store").as_uri(), rank=0, world_size=1)
+    try:
+        yield init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
+    finally:
+        if owns_process_group:
+            dist.destroy_process_group()
+
+
 @requires_npu
-def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
+def test_muon_checkpoint_roundtrip_steps_on_compute_device(_muon_cpu_mesh) -> None:
     """Save -> fresh optimizer -> real load_state_dict -> step again.
 
     Exercises the production restore chain: PyTorch's load cast sends the
@@ -254,24 +280,12 @@ def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
     ``step()`` re-validates the momentum storage layout before the bucket
     pipeline runs.
     """
-    import os
-    import socket
-
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Replicate, distribute_tensor
     from torchtitan.distributed.flex_shard.optimizer_reshard import BucketConfig, ComputeLayout, Owned
 
     from torchtitan_npu.extensions.cpu_offload.cpu_offload_muon import build_cpu_offload_distributed_muon
 
-    if not dist.is_initialized():
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(port))
-        dist.init_process_group(backend="gloo", rank=0, world_size=1)
-    mesh = init_device_mesh("cpu", mesh_shape=(1,), mesh_dim_names=("dp_shard",))
+    mesh = _muon_cpu_mesh
     device = torch.device("npu", torch_npu.npu.current_device())
 
     def make_parameter():
@@ -288,9 +302,7 @@ def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
         return build_cpu_offload_distributed_muon(
             [{"params": [parameter], "param_names": ["weight"]}],
             staging=staging,
-            compute_sharding_by_fqn={
-                "weight": ComputeLayout(shardings_by_mesh_axis={"dp_shard": Owned()})
-            },
+            compute_sharding_by_fqn={"weight": ComputeLayout(shardings_by_mesh_axis={"dp_shard": Owned()})},
             bucket_configs=[BucketConfig(patterns=("weight",), name="test")],
             offload_states=False,
             lr=1e-2,
@@ -326,3 +338,9 @@ def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
     restored_optimizer._staging.wait()
     momentum = restored_optimizer.state[restored_parameter]["momentum_buffer"]
     assert momentum.to_local().device.type == "npu"
+
+    # Leave no initialized WORLD behind: later tests (e.g. the auto-overlap
+    # scheduler) branch on ``dist.is_initialized()`` and a leaked group would
+    # flip them into their initialized-code paths without a matching runtime.
+    if dist.is_initialized():
+        dist.destroy_process_group()

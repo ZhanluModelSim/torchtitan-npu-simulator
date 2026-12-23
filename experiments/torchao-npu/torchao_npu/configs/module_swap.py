@@ -7,19 +7,22 @@
 
 __all__ = ["ModuleSwapConfig"]
 
-from dataclasses import dataclass
-from typing import ClassVar
+from dataclasses import dataclass, field
 
+from torchao.core.config import AOBaseConfig
 from torchao.quantization.qat import QATConfig, QATStep
+from torchao.quantization.qat.fake_quantize_config import FakeQuantizeConfigBase
 
 
-@dataclass(kw_only=True, slots=True)
+# ``slots=True`` must not come back: ConfigJSONEncoder serializes AOBaseConfig
+# subclasses via ``__dict__``, so slot-stored fields silently encode as ``{}``.
+@dataclass(kw_only=True)
 class ModuleSwapConfig(QATConfig):
     """Base config for transforms which replace a module's forward behavior."""
 
-    base_config: ClassVar[None] = None
-    activation_config: ClassVar[None] = None
-    weight_config: ClassVar[None] = None
+    base_config: AOBaseConfig | None = field(default=None, init=False, repr=False, compare=False)
+    activation_config: FakeQuantizeConfigBase | None = field(default=None, init=False, repr=False, compare=False)
+    weight_config: FakeQuantizeConfigBase | None = field(default=None, init=False, repr=False, compare=False)
     step: QATStep = QATStep.PREPARE
 
     def __post_init__(self) -> None:

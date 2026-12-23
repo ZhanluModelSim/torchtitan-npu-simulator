@@ -20,13 +20,13 @@ from torchtitan_npu.models.deepseek_v4_1 import model_registry
 from torchtitan_npu.models.deepseek_v4_1.config_registry import (
     _v41_muon_profile,
     deepseek_v4_1_debugmodel_multimodal,
-    deepseek_v4_1_flash_40layers_16experts_multimodal,
+    deepseek_v4_1_flash_40layers_24experts_multimodal,
 )
 
 
 @pytest.fixture(scope="module")
 def spec():
-    return model_registry("deepseek_v4_1_flash_40layers_16experts_vision")
+    return model_registry("deepseek_v4_1_flash_40layers_24experts_multimodal")
 
 
 @pytest.fixture(scope="module")
@@ -41,7 +41,7 @@ def layouts(profile):
 
 class TestDefaultRecipe:
     def test_default_is_adamw(self):
-        cfg = deepseek_v4_1_flash_40layers_16experts_multimodal()
+        cfg = deepseek_v4_1_flash_40layers_24experts_multimodal()
         assert cfg.optimizer.name == "AdamW"
         assert [group.optimizer_name for group in cfg.optimizer.param_groups] == ["SparseAdam", "AdamW"]
 
@@ -101,8 +101,8 @@ class TestMuonPlacement:
         for fqn in (
             "layers.0.attention.wq_a.weight",
             "layers.0.attention.wkv.weight",
-            "layers.1.engram.gate.wkv",
-            "layers.14.engram.gate.wkv",
+            "layers.1.engram.gate.wkv.weight",
+            "layers.14.engram.gate.wkv.weight",
             "layers.0.moe.router.gate.weight",
             "layers.0.hc_attn_pre.hc_fn",
         ):
@@ -180,7 +180,7 @@ class TestRealModelReconciliation:
             prefix = f"layers.{layer_id}.engram"
             for suffix, expected in (
                 ("table.weight", "SparseAdam"),
-                ("gate.wkv", "DistMuon"),
+                ("gate.wkv.weight", "DistMuon"),
                 ("gate.q_weight", "AdamW"),
                 ("gate.k_weight", "AdamW"),
             ):

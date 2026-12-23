@@ -36,7 +36,7 @@ def set_deepseek_v3_2_sharding_config(
     set_decoder_sharding_config(config, enable_sp=enable_sp)
     for layer_cfg in config.layers:
         _set_deepseek_v3_layer_sharding(layer_cfg, enable_sp=enable_sp, enable_ep=enable_ep)
-        _apply_v3_2_attention_sharding(layer_cfg.attention, enable_sp=enable_sp)
+        _apply_v3_2_attention_sharding(layer_cfg.attention)
 
     if config.mtp_layers:
         _set_deepseek_v3_mtp_sharding(
@@ -45,14 +45,18 @@ def set_deepseek_v3_2_sharding_config(
             enable_ep=enable_ep,
         )
         for mtp_layer_cfg in config.mtp_layers:
-            _apply_v3_2_attention_sharding(mtp_layer_cfg.attention, enable_sp=enable_sp)
+            _apply_v3_2_attention_sharding(mtp_layer_cfg.attention)
 
 
-def _apply_v3_2_attention_sharding(
-    attention: Attention.Config,
-    *,
-    enable_sp: bool,
-) -> None:
+def _apply_v3_2_attention_sharding(attention: Attention.Config) -> None:
+    # The shared MLA rule gathers the sequence-sharded activation by its
+    # forward argument name, which is x_BLD in this attention implementation.
+    sharding = attention.sharding_config
+    assert sharding is not None
+    assert sharding.in_src_shardings is not None and sharding.in_dst_shardings is not None
+    sharding.in_src_shardings["x_BLD"] = sharding.in_src_shardings.pop("x")
+    sharding.in_dst_shardings["x_BLD"] = sharding.in_dst_shardings.pop("x")
+
     # ``w_uk`` and ``w_uv`` store independent per-head matrices flattened
     # across head and output dimensions, so TP shards their row dimension.
     attention.w_uk.sharding_config = ShardingConfig(
@@ -64,24 +68,25 @@ def _apply_v3_2_attention_sharding(
 
     # Indexer projections and normalization.
     indexer_cfg = attention.indexer
-    indexer_cfg.wq_b.sharding_config = ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.S(0))},
-    )
-    indexer_cfg.wk.sharding_config = ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-    )
-    indexer_cfg.weights_proj.sharding_config = ShardingConfig(
-        state_shardings={"weight": dense_param_placement(tp=spmd.R)},
-    )
-    indexer_cfg.k_norm.sharding_config = ShardingConfig(
-        state_shardings={
-            "weight": dense_param_placement(tp=spmd.R),
-            "bias": dense_param_placement(tp=spmd.R),
-        },
-    )
-    indexer_cfg.rope.sharding_config = ShardingConfig(
-        state_shardings={"cache": dense_param_placement(tp=spmd.R)},
-    )
+    if indexer_cfg is not None:
+        indexer_cfg.wq_b.sharding_config = ShardingConfig(
+            state_shardings={"weight": dense_param_placement(tp=spmd.S(0))},
+        )
+        indexer_cfg.wk.sharding_config = ShardingConfig(
+            state_shardings={"weight": dense_param_placement(tp=spmd.R)},
+        )
+        indexer_cfg.weights_proj.sharding_config = ShardingConfig(
+            state_shardings={"weight": dense_param_placement(tp=spmd.R)},
+        )
+        indexer_cfg.k_norm.sharding_config = ShardingConfig(
+            state_shardings={
+                "weight": dense_param_placement(tp=spmd.R),
+                "bias": dense_param_placement(tp=spmd.R),
+            },
+        )
+        indexer_cfg.rope.sharding_config = ShardingConfig(
+            state_shardings={"cache": dense_param_placement(tp=spmd.R)},
+        )
 
     # The MQA inner attention has one K/V head, which remains replicated on TP.
     inner_cfg = attention.inner_attention
@@ -114,6 +119,8 @@ def _apply_v3_2_attention_sharding(
     indexer_loss_cfg = (
         attention.inner_attention.indexer_loss  # pyrefly: ignore [missing-attribute]
     )
+    if indexer_loss_cfg is None:
+        return
     indexer_loss_cfg.sharding_config = ShardingConfig(
         state_shardings={"instance_acc": dense_param_placement(tp=spmd.I)},
         in_src_shardings={

@@ -223,6 +223,8 @@ class RopeGeometry:
 
 
 class RotaryEmbedding(Module):
+    inv_freq: torch.Tensor
+
     # yarn_scale cache is shared across all ISA layers (identical config);
     # the 8M-context entry would be ~33MB, so the reference caches one copy.
     _yarn_cache: ClassVar[dict[tuple[float, int, int], torch.Tensor]] = {}
@@ -259,6 +261,14 @@ class RotaryEmbedding(Module):
     def forward(self, seq_len, device):
         if seq_len > self.max_seq_len:
             raise ValueError(f"seq_len({seq_len}) exceeds max_seq_len({self.max_seq_len})")
+        # One cos/sin table per (seq_len, device): the ISA layers call this
+        # per forward, and re-deriving arange/outer/cos/sin per call left the
+        # same eager table fragments next to the fused npu_rotary_mul apply.
+        cache = self.__dict__.setdefault("_table_cache", {})
+        key = (seq_len, str(device))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         t = torch.arange(seq_len, device=device).float()
         inv_freq = self.inv_freq.to(device)
         if seq_len > self.original_max_seq_len:
@@ -268,7 +278,9 @@ class RotaryEmbedding(Module):
         else:
             freqs = torch.outer(t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos(), emb.sin()
+        table = (emb.cos(), emb.sin())
+        cache[key] = table
+        return table
 
 
 # ============================================================================
@@ -712,7 +724,9 @@ if _register_autograd_function is not None:  # pragma: no branch
         """
 
         @staticmethod
-        def forward(ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore [bad-override]
+        def forward(  # pyrefly: ignore [bad-override]
+            ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor
+        ) -> torch.Tensor:
             ctx.save_for_backward(scaled_aux)
             return carrier
 
@@ -733,7 +747,9 @@ else:  # pragma: no cover
 
     class _ZLossInjection(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore [bad-override]
+        def forward(  # pyrefly: ignore [bad-override]
+            ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor
+        ) -> torch.Tensor:
             ctx.save_for_backward(scaled_aux)
             return carrier
 
@@ -1053,6 +1069,7 @@ class PolynomialRollingHash(Module):
     """
 
     BASE = 257
+    multipliers: torch.Tensor
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -1090,6 +1107,8 @@ class PolynomialRollingHash(Module):
 
 class MultiHeadHashTable(Module):
     """Multi-order n-gram hash lookup table: per-head offset segments."""
+
+    head_offsets: torch.Tensor
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -1137,7 +1156,7 @@ class _System3HostLookup(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
+    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):  # pyrefly: ignore [bad-override]
         if table._ep_size > 1:
             rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh.get_group())
             ctx.distributed = True
@@ -1295,9 +1314,11 @@ class System3HostHashTable(MultiHeadHashTable):
             self._ep_rank = 0
             self._ep_size = 1
             return
-        rows = self.weight.shape[0]
-        if rows % ep_size != 0:
-            raise ValueError(f"Engram hash table has {rows} physical rows, not divisible by its EP degree {ep_size}.")
+        # Physical rows need not divide the EP mesh (owner-approved padding
+        # policy, 2026-12-08): trailing pad rows exist only on the last
+        # shards and stay unreachable — hash ids are bounded by the
+        # per-head capacity space and owner-local sparse gradients never
+        # touch them.
         # Keep weight out of generic SpmdLayout distribution. Hash metadata is
         # still parallelized by the inherited sharding config.
         global_weight = self._parameters.pop("weight")
@@ -1305,7 +1326,7 @@ class System3HostHashTable(MultiHeadHashTable):
         try:
             super().parallelize(parallel_dims)
         finally:
-            local_rows = global_weight.shape[0] // ep_size
+            local_rows = -(-global_weight.shape[0] // ep_size)
             local_weight = nn.Parameter(
                 torch.empty(
                     local_rows,
@@ -1570,13 +1591,28 @@ class EngramModule(Module):
         # rmsnorm_ssr static gate: RMSNorm dot -> signed sqrt -> sigmoid ->
         # static token mask (positions without a token id, id == 0, inject
         # no memory).
-        q = self.q_norm(self.query_proj(self.input_norm(hidden_states)))
-        k = self.k_norm(self.key_proj(mem))
+        x_proj = self.query_proj(self.input_norm(hidden_states))
+        return self._gate(x_proj, self.key_proj(mem), self.value_proj(mem), input_ids).to(hidden_states.dtype)
+
+    def _gate(self, x_proj, table_proj, value_proj, input_ids):
+        """rmsnorm_ssr static gate over the projected engram streams.
+
+        ``x_proj``/``table_proj``/``value_proj`` are the pre-norm projected
+        query/key/value streams; returns the unrounded gated value stream in
+        the projected-stream dtype. The fused capture boundary replaces this
+        method wholesale with the same math (fp32-internal gate math, result
+        rounded back to the stream dtype by the caller).
+        """
+        q = self.q_norm(x_proj)
+        k = self.k_norm(table_proj)
         dot = (q * k).sum(dim=-1, keepdim=True) * self.scale
         gate = torch.sigmoid(dot.sign() * dot.abs().sqrt())
         gate = gate * (input_ids != 0).unsqueeze(-1).to(gate.dtype)
 
-        out = self.output_norm(self.value_proj(mem))
+        out = self.output_norm(value_proj)
+        # V4.1 engram convention: the fp32 host-resident table and the gate
+        # math stay fp32-internal; the caller rounds the product back to the
+        # stream dtype so the lookup does not promote the residual chain.
         return gate * out
 
 
@@ -1651,8 +1687,11 @@ class HyperConnectionBlock(Module):
         mix = self.sinkhorn(self.mix_weights)
         # Eager einsum would promote the bf16 activations with the fp32 mix
         # matrix to fp32 math; state the promotion explicitly so the Meta
-        # capture sees one dtype.
-        mixed = torch.einsum("bshd,ho->bsod", expanded.float(), mix.float())
+        # capture sees one dtype. Like the V4.1 fused HcPre (fp32-internal
+        # math, ``.to(x.dtype)`` return), the fp32 accumulation is kept but
+        # the result rounds back to the stream dtype so the residual chain
+        # stays bf16 under the fsdp2 param_dtype view.
+        mixed = torch.einsum("bshd,ho->bsod", expanded.float(), mix.float()).to(x.dtype)
         merged = mixed.reshape(b, s, self.hc_mult * self.branch_dim)
         return residual + self.post_norm(self.contract(merged))
 
@@ -1819,7 +1858,7 @@ class ImageEncoder(Module):
         self.patch_embed = config.patch_embed.build()
         self.max_patches = config.max_patches
         self.pos_embed = nn.Parameter(torch.zeros(1, config.max_patches, config.patch_embed.out_channels))
-        self._pos_embed_sharding = config.pos_embed_sharding
+        self._sharding_config = config.pos_embed_sharding
         self.blocks = nn.ModuleList([block.build() for block in config.blocks])
         self.norm = config.norm.build()
 
@@ -1865,7 +1904,7 @@ class AudioEncoder(Module):
         self.stem_act2 = GELU(GELU.Config())
         self.max_frames = config.max_frames
         self.pos_embed = nn.Parameter(torch.zeros(1, config.max_frames, config.stem_conv1.out_channels))
-        self._pos_embed_sharding = config.pos_embed_sharding
+        self._sharding_config = config.pos_embed_sharding
         self.blocks = nn.ModuleList([block.build() for block in config.blocks])
         self.norm = config.norm.build()
 
@@ -1947,7 +1986,7 @@ class HapticEncoder(Module):
         self.stem_act = GELU(GELU.Config())
         self.max_frames = config.max_frames
         self.pos_embed = nn.Parameter(torch.zeros(1, config.max_frames, config.stem_conv.out_channels))
-        self._pos_embed_sharding = config.pos_embed_sharding
+        self._sharding_config = config.pos_embed_sharding
         self.blocks = nn.ModuleList([block.build() for block in config.blocks])
         self.norm = config.norm.build()
 
@@ -2005,6 +2044,12 @@ class ModalityEncoder(Module):
 
     def encode(self, modality: str, x) -> torch.Tensor:
         """Returns [b, L_m, hidden_size] for one modality segment."""
+        # Raw modality payloads arrive as fp32 data; without a cast they would
+        # promote the whole encoder chain (and then the segment concat) to
+        # fp32, defeating the fsdp2 bf16 param view. Cast at the entry to the
+        # projection weight dtype (bf16 under the param_dtype view, fp32 in
+        # pure-fp32 runs); encoders keep fp32-internal/cast-back math.
+        x = x.to(self.modality_projs[modality].weight.dtype)
         if modality == "image":
             z = self.image_encoder(x)  # pyrefly: ignore [missing-attribute]
         elif modality == "audio":
@@ -2274,7 +2319,7 @@ class System3Model(Decoder):
         full_labels = torch.full((b, s_total), -100, dtype=labels.dtype, device=device)
         full_labels[:, s_total - s_text :] = labels
         positions = torch.arange(s_total, device=device).unsqueeze(0).expand(b, -1)
-        kwargs = dict(extra_inputs)
+        kwargs: dict[str, object] = dict(extra_inputs)
         kwargs.update(modality_kwargs)
         kwargs.update({"layout": layout, "positions": positions})
         return tokens, full_labels, kwargs

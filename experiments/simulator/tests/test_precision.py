@@ -124,7 +124,7 @@ def test_default_mixed_precision_reduce_is_bfloat16():
     from torchtitan_simulator.config import PRESET_FACTORIES
 
     for preset in PRESET_FACTORIES:
-        prepared = prepare_config(SimulationConfig(config=preset))
+        prepared = prepare_config(SimulationConfig(config=preset, seq_len=32))
         assert prepared.trainer.training.mixed_precision_reduce == "bfloat16"
 
 

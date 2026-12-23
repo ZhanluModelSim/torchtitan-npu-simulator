@@ -51,7 +51,7 @@ def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
-    """Build the SLA2 + Multi-Head-MoE debug trainer through the main package.
+    """Build the BSA + Multi-Head-MoE debug trainer through the main package.
 
     The family has no MTP modules, so the shared factory argument is rejected
     explicitly.
@@ -64,7 +64,7 @@ def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
-    """Head-parallel variant of the SLA2 + Multi-Head-MoE debug trainer.
+    """Head-parallel variant of the BSA + Multi-Head-MoE debug trainer.
 
     Same debug geometry; the MoE layers swap to ``HeadParallelMultiHeadMoE``
     (static head-ownership all-to-alls instead of token-choice dispatch).
@@ -73,6 +73,48 @@ def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
         raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
     from torchtitan_npu.models.multi_head_moe.config_registry import (
         multi_head_moe_debugmodel_head_parallel as _factory,
+    )
+
+    return _factory()
+
+
+def multi_head_moe_magi_extend_1t(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t as _factory,
+    )
+
+    return _factory()
+
+
+def multi_head_moe_magi_extend_1t_head_parallel(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Head-Parallel Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t_head_parallel as _factory,
+    )
+
+    return _factory()
+
+
+def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
+    """BSA + Multi-Head-MoE trainer at the published 2.5T preview geometry."""
+    if num_mtp_layers:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import multi_head_moe_2p5t as _factory
+
+    return _factory()
+
+
+def multi_head_moe_2p5t_head_parallel(*, num_mtp_layers: int = 0):
+    """Head-parallel variant of the 2.5T-geometry BSA + Multi-Head-MoE trainer."""
+    if num_mtp_layers:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_2p5t_head_parallel as _factory,
     )
 
     return _factory()
@@ -96,6 +138,10 @@ def deepseek_v4_1_debugmodel_text(*, num_mtp_layers: int = 0):
     return _deepseek_v4_1_trainer_config("deepseek_v4_1_debugmodel_text", num_mtp_layers=num_mtp_layers)
 
 
+def deepseek_v4_1_flash_text(*, num_mtp_layers: int = 0):
+    return _deepseek_v4_1_trainer_config("deepseek_v4_1_flash_text", num_mtp_layers=num_mtp_layers)
+
+
 def deepseek_v4_pro_20t(*, num_mtp_layers=0):
     from torchtitan_npu.models.deepseek_v4 import _make_v4_config
     from torchtitan_npu.models.deepseek_v4.config_registry import _dsv4_optimizer_config, deepseek_v4_pro
@@ -111,8 +157,7 @@ def deepseek_v4_pro_20t(*, num_mtp_layers=0):
         q_lora_rank=2304,
         o_lora_rank=1536,
         n_groups=16,
-        # Legacy ratio 0 means no compressed stream; native layout uses 1.
-        compress_ratios=tuple([128, 4] * 47 + [128, 1]),
+        compress_ratios=(128, 4) * 47 + (128, 0),
         window_size=128,
         norm_eps=1e-6,
         index_n_heads=64,
@@ -195,3 +240,37 @@ def glm5_next(*, num_mtp_layers: int = 0):
 
 def glm5_next_910b_test(*, num_mtp_layers: int = 0):
     return _glm5_next_trainer_config("glm5_next_910b_test", num_mtp_layers=num_mtp_layers)
+
+
+def _omni_host_trainer(trainer):
+    from torchtitan.components.optimizer import ParamGroupConfig
+
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+
+    model = trainer.model_spec.model
+    model.geometry = replace(model.geometry, host_engram=True)
+    adamw = trainer.optimizer
+    tables = ParamGroupConfig(
+        pattern=r".*\.mem\.table\.weight$",
+        optimizer_name="SparseAdam",
+        optimizer_kwargs={"lr": 8e-4},
+    )
+    trainer.optimizer = HostSparseOptimizersContainer.Config(
+        name="AdamW",
+        param_groups=[tables, *adamw.param_groups],
+        implementation=adamw.implementation,
+        optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
+    )
+    return trainer
+
+
+def omni100t_dsa_tiny_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa_tiny
+
+    return _omni_host_trainer(omni100t_dsa_tiny(num_mtp_layers=num_mtp_layers))
+
+
+def omni100t_dsa_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa
+
+    return _omni_host_trainer(omni100t_dsa(num_mtp_layers=num_mtp_layers))

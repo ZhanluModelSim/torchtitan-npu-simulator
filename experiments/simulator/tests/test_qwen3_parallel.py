@@ -123,6 +123,7 @@ def test_qwen3_parallel_capture_matches_independent_shards_and_fused_kernels(wor
 
     nodes = {node.op_id: node for template in workload.step_templates.values() for node in template.nodes.values()}
     if tp > 1:
+
         def _module(event):
             return event.module_path.replace("._checkpoint_wrapped_module", "")
 

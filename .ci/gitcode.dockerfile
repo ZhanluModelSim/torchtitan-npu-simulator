@@ -37,7 +37,7 @@ RUN test "$(uname -m)" = "aarch64" \
     && python3 -m pip install --no-cache-dir --prefer-binary --retries 10 --timeout 120 \
         -r /tmp/requirements_without_torch_npu.txt \
         -r /tmp/requirements-dev.txt \
-    && { grep '^--find-links[[:space:]]' /tmp/requirements.txt > /tmp/torch_npu_requirement.txt || true; } \
+    && { grep '^--find-links[[:space:]].*torch-npu' /tmp/requirements.txt > /tmp/torch_npu_requirement.txt || true; } \
     && grep -E '^torch_npu[[:space:]]*(@|==)' /tmp/requirements.txt >> /tmp/torch_npu_requirement.txt \
     && test -s /tmp/torch_npu_requirement.txt \
     && python3 -m pip install --no-cache-dir --no-deps --retries 10 --timeout 120 \

@@ -105,15 +105,19 @@ class _FakeSparseMesh:
 def _reset_registry(ep_process_group):
     meshes = ep_process_group._EP_MESHES.copy()
     sparse_meshes = ep_process_group._SPARSE_MESHES.copy()
+    dense_transforms = ep_process_group._DENSE_MESH_TRANSFORMS.copy()
     ep_process_group._EP_MESHES.clear()
     ep_process_group._SPARSE_MESHES.clear()
     ep_process_group._DEEPEP_GROUPS.clear()
+    ep_process_group._DENSE_MESH_TRANSFORMS.clear()
     yield
     ep_process_group._EP_MESHES.clear()
     ep_process_group._SPARSE_MESHES.clear()
     ep_process_group._DEEPEP_GROUPS.clear()
+    ep_process_group._DENSE_MESH_TRANSFORMS.clear()
     ep_process_group._EP_MESHES.update(meshes)
     ep_process_group._SPARSE_MESHES.update(sparse_meshes)
+    ep_process_group._DENSE_MESH_TRANSFORMS.extend(dense_transforms)
 
 
 def test_ep1_and_fake_groups_are_not_rebuilt(ep_process_group, monkeypatch):
@@ -373,3 +377,20 @@ def test_sparse_registration_reuses_cached_mesh(ep_process_group, monkeypatch):
     second = ep_process_group._replace_sparse_ep_mesh(source_mesh)
 
     assert first is second
+
+
+def test_registered_dense_mesh_transform_is_applied_once(ep_process_group):
+    calls = []
+
+    def transform(mesh):
+        calls.append(mesh)
+        return f"{mesh}-transformed"
+
+    ep_process_group.register_dense_mesh_transform(transform)
+    ep_process_group.register_dense_mesh_transform(transform)
+
+    spmd_types = sys.modules["torchtitan.distributed.spmd_types"]
+    spmd_types.set_spmd_meshes(dense_mesh="dense", sparse_mesh=None)
+
+    assert calls == ["dense"]
+    assert ep_process_group._registered["dense_mesh"] == "dense-transformed"

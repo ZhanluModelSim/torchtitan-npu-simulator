@@ -75,6 +75,8 @@ class Compressor(Module):
         x_BLD: torch.Tensor,
         positions_BL: torch.Tensor,
         cmp_k: torch.Tensor | None = None,
+        *,
+        attention_metadata=None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Args:
             x: Hidden states of shape ``[B, L, D]``.
@@ -99,6 +101,8 @@ class Compressor(Module):
         if not self.is_source:
             return cmp_k, None
 
+        del attention_metadata
+
         ratio = self.compress_ratio
         seqlen = x_BLD.size(1)
         if seqlen % ratio != 0:
@@ -119,4 +123,8 @@ class Compressor(Module):
         # selects each group's first token.  The latent is one rank-2 head; the rope
         # rotates rank-3 [B, N, 1, H].
         rotated_BLD = self.rope(latent_BLD.unsqueeze(2), positions=positions_BL[..., ::ratio]).squeeze(2)
-        return rotated_BLD, latent_BLD
+        return self._post_rotate_main_kv(rotated_BLD), latent_BLD
+
+    def _post_rotate_main_kv(self, main_kv: torch.Tensor) -> torch.Tensor:
+        """Post-process a source layer's rotated main KV before any CP gather."""
+        return main_kv

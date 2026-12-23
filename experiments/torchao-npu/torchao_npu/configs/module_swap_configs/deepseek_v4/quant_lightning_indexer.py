@@ -39,15 +39,18 @@ def quant_mode_for_config(config: MXQuantizeConfig | HiF8QuantizeConfig | FP8Qua
 
     for config_type, elem_dtype, quant_mode, dynamic_quant_mode in _LI_QUANT_MODE_TABLE:
         if isinstance(config, config_type) and config.elem_dtype == elem_dtype:
-            if dynamic_quant_mode is not None and config.quant_mode != dynamic_quant_mode:
-                raise ValueError(f"LI quant_mode={quant_mode} requires dynamic quant_mode={dynamic_quant_mode!r}")
+            if dynamic_quant_mode is not None:
+                # Only the FP8 and HiF8 table rows have a dynamic quant mode.
+                assert not isinstance(config, MXQuantizeConfig)
+                if config.quant_mode != dynamic_quant_mode:
+                    raise ValueError(f"LI quant_mode={quant_mode} requires dynamic quant_mode={dynamic_quant_mode!r}")
             return quant_mode
     if isinstance(config, MXQuantizeConfig):
         raise ValueError("DeepSeekV4QuantLightningIndexerConfig does not support this MX element dtype")
     raise TypeError(f"Unsupported LI quantization config: {type(config).__name__}")
 
 
-@dataclass(kw_only=True, slots=True)
+@dataclass(kw_only=True)
 class DeepSeekV4QuantLightningIndexerConfig(ModuleSwapConfig):
     """Q/K quantization strategy for QuantLightningIndexerV2.
 
@@ -66,8 +69,6 @@ class DeepSeekV4QuantLightningIndexerConfig(ModuleSwapConfig):
     input_adapter: Annotated[Callable | None, tyro.conf.Suppress] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        # ``slots=True`` recreates the dataclass class, so use an explicit
-        # base call instead of zero-argument ``super()``.
         ModuleSwapConfig.__post_init__(self)
         if type(self.query_config) is not type(self.key_config):
             raise ValueError("query_config and key_config must use the same config type")

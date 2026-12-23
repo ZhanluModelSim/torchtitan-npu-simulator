@@ -18,12 +18,22 @@
 
 新增或迁移代码先读取[架构边界](docs/architecture.md)及目标目录的 `AGENTS.md`。当前自动导入顺序为 `patches → config → extensions → ops`；`patches → extensions` 是后续收敛目标。extensions 可以依赖 patches；patches 不得新增对 extensions 的依赖。
 
+TorchFT 遗言 service 与 worker 控制实现归入对应 extension；仓库 launcher 使用普通 torchrun，不承担进程监督或重新拉起。集成测试通过标准 runner 注册，验证机专用审计工具留在仓库外。
+
+`extensions/torchtitan/config/override.py` 是 `apply_overrides` 配置观察包装的唯一 owner，在 EP process-group 扩展之后、trainer 扩展之前激活，并刷新已加载的 config、trainer、TorchFT 同名捕获绑定。它委托 `patches/torchtitan/config/override.py` 中的 TorchTitan v0.3.0 补丁执行替换并合并 `[Override]` 成功日志，在扩展里保留零命中候选、解析失败/冲突分类以及最终 Config owner、量化和几何汇总。`[Override configured]` 仅表示构建前选定实现，不表示设备 kernel 已执行；不修改工厂执行次数或张量计算。
+
 ## 上游与验证
 
 `requirements.txt` 声明 torchtitan 版本，`.ci/setup_torchtitan.sh` 从该版本推导对应 tag。更新版本时同步核对 patch 目标、接口和测试。
 
-完整 lint、测试分层和数值验证要求见[完整开发指南](.agents/AGENTS.md)及[测试规则](tests/AGENTS.md)。`gitcode-pr` 与 `gitcode-pipeline` 是已安装相应 skill 时的可选工作流；仓库本身不提供这些 skill。
+完整 lint、测试分层和数值验证要求见[完整开发指南](.agents/AGENTS.md)及[测试规则](tests/AGENTS.md)。创建或更新 GitCode PR 使用 `.agents/skills/submit-pr/`；如果同时安装 `gitcode-pr`，以 `.agents/skills/submit-pr/` 的模板和流程为准。`gitcode-pipeline` 是已安装时的可选流水线 workflow。
 
 ## 工作区公共开发建议
 
 参与 SimWorkspace 跨仓开发时参考[Python 开发与验收规范](https://github.com/ZhanluModelSim/sim-workspace/blob/main/.agents/standards/python-development.md)，统一明确类型、窄接口、必要注释、边界校验、分层测试与独立审查习惯。本仓仍以本地开发指南和目录规则为准，保留现有 120 列 Ruff 与 pre-commit 工具链，不套用新仓的 100 列配置或强制迁移工程布局。公共规范不构成安装或运行依赖。
+
+## 多 worktree 会话卫生（2026-12-08）
+
+- 共享仓的多 worktree **禁用 `git stash`**（stash 栈跨 worktree 共享，并行会话会互相吞掉改动）；用独立分支。
+- 多后台 `docker exec` 必须逐条内联 env（`VAR=x cmd1 & cmd2 &` 会把赋值困进第一个子 shell，后续作业拿空 PYTHONPATH，editable finder 会解析到 -sys2 旧 checkout——用 traceback 路径与 config.py 行号判别）。
+- 交付 run 记录模块解析溯源：`python3 -c "import torchtitan_simulator; print(torchtitan_simulator.__file__)"` 等三仓实际路径。

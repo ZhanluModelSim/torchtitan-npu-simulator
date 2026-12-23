@@ -38,15 +38,14 @@ SPMD_BACKEND="spmd_types"
 # Training
 # Retain the validated eager / Muon / FullAC resource crop.
 SEQ_LEN=4096
-MBS=1
-GBS=8
+MBS="${MBS:-1}"
+GBS="${GBS:-64}"
 STEPS=40
 
 # Debug
 USE_GOLDEN="${USE_GOLDEN:-0}"
 DEBUG_ARGS="
     --debug.print-config
-    --debug.moe-force-load-balance
 "
 
 # HF assets
@@ -74,7 +73,7 @@ PARALLELISM_ARGS="
     --parallelism.context-parallel-degree ${CP}
     --parallelism.pipeline-parallel-degree ${PP}
     --parallelism.fsdp-reshard-after-forward always
-    --parallelism.context-parallel-load-balancer None
+    --parallelism.context-parallel-load-balancer doc_chunk
     --parallelism.enable-sequence-parallel
 "
 
@@ -118,9 +117,11 @@ CHECKPOINT_ARGS="
 # Profiler
 PROFILER_ARGS="
     --profiler.no-enable-profiling
-    --profiler.profile-freq 10
-    --profiler.profiler-active 10
-    --profiler.profiler-warmup 0
+    --profiler.save-traces-folder profiling_path
+    --profiler.extension.enable-online-parse
+    --profiler.extension.profiler-start 6
+    --profiler.extension.profiler-end 7
+    --profiler.extension.profile-ranks 0
 "
 
 # Communication
@@ -146,25 +147,39 @@ OPTIMIZER_ARGS="
 OPTIMIZER_OVERRIDES="${OPTIMIZER_OVERRIDES-torchtitan_npu.override.common.optimizer.swap_optimizer}"
 
 # The text-rope entry is a hardware choice: A3 defaults to asc_complex; the A5
-# wrapper supplies asc_partial through the same CLI_OVERRIDES channel. Set the
-# default in both branches so `set -u` never sees it unbound.
+# wrapper supplies asc_partial through the same CLI_OVERRIDES channel. The fused
+# sparse attention, its selector, and the MoE token dispatcher also ride this
+# channel (the A5 wrapper substitutes asc_deepep), so a wrapper that already names
+# them does not add a second copy. Set the defaults in both branches so `set -u`
+# never sees them unbound.
 if [[ "${USE_GOLDEN}" == "1" ]]; then
     NPU_OPS_OVERRIDES=(torchtitan_npu.override.common.rope.workaround)
-    DEFAULT_TEXT_ROPE_OVERRIDE=""
+    DEFAULT_CLI_OVERRIDES=()
 else
-    DEFAULT_TEXT_ROPE_OVERRIDE="torchtitan_npu.override.common.rope.asc_complex"
+    DEFAULT_CLI_OVERRIDES=(
+        torchtitan_npu.override.common.rope.asc_complex
+        torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc
+        torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc
+        # MoE token dispatcher
+        torchtitan_npu.override.common.token_dispatcher.asc
+    )
     MHC_POST_OVERRIDE="${MHC_POST_OVERRIDE:-torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post}"
     NPU_OPS_OVERRIDES=(
         torchtitan_npu.override.common.rms_norm.asc
         torchtitan_npu.override.common.rope.asc_half_rotation
-        torchtitan_npu.override.common.token_dispatcher.asc
         ${MHC_POST_OVERRIDE}
     )
 fi
 
-# Wrapper defaults extend override.imports after the base targets.
-CLI_OVERRIDES="${CLI_OVERRIDES:-${DEFAULT_TEXT_ROPE_OVERRIDE}}"
+# Wrapper defaults extend override.imports after the base targets. A wrapper that
+# exports CLI_OVERRIDES replaces the default list, entry by entry.
+if [[ -n "${CLI_OVERRIDES:-}" ]]; then
+    read -r -a CLI_OVERRIDES <<< "${CLI_OVERRIDES}"
+else
+    CLI_OVERRIDES=("${DEFAULT_CLI_OVERRIDES[@]}")
+fi
 
+# To check performance under load-balanced MoE routing, append --debug.moe-force-load-balance.
 MODULE="${MODULE}" \
 CONFIG="${CONFIG}" \
 NGPU="${NGPU}" \
@@ -182,5 +197,6 @@ bash scripts/run_train.sh \
     $COMM_ARGS \
     $CHECKPOINT_ARGS \
     --override.imports "${NPU_OPS_OVERRIDES[@]}" $OPTIMIZER_OVERRIDES \
-    $CLI_OVERRIDES \
+    "${CLI_OVERRIDES[@]}" \
+    ${EXTRA_CLI_OVERRIDE:+"$EXTRA_CLI_OVERRIDE"} \
     "$@"

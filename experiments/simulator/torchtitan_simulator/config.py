@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
+from math import gcd
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -52,8 +53,8 @@ class SimulationConfig:
     output_formats: list[str] = field(default_factory=list)
     enable_fsdp_allgather_fp8: bool = False
     enable_ep_dispatch_fp8: bool = False
-    target_npu_device_type: str = "non_a5"
-    override_imports: list[str] | None = None
+    target_npu_device_type: str = "a5"
+    override_imports: list[str | tuple[str, dict[str, Any]]] | None = None
     data_parallel_replicate_degree: int = 1
     data_parallel_shard_degree: int = -1
     tensor_parallel_degree: int = 1
@@ -64,9 +65,17 @@ class SimulationConfig:
     memory_parameter_storage_dtype: str = ""
     memory_offload_ac_saved_tensors: bool = False
     memory_offload_optimizer_states: bool = False
-    # Opt-in virtual SLA2 branch fusions for multi_head_moe capture. Default
+    # Opt-in virtual BSA attention fusion for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
-    enable_sla2_fusion: bool = False
+    enable_bsa_fusion: bool = False
+    # Opt-in virtual fusion families for sys2mot capture (flash attention,
+    # rms_norm / rotary_mul boundaries, CSA2, engram, mHC, MoE helpers).
+    # Default off per the fusion switch policy; delivered tomls opt in.
+    enable_sys2mot_fusion: bool = False
+    enable_omni_fusion: bool = False
+    omni_absorb_router_scores: bool = False
+    omni_engram_residency: Literal["host", "npu"] | None = None
+    enable_omni_engram_prefetch: bool = False
     # Opt-in fused retrieval/linear-scan boundaries for block_diffusion
     # capture. Default off: the model runs its own tiled eager operators.
     enable_block_diffusion_fusion: bool = False
@@ -93,8 +102,18 @@ class SimulationConfig:
             raise ValueError("memory_offload_optimizer_states must be boolean")
         if type(self.kimi_k31_short_sparse) is not bool:
             raise ValueError("kimi_k31_short_sparse must be boolean")
-        if type(self.enable_sla2_fusion) is not bool:
-            raise ValueError("enable_sla2_fusion must be boolean")
+        if type(self.enable_bsa_fusion) is not bool:
+            raise ValueError("enable_bsa_fusion must be boolean")
+        if self.omni_engram_residency not in (None, "host", "npu"):
+            raise ValueError("omni_engram_residency must be host or npu")
+        if type(self.enable_omni_engram_prefetch) is not bool:
+            raise ValueError("enable_omni_engram_prefetch must be boolean")
+        if type(self.omni_absorb_router_scores) is not bool:
+            raise ValueError("omni_absorb_router_scores must be boolean")
+        if type(self.enable_omni_fusion) is not bool:
+            raise ValueError("enable_omni_fusion must be boolean")
+        if type(self.enable_sys2mot_fusion) is not bool:
+            raise ValueError("enable_sys2mot_fusion must be boolean")
         if type(self.enable_block_diffusion_fusion) is not bool:
             raise ValueError("enable_block_diffusion_fusion must be boolean")
         preset, separator, precision = self.config.rpartition("_baseline_")
@@ -234,6 +253,11 @@ _COMMON_OVERRIDES = [
     "torchtitan_npu.override.common.token_dispatcher.asc",
 ]
 
+_DSV32_SPARSE_OVERRIDE = "torchtitan_npu.override.deepseek_v3_2.sparse_attn.asc"
+_GLM52_SPARSE_OVERRIDE = "torchtitan_npu.override.glm5_2.sparse_attn.asc"
+_DSA_SPARSE_OVERRIDES = {"deepseek_v3_2": _DSV32_SPARSE_OVERRIDE, "glm5_2": _GLM52_SPARSE_OVERRIDE}
+
+
 _SYSTEM3_OVERRIDES = [
     # common.rms_norm.asc gates the simulator npu_rms_norm Meta bridge; the
     # recipe itself has no targets because system3 ships its own norm class.
@@ -249,41 +273,96 @@ _QWEN3_OVERRIDES = [
     # its autograd on Meta (see compat/attention.py).
     "torchtitan_npu.override.common.varlen_attention.asc",
 ]
+_QWEN3_CP_OVERRIDES = [
+    "torchtitan_npu.override.common.rms_norm.asc",
+    "torchtitan_npu.override.common.varlen_attention.asc_cp",
+]
 
 _DSV4_OVERRIDES = [
     *_COMMON_OVERRIDES,
     "torchtitan_npu.override.common.rope.asc_complex",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li_metadata",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata",
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
+    "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
     "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
     "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
 ]
+
+
+def override_target(entry: Any) -> str:
+    """Return the dotted override target string for a bare or parameterized import."""
+    return entry[0] if isinstance(entry, tuple) else entry
+
+
+def _dsv4_overrides(model: Any) -> list[str | tuple[str, dict[str, Any]]]:
+    layers = [*getattr(model, "layers", ()), *(getattr(model, "mtp_layers", None) or ())]
+    attention = layers[0].attention
+    sparse_kwargs: dict[str, int] = {
+        "num_heads": attention.n_heads,
+        "head_dim": attention.head_dim,
+    }
+    indexer = next((layer.attention.indexer for layer in layers if layer.attention.indexer is not None), None)
+    if indexer is not None:
+        sparse_kwargs["index_num_heads"] = indexer.num_index_heads
+        sparse_kwargs["index_head_dim"] = indexer.index_head_dim
+    return [
+        *_DSV4_OVERRIDES,
+        ("torchtitan_npu.override.deepseek_v4.sparse_attn.asc", sparse_kwargs),
+    ]
+
 
 _QWEN3_5_OVERRIDES = [
     *_COMMON_OVERRIDES,
     "torchtitan_npu.override.qwen3_5.gated_delta.npu",
 ]
+_QWEN3_5_CP_OVERRIDES = [
+    *_COMMON_OVERRIDES,
+    "torchtitan_npu.override.qwen3_5.varlen_attention.asc_cp",
+    "torchtitan_npu.override.qwen3_5.gated_delta.context_parallel",
+]
 
-# SLA2 uses the fused interleave RoPE like the DSV4 families; the rms_norm and
-# ASC MoE dispatcher entries reuse the shared common overrides. The SLA2 branch
+# BSA uses the fused interleave RoPE like the DSV4 families; the ASC MoE
+# dispatcher entries reuse the shared common overrides. The BSA attention
 # fusions are installed by runtime.configure_model, not through override.imports.
+# multi_head_moe ships its own local RMSNorm class (reference fp32 math), so
+# common.rms_norm.asc cannot reach it; the model-local override mirrors the
+# system3 AscSystem3RMSNorm precedent and only gates the Meta bridge below.
 _MULTI_HEAD_MOE_OVERRIDES = [
     *_COMMON_OVERRIDES,
     "torchtitan_npu.override.common.rope.asc_complex",
+    "torchtitan_npu.override.multi_head_moe.rms_norm.asc",
 ]
 
-# The production A3 text recipe (examples/deepseek_v4_1) enables rms_norm, the
-# ASC MoE dispatcher and the V4.1 MHC post-processing override; the CLI rope
-# default (asc_complex) applies after the ops list and wins over
-# rope.asc_half_rotation, so the capture uses what production actually runs.
-# The optimizer swap wrapper is trainer-level and stays out.
+# Match the production A5 text recipe (examples/deepseek_v4_1/*_a5.sh):
+# fused RMSNorm, MoE token dispatcher, partial RoPE, SwiGLU-Group for routed
+# and shared experts, mHC Sinkhorn + HcPost, and the fused SMLA +
+# LightningIndexer/SLIKG teacher pair. The optimizer swap wrapper is
+# trainer-level and stays out.
 _DSV4_1_OVERRIDES = [
     *_COMMON_OVERRIDES,
-    "torchtitan_npu.override.common.rope.asc_complex",
+    "torchtitan_npu.override.common.rope.asc_partial",
+    "torchtitan_npu.override.common.swiglu_group.asc",
+    "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
+    "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn",
     "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post",
+    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
 ]
+
+
+def _dsv4_1_overrides(model: Any) -> list[str | tuple[str, dict[str, Any]]]:
+    layers = getattr(model, "layers", ())
+    attention = layers[0].attention
+    sparse_kwargs: dict[str, int] = {
+        "num_heads": attention.n_heads,
+        "head_dim": attention.head_dim,
+    }
+    indexer = next((layer.attention.indexer for layer in layers if layer.attention.indexer is not None), None)
+    if indexer is not None:
+        sparse_kwargs["index_topk"] = indexer.index_topk
+        sparse_kwargs["index_num_heads"] = indexer.num_index_heads
+        sparse_kwargs["index_head_dim"] = indexer.index_head_dim
+    return [
+        *_DSV4_1_OVERRIDES,
+        ("torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc", sparse_kwargs),
+    ]
 
 
 def _optimizer_selection(simulation: SimulationConfig, trainer: Any) -> str:
@@ -305,15 +384,21 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
         if materialize and simulation.optimizer_name is not None and hasattr(optimizer, "name"):
             optimizer.name = simulation.optimizer_name
         return
-    if trainer.model_spec.name != "deepseek_v4" or getattr(optimizer, "_muon_profile", None) is None:
-        raise ValueError("Muon simulation requires a DeepSeek-V4 recipe with a native Muon profile")
+    if (
+        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1"}
+        or getattr(optimizer, "_muon_profile", None) is None
+    ):
+        raise ValueError("Muon simulation requires a DeepSeek-V4 or DeepSeek-V4.1 recipe with a native Muon profile")
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:
         raise ValueError("Muon simulation with quantized training is not supported")
     if getattr(optimizer, "muon_enable_hsdp_replica_dedup", False):
         raise ValueError("Muon simulation does not yet support HSDP replica dedup")
-    if any(entry.startswith("torchtitan_npu.override.common.optimizer.") for entry in trainer.override.imports):
+    if any(
+        override_target(entry).startswith("torchtitan_npu.override.common.optimizer.")
+        for entry in trainer.override.imports
+    ):
         raise ValueError("Muon simulation does not support native swap or virtual optimizer overrides")
     if not materialize:
         return
@@ -324,6 +409,8 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
 
 
 PRESET_FACTORIES = {
+    "deepseek_v3_2_smoke": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_smoke",
+    "deepseek_v3_2_full": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_671b",
     "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
     "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
@@ -337,22 +424,46 @@ PRESET_FACTORIES = {
     "deepseek_v4_pro": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_pro",
     "deepseek_v4_pro_20t": "torchtitan_simulator.presets.deepseek_v4_pro_20t",
     "qwen3_32b_smoketest": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b_smoketest",
+    "omni20t_tiny": "torchtitan_npu.models.omni100t.config_registry.omni20t_tiny",
+    "omni100t_dsa_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa_tiny",
+    "omni100t_dsa": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa",
+    "omni100t_dsa_tiny_host": "torchtitan_simulator.presets.omni100t_dsa_tiny_host",
+    "omni100t_dsa_host": "torchtitan_simulator.presets.omni100t_dsa_host",
+    "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",
     "system3_debugmodel_multimodal": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_multimodal",
     "system3_full_text": "torchtitan_npu.models.system3.config_registry.system3_full_text",
     "system3_full_multimodal": "torchtitan_npu.models.system3.config_registry.system3_full_multimodal",
+    "system3_preview40t_text": "torchtitan_npu.models.system3.config_registry.system3_preview40t_text",
+    "system3_preview40t_multimodal": "torchtitan_npu.models.system3.config_registry.system3_preview40t_multimodal",
+    "system3_preview40t_l20_multimodal": (
+        "torchtitan_npu.models.system3.config_registry.system3_preview40t_l20_multimodal"
+    ),
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
+    "deepseek_v4_1_flash_text": "torchtitan_simulator.presets.deepseek_v4_1_flash_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",
+    "multi_head_moe_magi_extend_1t": "torchtitan_simulator.presets.multi_head_moe_magi_extend_1t",
+    "multi_head_moe_magi_extend_1t_head_parallel": (
+        "torchtitan_simulator.presets.multi_head_moe_magi_extend_1t_head_parallel"
+    ),
     "multi_head_moe_debugmodel_head_parallel": "torchtitan_simulator.presets.multi_head_moe_debugmodel_head_parallel",
+    "multi_head_moe_2p5t": "torchtitan_simulator.presets.multi_head_moe_2p5t",
+    "multi_head_moe_2p5t_head_parallel": "torchtitan_simulator.presets.multi_head_moe_2p5t_head_parallel",
+    "sys2mot_debugmodel_multimodal": "torchtitan_npu.models.sys2mot.config_registry.sys2mot_debugmodel_multimodal",
+    "sys2mot_mid_multimodal": "torchtitan_npu.models.sys2mot.config_registry.sys2mot_mid_multimodal",
+    "sys2mot_student30b_multimodal": "torchtitan_npu.models.sys2mot.config_registry.sys2mot_student30b_multimodal",
+    "sys2mot_student300b_multimodal": "torchtitan_npu.models.sys2mot.config_registry.sys2mot_student300b_multimodal",
     "glm5_next_debugmodel_text": "torchtitan_simulator.presets.glm5_next_debugmodel_text",
     "glm5_next_debugmodel_multimodal": "torchtitan_simulator.presets.glm5_next_debugmodel_multimodal",
     "glm5_next_reduced_2l": "torchtitan_simulator.presets.glm5_next_reduced_2l",
     "glm5_next": "torchtitan_simulator.presets.glm5_next",
     "glm5_next_910b_test": "torchtitan_simulator.presets.glm5_next_910b_test",
+    "glm5_2_smoke": "torchtitan_npu.models.glm5_2.config_registry.glm5_2_smoke",
+    "glm5_2_full": "torchtitan_npu.models.glm5_2.config_registry.glm5_2_full",
 }
 
 # GLM-5.3-Flash is NoPE (no rope override) and its KDA/DSA mixers are custom
@@ -377,10 +488,20 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     module_name, factory_name = target.rsplit(".", 1)
     factory = getattr(import_module(module_name), factory_name)
     trainer = factory(num_mtp_layers=simulation.num_mtp_modules)
+    if simulation.omni_engram_residency or simulation.enable_omni_engram_prefetch:
+        if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
+            raise ValueError("Engram residency and prefetch require Omni100T DSA")
+        if not trainer.model_spec.model.geometry.host_engram:
+            if simulation.omni_engram_residency is None:
+                raise ValueError("Choose host or npu residency to prefetch a sharded Engram table")
+            from torchtitan_simulator.presets import _omni_host_trainer
+
+            # Both placements need cyclic ownership and the same sparse optimizer.
+            trainer = _omni_host_trainer(trainer)
     if simulation.model_overrides is not None:
         from torchtitan_simulator.model_overrides import apply_model_overrides
 
-        if target not in set(PRESET_FACTORIES.values()) or trainer.model_spec.name != "deepseek_v4":
+        if target not in PRESET_FACTORIES.values():
             raise ValueError(
                 "Flat model_overrides require a supported simulator preset; custom factories own their config trees"
             )
@@ -399,6 +520,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if trainer.model_spec.name == "kimi_k3_1" and simulation.enable_quantized_training:
         raise ValueError("Kimi K3.1 capture currently supports unquantized training only")
     if trainer.model_spec.name not in {
+        "deepseek_v3_2",
         "deepseek_v4",
         "deepseek_v4_1",
         "kimi_k3",
@@ -408,15 +530,29 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "multi_head_moe",
         "system3",
         "block_diffusion",
+        "sys2mot",
         "glm5_next",
+        "glm5_2",
+        "omni100t",
     }:
         raise ValueError(
-            "Supported model families are deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3 and glm5_next"
+            "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3, sys2mot, "
+            "glm5_next, glm5_2 and omni100t"
         )
     if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
     adaptations = []
+    if trainer.model_spec.name == "glm5_2":
+        adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")
+        adaptations.append("GLM-5.2 projects indexer weights in FP32 and casts them to the native indexer input dtype")
+        if simulation.num_mtp_modules:
+            adaptations.append("GLM-5.2 MTP uses one independent full indexer and standard shifted-label cross entropy")
+    if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} and simulation.tensor_parallel_degree > 1:
+        adaptations.append(
+            "Native TP indexer KL receives the local teacher heads and softmax statistics. "
+            "Numerical equivalence to global-head KL is unverified."
+        )
     if simulation.model_overrides is not None:
         adaptations.append("typed geometry overrides rebuilt the complete native model configuration tree")
     if trainer.compile.enable:
@@ -439,6 +575,46 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "expert_parallel_degree",
     ):
         setattr(trainer.parallelism, name, getattr(simulation, name))
+    if trainer.model_spec.name in _DSA_SPARSE_OVERRIDES:
+        cp = simulation.context_parallel_degree
+        if cp > 1:
+            trainer.parallelism.context_parallel_load_balancer = None
+            adaptations.append(
+                "TND sparse CP uses contiguous queries, full latent KV and index-key all-gathers, "
+                "and document-local end-aligned KV prefixes. Fused device kernel execution is assumed."
+            )
+        if simulation.config in PRESET_FACTORIES and simulation.seq_len % cp == 0:
+            from torchtitan.components.loss import ChunkedLossWrapper
+
+            loss = trainer.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                local_seq_len = simulation.seq_len // cp
+                chunks = gcd(loss.num_chunks, local_seq_len)
+                if chunks != loss.num_chunks:
+                    sequence = "CP-local sequence length" if cp > 1 else "sequence length"
+                    adaptations.append(
+                        f"Native chunked loss uses {chunks} chunks instead of the preset default {loss.num_chunks} "
+                        f"for {sequence} {local_seq_len}."
+                    )
+                    trainer.loss = replace(loss, num_chunks=chunks)
+    if trainer.model_spec.name == "qwen3_5" and simulation.context_parallel_degree > 1:
+        # The production CP recipe uses the varlen consumer for both hybrid
+        # branches. Keep the existing reduced geometry and text parallelizer.
+        from torchtitan_npu.models.qwen3_5 import model_registry
+
+        trainer.model_spec = replace(
+            trainer.model_spec,
+            model=model_registry(trainer.model_spec.flavor, attn_backend="varlen").model,
+        )
+        model = trainer.model_spec.model
+        trainer.parallelism.context_parallel_load_balancer = None
+        adaptations.append("Qwen3.5 native varlen CP attention and GDN head exchanges")
+        adaptations.append(
+            "Qwen3.5 CP preserves the native reset AG; host-derived indices and "
+            "document offsets replace only Meta-unreadable data reads"
+        )
+    if trainer.model_spec.name == "qwen3" and simulation.context_parallel_degree > 1:
+        adaptations.append("Qwen3 dense CP uses native K/V gathering and Q/output head exchanges")
     from torchtitan.distributed.activation_checkpoint import FullAC
 
     from torchtitan_simulator.selective_ac import SimulatorSelectiveAC
@@ -449,28 +625,119 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if simulation.activation_checkpoint_mode == "selective":
         trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
-    trainer.debug.moe_force_load_balance = True
-    adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
+    if simulation.omni_absorb_router_scores:
+        if (
+            trainer.model_spec.name != "omni100t"
+            or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}
+            or simulation.expert_parallel_degree <= 1
+            or simulation.world_size <= 1
+        ):
+            raise ValueError("omni_absorb_router_scores requires Omni100T DSA with EP > 1")
+        model.geometry = replace(model.geometry, absorb_router_scores=True)
+        adaptations.append("Omni EP: dispatch FP32 router scores and weight masked activations before down projection")
+    if simulation.enable_omni_fusion:
+        if trainer.model_spec.name != "omni100t" or trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
+            raise ValueError("enable_omni_fusion requires Omni100T DSA")
+        adaptations.append(
+            "Omni100T Meta: fused RMSNorm, rotary and causal attention; masked paths use SDPA."
+            " Virtual unclamped SwiGLU, Sinkhorn, stream mixing and complete fast-weight chunks."
+        )
+    trainer.debug.moe_force_load_balance = trainer.model_spec.name != "omni100t"
+    if trainer.debug.moe_force_load_balance:
+        adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")
+    else:
+        dsa = trainer.model_spec.flavor in {"dsa", "dsa_tiny"}
+        if dsa and trainer.training.mixed_precision_param == "bfloat16":
+            adaptations.append("Omni BF16 matrix products including output loss and gradients, FP32 master weights")
+        if not dsa and simulation.activation_checkpoint_mode != "none":
+            raise ValueError("Omni Tiny does not support activation checkpointing")
+        if simulation.world_size != 1:
+            cp = simulation.context_parallel_degree
+            if simulation.tensor_parallel_degree != 1:
+                raise ValueError("Omni distributed capture requires TP=1")
+            if cp > 1:
+                if not dsa or cp != 2 or simulation.seq_len % cp:
+                    raise ValueError("Omni CP requires DSA, CP=2 and an even sequence length")
+                adaptations.append(
+                    "Omni CP: contiguous shards, full K/V and index keys, full-sequence fast weights on each "
+                    "rank, document-level n-gram history and padded MTP targets"
+                )
+            if simulation.data_parallel_replicate_degree > 1:
+                if not dsa:
+                    raise ValueError("Omni DP replication requires DSA")
+                adaptations.append("Omni HSDP: replica gradient sums for dense, expert and vocabulary shards")
+            ep = simulation.expert_parallel_degree
+            if trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+                model.fsdp_capture_layout = True
+                adaptations.append(
+                    "Omni FSDP: balanced request routing to nonempty vocabulary shards, streamed full-vocabulary "
+                    "loss shared with MTP, and flat shards for uneven linear weights"
+                )
+                if ep <= 1 or trainer.model_spec.model.geometry.n_experts % ep:
+                    raise ValueError("Omni100T DSA requires EP > 1 dividing the expert count")
+                if simulation.enable_omni_fusion:
+                    slots = trainer.training.local_batch_size * (simulation.seq_len // cp) * round(model.geometry.k_avg)
+                    if slots >= 16_777_215:
+                        raise ValueError(
+                            "Omni100T fused token permute requires fewer than 16777215 local route indices"
+                        )
+                adaptations.append(
+                    "Omni100T Meta: round-robin mean fanout, mean-width BF16 grouped MM, full parameter storage"
+                )
+            elif trainer.model_spec.flavor != "20t_tiny" or ep != 1:
+                raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP or DSA with EP")
+        if simulation.enable_quantized_training:
+            raise ValueError("Omni Tiny supports unquantized training only")
+        if trainer.model_spec.flavor == "20t_tiny":
+            adaptations.append("Omni20T Meta uses two passes with balanced expert and channel-group assignments")
+        elif trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+            adaptations.append("Omni100T DSA uses static depth with balanced Meta expert rows and channel widths")
+            if model.geometry.host_engram:
+                adaptations.append(
+                    f"Omni Engram: {simulation.omni_engram_residency or 'host'} SparseAdam, "
+                    "unique row ownership across EP, expert FSDP and DP replicas, "
+                    "balanced pre-deduplication requests on each routing axis"
+                )
+        else:
+            adaptations.append(
+                "Omni100T Meta uses a two-pass loop budget and balanced expert rows with configured mean channel width"
+            )
     if trainer.debug.seed is None:
         trainer.debug.seed = 42
     trainer.override.imports = list(
         (
-            {
-                "deepseek_v4": _DSV4_OVERRIDES,
-                "deepseek_v4_1": _DSV4_1_OVERRIDES,
+            _dsv4_overrides(model)
+            if trainer.model_spec.name == "deepseek_v4"
+            else _dsv4_1_overrides(model)
+            if trainer.model_spec.name == "deepseek_v4_1"
+            else {
+                "deepseek_v3_2": [*_COMMON_OVERRIDES, _DSV32_SPARSE_OVERRIDE],
                 "kimi_k3": _COMMON_OVERRIDES,
                 "kimi_k3_1": _COMMON_OVERRIDES,
                 "multi_head_moe": _MULTI_HEAD_MOE_OVERRIDES,
-                "qwen3": _QWEN3_OVERRIDES,
-                "qwen3_5": _QWEN3_5_OVERRIDES,
+                "qwen3": _QWEN3_CP_OVERRIDES if simulation.context_parallel_degree > 1 else _QWEN3_OVERRIDES,
+                "qwen3_5": (_QWEN3_5_CP_OVERRIDES if simulation.context_parallel_degree > 1 else _QWEN3_5_OVERRIDES),
                 "system3": _SYSTEM3_OVERRIDES,
+                # sys2mot reproduces the reference's own RMSNorm math (the
+                # compat module bridges its own classes), so the shared
+                # RMSNorm/rotary config overrides find no target in its tree;
+                # its dispatcher config is the shared AllToAll one, so the
+                # fused npu_moe_token_permute/unpermute boundary applies.
+                "sys2mot": ["torchtitan_npu.override.common.token_dispatcher.asc"],
                 "glm5_next": _GLM5_NEXT_OVERRIDES,
                 "block_diffusion": [],
+                "glm5_2": [*_COMMON_OVERRIDES, _GLM52_SPARSE_OVERRIDE],
+                "omni100t": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
         else simulation.override_imports
     )
+    if trainer.model_spec.name == "deepseek_v4_1" and target in PRESET_FACTORIES.values():
+        ep = simulation.expert_parallel_degree
+        num_experts = model.layers[0].moe.num_experts
+        if num_experts % ep:
+            raise ValueError(f"expert_parallel_degree ({ep}) must divide num_experts ({num_experts}).")
     model.update_from_config(config=trainer)
     _prepare_optimizer(simulation, trainer, materialize=False)
     quantization = None
@@ -487,8 +754,19 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
         assert quantization is not None
-        trainer.model_spec = apply_quantization_converter(trainer.model_spec, quantization, model_compile_enabled=False)
-        adaptations.append("native TorchAO-NPU all_mxfp8 recipe; native FQN selection without simulator overrides")
+        if trainer.model_spec.name == "kimi_k3":
+            from torchtitan_simulator.compat.kimi_quantization import apply_kimi_mxfp8
+
+            trainer.model_spec = apply_kimi_mxfp8(trainer.model_spec)
+            adaptations.append("Kimi K3 expert MXFP8 using TorchAO-NPU")
+        else:
+            trainer.model_spec = apply_quantization_converter(
+                trainer.model_spec,
+                quantization,
+                model_compile_enabled=False,
+                override_config=trainer.override if trainer.model_spec.name in {"deepseek_v3_2", "glm5_2"} else None,
+            )
+            adaptations.append("native TorchAO-NPU all_mxfp8 recipe; native FQN selection without simulator overrides")
     from torchtitan.config.override import apply_overrides
 
     adaptations.extend(apply_overrides(trainer.override, trainer))
@@ -498,6 +776,8 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         if getattr(trainer.training, name) not in choices:
             raise ValueError(f"Native training.{name} must be one of {sorted(choices)}")
     batch = TrainingBatch.from_trainer(trainer, simulation.world_size)
+    if trainer.model_spec.name == "omni100t" and batch.gradient_accumulation != 1:
+        raise ValueError("Omni Tiny currently supports one microbatch per step")
     return PreparedConfig(simulation, trainer, target, adaptations, batch)
 
 
@@ -506,15 +786,72 @@ def prepare_capture_config(simulation: SimulationConfig) -> PreparedConfig:
     from torchtitan_simulator.compat.target import validate_target_selection
 
     try:
-        validate_target_selection(simulation.target_npu_device_type)
+        validate_target_selection(simulation.target_npu_device_type, config_name=simulation.config)
     except ValueError as exc:
         raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     prepared = prepare_config(simulation)
+    sparse_override = _DSA_SPARSE_OVERRIDES.get(prepared.trainer.model_spec.name)
+    if sparse_override is not None and not any(
+        override_target(entry) == sparse_override for entry in prepared.trainer.override.imports
+    ):
+        raise ConfigurationCheckError(
+            "capture_backend",
+            f"Capture requires the native AscendC sparse-attention override {sparse_override!r}",
+            "override_imports",
+        )
+    if sparse_override is not None:
+        from torchtitan.components.loss import ChunkedLossWrapper
+
+        trainer = prepared.trainer
+        tp = simulation.tensor_parallel_degree
+        cp = simulation.context_parallel_degree
+        vocab_size = trainer.model_spec.model.vocab_size
+        if vocab_size % tp:
+            raise ConfigurationCheckError(
+                "capture_vocab_partition",
+                f"DSA Meta capture requires vocab_size ({vocab_size}) divisible by tensor_parallel_degree ({tp}) "
+                "for equal vocabulary shards in loss.",
+                "model_overrides.vocab_size"
+                if simulation.model_overrides is not None and simulation.model_overrides.vocab_size is not None
+                else "tensor_parallel_degree",
+            )
+        local_seq_len = simulation.seq_len // cp
+        sequence = "CP-local sequence length" if cp > 1 else "sequence length"
+        if trainer.parallelism.enable_sequence_parallel and local_seq_len % tp:
+            raise ConfigurationCheckError(
+                "capture_context_sequence",
+                f"The {sequence} {local_seq_len} must be divisible by tensor_parallel_degree ({tp}) "
+                "when sequence parallelism is enabled.",
+                "seq_len",
+            )
+        loss = trainer.loss
+        if isinstance(loss, ChunkedLossWrapper.Config) and local_seq_len % loss.num_chunks:
+            raise ConfigurationCheckError(
+                "capture_context_sequence",
+                f"The {sequence} {local_seq_len} must be divisible by the native loss chunk count ({loss.num_chunks}).",
+                "seq_len",
+            )
+    try:
+        validate_target_selection(
+            simulation.target_npu_device_type,
+            model_name=prepared.trainer.model_spec.name,
+        )
+    except ValueError as exc:
+        raise ConfigurationCheckError("capture_target", str(exc), "target_npu_device_type") from exc
     if prepared.trainer.model_spec.name == "deepseek_v4" and prepared.trainer.training.dtype != "float32":
         raise ConfigurationCheckError(
             "capture_dtype",
             "DeepSeek V4 capture requires training.dtype=float32: native FSDP expects uniform original "
             "parameter dtype, but base bfloat16 mixes with explicit float32 attn_sink/ape parameters. "
+            "Use mixed_precision_param=bfloat16 for native BF16 compute, or memory_parameter_storage_dtype "
+            "for a storage-only estimate. Build-only can still inspect the native bfloat16 model.",
+            "training_dtype",
+        )
+    if prepared.trainer.model_spec.name == "deepseek_v4_1" and prepared.trainer.training.dtype != "float32":
+        raise ConfigurationCheckError(
+            "capture_dtype",
+            "DeepSeek V4.1 capture requires training.dtype=float32: native FSDP expects uniform original "
+            "parameter dtype, but base bfloat16 mixes with explicit float32 attn_sink/mHC parameters. "
             "Use mixed_precision_param=bfloat16 for native BF16 compute, or memory_parameter_storage_dtype "
             "for a storage-only estimate. Build-only can still inspect the native bfloat16 model.",
             "training_dtype",
@@ -548,4 +885,19 @@ def build_meta_model(prepared: PreparedConfig):
     with utils.set_default_dtype(TORCH_DTYPE_MAP[prepared.trainer.training.dtype]), torch.device("meta"):
         model = prepared.trainer.model_spec.model.build()
         model.init_states(buffer_device=torch.device("meta"))
+        sim = prepared.simulation
+        if sim.omni_engram_residency == "npu" or sim.enable_omni_engram_prefetch:
+            from torchtitan_npu.models.omni100t.host_engram import OmniHostTable
+            from torchtitan_npu.models.omni100t.layers import MemoryLayer
+            from torchtitan_simulator.compat.device import MetaDeviceModule
+
+            # Build-only callers have no active logical world or registered Meta device.
+            stream = MetaDeviceModule.Stream() if sim.enable_omni_engram_prefetch else None
+            for module in model.modules():
+                if isinstance(module, MemoryLayer):
+                    module.lookup_stream = stream
+                    if sim.omni_engram_residency == "npu":
+                        if not isinstance(module.table, OmniHostTable):
+                            raise ValueError("Device-resident Omni Engram requires a sharded table")
+                        module.table.use_device_rows()
     return model

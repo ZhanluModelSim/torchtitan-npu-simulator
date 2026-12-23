@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -33,8 +33,14 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     """
 
     _data: torch.Tensor
-    weight_config: MXQuantizeConfig
-    activation_config: MXQuantizeConfig
+
+    @property
+    def _mx_weight_config(self) -> MXQuantizeConfig:
+        return cast("MXQuantizeConfig", self.weight_config)
+
+    @property
+    def _mx_activation_config(self) -> MXQuantizeConfig:
+        return cast("MXQuantizeConfig", self.activation_config)
 
     def __init__(
         self,
@@ -73,9 +79,9 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         """
         return MXTensor.from_hp(
             self._data,
-            quant_config=self.weight_config,
+            quant_config=self._mx_weight_config,
             axis=-1,
-            act_quant_config=self.activation_config,
+            act_quant_config=self._mx_activation_config,
         )
 
     @classmethod
@@ -115,7 +121,7 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            return to_mx_then_mm(A, B_data, B.activation_config, B.weight_config)  # type: ignore
+            return to_mx_then_mm(A, B_data, B._mx_activation_config, B._mx_weight_config)  # type: ignore
 
     @classmethod
     def _mx_bmm(cls, args, kwargs):
@@ -126,7 +132,7 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            return to_mx_then_bmm(A, B_data, B.activation_config, B.weight_config)  # type: ignore
+            return to_mx_then_bmm(A, B_data, B._mx_activation_config, B._mx_weight_config)  # type: ignore
 
     @classmethod
     def _mx_grouped_mm(cls, args, kwargs):
@@ -138,7 +144,7 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            return to_mx_then_grouped_mm(A, B_data, group_list, B.activation_config, B.weight_config)  # type: ignore
+            return to_mx_then_grouped_mm(A, B_data, group_list, B._mx_activation_config, B._mx_weight_config)  # type: ignore
 
     @classmethod
     def _mx_linear(cls, args, kwargs):
@@ -150,7 +156,7 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         bias = args[2] if len(args) > 2 else kwargs.get("bias")
 
         with torch._C.DisableTorchFunctionSubclass():
-            result = to_mx_then_mm(A, B_data.T, B.activation_config, B.weight_config)  # type: ignore
+            result = to_mx_then_mm(A, B_data.T, B._mx_activation_config, B._mx_weight_config)  # type: ignore
             if bias is not None:
                 result = result + bias
             return result
@@ -164,7 +170,7 @@ class MXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            result = to_mx_then_mm(A, B_data, B.activation_config, B.weight_config)  # type: ignore
+            result = to_mx_then_mm(A, B_data, B._mx_activation_config, B._mx_weight_config)  # type: ignore
             result = result + bias
             return result
 

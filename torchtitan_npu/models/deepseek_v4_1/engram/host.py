@@ -12,6 +12,7 @@ from typing import cast
 
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 from torch.distributed.device_mesh import DeviceMesh
 
 try:  # torch builds differ in the opaque-object custom-class API surface
@@ -25,6 +26,7 @@ except ImportError:  # torch build without the opaque-object custom-class API
     _HAS_OPAQUE_OBJECT_API = False
 from torchtitan.tools.logging import logger
 
+from .checkpoint import checkpoint_shard
 from .core import EngramTable
 from .lookup import HostEngramLookup, _lookup_grad_rows, _lookup_rows
 
@@ -62,7 +64,8 @@ class HostEngramTable(EngramTable):
         self._efsdp_size = 1
         self._ep_rank = 0
         self._ep_size = 1
-        self._pending_sparse_grad: torch.Tensor | None = None
+        self._pending_grad_blocks: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._has_pending_sparse_grad: bool = False
         self._grad_keepalive = torch.zeros((), requires_grad=True)
         self._replica_group: dist.ProcessGroup | None = None
         self._replica_size = 1
@@ -86,20 +89,29 @@ class HostEngramTable(EngramTable):
 
     def _mark_host_weight(self) -> None:
         # Optimizer construction follows parallelize/to_empty, so preserve the
-        # Host marker and checkpoint shard suffix on replacement parameters.
+        # Host marker and global row geometry survive parameter replacement.
         self.weight._engram_host_offload = True  # type: ignore[attr-defined]
-        self.weight._engram_checkpoint_suffix = self._checkpoint_suffix()  # type: ignore[attr-defined]
+        shard_rank = self._table_mesh.get_local_rank() if self._table_mesh is not None else self._ep_rank
+        shape = tuple(self.weight.shape)
+        self.weight._engram_checkpoint_metadata = {  # type: ignore[attr-defined]
+            "global_shape": (self.num_embeddings, self.embedding_dim),
+            "global_offsets": ((shard_rank * shape[0], 0),),
+            "local_offsets": ((0, 0),),
+            "local_sizes": (shape,),
+        }
+
+    def _checkpoint_view(self, tensor):
+        if not hasattr(dcp, "CheckpointableTensor") and tuple(tensor.shape) == (
+            self.num_embeddings,
+            self.embedding_dim,
+        ):
+            return tensor
+        shard_rank = self._table_mesh.get_local_rank() if self._table_mesh is not None else self._ep_rank
+        return checkpoint_shard(tensor, offset=shard_rank * self.weight.shape[0], logical_rows=self.num_embeddings)
 
     @property
     def lookup_mesh(self):
         return self._table_mesh if self._table_mesh is not None else self.ep_mesh
-
-    def _checkpoint_suffix(self) -> str:
-        if self._table_mesh is not None:
-            return f".efsdp_ep_shard_{self._table_mesh.get_local_rank():05d}_of_{self._table_mesh.size():05d}"
-        if self._ep_size <= 1:
-            return ""
-        return f".ep_shard_{self._ep_rank:05d}_of_{self._ep_size:05d}"
 
     def parallelize(self, parallel_dims) -> None:
         ep_mesh = parallel_dims.get_optional_mesh("ep")
@@ -113,11 +125,13 @@ class HostEngramTable(EngramTable):
             self._efsdp_size = efsdp_mesh.size() if efsdp_mesh is not None else 1
             if self._efsdp_size > 1:
                 self._table_mesh = _joint_table_mesh(parallel_dims)
+        # Physical rows need not divide the shard mesh (owner-approved
+        # padding policy, 2026-12-08): trailing pad rows exist only on the
+        # last shards and stay unreachable — lookup ids are bounded by the
+        # logical row space (``num_embeddings``) and owner-local sparse
+        # gradients never touch them. The checkpoint view keeps logical row
+        # semantics via ``logical_rows``.
         shard_size = ep_size * self._efsdp_size
-        if self.num_embeddings % shard_size != 0:
-            raise ValueError(
-                f"Engram table has {self.num_embeddings} physical rows, not divisible by its shard degree {shard_size}."
-            )
 
         # Keep weight out of generic SpmdLayout distribution. Hash metadata is
         # still parallelized by the inherited sharding config.
@@ -126,7 +140,7 @@ class HostEngramTable(EngramTable):
         try:
             super().parallelize(parallel_dims)
         finally:
-            local_rows = self.num_embeddings // shard_size
+            local_rows = -(-self.num_embeddings // shard_size)
             local_weight = torch.nn.Parameter(
                 torch.empty(
                     local_rows,
@@ -218,49 +232,45 @@ class HostEngramTable(EngramTable):
             return
 
         device = self.token_id_map.device
-        pending = self._pending_sparse_grad
-        if pending is None:
-            local_ids = torch.empty(0, dtype=torch.int64)
-            local_values = torch.empty(0, self.embedding_dim, dtype=torch.float32)
-        else:
-            local_ids = pending.indices()[0]
-            local_values = pending.values()
+        local_count = sum(b_ids.numel() for b_ids, _ in self._pending_grad_blocks)
 
         # Row counts differ per replica, so the gather has to be padded to the
         # largest one; collecting the counts first also says where to cut.
         counts = torch.zeros(self._replica_size, dtype=torch.int64, device=device)
-        counts[dist.get_rank(group)] = local_ids.numel()
+        counts[dist.get_rank(group)] = local_count
         dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=group)
         max_rows = int(counts.max())
         if max_rows == 0:
             return
 
         padded_ids = torch.zeros(max_rows, dtype=torch.int64, device=device)
-        padded_ids[: local_ids.numel()] = local_ids.to(device=device)
         padded_values = torch.zeros(max_rows, self.embedding_dim, dtype=torch.float32, device=device)
-        padded_values[: local_values.shape[0]] = local_values.to(device=device)
+        offset = 0
+        for b_ids, b_vals in self._pending_grad_blocks:
+            n = b_ids.numel()
+            if n:
+                end = offset + n
+                padded_ids[offset:end] = b_ids.to(device=device)
+                padded_values[offset:end] = b_vals.to(device=device)
+                offset = end
 
         gathered_ids = [torch.empty_like(padded_ids) for _ in range(self._replica_size)]
         gathered_values = [torch.empty_like(padded_values) for _ in range(self._replica_size)]
         dist.all_gather(gathered_ids, padded_ids, group=group)
         dist.all_gather(gathered_values, padded_values, group=group)
+        del padded_ids, padded_values
 
-        ids_parts = []
-        values_parts = []
+        self._pending_grad_blocks.clear()
+        self._has_pending_sparse_grad = True
         for replica in range(self._replica_size):
             rows = int(counts[replica])
             if rows:
-                ids_parts.append(gathered_ids[replica][:rows].to(device="cpu", copy=True))
-                values_parts.append(gathered_values[replica][:rows].to(device="cpu", copy=True))
-
-        self._pending_sparse_grad = torch.sparse_coo_tensor(
-            torch.cat(ids_parts).unsqueeze(0),
-            torch.cat(values_parts),
-            size=self.weight.shape,
-            dtype=torch.float32,
-            device="cpu",
-            check_invariants=False,
-        ).coalesce()
+                rep_ids = gathered_ids.pop(0)[:rows].to(device="cpu", copy=True)
+                rep_vals = gathered_values.pop(0)[:rows].to(device="cpu", copy=True)
+                self._accumulate_cpu_rows(rep_ids, rep_vals)
+            else:
+                gathered_ids.pop(0)
+                gathered_values.pop(0)
 
     def _apply(self, fn, recurse=True):
         """Apply device transforms to metadata while keeping weight on CPU."""
@@ -311,34 +321,47 @@ class HostEngramTable(EngramTable):
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
-        suffix = self._checkpoint_suffix()
-        if suffix:
-            destination[prefix + "weight" + suffix] = destination.pop(prefix + "weight")
+        key = prefix + "weight"
+        destination[key] = self._checkpoint_view(destination[key])
 
-    def _load_from_state_dict(
+    @torch.no_grad()
+    def _accumulate_cpu_rows(
         self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        suffix = self._checkpoint_suffix()
-        shard_key = prefix + "weight" + suffix
-        weight_key = prefix + "weight"
-        if suffix and shard_key in state_dict:
-            state_dict[weight_key] = state_dict.pop(shard_key)
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
+        ids: torch.Tensor,
+        values: torch.Tensor,
+        *,
+        owns_values: bool = True,
+    ) -> None:
+        """Merge owner-local CPU rows into mutually-disjoint sorted blocks without copying prior blocks."""
+        if ids.numel() == 0:
+            return
+        u_ids, inverse = torch.unique(ids, sorted=True, return_inverse=True)
+        if u_ids.numel() == ids.numel() and torch.equal(inverse, torch.arange(ids.numel(), dtype=torch.int64)):
+            u_vals = values if owns_values else values.clone()
+        else:
+            u_vals = torch.zeros((u_ids.numel(), self.embedding_dim), dtype=torch.float32, device="cpu")
+            u_vals.index_add_(0, inverse, values)
+        del ids, values, inverse
+
+        rem_ids = u_ids
+        rem_idx: torch.Tensor | None = None
+        for b_ids, b_vals in self._pending_grad_blocks:
+            if rem_ids.numel() == 0:
+                break
+            pos = torch.searchsorted(b_ids, rem_ids)
+            clamped = pos.clamp(max=b_ids.numel() - 1)
+            hit = (pos < b_ids.numel()) & (b_ids[clamped] == rem_ids)
+            if hit.any():
+                hit_u_idx = torch.nonzero(hit, as_tuple=True)[0] if rem_idx is None else rem_idx[hit]
+                b_vals.index_add_(0, pos[hit], u_vals.index_select(0, hit_u_idx))
+                miss = ~hit
+                rem_ids = rem_ids[miss]
+                rem_idx = torch.nonzero(miss, as_tuple=True)[0] if rem_idx is None else rem_idx[miss]
+        if rem_ids.numel() > 0:
+            if rem_idx is None:
+                self._pending_grad_blocks.append((u_ids, u_vals))
+            else:
+                self._pending_grad_blocks.append((rem_ids, u_vals.index_select(0, rem_idx)))
 
     def accumulate_sparse_gradient(
         self,
@@ -348,8 +371,9 @@ class HostEngramTable(EngramTable):
         """Accumulate one microbatch's owner-local rows in FP32 on CPU."""
         local_row_ids = local_row_ids.reshape(-1)
         grad_rows = grad_rows.reshape(local_row_ids.numel(), self.embedding_dim)
-        ids = local_row_ids.to(device="cpu", dtype=torch.int64)
-        values = grad_rows.to(device="cpu", dtype=torch.float32)
+        ids = local_row_ids.detach().to(device="cpu", dtype=torch.int64)
+        values = grad_rows.detach().to(device="cpu", dtype=torch.float32)
+        owns_values = values.data_ptr() != grad_rows.data_ptr()
         if ids.numel():
             min_id = int(ids.min())
             max_id = int(ids.max())
@@ -359,31 +383,47 @@ class HostEngramTable(EngramTable):
                     f"[0, {self.weight.shape[0]}): got range [{min_id}, {max_id}] "
                     f"across {ids.numel()} sparse entries."
                 )
-        sparse_grad = torch.sparse_coo_tensor(
-            ids.unsqueeze(0),
-            values,
-            size=self.weight.shape,
-            dtype=torch.float32,
-            device="cpu",
-            check_invariants=False,
-        ).coalesce()
-        if self._pending_sparse_grad is None:
-            self._pending_sparse_grad = sparse_grad
-        else:
-            self._pending_sparse_grad = (self._pending_sparse_grad + sparse_grad).coalesce()
+        self._has_pending_sparse_grad = True
+        self._accumulate_cpu_rows(ids, values, owns_values=owns_values)
+
+    def has_pending_sparse_grad(self) -> bool:
+        """Whether any microbatch has accumulated gradients for this step."""
+        return self._has_pending_sparse_grad
+
+    def pending_sparse_grad_squared_norm(self, chunk_rows: int = 32768) -> torch.Tensor:
+        """Chunked FP32 squared norm across disjoint blocks without full-gradient temporaries."""
+        total = torch.zeros((), dtype=torch.float32)
+        for _, b_vals in self._pending_grad_blocks:
+            n = b_vals.shape[0]
+            for start in range(0, n, chunk_rows):
+                end = min(start + chunk_rows, n)
+                total = total + b_vals[start:end].detach().float().pow(2).sum()
+        return total
+
+    def consume_pending_grad_blocks(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Transfer ownership of accumulated disjoint gradient blocks to a chunked optimizer."""
+        blocks = self._pending_grad_blocks
+        self._pending_grad_blocks = []
+        self._has_pending_sparse_grad = False
+        self.weight.grad = None
+        return blocks
 
     def prepare_sparse_optimizer_step(self) -> None:
-        if self._pending_sparse_grad is None:
+        pending = self.pending_sparse_grad()
+        if pending is None:
             self.weight.grad = None
             return
-        self.weight.grad = self._pending_sparse_grad.to(dtype=self.weight.dtype)
+        self.weight.grad = pending.to(dtype=self.weight.dtype)
 
     def clear_sparse_gradient(self) -> None:
-        self._pending_sparse_grad = None
+        self._pending_grad_blocks.clear()
+        self._has_pending_sparse_grad = False
         self.weight.grad = None
 
     def mark_sparse_step_complete(self) -> None:
-        self._pending_sparse_grad = None
+        self._pending_grad_blocks.clear()
+        self._has_pending_sparse_grad = False
+        self.weight.grad = None
 
     def refresh_lookup_storage(self, row_ids: torch.Tensor) -> None:
         """Refresh derived lookup rows after an optimizer update, if any.
@@ -392,18 +432,42 @@ class HostEngramTable(EngramTable):
         """
 
     def pending_sparse_grad(self) -> torch.Tensor | None:
-        """The accumulated CPU sparse gradient, before it reaches SparseAdam."""
-        return self._pending_sparse_grad
-
-    def scale_pending_sparse_grad(self, scale: float) -> None:
-        """Apply the global gradient-clipping coefficient to the sparse gradient."""
-        if self._pending_sparse_grad is None:
-            return
-        self._pending_sparse_grad = torch.sparse_coo_tensor(
-            self._pending_sparse_grad.indices(),
-            self._pending_sparse_grad.values() * scale,
-            self._pending_sparse_grad.shape,
+        """The accumulated CPU sparse gradient as a coalesced COO tensor."""
+        if not self._has_pending_sparse_grad:
+            return None
+        if not self._pending_grad_blocks:
+            return torch.sparse_coo_tensor(
+                torch.empty((1, 0), dtype=torch.int64),
+                torch.empty((0, self.embedding_dim), dtype=torch.float32),
+                size=self.weight.shape,
+                dtype=torch.float32,
+                device="cpu",
+                check_invariants=False,
+            ).coalesce()
+        if len(self._pending_grad_blocks) == 1:
+            ids, vals = self._pending_grad_blocks[0]
+        else:
+            all_ids = torch.cat([b_ids for b_ids, _ in self._pending_grad_blocks])
+            all_vals = torch.cat([b_vals for _, b_vals in self._pending_grad_blocks])
+            order = torch.argsort(all_ids)
+            ids = all_ids.index_select(0, order)
+            vals = all_vals.index_select(0, order)
+        return torch.sparse_coo_tensor(
+            ids.unsqueeze(0),
+            vals,
+            size=self.weight.shape,
+            dtype=torch.float32,
+            device="cpu",
+            check_invariants=False,
         ).coalesce()
+
+    @torch.no_grad()
+    def scale_pending_sparse_grad(self, scale: float) -> None:
+        """Apply the global gradient-clipping coefficient in place across blocks."""
+        if not self._has_pending_sparse_grad:
+            return
+        for _, b_vals in self._pending_grad_blocks:
+            b_vals.mul_(scale)
 
     def _distributed_lookup(self, row_ids_N: torch.Tensor) -> torch.Tensor:
         if not _HAS_OPAQUE_OBJECT_API:

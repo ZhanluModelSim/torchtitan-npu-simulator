@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,12 +18,13 @@ import torch.distributed.checkpoint as dcp
 from safetensors.torch import save_file
 from torch.distributed.checkpoint import HuggingFaceStorageReader, HuggingFaceStorageWriter
 
+from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
 from torchtitan_npu.models.deepseek_v4_1 import (
     model_registry,
 )
+from torchtitan_npu.models.deepseek_v4_1.engram.checkpoint import checkpoint_shard
 from torchtitan_npu.models.deepseek_v4_1.state_dict_adapter import DeepSeekV41StateDictAdapter
 from torchtitan_npu.models.deepseek_v4_1.vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
-from torchtitan_npu.tools.checkpoint_conversion.convert_to_hf import load_dcp_model
 
 
 def _build_model_config():
@@ -162,11 +164,9 @@ class TestComposedAdapterPartition:
             assert torch.equal(local1[k], local2[k]), f"key {k} differs"
 
 
-@pytest.mark.skipif(
-    not hasattr(dcp, "CheckpointableTensor"), reason="PyTorch CheckpointableTensor support is required"
-)
-@pytest.mark.parametrize("layout,shards", [("ep", 2), ("efsdp_ep", 4)])
-def test_engram_hf_shard_load_and_export(tmp_path, layout, shards):
+@pytest.mark.skipif(not hasattr(dcp, "CheckpointableTensor"), reason="PyTorch CheckpointableTensor support is required")
+@pytest.mark.parametrize("shards", [2, 4], ids=["two-shards", "four-shards"])
+def test_engram_hf_shard_load_and_export(tmp_path, shards):
     """DCP reads global HF rows into an EP shard and omits native padding on save."""
     config = model_registry("deepseek_v4_1_debugmodel_text").model
     table = config.layers[1].engram.table
@@ -184,8 +184,8 @@ def test_engram_hf_shard_load_and_export(tmp_path, layout, shards):
     rows = 48 // shards
     offset = (shards - 1) * rows
     valid = 41 - offset
-    key = f"layers.1.engram.table.weight.{layout}_shard_{shards - 1:05d}_of_{shards:05d}"
-    native = {key: torch.full((rows, 32), -1.0)}
+    key = "layers.1.engram.table.weight"
+    native = {key: checkpoint_shard(torch.full((rows, 32), -1.0), offset=offset, logical_rows=48)}
     hf = adapter.to_hf(native)
     dcp.load(hf, storage_reader=adapter.get_hf_storage_reader(str(source)))
     loaded = adapter.from_hf(hf)
@@ -196,18 +196,10 @@ def test_engram_hf_shard_load_and_export(tmp_path, layout, shards):
     full_native = adapter.from_hf({"layers.1.engram.embed.weight": weight})
     native_path = tmp_path / "native"
     full_key = "layers.1.engram.table.weight"
-    dcp.save(
-        {
-            f"{full_key}.{layout}_shard_{rank:05d}_of_{shards:05d}": full_native[full_key][
-                rank * rows : (rank + 1) * rows
-            ].clone()
-            for rank in range(shards)
-        },
-        checkpoint_id=str(native_path),
-    )
+    dcp.save(full_native, checkpoint_id=str(native_path))
     full_native[full_key].fill_(-1)
     reader = dcp.FileSystemReader(str(native_path))
-    load_dcp_model(full_native, reader)
+    dcp.load(full_native, storage_reader=reader)
     exported = adapter.to_hf(full_native)
     output = tmp_path / "export"
     dcp.save(exported, storage_writer=HuggingFaceStorageWriter(str(output)))
@@ -215,22 +207,25 @@ def test_engram_hf_shard_load_and_export(tmp_path, layout, shards):
     dcp.load(restored, storage_reader=HuggingFaceStorageReader(str(output)))
     torch.testing.assert_close(restored["layers.1.engram.embed.weight"], weight, rtol=0, atol=0)
 
-    incomplete = tmp_path / "incomplete"
-    dcp.save({key: torch.zeros(rows, 32)}, checkpoint_id=str(incomplete))
-    with pytest.raises(ValueError, match="Incomplete or unsupported Engram checkpoint shards"):
-        load_dcp_model(full_native, dcp.FileSystemReader(str(incomplete)))
 
-    mixed = tmp_path / "mixed"
-    dcp.save(
-        {f"{full_key}.{kind}_shard_00000_of_00002": torch.zeros(24, 32) for kind in ("ep", "efsdp_ep")},
-        checkpoint_id=str(mixed),
-    )
-    with pytest.raises(ValueError, match="Mixed Engram checkpoint shard layouts"):
-        load_dcp_model(full_native, dcp.FileSystemReader(str(mixed)))
+def test_engramless_official_reader_selection():
+    """from_quantized selects the official-package reader even with no Engram layers.
+
+    The debug-shrink host RAM budget can force engram_enabled=False; the official
+    Engram tensors then stay unread, but the MX/plain routing must still work.
+    """
+    from torchtitan_npu.extensions.mx_storage_reader.official_hf_storage import OfficialMxHuggingFaceStorageReader
+
+    config = model_registry("deepseek_v4_1_debugmodel_text").model
+    for layer in config.layers:
+        layer.engram = None
+    adapter = DeepSeekV41StateDictAdapter(config, None)
+    assert adapter._engram_table_shapes() == {}
+    assert isinstance(adapter.get_hf_storage_reader("unused", from_quantized=True), OfficialMxHuggingFaceStorageReader)
 
 
 def test_engram_quantized_hf_mapping():
-    """The adapter selects the CPU reader and maps official Engram keys."""
+    """The adapter selects the official-package reader and maps official Engram keys."""
     config = model_registry("deepseek_v4_1_debugmodel_text").model
     table = config.layers[1].engram.table
     table.head_vocab_sizes = (2, 3, 5, 7, 11, 13)
@@ -246,8 +241,13 @@ def test_engram_quantized_hf_mapping():
         "layers.1.engram.wkv.scale": torch.tensor([[1.0, 2.0], [4.0, 8.0]]).to(torch.float8_e8m0fnu),
     }
     from torchtitan_npu.extensions.mx_storage_reader.engram import EngramHuggingFaceStorageReader
+    from torchtitan_npu.extensions.mx_storage_reader.official_hf_storage import OfficialMxHuggingFaceStorageReader
 
-    assert isinstance(adapter.get_hf_storage_reader("unused", from_quantized=True), EngramHuggingFaceStorageReader)
+    assert isinstance(adapter.get_hf_storage_reader("unused", from_quantized=True), OfficialMxHuggingFaceStorageReader)
+    assert isinstance(
+        adapter.get_hf_storage_reader("unused", from_quantized=False),
+        EngramHuggingFaceStorageReader,
+    )
     gate = torch.repeat_interleave(torch.repeat_interleave(torch.tensor([[2.0, 4.0], [8.0, 16.0]]), 32, 0), 32, 1)
     direct = adapter.from_hf(
         weights
@@ -258,8 +258,9 @@ def test_engram_quantized_hf_mapping():
         }
     )
     torch.testing.assert_close(direct["layers.1.engram.table.weight"][:41], torch.full((41, 32), 4.0), rtol=0, atol=0)
-    torch.testing.assert_close(direct["layers.1.engram.gate.wkv"], gate, rtol=0, atol=0)
+    torch.testing.assert_close(direct["layers.1.engram.gate.wkv.weight"], gate, rtol=0, atol=0)
     round_trip = adapter.to_hf(direct)
+    torch.testing.assert_close(round_trip["layers.1.engram.wkv.weight"], gate, rtol=0, atol=0)
     torch.testing.assert_close(round_trip["layers.1.engram.q_weight"], torch.arange(12, dtype=torch.float32).view(3, 4))
     torch.testing.assert_close(round_trip["layers.1.engram.k_weight"], torch.full((3, 4), 0.5))
 
@@ -353,9 +354,7 @@ class TestTextFlavorAdapter:
 
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo is required")
-@pytest.mark.skipif(
-    not hasattr(dcp, "CheckpointableTensor"), reason="PyTorch CheckpointableTensor support is required"
-)
+@pytest.mark.skipif(not hasattr(dcp, "CheckpointableTensor"), reason="PyTorch CheckpointableTensor support is required")
 def test_engram_hf_distributed_roundtrip(tmp_path):
     worker = Path(__file__).with_name("engram_hf_worker.py")
     result = subprocess.run(
@@ -374,3 +373,39 @@ def test_engram_hf_distributed_roundtrip(tmp_path):
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(not hasattr(dcp, "CheckpointableTensor"), reason="PyTorch CheckpointableTensor support is required")
+def test_last_step_hf_dtype_conversion_preserves_engram_tail_shard():
+    config = model_registry("deepseek_v4_1_debugmodel_text").model
+    table = config.layers[1].engram.table
+    table.head_vocab_sizes = (2, 3, 5, 7, 11, 13)
+    table.num_embeddings = 48
+    table.embedding_dim = 32
+    adapter = DeepSeekV41StateDictAdapter(config, None)
+    weight = torch.arange(12 * 32, dtype=torch.float32).reshape(12, 32)
+    native = checkpoint_shard(weight, offset=36, logical_rows=48)
+    manager = object.__new__(CheckpointManager)
+    manager.states = {"model": SimpleNamespace(state_dict=lambda: {"layers.1.engram.table.weight": native})}
+    manager.last_save_model_only = True
+    manager.last_save_in_hf = True
+    manager.export_dtype = torch.bfloat16
+    manager._create_checkpoint_id = lambda step: f"step-{step}"
+    exported = {}
+
+    def save(state_dict, **kwargs):
+        assert kwargs["to_hf"] is True
+        exported.update(adapter.to_hf(state_dict))
+
+    manager.dcp_save = save
+    manager._save_last_step(5)
+
+    result = exported["layers.1.engram.embed.weight"]
+    assert result.dtype == torch.bfloat16
+    assert result.global_shape == (41, 32)
+    assert result.global_offsets == ((36, 0),)
+    assert result.local_sizes == ((5, 32),)
+    assert result._engram_valid_rows == 5
+    torch.testing.assert_close(result[:5], weight[:5].to(torch.bfloat16), rtol=0, atol=0)
+    assert native.global_shape == (48, 32)
+    assert native.dtype == torch.float32

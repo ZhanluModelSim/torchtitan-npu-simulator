@@ -3,17 +3,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Parallelization for the SLA2 + Multi-Head-MoE decoder.
+"""Parallelization for the BSA + Multi-Head-MoE decoder.
 
 DP/FSDP/HSDP and EP follow the shared decoder recipe: native AC policy first,
 then ``apply_fsdp_to_decoder`` (routed experts land on the expert FSDP mesh
 when EP > 1). Both the default DTensor backend and the ``spmd_types``
 sharding-config backend are supported, mirroring the Qwen3.5 parallelizer.
 
-TP and CP fail fast: the SLA2 head axis and the per-head gate would need
-head-sharded layouts, and the block pooling plus per-block linear state span
-the full sequence (``MultiHeadMoEModel.Config.update_from_config`` rejects
-both at the config level as well).
+TP fails fast (the BSA head axis and per-head gate would need head-sharded
+layouts). CP is supported via Ulysses head<->sequence all-to-all around
+``InnerBlockBSA`` (``ContextParallelBSAAttention``).
 """
 
 from torchtitan.config import (
@@ -49,13 +48,12 @@ def parallelize_multi_head_moe(
 
     model_compile_enabled = compile_config.enable and "model" in compile_config.components
 
-    if parallel_dims.cp_enabled:
-        raise NotImplementedError(
-            "multi_head_moe does not support context parallel: the SLA2 block pooling "
-            "and per-block linear state span the full sequence"
-        )
-
-    if parallelism.spmd_backend == "spmd_types" or parallel_dims.tp_enabled or parallel_dims.ep_enabled:
+    if (
+        parallelism.spmd_backend == "spmd_types"
+        or parallel_dims.tp_enabled
+        or parallel_dims.ep_enabled
+        or parallel_dims.cp_enabled
+    ):
         # Module protocol: wires the EP mesh on the MoE token dispatchers via
         # RoutedExperts.parallelize; dense modules carry no sharding configs.
         model.parallelize(parallel_dims)

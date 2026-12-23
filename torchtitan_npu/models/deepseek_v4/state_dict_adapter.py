@@ -98,7 +98,7 @@ class DeepSeekV4StateDictAdapter(DeepSeekV3StateDictAdapter):
         self.compress_ratios = model_config.compress_ratios
         for layer_id in range(model_config.n_layers):
             cr = self.compress_ratios[layer_id]
-            if cr != 1:
+            if cr > 1:  # 0 and 1 are both window-only: only a pooled layer owns a compressor
                 comp = "compressor"
                 self.from_hf_map.update(
                     {
@@ -147,6 +147,14 @@ class DeepSeekV4StateDictAdapter(DeepSeekV3StateDictAdapter):
 
     def get_hf_storage_reader(self, path: str, from_quantized: bool = False) -> HuggingFaceStorageReader:
         if from_quantized:
+            # Probe AO protocol first; its headers defeat the fixed-format MX reader.
+            from torchtitan_npu.extensions.mx_storage_reader.ao_hf_storage import MxAOHuggingFaceStorageReader
+
+            ao_reader = MxAOHuggingFaceStorageReader(path)
+            if ao_reader.detect():
+                ao_reader.read_metadata()
+                return ao_reader
+
             from torchtitan_npu.extensions.mx_storage_reader.hf_storage import MXHuggingFaceStorageReader
 
             reader = MXHuggingFaceStorageReader(path)

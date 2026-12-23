@@ -18,15 +18,15 @@ Models with a compressed KV pool each group of ``R`` consecutive tokens into one
 main-KV entry, and the indexer addresses that entry axis as the row's boundaries over
 ``R``.  A document whose token count is not a multiple of ``R`` therefore gets a partial
 trailing group that the *next* document's tokens complete: the pooled value mixes two
-documents, and the boundaries no longer say which document the group belongs to.
+documents, and the boundaries cannot say which document the group belongs to.
 
 Padding every packed document segment up to a multiple of the model's alignment keeps
 each group inside one document.  The pad stays inside its segment -- positions keep
 running through it, so the next document still starts at position 0 -- and its labels
 are ``IGNORE_INDEX``, so it never becomes a target.
 
-The alignment value itself is the model's business (``V41Model``'s
-``compression_alignment``); this module only applies it.
+The alignment value itself is the model's business (its config registry derives
+``--dataloader.per_doc_alignment`` from the ratios it pools with); this module only applies it.
 
 What the backport does not carry from upstream
 ----------------------------------------------
@@ -87,10 +87,12 @@ def pad_segments_to_multiple(segment: tuple, *, multiple: int) -> tuple:
 class AlignedTextDataset(HuggingFaceTextDataset):
     """``HuggingFaceTextDataset`` with per-document pooling alignment.
 
-    The alignment makes a document that fits in one row pool exactly.  It does not
-    extend to the row cut: a document longer than ``seq_len`` is still chunked by the
-    generic row cut, and the continuation row starts its own group grid, so a group can
-    straddle the cut.
+    The alignment makes a document that does not straddle a row cut pool
+    exactly.  It does not extend to the row cut: the cut lands on a block boundary
+    (``seq_len`` and every padded segment are multiples of the alignment), not
+    necessarily on a document boundary, so a document that spans it -- a long one,
+    or any one that starts too late in the row to fit -- is still chunked there and
+    the continuation row starts its own group grid, so a group can straddle the cut.
     """
 
     def __init__(

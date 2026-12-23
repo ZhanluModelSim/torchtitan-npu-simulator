@@ -47,7 +47,35 @@ def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
             "CONFIG": "deepseek_v4_1_lora_multimodal_training",
         },
     )
-    return [text, multimodal]
+    zigzag = OverrideDefinitions(
+        test_name="dsv41_smla_zigzag_cp2",
+        test_descr="DeepSeek-V4.1 BF16 Full/Reindex/Reuse with per-document ZigZag CP2",
+        env_vars={
+            "MODULE": "torchtitan_npu.models.deepseek_v4_1",
+            "CONFIG": "deepseek_v4_1_stripped",
+        },
+        override_args=[(
+            "--override.imports",
+            "torchtitan_npu.override.common.rms_norm.asc",
+            "torchtitan_npu.override.common.rope.asc_complex",
+            "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post",
+            "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
+            "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
+            "--hf-assets-path=tests/assets/deepseek_v3",
+            "--training.steps=2", "--training.seq-len=2048", "--training.global-batch-size=1",
+            "--optimizer.name=AdamW",
+            "--debug.seed=42",
+            # No --debug.deterministic: SparseFlashMlaGrad's backward rejects deterministic
+            # mode in CANN 9.2.0; the numerics harness enables it where supported.
+            "--parallelism.context-parallel-degree=2",
+            "--parallelism.context-parallel-load-balancer=doc_zigzag",
+            "--parallelism.data-parallel-shard-degree=1", "--parallelism.expert-parallel-degree=1",
+            "--parallelism.spmd-backend=spmd_types", "--dataloader.per_doc_alignment=8",
+            "--checkpoint.no-enable",
+        )],
+        expected_steps=((1, 2),), ngpu=2, use_golden=False, check_loss=False,
+    )
+    return [text, multimodal, zigzag]
 
 
 def build_deepseek_v4_1_checkpoint_test_list(
@@ -97,8 +125,11 @@ def build_deepseek_v4_1_quantized_test_list() -> list[OverrideDefinitions]:
 # reduced-width full-structure debug model (real 40-layer compression/source
 # layout, debug widths) and pins its deterministic loss trajectory in
 # tests/assets/losses/dsv41_golden_2p_ep2_fsdp2.txt (2 cards, so the CI smoke
-# pool can schedule it).  The 8-card shape stays available as a manual A/B
-# regression via run_train.sh; its anchor is intentionally not committed.
+# pool can schedule it).  The pinned optimizer is Muon: the Engram table keeps
+# SparseAdam through ``HostSparseOptimizersContainer``, the projections run
+# DistMuon, and the remaining parameters stay on AdamW.  The 8-card shape stays
+# available as a manual A/B regression via run_train.sh; its anchor is
+# intentionally not committed.
 GOLDEN_OVERRIDES = (
     "--override.imports",
     "torchtitan_npu.override.common.rope.workaround",
@@ -133,8 +164,7 @@ def build_deepseek_v4_1_golden_test_list() -> list[OverrideDefinitions]:
                     "--parallelism.tensor-parallel-degree=1",
                     "--parallelism.context-parallel-degree=1",
                     "--parallelism.pipeline-parallel-degree=1",
-                    "--parallelism.context-parallel-load-balancer=None",
-                    "--debug.no-moe-force-load-balance",
+                    "--parallelism.context-parallel-load-balancer=doc_chunk",
                     "--hf-assets-path=tests/assets/deepseek_v3",
                     # The LR recipe (warmup 25 / total 40) is part of the frozen
                     # anchor: the trajectory is produced with the 40-step
@@ -146,11 +176,12 @@ def build_deepseek_v4_1_golden_test_list() -> list[OverrideDefinitions]:
                     "--lr-scheduler.decay-type=cosine",
                     "--lr-scheduler.decay-ratio=1.0",
                     "--lr-scheduler.min-lr-factor=0.01",
+                    "--optimizer.name=Muon",
                     "--checkpoint.no-enable",
                     "--metrics.disable-color-printing",
                 )
             ],
-            test_descr="DeepSeek-V4.1 golden debugmodel 2p fsdp2 ep2 exact loss",
+            test_descr="DeepSeek-V4.1 golden debugmodel 2p fsdp2 ep2 Muon exact loss",
             test_name="dsv41_golden_2p_ep2_fsdp2",
             ngpu=2,
             env_vars=GOLDEN_ENV,
@@ -187,7 +218,7 @@ def build_deepseek_v4_1_fused_test_list() -> list[OverrideDefinitions]:
         "--parallelism.tensor-parallel-degree=1",
         "--parallelism.context-parallel-degree=1",
         "--parallelism.pipeline-parallel-degree=1",
-        "--parallelism.context-parallel-load-balancer=None",
+        "--parallelism.context-parallel-load-balancer=doc_chunk",
         "--checkpoint.no-enable",
     )
     args += ("--optimizer.name=Muon",)

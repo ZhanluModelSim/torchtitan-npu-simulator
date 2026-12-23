@@ -19,6 +19,7 @@ from torchtitan_simulator.capture.collective_facts import (
     native_collective_facts,
     reduction_name,
     retain_backward_facts,
+    uniform_split_rows,
 )
 from torchtitan_simulator.capture.dispatch_capture import OpDispatchCapture
 from torchtitan_simulator.capture.native_transport import transport_operands
@@ -64,6 +65,21 @@ def test_native_ag_rs_ar_keep_actual_sparse_rank_group_and_named_reduction(spars
     assert ar.attrs["collective_facts"]["reduction"]["operation"] == "MAX"
     assert ar.attrs["reduce_op"] == "max"
     assert ar.attrs["collective_facts"]["buffer_relation"] == "inplace"
+
+
+def test_c10d_gather_scatter_marks_group_shape_contradictions_unresolved(sparse_group):
+    allgather = torch.ops.c10d._allgather_base_.default
+    reduce_scatter = torch.ops.c10d._reduce_scatter_base_.default
+    shard = torch.empty(3, 3, device="meta")
+    full = torch.empty(5, 3, device="meta")
+    cases = (
+        (allgather, (full, shard, sparse_group)),
+        (reduce_scatter, (shard, full, sparse_group, dist.ReduceOp.SUM)),
+    )
+    for op, args in cases:
+        facts = native_collective_facts(op, args, {}, transport_operands(op, args), args[0])
+        assert facts["unresolved_fields"] == ["tensor_contract.uniform_across_ranks"]
+        assert facts["tensor_contract"]["uniform_across_ranks"] is False
 
 
 @pytest.mark.parametrize("operation", ["sum", "max", "min", "avg", "product", "band", "bor", "bxor", "unused"])
@@ -323,6 +339,41 @@ def test_native_a2a_backward_uses_transpose_of_exact_forward_proof(sparse_group)
     assert facts["a2a_proof"]["direction"] == "dispatch"
 
 
+def test_dtensor_shard_exchange_delivers_native_full_group_in_both_directions(sparse_group):
+    source = torch.empty(2, 4, 8, device="meta")
+    capture = OpDispatchCapture(record_memory=False)
+    with capture:
+        result = torch.ops._dtensor.shard_dim_alltoall.default(source, 1, 2, sparse_group.group_name)
+        reverse = torch.ops._dtensor.shard_dim_alltoall.default(result, 2, 1, sparse_group.group_name)
+
+    forward, backward = _communication_nodes(capture)
+    assert result.shape == (2, 8, 4)
+    assert reverse.shape == source.shape
+    for node in (forward, backward):
+        facts = node.attrs["collective_facts"]
+        assert facts["source"] == "native_dtensor_shard_dim_alltoall_v1"
+        assert facts["capture_rank"] == 3
+        assert facts["ordered_group"] == [1, 3]
+        assert facts["tensor_contract"]["uniform_across_ranks"] is True
+        assert facts["send_rows"] == facts["recv_rows"] == ((32, 32), (32, 32))
+        assert facts["rank_input_shapes"] == [tuple(node.inputs[0].shape)] * 2
+        assert facts["rank_output_shapes"] == [tuple(node.outputs[0].shape)] * 2
+        assert "unresolved_fields" not in facts
+
+
+def test_dtensor_exchange_rejects_out_of_range_native_axis(sparse_group):
+    op = torch.ops._dtensor.shard_dim_alltoall.default
+    args = (torch.empty(2, 4, 8, device="meta"), 4, 2, sparse_group.group_name)
+    with pytest.raises(ValueError, match="outside the tensor rank"):
+        native_collective_facts(
+            op,
+            args,
+            {},
+            transport_operands(op, args),
+            torch.empty(2, 8, 4, device="meta"),
+        )
+
+
 def test_native_a2a_backward_swaps_full_group_tensor_shapes_with_transposed_rows(sparse_group):
     facts = {
         "source": "explicit_full_group_splits_v1",
@@ -460,3 +511,13 @@ def test_engram_lookup_return_and_gradient_keep_pairwise_splits(sparse_group, po
         assert node.outputs[0].shape == (sum(receive[1]), *tail)
     assert result.shape == (1, positions, 4)
     assert table._pending_sparse_grad.values().shape == (2 * per_owner[1], 4)
+
+
+def test_ep2048_split_rows_keep_peer_geometry_and_reuse_immutable_plans():
+    counts = uniform_split_rows(2048, 1)
+    assert isinstance(counts, tuple)
+    assert counts is uniform_split_rows(2048, 1)
+    assert len(counts) == 2048
+    assert counts[0] == (1,) * 2048
+    assert all(row is counts[0] for row in counts)
+    assert uniform_split_rows(2048, 2)[0] == (2,) * 2048

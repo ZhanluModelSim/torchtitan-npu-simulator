@@ -14,12 +14,14 @@ import torch.distributed.checkpoint as dcp
 import torchtitan.components.checkpoint
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torchtitan.components.checkpoint import (
+    MODEL,
     AsyncMode,
 )
 from torchtitan.components.checkpoint import (
     CheckpointManager as _CheckpointManager,
 )
 from torchtitan.observability import structured_logger as sl
+from torchtitan.tools.logging import logger
 from torchtitan.tools.utils import GarbageCollection
 
 from torchtitan_npu.extensions.components.validation import (
@@ -38,9 +40,17 @@ class CheckpointExtensions:
     SHA-256 hash of every file in the checkpoint directory.  On load,
     the manifest is verified before any weight is materialised; a hash
     mismatch raises ``CheckpointManifestError`` and the load is rejected.
-    If the manifest is absent (e.g. the checkpoint was saved without
-    this option), the load proceeds silently. Only rank 0 performs
-    the file I/O; the verdict is broadcast to all ranks.
+    A missing manifest raises ``FileNotFoundError`` with guidance to set
+    ``verify_hash_manifest=False`` when loading a checkpoint without a
+    manifest. Verification is not silently skipped. An existing pending
+    marker raises ``CheckpointManifestError`` because manifest creation
+    did not complete.
+
+    In distributed runs, only rank 0 performs manifest I/O and verification.
+    Verification results and exceptions are not broadcast to other ranks.
+    If rank 0 raises, other ranks may enter DCP loading; their termination
+    relies on launcher failure handling or communication errors/timeouts,
+    rather than a synchronized verification failure on every rank.
     """
 
 
@@ -67,6 +77,33 @@ class CheckpointManager(_CheckpointManager):
 
         self.verify_hash_manifest = config.extensions.verify_hash_manifest
         super().__init__(config=config, **kwargs)
+
+    @torch.no_grad()
+    def _save_last_step(self, curr_step: int) -> None:
+        if self.last_save_in_hf:
+            assert self.last_save_model_only, "Only model can be saved when saving in HF safetensors format."
+        if not self.last_save_model_only:
+            return super()._save_last_step(curr_step)
+
+        # TorchTitan 0.3.0 drops row-shard attributes during dtype conversion.
+        # Recheck this model-only branch when upgrading the upstream checkpointer.
+        states = dict(self.states[MODEL].state_dict())
+        for key, value in states.items():
+            if not isinstance(value, torch.Tensor) or not value.is_floating_point() or value.dtype == self.export_dtype:
+                continue
+            converted = value.to(self.export_dtype)
+            for name in ("global_shape", "global_offsets", "local_offsets", "local_sizes"):
+                if hasattr(value, name):
+                    setattr(converted, name, getattr(value, name))
+            states[key] = converted
+        logger.info(f"Saving a model only checkpoint in {self.export_dtype} at last step, step {curr_step}.")
+        self.dcp_save(
+            states,
+            checkpoint_id=self._create_checkpoint_id(curr_step),
+            async_mode=AsyncMode.DISABLED,
+            enable_garbage_collection=True,
+            to_hf=self.last_save_in_hf,
+        )
 
     @torch.no_grad()
     def dcp_save(

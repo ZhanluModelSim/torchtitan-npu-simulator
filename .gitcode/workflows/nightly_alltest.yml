@@ -1,0 +1,52 @@
+name: lite-ci-nightly-alltest
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Training suite to run'
+        type: choice
+        options: ['nightly', 'pr', 'base']
+        default: 'nightly'
+        required: false
+permissions:
+  repository: read
+  note: read
+  action: read
+  project: read
+jobs:
+  nightly:
+    name: Nightly Alltest
+    runs-on: [ubuntu-latest, x64, small]
+    timeout-minutes: 300
+    env:
+      CI_SUITE: ${{ inputs.suite || 'nightly' }}
+      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
+      CI_SOURCE_SHA: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
+    steps:
+      - name: Checkout
+        identifier: source
+        uses: checkout
+        with:
+          ref: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
+      - name: Set up Python
+        uses: setup-python
+        with:
+          python-version: '3.12'
+      # 在云端一次性 runner 上按 suites.json 解析 Nightly 分层用例并生成 ci-request.json。
+      - name: Emit Lite Actions request
+        identifier: request
+        env:
+          CI_GITCODE_TOKEN: ${{ atomgit.token }}
+        run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" emit "${{ steps.source.outputs.path }}"
+      # 上传生成的 ci-request.json 制品，供内网 Lite Actions Worker 拉取并调度训练任务。
+      - name: Publish Lite Actions request
+        uses: upload-artifact
+        with:
+          name: lite-ci-request-${{ steps.request.outputs.attempt }}
+          path: ${{ steps.request.outputs.path }}
+          if-no-files-found: error
+      - name: Wait for Lite Actions
+        env:
+          CI_GITCODE_TOKEN: ${{ atomgit.token }}
+          CI_REQUEST_ATTEMPT: ${{ steps.request.outputs.attempt }}
+        run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" wait "${{ steps.source.outputs.path }}"

@@ -15,6 +15,7 @@ from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torchtitan.trainer import Trainer
 
+from torchtitan_npu.config.configs import ExtensionConfig
 from torchtitan_npu.extensions.compile import sdc_checksum
 from torchtitan_npu.extensions.components.sdc.sdc import SDC
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
@@ -395,8 +396,11 @@ def _patch_trainer_sdc_flow(monkeypatch) -> tuple[list[object], TrainerEx.Config
         "TrainerEx.Config",
         SimpleNamespace(
             sdc=SimpleNamespace(build=build_sdc),
+            parallelism=SimpleNamespace(
+                extensions=SimpleNamespace(disable_expert_replication=False, context_parallel_intra_degree=-1)
+            ),
             anticipatory=SimpleNamespace(enable=False),
-            extension=SimpleNamespace(quantization=SimpleNamespace(enable_quantized_training=False)),
+            extension=ExtensionConfig(),
             training=SimpleNamespace(extension=SimpleNamespace(allow_hf32=True)),
         ),
     )

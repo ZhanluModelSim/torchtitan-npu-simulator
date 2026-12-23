@@ -13,12 +13,13 @@ from dataclasses import dataclass
 import torch
 
 from torchtitan_simulator.capture.dispatch_capture import get_active_capture
+from torchtitan_simulator.compat.torchao_capture import mx_tensor_types
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class _SavedTensorHandle:
     tensor: torch.Tensor
-    slot_id: int | None
+    slot_ids: tuple[int, ...]
     requires_grad: bool
 
 
@@ -49,7 +50,17 @@ class AutogradSavedTensorCapture:
     @staticmethod
     def _pack(tensor: torch.Tensor) -> _SavedTensorHandle:
         capture = get_active_capture()
-        slot_id = capture.record_autograd_saved_tensor_pack(tensor) if capture is not None else None
+        names = type(tensor).tensor_data_names if isinstance(tensor, mx_tensor_types()) else ()
+        components = (getattr(tensor, name) for name in names) if names else (tensor,)
+        slot_ids = (
+            tuple(
+                slot
+                for component in components
+                if (slot := capture.record_autograd_saved_tensor_pack(component)) is not None
+            )
+            if capture is not None
+            else ()
+        )
         # Hooks must not retain the original tensor. ``detach`` shares its
         # storage and is the documented identity-preserving hook pattern.
         if capture is None:
@@ -57,16 +68,18 @@ class AutogradSavedTensorCapture:
         else:
             with capture.suspend_recording():
                 packed = tensor.detach()
-        handle = _SavedTensorHandle(packed, slot_id, tensor.requires_grad)
-        if capture is not None and slot_id is not None:
-            weakref.finalize(handle, _release_saved_slot, weakref.ref(capture), slot_id)
+        handle = _SavedTensorHandle(packed, slot_ids, tensor.requires_grad)
+        if capture is not None:
+            for slot_id in slot_ids:
+                weakref.finalize(handle, _release_saved_slot, weakref.ref(capture), slot_id)
         return handle
 
     @staticmethod
     def _unpack(handle: _SavedTensorHandle) -> torch.Tensor:
         capture = get_active_capture()
         if capture is not None:
-            capture.record_autograd_saved_tensor_unpack(handle.slot_id)
+            for slot_id in handle.slot_ids:
+                capture.record_autograd_saved_tensor_unpack(slot_id)
             if handle.requires_grad:
                 capture.expect_saved_tensor_unpack_detach(handle.tensor)
         return handle.tensor

@@ -5,8 +5,10 @@
 
 import copy
 import dataclasses
+import json
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import cast
 
 import torch.nn as nn
@@ -23,11 +25,13 @@ from torchtitan.models.utils import validate_converter_order
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.model_spec import ModelSpec
 
-from torchtitan_npu.models.common.metadata_extension import LightningIndexerMetadata, MetadataExtension
+from torchtitan_npu.patches.torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
-from .attention import Attention, CompressedSparseAttention, CompressedSparseInnerAttention, UnitScaleRMSNorm
-from .compressor import Compressor, Indexer, LightningIndexer
+from . import cp_layout  # noqa: F401  registers the doc-chunk layout with the CP shard
+from .attention import Attention, CompressedSparseInnerAttention, UnitScaleRMSNorm
+from .compressor import Compressor, Indexer, InnerIndexer
+from .indexer_loss import IndexerLoss
 from .mhc import HcHead, HcPost, HcPre
 from .model import (
     DeepSeekV4Model,
@@ -71,6 +75,7 @@ def _register_step_pre_hooks(optimizers, model_parts, parallel_dims) -> None:
     if any(getattr(model, "lora_config", None) is not None for model in model_parts):
         return
     register_moe_load_balancing_hook(optimizers, model_parts, parallel_dims)
+    register_aux_loss_zero_hook(optimizers, model_parts, parallel_dims)
 
 
 def _output_linear_init(dim: int) -> dict[str, Callable]:
@@ -138,6 +143,7 @@ def _make_indexer_config(
     dim: int,
     num_index_heads: int,
     index_head_dim: int,
+    index_topk: int,
     rope_head_dim: int,
     q_lora_rank: int,
     compress_ratio: int,
@@ -147,6 +153,7 @@ def _make_indexer_config(
     coff = 2  # overlap always True for indexer
     return Indexer.Config(
         rope=dataclasses.replace(rope, split=index_head_dim - rope_head_dim),
+        inner_indexer=InnerIndexer.Config(index_topk=index_topk),
         num_index_heads=num_index_heads,
         index_head_dim=index_head_dim,
         rope_head_dim=rope_head_dim,
@@ -197,7 +204,6 @@ def _make_v4_attn_config(
     softmax_scale = head_dim**-0.5
     compressor_cfg = None
     indexer_cfg = None
-    lightning_indexer_cfg = None
 
     if compress_ratio == 4:
         coff = 2  # 1 + overlap (overlap=True when compress_ratio==4)
@@ -214,13 +220,13 @@ def _make_v4_attn_config(
             dim=dim,
             num_index_heads=index_n_heads,
             index_head_dim=index_head_dim,
+            index_topk=index_topk,
             rope_head_dim=rope_head_dim,
             q_lora_rank=q_lora_rank,
             compress_ratio=compress_ratio,
             norm_eps=norm_eps,
             rope=rope,
         )
-        lightning_indexer_cfg = LightningIndexer.Config(index_topk=index_topk)
     elif compress_ratio > 1:
         coff = 1  # no overlap
         compressor_cfg = _make_compressor_config(
@@ -237,12 +243,9 @@ def _make_v4_attn_config(
         compress_ratio=compress_ratio,
         softmax_scale=softmax_scale,
         index_topk=index_topk,
+        # Only a geometry with an indexer distils one.
+        aux_loss=IndexerLoss.Config(coeff=1.0) if indexer_cfg is not None else None,
     )
-    compressed_sparse_attention_cfg = CompressedSparseAttention.Config(
-        lightning_indexer=lightning_indexer_cfg,
-        inner_attention=inner_attention_cfg,
-    )
-
     return Attention.Config(
         n_heads=n_heads,
         head_dim=head_dim,
@@ -252,7 +255,6 @@ def _make_v4_attn_config(
         compress_ratio=compress_ratio,
         norm_eps=norm_eps,
         inner_attention=inner_attention_cfg,
-        compressed_sparse_attention=compressed_sparse_attention_cfg,
         # Attention sites are head_dim wide; the base rope may be reused by
         # the indexer (index_head_dim wide), so split is pinned per site.
         rope=dataclasses.replace(rope, split=head_dim - rope_head_dim),
@@ -497,17 +499,19 @@ def _build_mtp_layers(
         layer_id = n_main_layers + depth
 
         attention = cast("Attention.Config", copy.deepcopy(inner_cfg.attention))
-        attention.compress_ratio = 1
+        attention.compress_ratio = 0
         attention.compressor = None
+        # MTP attention is dense: no compressor and no indexer, so the selection node
+        # inside the indexer goes with it.
         attention.indexer = None
-        # MTP attention is dense; disable the prebuilt LI wrapper branch too.
-        attention.compressed_sparse_attention.lightning_indexer = None
         # Swap the plain rope in (the main layer may carry the compress-theta
         # variant) while keeping the per-site split pin: rope receives the
         # full-width head_dim tensor and rotates only its trailing channels.
         attention.rope = copy.deepcopy(dataclasses.replace(rope, split=attention.head_dim - attention.rope_head_dim))
-        inner_attention = attention.compressed_sparse_attention.inner_attention
-        inner_attention.compress_ratio = 1
+        inner_attention_cfg = cast("CompressedSparseInnerAttention.Config", attention.inner_attention)
+        inner_attention_cfg.compress_ratio = 0
+        # The depth selects nothing: an objective here would count in the metric's mean only.
+        inner_attention_cfg.aux_loss = None
 
         moe = copy.deepcopy(inner_cfg.moe)
         moe.router.gate.param_init = _depth_init(layer_id)
@@ -668,26 +672,10 @@ def _make_v4_config(
             param_init=_output_linear_init(dim),
         ),
         layers=layers,
-        window_size=window_size,
-        # The default extension is the identity: the packed offsets are the whole contract.
-        # The geometry fields are for the vendor extensions that replace it.
-        metadata_extension=MetadataExtension.Config(
-            window_size=window_size,
-            num_heads=n_heads,
-            head_dim=head_dim,
-            index_n_heads=index_n_heads,
-            index_head_dim=index_head_dim,
-            index_topk=index_topk,
-        ),
-        lightning_indexer_metadata=LightningIndexerMetadata.Config(
-            window_size=window_size,
-            index_n_heads=index_n_heads,
-            index_head_dim=index_head_dim,
-            index_topk=index_topk,
-        ),
         hc_mult=hc_mult,
         compress_ratios=compress_ratios,
         n_layers=n_layers,
+        window_size=window_size,
         hc_head=HcHead.Config(
             hc_mult=hc_mult,
             dim=dim,
@@ -699,36 +687,26 @@ def _make_v4_config(
     )
 
 
+def _preset_geometry(name: str, num_experts: int | None = None) -> dict:
+    """Shared with the graph-free training analysis in the simulator distribution."""
+    data = json.loads(Path(__file__).with_name("geometry.json").read_text())[name]
+    data["compress_ratios"] = tuple(data["compress_ratios"])
+    if num_experts is not None:
+        data["num_experts"] = num_experts
+    return data
+
+
 def _debugmodel(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV4Model.Config:
     return _make_v4_config(
-        dim=256,
-        n_layers=4,
-        vocab_size=129280,
-        n_heads=16,
-        head_dim=512,
-        rope_head_dim=64,
-        q_lora_rank=128,
-        o_lora_rank=128,
-        n_groups=2,
-        compress_ratios=(1, 1, 4, 128),
-        window_size=128,
+        **_preset_geometry("deepseek_v4_smoketest"),
         norm_eps=1e-6,
-        index_n_heads=8,
-        index_head_dim=128,
-        index_topk=512,
-        moe_inter_dim=256,
-        num_experts=4,
-        num_shared_experts=1,
-        top_k=3,
-        n_hash_layers=2,
         route_norm=False,
         route_scale=1.5,
         load_balance_coeff=1e-3,
-        hc_mult=4,
         sinkhorn_iters=20,
         hc_eps=1e-6,
         max_seq_len=4096 * 4,
@@ -746,34 +724,15 @@ def _deepseek_v4_flash(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     *,
-    num_experts: int = 256,
+    num_experts: int | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV4Model.Config:
     return _make_v4_config(
-        dim=4096,
-        n_layers=43,
-        vocab_size=129280,
-        n_heads=64,
-        head_dim=512,
-        rope_head_dim=64,
-        q_lora_rank=1024,
-        o_lora_rank=1024,
-        n_groups=8,
-        compress_ratios=(1, 1) + (4, 128) * 20 + (4,),
-        window_size=128,
+        **_preset_geometry("deepseek_v4_flash", num_experts),
         norm_eps=1e-6,
-        index_n_heads=64,
-        index_head_dim=128,
-        index_topk=512,
-        moe_inter_dim=2048,
-        num_experts=num_experts,
-        num_shared_experts=1,
-        top_k=6,
-        n_hash_layers=3,
         route_norm=True,
         route_scale=1.5,
         load_balance_coeff=1e-3,
-        hc_mult=4,
         sinkhorn_iters=20,
         hc_eps=1e-6,
         max_seq_len=4096,
@@ -791,34 +750,15 @@ def _deepseek_v4_pro(
     moe_comm_backend: str = "standard",
     non_blocking_capacity_factor: float | None = None,
     *,
-    num_experts: int = 384,
+    num_experts: int | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV4Model.Config:
     return _make_v4_config(
-        dim=7168,
-        n_layers=61,
-        vocab_size=129280,
-        n_heads=128,
-        head_dim=512,
-        rope_head_dim=64,
-        q_lora_rank=1536,
-        o_lora_rank=1024,
-        n_groups=16,
-        compress_ratios=(128,) + (128, 4) * 30,
-        window_size=128,
+        **_preset_geometry("deepseek_v4_pro", num_experts),
         norm_eps=1e-6,
-        index_n_heads=64,
-        index_head_dim=128,
-        index_topk=1024,
-        moe_inter_dim=3072,
-        num_experts=num_experts,
-        num_shared_experts=1,
-        top_k=6,
-        n_hash_layers=3,
         route_norm=True,
         route_scale=1.5,
         load_balance_coeff=1e-3,
-        hc_mult=4,
         sinkhorn_iters=20,
         hc_eps=1e-6,
         max_seq_len=4096,

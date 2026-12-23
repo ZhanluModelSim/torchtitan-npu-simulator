@@ -9,7 +9,8 @@
 #   NODE_IPS=192.168.1.10,192.168.1.11,192.168.1.12,192.168.1.13,192.168.1.14,192.168.1.15,192.168.1.16,192.168.1.17 \
 #     ./examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a3.sh \
 #     --checkpoint.initial-load-path /path/to/model_ckpt --training.steps 5
-# USE_GOLDEN=1 selects Golden. For deterministic execution, append
+# USE_GOLDEN=1 selects the reference combination (the model's default attention).
+# For deterministic execution, append
 # --debug.seed 42 --debug.deterministic to the command line.
 
 set -euo pipefail
@@ -35,7 +36,7 @@ CKPT_INIT_LOAD_PATH="${CKPT_INIT_LOAD_PATH:-/path/to/init_load_ckpt}" # your mod
 TP=1
 PP=1
 EP=128
-CP=1
+CP="${CP:-1}"
 DP_SHARD=128
 DP_REPLICATE=$((WORLD_SIZE / (DP_SHARD * CP * TP * PP)))
 SPMD_BACKEND="spmd_types"
@@ -49,7 +50,6 @@ STEPS=100
 # Debug
 USE_GOLDEN="${USE_GOLDEN:-0}"
 DEBUG_ARGS="
-    --debug.no-moe-force-load-balance
     --debug.print-config
 "
 
@@ -61,6 +61,7 @@ HF_ASSETS_ARGS="
 # Dataloader
 DATALOADER_ARGS="
     --dataloader.dataset ${DATASET}
+    --dataloader.per_doc_alignment $((128 * CP))
     --dataloader.dataset-path ${DATASET_PATH}
 "
 
@@ -72,6 +73,7 @@ PARALLELISM_ARGS="
     --parallelism.expert-parallel-degree ${EP}
     --parallelism.tensor-parallel-degree ${TP}
     --parallelism.context-parallel-degree ${CP}
+    --parallelism.context-parallel-load-balancer doc_chunk
     --parallelism.pipeline-parallel-degree ${PP}
 "
 
@@ -136,33 +138,39 @@ OPTIMIZER_ARGS="
 OPTIMIZER_OVERRIDES="${OPTIMIZER_OVERRIDES-torchtitan_npu.override.common.optimizer.swap_optimizer}"
 
 if [[ "${USE_GOLDEN}" == "1" ]]; then
-    DEFAULT_CLI_OVERRIDES=""
+    DEFAULT_CLI_OVERRIDES=()
     NPU_OPS_OVERRIDES=(
         torchtitan_npu.override.common.rope.workaround
-        torchtitan_npu.override.deepseek_v4.sparse_attn.golden
     )
 else
-    DEFAULT_CLI_OVERRIDES="torchtitan_npu.override.common.rope.asc_complex"
+    DEFAULT_CLI_OVERRIDES=(
+        torchtitan_npu.override.common.rope.asc_complex
+        # MoE token dispatcher: the A3 default (AllToAll). An A5 wrapper that
+        # enables DeepEP replaces it with token_dispatcher.asc_deepep.
+        torchtitan_npu.override.common.token_dispatcher.asc
+    )
     NPU_OPS_OVERRIDES=(
         # Attention / DSA
         torchtitan_npu.override.common.rms_norm.asc
 
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li_metadata
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc_li
+        torchtitan_npu.override.deepseek_v4.lightning_indexer.asc
 
-        torchtitan_npu.override.deepseek_v4.sparse_attn.asc_metadata
         torchtitan_npu.override.deepseek_v4.sparse_attn.asc
         # MHC
         torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre
         torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post
-        # MoE token dispatcher
-        torchtitan_npu.override.common.token_dispatcher.asc
     )
 fi
 
-# Wrapper defaults extend override.imports after the base targets.
-CLI_OVERRIDES="${CLI_OVERRIDES:-${DEFAULT_CLI_OVERRIDES}}"
+# Wrapper defaults extend override.imports after the base targets. A wrapper that
+# exports CLI_OVERRIDES replaces the default list, entry by entry.
+if [[ -n "${CLI_OVERRIDES:-}" ]]; then
+    read -r -a CLI_OVERRIDES <<< "${CLI_OVERRIDES}"
+else
+    CLI_OVERRIDES=("${DEFAULT_CLI_OVERRIDES[@]}")
+fi
 
+# To check performance under load-balanced MoE routing, append --debug.moe-force-load-balance.
 MODULE="${MODULE}" \
 CONFIG="${CONFIG}" \
 NODE_IPS="${NODE_IPS}" \
@@ -180,5 +188,5 @@ bash scripts/run_train_multinodes.sh \
     $COMM_ARGS \
     $CHECKPOINT_ARGS \
     --override.imports "${NPU_OPS_OVERRIDES[@]}" $OPTIMIZER_OVERRIDES \
-    $CLI_OVERRIDES \
+    "${CLI_OVERRIDES[@]}" \
     "$@"

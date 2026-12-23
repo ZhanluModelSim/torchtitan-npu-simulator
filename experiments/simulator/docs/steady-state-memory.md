@@ -22,7 +22,13 @@ CLI 和 `simulate()` 默认仅通过内存对象交付预算，不写文件；�
 | `steady_state_backward_active_bytes_peak` | 反向峰值，未卸载时包含优化器状态 |
 | `steady_state_optimizer_active_bytes_peak` | 优化器阶段峰值，未卸载时包含优化器状态 |
 | `persistent_param_bytes` | 单卡常驻权重 shard 的大小，不含梯度、优化器状态或激活 |
+| `persistent_param_bytes_by_layer` | 单卡常驻权重 shard 按层／顶层模块拆分字典（`dict[str, int]`），各层之和严格等于 `persistent_param_bytes` |
 | `optimizer_state_bytes` | 单卡优化器实际状态的大小，不含权重、梯度、Muon runtime 工作缓冲或临时张量 |
+| `optimizer_state_bytes_by_layer` | 单卡优化器实际状态按层／顶层模块拆分字典（`dict[str, int] \| None`），总量为 `null` 时同为 `null`，否则各层之和严格等于 `optimizer_state_bytes` |
+
+逐层静态字典的键遵循统一归类规则：剥离 AC 的 `_checkpoint_wrapped_module` 包装后，命中 `layers.<N>` / `mtp_layers.<N>` 使用对应层名，其余参数使用逻辑 FQN 顶层模块名（如 `tok_embeddings`、`lm_head`、`norm`、`hc_head`）。主机常驻参数与状态（`host_param_bytes`、`host_optimizer_state_bytes`）单独统计，不计入上述设备端逐层字典。
+
+优化器状态按本地 storage 计字节。同一 storage 关联多层时，按 decoder 层编号、MTP 层编号、其他顶层模块名称的顺序选择第一个已知归属，整块字节仅计一次。没有已知归属时，字节计入 `unattributed`，并参与优化器状态总量校验。依赖完整层归属的 PP 分配需要先补齐这些状态的归属。
 
 全部数值对应所选 `simulation.logical_rank`，不是全局求和或各 rank 的最大值。权重已计入四个峰值；优化器状态仅在未卸载时计入，不能再次相加。卸载后 `optimizer_state_bytes` 仍报告真实本地状态总量，不能据此推断设备驻留。
 `memory_parameter_storage_dtype` 仅投影权重字节，不改变优化器状态的 dtype 或大小。
@@ -105,3 +111,22 @@ Muon runtime 的 local slot 和双通信 slot 工作缓冲在预热后已经分�
 归属优先使用保存槽的模块路径。明确的 head/norm/root 不借用滞后反向模块路径归到 decoder；没有模块归属才用真实生产／消费事实辅助判断。没有确认层或 checkpoint 绑定的保存值继续驻留，不能通过隐藏 unattributed 报表行修正显存。
 
 排查时比较每个 storage 的原始与建模字节、birth/death、全部保存／消费和相邻窗口，再核对峰值。多个 loss chunk 累计字节不能直接相加为峰值。历史数值不作为新模型固定阈值，独立手算应基于当前实际形状、dtype 与 sharding。
+
+## 无图静态分析
+
+`torchtitan_simulator.static_analysis.analyze(training)` 接收任务 TOML 中的 `[training]` 字典。普通安装匹配版本的 `torchtitan-npu` 和 `torchtitan-simulator` 后即可调用。模块只读取训练模型与分析共用的几何配置，运行期间不导入 Torch，不实例化模型或生成算子图。
+
+```python
+from torchtitan_simulator.static_analysis import analyze
+
+report = analyze({
+    "config": "deepseek_v4_pro", "world_size": 64,
+    "data_parallel_replicate_degree": 4, "data_parallel_shard_degree": 16,
+    "expert_parallel_degree": 16, "global_batch_size": 64, "local_batch_size": 1,
+    "seq_len": 4224, "activation_checkpoint_mode": "selective",
+})
+```
+
+训练支持 DeepSeek V4 的 `deepseek_v4_smoketest`、`deepseek_v4_flash` 和 `deepseek_v4_pro` 及原生几何覆写。按等长、每条样本一个因果文档计算。每个 query 的原始窗口含当前位置，总宽至多 W。位置从 1 起，HCA 可见 `floor(t/128)` 个压缩槽；CSA 可见 `min(index_topk, floor(t/4))` 个，索引器打分另计。两次注意力矩阵积共需 `4 × 头数 × head_dim × 有效位置对数` FLOPs。前向还计入投影、压缩、索引、MoE 有效专家、mHC 线性层和 LM head；反向用两倍前向矩阵量估算。全量重算计入主干层前向一次，选择性重算列出不重算至整层重算的区间。模型输出的算力需求以 FLOPs 为单位，激活、通信及耗时均不折算为 FLOPs。
+
+显存按各阶段的常驻权重、AdamW 的两个 FP32 状态、梯度、已保存的层激活及当前层主要工作张量求同时占用的最大值。输出中 `peak_bytes_per_rank` 以 bytes 计；选择性重算时另列两种保留策略的区间，上端作为估计值。未建模的工作区、碎片和预取等也可能使实测超过该区间。PP、TP 和 CP 均取 1；支持 DP/FSDP 及与分片维度重叠的 EP，专家按均衡路由计算。当前处理 FP32 参数与梯度，BF16 或 FP32 计算，无卸载 AdamW。量化、Muon、MTP、卸载及显式替换内核等配置会报错。

@@ -1,6 +1,6 @@
-# DeepSeek-V4 Muon 捕获
+# DeepSeek-V4 / V4.1 Muon 捕获
 
-Simulator 可显式选择 DeepSeek-V4 的原生 DistMuon＋AdamW 混合优化器，保留矩阵计算、双向 all-to-all、打包与搬移、状态更新以及 stream/event 依赖。默认仍使用 recipe 的 AdamW。模型参数匹配和 FlexShard compute layout 来自主包的 DSV4 Muon profile，sim 不重新定义算法或参数分组。
+Simulator 可显式选择 DeepSeek-V4 与 DeepSeek-V4.1 的原生 DistMuon＋AdamW 混合优化器（V4.1 同步保留 host Engram 表的 SparseAdam 分组），保留矩阵计算、双向 all-to-all、打包与搬移、状态更新以及 stream/event 依赖。默认仍使用 recipe 的 AdamW。模型参数匹配和 FlexShard compute layout 来自主包的原生 Muon profile，sim 不重新定义算法或参数分组。
 
 ## 使用与范围
 
@@ -36,7 +36,7 @@ seq_len = 128
 
 Meta 抓图按上述策略覆盖训练 recipe 的原生桶配置。模拟图的通信次数和运行时工作区容量随模拟桶数变化。设备训练继续按原生 recipe 规划分桶。
 
-当前支持 DSV4、TP=CP=PP=1 下的单卡、DP shard、HSDP、EP 及合法组合。小模型回归包含非零 logical rank、MTP、full AC 和激活卸载。Kimi、Muon 量化训练、HSDP replica dedup、原生 swap/virtual optimizer override 均明确拒绝。优化器状态卸载可用独立开关启用，采用下述整段聚合近似。
+当前支持 DeepSeek-V4 与 DeepSeek-V4.1 在 TP=CP=PP=1 下的单卡、DP shard、HSDP、EP 及合法组合。小模型回归包含非零 logical rank、MTP（V4）、host Engram SparseAdam（V4.1）、full AC 和激活卸载。Kimi、Muon 量化训练、HSDP replica dedup、原生 swap/virtual optimizer override 均明确拒绝。优化器状态卸载可用独立开关启用，采用下述整段聚合近似（V4.1 仅传输设备侧 DistMuon＋AdamW 状态，host SparseAdam 状态保留在主机预算）。
 
 EP=1 时，FSDP 根据 DP mesh 选择专家权重的存储布局。分片轴大小为 1 时，每个副本都持有完整的专家矩阵。对于沿单个分片轴按行存储（`Shard(1)`）的三维专家权重，DistMuon 在同一分片组内通过 All-to-All 将数据重组为按专家分配的完整矩阵（`Shard(0)`），计算后再将更新方向送回原存储分片。HSDP 的复制轴保留。DistMuon 根据实际 DTensor 布局确定能否重分片。
 
