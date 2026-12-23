@@ -174,20 +174,25 @@ QLI（Quantized Lightning Indexer，量化索引器）与 QSLI（Quantized Spars
 
 候选池保存 key 的块索引，每块包含 `candidate_block_size` 个位置，最多保留 `candidate_topk_blocks` 个块。它与最终的 `index_topk` 个 key 是两级筛选：QLI 候选源层先确定候选块，后续 QSLI 层使用各自的 query 和权重在这些块内重新选分。Reuse 层直接沿用已有选择，不调用 QLI 或 QSLI。
 
-QLI/QSLI 的 metadata（一条 QLI schedule、一条 QSLI schedule 以及 QSLI 被约束的 per-row 候选数
+QLI/QSLI 的 metadata（两条 QLI schedule、一条 QSLI schedule 以及 QSLI 被约束的 per-row 候选数
 `sparse_length`）在每 microbatch 的 eager 边界预计算，随 attention metadata 下发、全层共享；候选数
 按本 rank 的 frames 推导而不是回读 QLI 的输出，所以这些 metadata 在 forward 之前就绪，层内不再
 调用任何 metadata 算子。量化后的 sparse attention 是**另一个 backend**：`li-quantization` 只在
 `enable-sparse-attention-quantization` 同开时可用（converter 直接报错），由量化适配层
 （`torchtitan_npu/extensions/adaptor/torchao/converter.py`）安装它自己的 attention config，该 config
 用 `torchao_npu` 的 provider（`quantized_modules/deepseek_v4_1/attention_metadata.py`）建整份 entry
-——SMLA 前后向、QLI schedule、QSLI schedule + 候选数、BF16 SLIKG 的 backward metadata，字段分组与
-非量化路径同一套（`sparse_attn` / `lightning_indexer`，各按 `fwd` / `bwd` 取值）。候选池的容量与块大小
+——SMLA 前后向、两条 QLI schedule（默认/候选）、QSLI schedule + 候选数、BF16 SLIKG 的 backward
+metadata，字段分组与非量化路径同一套（`sparse_attn` / `lightning_indexer`：前者按 `fwd` / `bwd` 取值，
+后者按 `fwd` / `fwd_candidate` / `fwd_sparse` / `bwd` / `sparse_length` 取值）。候选池的容量与块大小
 取自模型 config（`candidate_topk_blocks` / `candidate_block_size`，参考 selector 建池、搜池用的就是它们），
-只作为 **launch 参数**与候选数推导的输入；QLI metadata 本身与池宽度无关（实测三组宽度逐字节相同），
-所以一个几何只有一条 QLI schedule，建池层和 pool-free 层共用它。`sparse_attn.asc` 上没有任何池参数，
-在这条路径上也不生效；只跑 BF16 selector 的配方不装量化 attention，`fwd_sparse` / `sparse_length`
-保持为空（字段存在，值 `None`）。
+既是 **launch 参数**和候选数推导的输入，也用来构建建池层的 QLI schedule；候选 kernel 只为发布版的
+`(2048, 8)` 构建，量化配置阶段只接受这一组或不建池的 `(-1, -1)`，其余取值直接报错。`cann_ops_transformer` 的
+QLI 是一个 launch 入口背后的两个 kernel，各读一条 schedule：建池层运行候选 kernel，读 `.candidate`
+重载建的 schedule；候选池之外的选分层运行默认 kernel，读 `.default` 重载建的 schedule。两条 schedule
+不能互换（默认 kernel 读到候选 schedule 时，会漏写多文档 batch 中约一半的 query 行），所以有池的几何
+带两条 QLI schedule，无池的几何只带默认那条。`sparse_attn.asc` 上没有任何池参数，
+在这条路径上也不生效；无池的几何下 `fwd_candidate` / `fwd_sparse` / `sparse_length` 均为 `None`
+（字段存在）。只跑 BF16 selector 的配方不装量化 attention，entry 里是未量化 selector 的记录，没有这三个字段。
 
 `li-quantization=mxfp4` 同时启用这两种实现，由模型层的角色和候选池配置自动选择，无需分别指定。两者输出的索引交给 sparse attention 计算注意力；训练反向均使用 BF16 SLIKG 消费教师信号，QLI/QSLI 本身不替代 sparse attention。
 
@@ -196,14 +201,16 @@ V4.1 的 indexer 训练目标通过 sparse attention 反向提供 teacher（教�
 - `--extension.quantization.li-quantization mxfp4`：将 BF16 LI selector 替换为 MXFP4 QLI/QSLI，SLIKG 反向保持 BF16；必须与下一条同开。
 - `--extension.quantization.enable-sparse-attention-quantization`：同时替换 KV source Compressor 和 sparse attention；sparse attention 反向继续提供 indexer teacher。该开关本身也决定 entry 由哪个 backend 建——开着就是量化 attention 自建，关着就是 `sparse_attn.asc` 那份。
 
-稀疏 attention 量化路径中，swa_kv 使用 `mxfp8_bf16`，cmp_kv 使用 `mxfp4_bf16`。该路径对 KV 量化再反量化后调用 sparse attention 算子，以引入对应的量化误差。
+稀疏 attention 量化路径中，KV 量化算子 `kv_compress_epilog` 的 `quant_mode` 按流区分：swa_kv 使用 `nope_rope_fp8_bf16`（MXFP8），cmp_kv 使用 `nope_rope_fp4_bf16`（FP4_block_16）。该路径对 KV 量化再反量化后调用 sparse attention 算子，以引入对应的量化误差。
 
 该缓存布局使用按组保存的 BF16 scale：滑窗 KV 为 8 bit E4M3 数据，每 32 个元素共享一个 BF16 scale；压缩 KV 为 4 bit E2M1 数据，每 16 个元素共享一个 BF16 scale。MXFP4 数据以 `uint8` 打包，每个字节包含两个 4 bit 值。V4.1 的反向计算使用量化反量化的 `swa_kv` 和 `cmp_kv`，并结合量化前向的输出和 LSE 计算梯度。
 
 > [!NOTE]
-> 启用 DeepSeek-V4.1 LI 量化（`li-quantization=mxfp4`）前，需参考 [cannbot-dsl 算子编译安装说明](https://gitcode.com/cann/cannbot-dsl/blob/master/net/native_package/README.md)，编译并安装 QLI 和 QSLI 算子。
+> 启用 DeepSeek-V4.1 LI 量化（`li-quantization=mxfp4`）前，需安装提供 QLI、QSLI 及其 metadata 算子的 `cann_ops_transformer`。本实现使用 `quant_mode=5`，目前只在 Ascend 950 上验证过。建池层的 QLI kernel 及其 metadata 在运行时依赖 [cannbot-dsl](https://gitcode.com/cann/cannbot-dsl/blob/master/packaging/README.md)；该包没有当前 Python 版本的预编译 binding 时，首次使用会现场编译，需要 CMake 3.20 及以上和 pybind11 2.13.6 及以上（实测 pybind11 3.0.4 编译失败，3.0.1 可用）。
 >
-> 启用稀疏 attention 量化前，需参考 [Ascend C 自定义算子编译安装说明](https://gitcode.com/cann/cann-recipes-infer/blob/master/ops/ascendc/README.md)，编译并安装 `kv_compress_epilog_v2`，并配置自定义算子环境变量。
+> 启用稀疏 attention 量化前，需安装提供 `kv_compress_epilog` 且支持 `quant_mode=3/4`（`nope_rope_fp8_bf16` / `nope_rope_fp4_bf16`）的 `cann_ops_transformer`；该路径不依赖 `custom_ops` 自定义算子包。版本过旧时调用会报 `quant_mode should be one of [...]`，且列表不含上述名称。该算子要求 KV 最后一维为 128 的倍数（伪量化入口会先行校验并抛出 `ValueError`；V4.1 发布版几何的 KV 宽度为 512，`deepseek_v4_1_debugmodel` 的 KV 宽度为 64、候选池为 4×8，不在支持范围内），其余约束见 [KvCompressEpilog 算子说明](https://gitcode.com/cann/ops-transformer/blob/master/attention/kv_compress_epilog/README.md)。
+>
+> 只开启 `enable-sparse-attention-quantization`（`li-quantization` 保持默认 `None`）同样依赖上一段的 QLI/QSLI metadata 算子：量化 attention backend 建 entry 时无条件为 selector 构建 QLI（含 `.candidate`）、QSLI 和 SLIKG 的 metadata，因此也需要带这些 metadata 算子的新版 `cann_ops_transformer`（有池几何下建池 metadata 还依赖 cannbot-dsl）；只有 `kv_compress_epilog` 的环境会在建 metadata 时报错。
 
 在 V4.1 的 CPT 命令中追加以下参数，可以同时启用两侧量化；QAT 脚本已包含这些开关：
 

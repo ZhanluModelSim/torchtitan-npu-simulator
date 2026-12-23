@@ -65,7 +65,7 @@ rg -n 'quantization|torchao_npu|all_to_all_quant_format|w4a8_fqns|w8a8_fqns' tor
 - **Attention、LI 与 KV Norm 量化**：
   - **DeepSeek-V4 `kv_norm_quantization`**：在 `fqns`（常用 `.attention.kv_norm,.attention.compressor.norm`）输出上的 nope 通道插入 `mxfp8` fake quant（默认 `block_size=32`，A5 脚本用 `64`），不适用于 V4.1 稀疏 attention，不能把后缀匹配当作整个 attention 已量化。
   - **DeepSeek-V4 `li_quantization`**：支持 `fp8`、`mxfp8`、`mxfp4`、`hif8`，反向复用 BF16 `sparse_lightning_indexer_kl_loss_grad`。
-  - **DeepSeek-V4.1 QLI/QSLI 与稀疏 attention**：`li_quantization` 仅允许 `mxfp4`，且**必须与 `enable_sparse_attention_quantization` 同开**（单开会被 converter 拒绝，因为量化 selector 消费量化 attention 构造的 schedule）；`swa_kv` 为 `mxfp8_bf16`（32 元素/BF16 scale），`cmp_kv` 为 `mxfp4_bf16`（16 元素/BF16 scale，uint8 pack）；启用前核对自定义算子 `QLI`/`QSLI`（`cannbot-dsl`）与 `kv_compress_epilog_v2`（`cann-recipes-infer`）已编译安装并配置环境变量，并检查 TopK、候选池、mask 与辅助损失。
+  - **DeepSeek-V4.1 QLI/QSLI 与稀疏 attention**：`li_quantization` 仅允许 `mxfp4`，且**必须与 `enable_sparse_attention_quantization` 同开**（单开会被 converter 拒绝，因为量化 selector 消费量化 attention 构造的 schedule）；KV 假量化走 `cann_ops_transformer.kv_compress_epilog`（`quant_mode=3/4`），`swa_kv` 为 `nope_rope_fp8_bf16`（MXFP8，32 元素/BF16 scale），`cmp_kv` 为 `nope_rope_fp4_bf16`（MXFP4，16 元素/BF16 scale，uint8 pack），KV 最后一维须为 128 的倍数；启用前核对 `cann_ops_transformer` 已提供 QLI、QSLI 及其 metadata 算子（建池层的 QLI kernel 及其 metadata 另依赖 `cannbot-dsl`），不再依赖 `cann-recipes-infer` 的 `custom_ops` 算子包（不要再加载它：其旧版 `kv_compress_epilog` 会覆盖同名内置算子），并检查 TopK、候选池（仅 `2048×8` 或不建池）、mask 与辅助损失。
 - **HiF8 DTS 与选择性重算关联开关**：
   - `hif8_scale_interval > 1` 启用 HiF8 延迟张量缩放（DTS，配合 `hif8_amax_history_len`），仅支持 `all_hif8` 且要求 `dst_type_max == 0.0`。
   - `enable_save_quant_codes` 目前仅在 `all_hif8` 中接线，用于在 selective-AC 边界保留量化输入/结果。

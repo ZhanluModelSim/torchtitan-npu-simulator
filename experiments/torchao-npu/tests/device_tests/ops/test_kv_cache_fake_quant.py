@@ -11,7 +11,7 @@ from torchao_npu.ops.kv_cache_fake_quant import fake_quantize_mx_bf16
 
 @pytest.mark.parametrize(
     ("quant_mode", "group_size"),
-    [("mxfp4_bf16", 16), ("mxfp8_bf16", 32)],
+    [("nope_rope_fp4_bf16", 16), ("nope_rope_fp8_bf16", 32)],
     ids=["main-kv-fp4", "swa-fp8"],
 )
 def test_kv_fake_quantize_real_epilog_round_trip_and_backward(quant_mode, group_size):
@@ -32,6 +32,6 @@ def test_swa_fp8_rounds_group_scale_to_power_of_two():
     # maps 308 to E4M3 value 320. Without rounding, the result is 1.203125.
     x = torch.full((1, 512), 1.203125, device="npu", dtype=torch.bfloat16)
 
-    result = fake_quantize_mx_bf16(x, quant_group_size=32, quant_mode="mxfp8_bf16")
+    result = fake_quantize_mx_bf16(x, quant_group_size=32, quant_mode="nope_rope_fp8_bf16")
 
     assert torch.equal(result, torch.full_like(x, 1.25))

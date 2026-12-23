@@ -6,11 +6,12 @@
 """The quantized attention's AI_CPU metadata, as the provider builds it from frames alone.
 
 The selector is a hierarchy -- a pool source that publishes candidate blocks and the selectors
-after it that search them -- so one geometry carries one QLI schedule (the candidate writer's width
-is a launch argument, so a pool source and a pool-free selector share it) plus one QSLI schedule
-and the count it is bound by.  All of them are AI_CPU operator outputs of the frames alone, and
-QSLI's per-row candidate count is *derived* at the same time: QLI's own count only exists after the
-forward has run, and a schedule built from it could not be precomputed at all.
+after it that search them -- so one geometry carries two QLI schedules (the merged QLI is two
+kernels behind one launch: the pool source runs the candidate kernel, a selector that scores every
+entry the default one, and each reads its own schedule) plus one QSLI schedule and the count it is
+bound by.  All of them are AI_CPU operator outputs of the frames alone, and QSLI's per-row
+candidate count is *derived* at the same time: QLI's own count only exists after the forward has
+run, and a schedule built from it could not be precomputed at all.
 
 What this file pins is that derivation (the kernels' arithmetic, not a bound: a count that is one
 block too large or too small corrupts rows instead of failing) and the schedules' sizes and
@@ -70,11 +71,17 @@ def quant_ops(monkeypatch):
     )
     monkeypatch.setattr(
         torch.ops.cann_ops_transformer,
-        "ds41",
+        "quant_lightning_indexer_metadata",
         SimpleNamespace(
-            quant_lightning_indexer_metadata=lambda **k: record("qli", **k),
-            quant_sparse_lightning_indexer_metadata=lambda sparse_length, **k: record("qsli", sparse_length, **k),
+            default=lambda **k: record("qli", **k),
+            candidate=lambda **k: record("qli", **k),
         ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "quant_sparse_lightning_indexer_metadata",
+        lambda **k: record("qsli", **k),
         raising=False,
     )
     return state
@@ -187,9 +194,9 @@ def test_the_three_rules_the_count_cannot_simplify(quant_ops, visible, topk_bloc
 def test_the_entry_carries_the_pair_and_the_two_schedules(quant_ops):
     """One launch of each operator, and the search bound by the count it derived.
 
-    The candidate writer's width is a launch argument, so a pool source and a selector that scores
-    every entry share the one QLI schedule; QSLI's is sized by the count this frame set implies and
-    is launched with exactly that tensor.
+    The pool source runs the candidate kernel and a selector that scores every entry the default
+    one, so the geometry carries two QLI schedules; QSLI's is sized by the count this frame set
+    implies and is launched with exactly that tensor.
     """
     entry = build_attention_metadata(
         ratio=1,
@@ -202,7 +209,7 @@ def test_the_entry_carries_the_pair_and_the_two_schedules(quant_ops):
     )
 
     assert len(quant_ops["smla"]) == 1 and len(quant_ops["smla_grad"]) == 1
-    assert len(quant_ops["slig"]) == 1 and len(quant_ops["qli"]) == 1 and len(quant_ops["qsli"]) == 1
+    assert len(quant_ops["slig"]) == 1 and len(quant_ops["qli"]) == 2 and len(quant_ops["qsli"]) == 1
     # The pair is the window's own geometry: head-major, with the selection width on the compressed
     # axis' top-k.
     args, kwargs, fwd = quant_ops["smla"][0]
@@ -214,15 +221,20 @@ def test_the_entry_carries_the_pair_and_the_two_schedules(quant_ops):
     # layer runs with is stated by that layer's launch.
     assert "candidate_topk_blocks" not in quant_ops["qli"][0][1]
     assert "candidate_block_size" not in quant_ops["qli"][0][1]
+    # The pool source's own schedule is the candidate one, sized by the pool.
+    assert quant_ops["qli"][1][1]["candidate_topk_blocks"] == _POOL["topk_blocks"]
+    assert quant_ops["qli"][1][1]["candidate_block_size"] == _POOL["block_size"]
+    assert all(kwargs["quant_mode"] == 5 for _, kwargs, _ in quant_ops["qli"])
     # The search is bound by the derived count, byte for byte the tensor the entry carries.
-    args, kwargs, built = quant_ops["qsli"][0]
-    sparse_length = args[0]
+    _, kwargs, built = quant_ops["qsli"][0]
+    sparse_length = kwargs["candidate_block_length"]
     assert sparse_length is entry.lightning_indexer.sparse_length and built is entry.lightning_indexer.fwd_sparse
-    assert kwargs["candidate_block_size"] == 8 and kwargs["quant_mode"] == 1
+    assert kwargs["candidate_block_size"] == 8 and kwargs["quant_mode"] == 5
     assert sparse_length.shape == (16, 1) and sparse_length.dtype is torch.int32
     # Two documents of eight tokens at ratio 1: every row sees its own document's eight entries.
     assert sparse_length.flatten().tolist() == [1] * 16
     assert entry.lightning_indexer.fwd is quant_ops["qli"][0][2]
+    assert entry.lightning_indexer.fwd_candidate is quant_ops["qli"][1][2]
     assert entry.lightning_indexer.bwd is quant_ops["slig"][0][2]
 
 
@@ -264,3 +276,4 @@ def test_a_geometry_without_a_pool_keeps_the_forward_schedule(quant_ops):
     assert len(quant_ops["qli"]) == 1 and quant_ops["qsli"] == []
     assert entry.lightning_indexer.fwd is quant_ops["qli"][0][2]
     assert entry.lightning_indexer.fwd_sparse is None and entry.lightning_indexer.sparse_length is None
+    assert entry.lightning_indexer.fwd_candidate is None

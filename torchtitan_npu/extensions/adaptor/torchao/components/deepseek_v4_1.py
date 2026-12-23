@@ -35,6 +35,10 @@ if TYPE_CHECKING:
 
     from ..recipes import RecipeContext
 
+# The candidate kernel behind the merged QLI entry is built for the released pool, or for none;
+# any other pair would only fail once the first microbatch's metadata is built.
+_QUANTIZED_CANDIDATE_POOLS = frozenset({(-1, -1), (2048, 8)})
+
 
 @component("lightning_indexer", models=(ModelType.DSV4_1,))
 class DeepSeekV41QuantLightningIndexerComponent(QuantComponent):
@@ -312,7 +316,8 @@ def _v41_attention_numbers(model_config) -> dict[str, int]:
 
     One config describes one geometry: ``test_fused_geometry`` pins the same five widths (plus the
     candidate pool) on every layer, so they are read once here rather than restated on the
-    replacement node by each layer.  Mixed stacks and disagreeing pools are refused instead.
+    replacement node by each layer.  Mixed stacks, disagreeing pools and a pool the candidate
+    kernel is not built for are refused instead.
     """
     layers = list(model_config.layers)
     attention = layers[0].attention
@@ -356,6 +361,11 @@ def _v41_attention_numbers(model_config) -> dict[str, int]:
         raise ValueError(
             f"the candidate pool the layers declare ({pool}) disagrees with the model config's "
             f"({declared}): state one value."
+        )
+    if pool not in _QUANTIZED_CANDIDATE_POOLS:
+        raise ValueError(
+            f"the quantized selector's candidate pool must be one of {sorted(_QUANTIZED_CANDIDATE_POOLS)}, "
+            f"got {pool}: cann_ops_transformer's quant_lightning_indexer.candidate is built for that pair alone"
         )
     return {
         "num_heads": first[0],

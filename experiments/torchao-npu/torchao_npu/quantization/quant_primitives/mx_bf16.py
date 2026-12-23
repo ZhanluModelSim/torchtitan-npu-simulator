@@ -3,11 +3,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""KVCompressEpilogV2 cache dequantization primitives.
+"""KV cache dequantization primitives for ``cann_ops_transformer.kv_compress_epilog``.
 
-The operator stores each compressed KV row as a low-precision data region,
-followed by per-group BF16 scales and 32-byte-alignment padding. This module
-decodes the ``mxfp8_bf16`` and ``mxfp4_bf16`` layouts.
+The operator stores each compressed KV row as a low-precision data region followed by
+per-group BF16 scales; the rest of the 32-byte-aligned row is padding this module ignores.
+It decodes the ``nope_rope_fp8_bf16`` and ``nope_rope_fp4_bf16`` layouts.
 """
 
 __all__ = ["dequantize_mx_bf16", "kv_cache_layout"]
@@ -16,15 +16,16 @@ import torch
 
 from torchao_npu.quantization.quant_primitives.mx import _get_fp4_e2m1_pair_lut
 
+# quant_mode of cann_ops_transformer.kv_compress_epilog: 3 is full-row MXFP8, 4 is packed MXFP4.
 _QUANT_MODE_IDS = {
-    "mxfp8_bf16": 2,
-    "mxfp4_bf16": 4,
+    "nope_rope_fp8_bf16": 3,
+    "nope_rope_fp4_bf16": 4,
 }
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _mode_id(quant_mode: int | str) -> int:
-    """Normalize a public KVCompressEpilogV2 quantization mode."""
+    """Normalize a public ``kv_compress_epilog`` quantization mode."""
 
     if isinstance(quant_mode, str):
         mode = _QUANT_MODE_IDS.get(quant_mode.strip().lower())
@@ -32,8 +33,8 @@ def _mode_id(quant_mode: int | str) -> int:
         mode = quant_mode
     else:
         mode = None
-    if mode not in (2, 4):
-        raise ValueError("quant_mode must be 2/4 or mxfp8_bf16/mxfp4_bf16")
+    if mode not in (3, 4):
+        raise ValueError("quant_mode must be 3/4 or nope_rope_fp8_bf16/nope_rope_fp4_bf16")
     return mode
 
 
@@ -42,14 +43,14 @@ def kv_cache_layout(
     quant_mode: int | str,
     group_size: int = 32,
 ) -> tuple[int, int, int, int]:
-    """Calculate the byte layout of one KVCompressEpilogV2 cache row.
+    """Calculate the byte layout of one ``kv_compress_epilog`` cache row.
 
     This decoder does not impose the encoder's ``d <= 8192`` limit because it
     only interprets an existing cache buffer.
 
     Args:
         d: Number of values in an uncompressed cache row.
-        quant_mode: ``2``/``"mxfp8_bf16"`` or ``4``/``"mxfp4_bf16"``.
+        quant_mode: ``3``/``"nope_rope_fp8_bf16"`` or ``4``/``"nope_rope_fp4_bf16"``.
         group_size: Number of values sharing one BF16 scale. MXFP8 requires
             32; MXFP4 accepts 16 or 32.
 
@@ -63,7 +64,7 @@ def kv_cache_layout(
     mode = _mode_id(quant_mode)
     if type(group_size) is not int:
         raise ValueError("group_size must be an integer")
-    if mode == 2 and group_size != 32:
+    if mode == 3 and group_size != 32:
         raise ValueError("MXFP8 requires group_size=32")
     if mode == 4 and group_size not in (16, 32):
         raise ValueError("MXFP4 requires group_size=16 or group_size=32")
@@ -73,7 +74,7 @@ def kv_cache_layout(
         raise ValueError("d must be divisible by group_size")
 
     num_groups = d // group_size
-    data_bytes = d if mode == 2 else d // 2
+    data_bytes = d if mode == 3 else d // 2
     payload_bytes = data_bytes + 2 * num_groups
     aligned_row_bytes = (payload_bytes + 31) // 32 * 32
     return num_groups, data_bytes, payload_bytes, aligned_row_bytes
@@ -88,7 +89,7 @@ def dequantize_mx_bf16(
     fp8_dtype: torch.dtype | None = None,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Decode a KVCompressEpilogV2 cache.
+    """Decode a ``kv_compress_epilog`` cache.
 
     Padding and bytes beyond the aligned row payload are ignored. Every input
     row is decoded; the caller remains responsible for selecting initialized
@@ -99,7 +100,7 @@ def dequantize_mx_bf16(
         cache: Cache tensor shaped ``[num_rows, row_bytes]``. MXFP4 requires
             ``torch.uint8``. MXFP8 accepts ``torch.uint8`` or a native FP8 dtype.
         d: Number of values in each reconstructed row.
-        quant_mode: ``2``/``"mxfp8_bf16"`` or ``4``/``"mxfp4_bf16"``.
+        quant_mode: ``3``/``"nope_rope_fp8_bf16"`` or ``4``/``"nope_rope_fp4_bf16"``.
         group_size: Number of values sharing one BF16 scale.
         fp8_dtype: FP8 element dtype for a uint8 MXFP8 cache. For a native FP8
             cache it is inferred, and a conflicting explicit value is rejected.
@@ -116,7 +117,7 @@ def dequantize_mx_bf16(
     num_groups, data_bytes, payload_bytes, row_bytes = kv_cache_layout(d, mode, group_size)
     _validate_cache(cache, row_bytes)
 
-    if mode == 2:
+    if mode == 3:
         fp8_dtype = _validate_mxfp8_cache(cache, fp8_dtype)
     else:
         _validate_mxfp4_cache(cache, fp8_dtype)
@@ -127,7 +128,7 @@ def dequantize_mx_bf16(
     num_rows = raw.shape[0]
     scales = _decode_bf16_scales(raw, data_bytes, payload_bytes)
 
-    if mode == 2:
+    if mode == 3:
         assert fp8_dtype is not None
         values = raw[:, :data_bytes].contiguous().view(fp8_dtype).float()
     else:

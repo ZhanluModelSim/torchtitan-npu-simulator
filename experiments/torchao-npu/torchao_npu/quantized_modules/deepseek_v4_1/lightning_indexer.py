@@ -47,7 +47,7 @@ def _pack_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     )
     return (
         data.view(torch.uint8).reshape(rows, heads, head_dim // 2).contiguous(),
-        scale.view(torch.uint8).reshape(rows, heads, head_dim // 64, 2).contiguous(),
+        scale.view(torch.float8_e8m0fnu).reshape(rows, heads, head_dim // 64, 2).contiguous(),
     )
 
 
@@ -110,9 +110,11 @@ def _quantized_forward(
     idx_k_mxfp4, idx_k_scale = _pack_mxfp4(idx_k)
 
     if candidate is None:
-        # One QLI schedule serves both QLI roles: the candidate writer's width is a launch argument
-        # (this layer's own config states it), not part of the metadata, so nothing is chosen here.
-        topk_indices, values, candidate_block_indices, _ = torch.ops.cann_ops_transformer.ds41.quant_lightning_indexer(
+        # QLI is two kernels behind one launch: the pool source runs the candidate kernel on the
+        # candidate schedule, a layer that scores every entry the default kernel on the default
+        # schedule.  Each misreads the other's schedule and leaves query rows unwritten.
+        schedule = schedules.fwd_candidate if is_source else schedules.fwd
+        topk_indices, values, candidate_block_indices, _ = torch.ops.cann_ops_transformer.quant_lightning_indexer(
             idx_q_mxfp4,
             idx_k_mxfp4,
             idx_w,
@@ -120,7 +122,7 @@ def _quantized_forward(
             idx_k_scale,
             topk,
             QUANT_MODE,
-            metadata=schedules.fwd,
+            metadata=schedule,
             return_value=True,
             candidate_topk_blocks=candidate_topk_blocks,
             candidate_block_size=candidate_block_size,
@@ -132,21 +134,24 @@ def _quantized_forward(
     # published, derived from the lengths rather than read back off the candidate table.  The
     # table travels as ``[B, L, 1, C]`` between layers and a kernel wants ``[T, 1, C]``, so the
     # batch axis is squeezed here rather than at the caller.
-    topk_indices, values = torch.ops.cann_ops_transformer.ds41.quant_sparse_lightning_indexer(
+    topk_indices, values = torch.ops.cann_ops_transformer.quant_sparse_lightning_indexer(
         idx_q_mxfp4,
         idx_k_mxfp4,
         idx_w,
         idx_q_scale,
-        candidate.squeeze(0),
-        schedules.sparse_length,
+        idx_k_scale,
         topk,
         QUANT_MODE,
-        candidate_block_size,
-        descale_k=idx_k_scale,
+        candidate_block_indices=candidate.squeeze(0),
+        candidate_block_length=schedules.sparse_length,
+        candidate_block_size=candidate_block_size,
         metadata=schedules.fwd_sparse,
+        # The scores are the carrier the teacher arrives on; without this the operator
+        # returns an empty second output and only the backward fails.
         return_value=True,
         **options,
     )
+
     return topk_indices, values, candidate
 
 

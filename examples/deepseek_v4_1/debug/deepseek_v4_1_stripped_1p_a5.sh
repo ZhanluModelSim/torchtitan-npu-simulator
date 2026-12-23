@@ -22,7 +22,9 @@
 #
 # Append CLI arguments to override the defaults below. `QUANTIZATION_ARGS` swaps the whole
 # quantized stack in -- QLI/QSLI for the selector and the quantized sparse attention for the
-# teacher provider -- and needs `custom_ops`; without those flags the recipe runs both BF16 ports.
+# teacher provider -- and needs the operators those modules call (see
+# docs/feature_guides/low_precision_training.md); without those flags the
+# recipe runs both BF16 ports.
 
 set -euo pipefail
 
@@ -41,7 +43,8 @@ LIGHTNING_INDEXER_OVERRIDE="torchtitan_npu.override.deepseek_v4_1.lightning_inde
 
 # The quantized selector launches the quantized sparse attention's schedules, so the two switches
 # go together: without the sparse-attention quantization the entry carries the unquantized kernel's
-# metadata, which is a different schedule.  Needs `custom_ops` (kv_compress_epilog_v2).
+# metadata, which is a different schedule.  The KV fake quantization calls `kv_compress_epilog`
+# with quant_mode 3/4 from `cann_ops_transformer`.
 QUANTIZATION_ARGS=(
     --extension.quantization.enable-quantized-training
     --extension.quantization.li-quantization mxfp4

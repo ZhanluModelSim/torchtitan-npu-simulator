@@ -28,7 +28,7 @@
 | [`debug/deepseek_v4_1_flash_8p_qat_4k_a5.sh`](debug/deepseek_v4_1_flash_8p_qat_4k_a5.sh) | A5, 1×8P | 同 `8p_cpt_4k_a5` | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | 复用 `8p_cpt_4k_a5.sh`，追加 MXFP4 QAT、QLI (`mxfp4`) 与量化 sparse attention | 单机 8P 4K A5 QAT 入口 |
 | [`debug/deepseek_v4_1_flash_8p_sft_4k_a3.sh`](debug/deepseek_v4_1_flash_8p_sft_4k_a3.sh) | A3, 1×8P | 同 `8p_cpt_4k_a3` + SFT loader | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | 复用 `8p_cpt_4k_a3.sh` + `vision_language_dataloader.sft` | 单机 8P 4K A3 图文 SFT |
 | [`debug/deepseek_v4_1_flash_8p_sft_4k_a5.sh`](debug/deepseek_v4_1_flash_8p_sft_4k_a5.sh) | A5, 1×8P | 同 `8p_cpt_4k_a5` + SFT loader | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | 复用 `8p_cpt_4k_a5.sh` + `vision_language_dataloader.sft` | 单机 8P 4K A5 图文 SFT |
-| [`debug/deepseek_v4_1_stripped_1p_a5.sh`](debug/deepseek_v4_1_stripped_1p_a5.sh) | A5, 1×1P | `deepseek_v4_1_stripped` (3 层 / 4 专家), `c4_test` | 2K, MBS=1 / GBS=1 | DP1 / EP1 / CP1 | Eager, 量化 sparse attention + QLI (`mxfp4`)，依赖 `custom_ops` | 单卡最小冒烟入口 |
+| [`debug/deepseek_v4_1_stripped_1p_a5.sh`](debug/deepseek_v4_1_stripped_1p_a5.sh) | A5, 1×1P | `deepseek_v4_1_stripped` (3 层 / 4 专家), `c4_test` | 2K, MBS=1 / GBS=1 | DP1 / EP1 / CP1 | Eager, 量化 sparse attention + QLI (`mxfp4`)，依赖 `cann_ops_transformer` 的量化算子 | 单卡最小冒烟入口 |
 
 > 说明：多模态脚本（A3/A5）均依赖与 PyTorch 匹配的 `torchvision`；单机脚本默认通过 `TORCHTITAN_ENGRAM_TABLE_ROWS=100000` 缩放 Host Engram 表以适配单机内存。
 

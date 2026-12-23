@@ -142,7 +142,7 @@ def test_quantization_converter_keeps_linear_forward(converter_module, quantizat
     torch.testing.assert_close(linear(torch.tensor([[2.0, 3.0]])), torch.tensor([[8.0, 18.0]]))
 
 
-def _v41_attention():
+def _v41_attention(pool=(2048, 8)):
     """One layer's own numbers: the five widths, and the pool its selector declares."""
     return SimpleNamespace(
         n_heads=64,
@@ -151,7 +151,7 @@ def _v41_attention():
             index_topk=512,
             num_index_heads=32,
             index_head_dim=128,
-            inner_indexer=SimpleNamespace(candidate_topk_blocks=2048, candidate_block_size=8),
+            inner_indexer=SimpleNamespace(candidate_topk_blocks=pool[0], candidate_block_size=pool[1]),
         ),
     )
 
@@ -911,7 +911,8 @@ def test_v41_recipe_couples_source_compressor_and_sparse_attention(converter_mod
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
     from torchtitan_npu.models.deepseek_v4_1 import model_registry
 
-    spec = model_registry("deepseek_v4_1_debugmodel")
+    # The released geometry (512-wide KV, 2048x8 pool): the quantized kernels are built for it.
+    spec = model_registry("deepseek_v4_1_stripped")
     converted = converter_module.apply_quantization_converter(
         spec,
         QuantizationExtensionConfig(
@@ -955,12 +956,17 @@ def _capture_compressor_encoding(monkeypatch, width):
     def encode(cache, rows, slots, **kwargs):
         captured.append(rows.detach().clone())
         assert kwargs["quant_group_size"] == 16
-        assert kwargs["quant_mode"] == "mxfp4_bf16"
+        assert kwargs["quant_mode"] == "nope_rope_fp4_bf16"
         cache[:, : width // 2] = 0x21
         scales = torch.full((rows.shape[0], width // 16), 0.5, dtype=torch.bfloat16)
         cache[:, width // 2 : width // 2 + 2 * (width // 16)] = scales.view(torch.uint8)
 
-    monkeypatch.setattr(torch.ops.custom, "kv_compress_epilog_v2", SimpleNamespace(default=encode), raising=False)
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "kv_compress_epilog",
+        SimpleNamespace(default=encode),
+        raising=False,
+    )
     return captured
 
 
@@ -982,7 +988,7 @@ def test_v41_teacher_pair_survives_each_supported_switch_combination(
     from torchtitan_npu.models.deepseek_v4_1 import model_registry
 
     converted = converter_module.apply_quantization_converter(
-        model_registry("deepseek_v4_1_debugmodel"),
+        model_registry("deepseek_v4_1_stripped"),
         QuantizationExtensionConfig(
             enable_quantized_training=True,
             enable_sparse_attention_quantization=sparse_enabled,
@@ -1026,16 +1032,55 @@ def test_v41_recipe_rejects_non_mxfp4_lightning_indexer(converter_module, li_qua
         )
 
 
+@pytest.mark.parametrize("pool", [(4, 8), (2048, 16), (2048, -1)])
+def test_v41_quantized_selector_rejects_a_pool_the_candidate_kernel_is_not_built_for(converter_module, pool):
+    """Only the released pool, or none: ``quant_lightning_indexer.candidate`` accepts no other pair."""
+    model_config = SimpleNamespace(
+        layers=[SimpleNamespace(attention=_v41_attention(pool))],
+        candidate_topk_blocks=pool[0],
+        candidate_block_size=pool[1],
+    )
+
+    with pytest.raises(ValueError, match="candidate pool must be one of"):
+        converter_module._recipe_converters(
+            "mix",
+            model_type=converter_module.ModelType.DSV4_1,
+            enable_sparse_attention_quantization=True,
+            enable_mxfp4_qat=False,
+            dst_type_max=0.0,
+            enable_fsdp_prequantize=False,
+            model_compile_enabled=False,
+            model_config=model_config,
+        )
+
+
+def test_v41_debug_flavor_is_refused_by_the_quantized_sparse_attention(converter_module):
+    """The debug flavor's 4-block pool cannot run the quantized selector, and is refused up front."""
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.deepseek_v4_1 import model_registry
+
+    with pytest.raises(ValueError, match=r"candidate pool must be one of .*got \(4, 8\)"):
+        converter_module.apply_quantization_converter(
+            model_registry("deepseek_v4_1_debugmodel"),
+            QuantizationExtensionConfig(
+                enable_quantized_training=True,
+                enable_sparse_attention_quantization=True,
+                recipe="all_mxfp8",
+            ),
+            model_compile_enabled=False,
+        )
+
+
 @pytest.mark.parametrize("ratio", [1, 2], ids=["full-resolution", "compressed"])
 def test_converted_v41_compressor_quantizes_post_rope_and_preserves_gradients(converter_module, monkeypatch, ratio):
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
     from torchtitan_npu.models.deepseek_v4_1 import model_registry
 
-    # The CPU oracle replaces the custom kernel below; no NPU extension is loaded.
-    monkeypatch.setitem(sys.modules, "custom_ops", ModuleType("custom_ops"))
-    reference_spec = model_registry("deepseek_v4_1_debugmodel")
+    # A released-geometry flavor: each source compressor has the reusing layer right after it, and
+    # its 512-wide KV is what kv_compress_epilog encodes.
+    reference_spec = model_registry("deepseek_v4_1_flash_text")
     converted = converter_module.apply_quantization_converter(
-        model_registry("deepseek_v4_1_debugmodel"),
+        model_registry("deepseek_v4_1_flash_text"),
         QuantizationExtensionConfig(
             enable_quantized_training=True,
             enable_sparse_attention_quantization=True,

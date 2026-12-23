@@ -29,7 +29,7 @@ _EXPECTED_KL = (
 
 
 @pytest.fixture
-def sparse_attention(cpu_custom_ops):
+def sparse_attention():
     from torchao_npu.quantized_modules.deepseek_v4_1 import sparse_attention
 
     return sparse_attention
@@ -210,7 +210,7 @@ def test_sparse_mla_quantizes_only_swa_and_preserves_main_kv_in_both_passes(
     assert not returned_lse.requires_grad
     assert len(quantize_calls) == 1
     assert quantize_calls[0][0] is swa_k
-    assert quantize_calls[0][1:] == (32, "mxfp8_bf16")
+    assert quantize_calls[0][1:] == (32, "nope_rope_fp8_bf16")
     torch.testing.assert_close(forward_kwargs["ori_kv"], swa_k + 1)
     assert forward_kwargs["cmp_kv"] is cmp_k
     assert forward_kwargs["metadata"] is attention_metadata.aicpu_metadata.sparse_attn.fwd
@@ -436,15 +436,8 @@ def test_quantized_sparse_teacher_reaches_quantized_lightning_indexer_slikg(spar
     monkeypatch.setattr(lightning_indexer, "_pack_mxfp4", lambda value: (value, value.new_zeros(1)))
     monkeypatch.setattr(
         torch.ops.cann_ops_transformer,
-        "ds41",
-        SimpleNamespace(
-            quant_lightning_indexer=lambda *args, **kwargs: (
-                selected,
-                student_scores,
-                torch.empty(0),
-                torch.empty(0),
-            ),
-        ),
+        "quant_lightning_indexer",
+        lambda *args, **kwargs: (selected, student_scores, torch.empty(0), torch.empty(0)),
         raising=False,
     )
 

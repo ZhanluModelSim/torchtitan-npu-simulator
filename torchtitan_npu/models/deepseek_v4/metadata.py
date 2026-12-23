@@ -496,7 +496,7 @@ class DeepSeekV4Metadata:
         """Mark batch-dependent leading dimensions so Dynamo does not specialize.
 
         The document boundaries, the frames and the SWA window indices follow the
-        packing; the arch22 workaround and the selector's forward record are marked when this
+        packing; the arch22 workaround and the selector's forward records are marked when this
         stack carries them.
         """
         tensors: list[torch.Tensor] = [
@@ -522,9 +522,13 @@ class DeepSeekV4Metadata:
                 tensors.append(self.xchg.swa.tail_index)
         aicpu = getattr(self, "aicpu_metadata", None)
         lightning = getattr(aicpu, "lightning_indexer", None)
-        forward = getattr(lightning, "fwd", None)
-        if forward is not None:
-            tensors.append(forward)
+        # Every record the selector launches on inside the compiled region: the unquantized stack
+        # carries ``fwd`` alone, the quantized one also the candidate QLI's schedule, QSLI's, and
+        # the per-row candidate count the search is bound by.
+        for name in ("fwd", "fwd_candidate", "fwd_sparse", "sparse_length"):
+            record = getattr(lightning, name, None)
+            if record is not None:
+                tensors.append(record)
         for tensor in tensors:
             torch._dynamo.maybe_mark_dynamic(tensor, 0)
             # GraphTrainer's tracer reads the dim-0 annotation; the underscore name is the
