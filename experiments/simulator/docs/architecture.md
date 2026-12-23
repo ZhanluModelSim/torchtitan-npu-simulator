@@ -21,6 +21,7 @@ Meta 没有张量数据，能够执行 shape、dtype、layout 和 autograd 结�
 | `runner.py`、`warmup.py` | 构建和并行化模型、准备输入、结构预热、捕获与交付 | 不执行真实设备训练、性能预测或 GA 时间展开 |
 | `capture/` | 观察 dispatch、参数身份、通信组、流事件、FQN、重算和保存值；组织图与卸载计划 | 不把捕获序号当作全局执行顺序，不按算子名删除必要依赖 |
 | `ir/` | 保存节点、阶段模板、调度引用及外层工作负载 | 不等于平台公共图或 DES 内部对象 |
+| `static_analysis.py`、`static_features/` | [无图静态分析](steady-state-memory.md#无图静态分析)从原生声明或 Meta 模型提取逐层结构，按注意力、FFN、mHC 和 Engram 特性组合训练步工作量与主要张量预算 | 独立于 Meta 捕获，不读取算子图或估算时延 |
 | `memory/` | 根据本地 storage、生命周期、保存槽和 FSDP 驻留生成静态预算 | 不估计 allocator reserved、碎片、未声明 workspace 或 DES 驱动的动态峰值 |
 | 主包 `torchtitan_npu/models/`、`ops/`、`override/` | 原生模型结构、参数、并行化、真实算子和配置级组件替换 | 不反向依赖 simulator |
 

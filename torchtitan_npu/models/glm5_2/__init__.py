@@ -19,7 +19,7 @@ from torchtitan_npu.models.deepseek_v3_2 import (
     _build_model_config,
     _post_optimizer_build_fn,
 )
-from torchtitan_npu.models.deepseek_v3_2.geometry import DsaBuildOptions, DsaGeometry, glm_index_share_pattern
+from torchtitan_npu.models.deepseek_v3_2.geometry import DsaBuildOptions, DsaGeometry, dsa_preset
 from torchtitan_npu.models.deepseek_v3_2.model import Attention, SparseInnerAttention
 from torchtitan_npu.models.deepseek_v3_2.parallelize import parallelize_deepseek_v3_2
 from torchtitan_npu.models.deepseek_v3_2.state_dict_adapter import DeepSeekV32StateDictAdapter
@@ -42,39 +42,12 @@ def _model_config(
     moe_comm_backend: str,
     non_blocking_capacity_factor: float | None,
 ) -> Glm52Model.Config:
-    # https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json
-    full = flavor == "full"
-    n_layers = 78 if full else 7
-    geometry = DsaGeometry(
-        dim=6144 if full else 64,
-        n_layers=n_layers,
-        vocab_size=154880 if full else 2048,
-        n_heads=64 if full else 4,
-        n_dense_layers=3,
-        inter_dim=12288 if full else 128,
-        moe_inter_dim=2048 if full else 32,
-        q_lora_rank=2048 if full else 32,
-        kv_lora_rank=512 if full else 16,
-        qk_nope_head_dim=192 if full else 16,
-        qk_rope_head_dim=64 if full else 8,
-        v_head_dim=256 if full else 16,
-        index_n_heads=32 if full else 4,
-        index_head_dim=128 if full else 16,
-        index_topk=2048 if full else 16,
-        num_experts=256 if full else 8,
-        num_shared_experts=1,
-        top_k=8 if full else 2,
-        route_norm=True,
-        route_scale=2.5,
-        index_share_pattern=glm_index_share_pattern(n_layers),
+    geometry, options = dsa_preset(
+        f"glm5_2_{flavor}", moe_comm_backend=moe_comm_backend, non_blocking_capacity_factor=non_blocking_capacity_factor
     )
     return _build_model_from_geometry(
         geometry,
-        options=DsaBuildOptions(
-            moe_comm_backend=moe_comm_backend,
-            non_blocking_capacity_factor=non_blocking_capacity_factor,
-            rms_norm_eps=1e-5,
-        ),
+        options=options,
         # ComplexRoPE rotates adjacent coordinate pairs in both MLA and the indexer.
         rope=ComplexRoPE.Config(dim=geometry.qk_rope_head_dim, max_seq_len=1048576, theta=8_000_000.0),
         num_mtp_layers=num_mtp_layers,
@@ -88,17 +61,16 @@ def _build_model_from_geometry(
     rope: ComplexRoPE.Config,
     num_mtp_layers: int,
 ) -> Glm52Model.Config:
-    pattern = geometry.index_share_pattern
-    if pattern is None:
+    if geometry.index_share_pattern is None:
         raise ValueError("GLM-5.2 requires index_share_pattern.")
     source_layers = _build_dsv3_2_layers(geometry, rope=rope, options=options, extra_mtp_layers=num_mtp_layers)
-    blocks = []
+    blocks: list[GlmBlock.Config] = []
     for layer, block in enumerate(source_layers):
         attention = block.attention
         assert isinstance(attention, Attention.Config)
         inner = attention.inner_attention
         assert isinstance(inner, SparseInnerAttention.Config)
-        owns_index = layer >= geometry.n_layers or pattern[layer] == 1
+        owns_index = geometry.owns_index(layer)
         indexer = attention.indexer if owns_index else None
         if indexer is not None:
             indexer.k_norm.eps = 1e-6
