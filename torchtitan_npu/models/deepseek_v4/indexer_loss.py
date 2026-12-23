@@ -5,10 +5,12 @@
 
 import spmd_types as spmd
 import torch
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.deepseek_v4.compressor import SparseIndexerLoss
 
 
 @torch.no_grad()
+@local_compile("sparse_indexer_aux_kl", batch_invariant=False, dynamic=False, options={"max_fusion_size": 1})
 def scale_fused_teacher(
     aux_loss: SparseIndexerLoss,
     teacher: torch.Tensor,

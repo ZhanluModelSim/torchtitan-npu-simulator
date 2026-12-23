@@ -41,6 +41,7 @@ from torchtitan_npu.extensions.torchtitan.tools.profiler import CANNProfiler
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.common.alignment import AlignedTextProcessor, compression_alignment
 from torchtitan_npu.models.common.chunked_loss import FP32HeadGradChunkedLoss
+from torchtitan_npu.models.common.cross_entropy import FusionLimitedCrossEntropyLoss
 from torchtitan_npu.models.common.moe import dispatcher_capacity
 from torchtitan_npu.models.common.muon import make_expert_layout, make_owned_layout, with_lora_compute_layouts
 from torchtitan_npu.models.deepseek_v4_1 import EngramArgs, build_model_config
@@ -672,19 +673,12 @@ _A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS = (
 )
 
 
-def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> TrainerEx.Config:
-    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with selective remat and block-input offload."""
+def _a5_block_fp8_round_robin() -> TrainerEx.Config:
     from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
 
     config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8()
     model = config.model
     assert isinstance(model, DeepSeekV41Model.Config)
-    model.block_compile = ModelCompileConfig()
-    config.activation_remat = ActivationRematConfig(save_regions=list(_A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS))
-    config.training.enable_activation_offload = True
-    config.training.activation_offload_block_input = True
-    config.training.activation_offload_regions = []
-    config.training.activation_offload_keep_last_n_blocks = 1
     tokens = 2 * config.training.max_context_length
     config.training.num_tokens_per_microbatch_per_dp_rank = tokens
     config.training.steps = 40
@@ -696,6 +690,35 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> Tra
         # For MoE load balance
         moe.router = derive(moe.router, RoundRobinDeepSeekV41Router.Config)
         moe.routed_experts.token_dispatcher.num_max_tokens_per_rank = tokens
+    return config
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> TrainerEx.Config:
+    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with selective remat and block-input offload."""
+    config = _a5_block_fp8_round_robin()
+    assert isinstance(config.model, DeepSeekV41Model.Config)
+    config.model.block_compile = ModelCompileConfig()
+    config.activation_remat = ActivationRematConfig(save_regions=list(_A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS))
+    config.training.enable_activation_offload = True
+    config.training.activation_offload_block_input = True
+    config.training.activation_offload_regions = []
+    config.training.activation_offload_keep_last_n_blocks = 1
+    return config
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile() -> TrainerEx.Config:
+    """Use localcompile with the block recipe's round-robin routing and 40-step schedule."""
+    config = _a5_block_fp8_round_robin()
+    assert isinstance(config.model, DeepSeekV41Model.Config)
+    config.model.local_compile_regions = [
+        "deepseek_v41_engram",
+        "deepseek_v41_qkv_projection",
+        "sparse_indexer_aux_kl",
+        "moe_pre_w2_weighting",
+        "deepseek_v41_final_collapse",
+        "fusion_limited_cross_entropy",
+    ]
+    config.loss.loss_fn = derive(config.loss.loss_fn, FusionLimitedCrossEntropyLoss.Config)
     return config
 
 

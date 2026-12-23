@@ -38,6 +38,7 @@ from typing import Any
 import torch
 from attn_gym.sparse import AuxRequest, GatherAttnAux, gather_attn
 from torch import nn
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention import Attention as BaseAttention
 from torchtitan.models.common.attention import InnerAttention, create_varlen_metadata_for_document
 from torchtitan.models.common.linear import Linear
@@ -274,6 +275,12 @@ class Attention(BaseAttention):
         self.attention_metadata_key = cfg.inner_attention.attention_metadata_key
         self.inner_attention = cfg.inner_attention.build()
 
+    @local_compile("deepseek_v41_qkv_projection", batch_invariant=False)
+    def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qr = self.q_norm(self.wq_a(x))
+        q = self.wq_b(qr).view(x.size(0), -1, self.head_dim)
+        return qr, q, self.kv_norm(self.wkv(x))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -302,9 +309,7 @@ class Attention(BaseAttention):
         """
         num_tokens = x.size(0)
         position_k = attention_metadata.position_k
-        qr = self.q_norm(self.wq_a(x))
-        q = self.wq_b(qr).view(num_tokens, -1, self.head_dim)
-        swa_k = self.kv_norm(self.wkv(x))
+        qr, q, swa_k = self._project_qkv(x)
 
         # A source layer publishes new tensors. A reusing layer passes its inputs through.
         cmp_k, latent = self.compressor(x, position_k, cmp_k, attention_metadata=attention_metadata)

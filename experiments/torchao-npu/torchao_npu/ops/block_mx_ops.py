@@ -340,7 +340,9 @@ def _maybe_quantize_gmm_operands_then_save_for_backward(
 
         # A's M-dim form, for the wgrad: a grouped quant with zero-boundary padding.
         # A [M, K] → A_s2 (M-dim scale) [M//64 + E, K, 2]
-        backward_a = GroupedMXTensor.from_hp(A, offs, config_A)
+        # This wgrad-only wrapper inherits requires_grad from its input. Detach
+        # it so remat can release the FP8 buffers. Backward computes dA explicitly.
+        backward_a = GroupedMXTensor.from_hp(A.detach(), offs, config_A)
 
     else:
         raise TypeError(f"A must be a high precision tensor or an MXTensor, got {type(A).__name__}.")

@@ -193,6 +193,27 @@ def build_deepseek_v4_1_checkpoint_test_list(
     return result
 
 
+def build_deepseek_v4_1_local_compile_test_list() -> list[OverrideDefinitions]:
+    """A5 EP8 training with the production multimodal tokenizer and CC12M fixture."""
+    return [
+        OverrideDefinitions(
+            test_name="dsv41_a5_block_fp8_local_compile",
+            test_descr="V4.1 Flash A5 8P, EP8 block FP8, full remat and localcompile",
+            ngpu=8,
+            env_vars={
+                "MODULE": _CI_RECIPES,
+                "CONFIG": "deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile",
+                "TORCHINDUCTOR_NPU_BACKEND": "ascendc",
+                "TORCHINDUCTOR_COMPILE_THREADS": "2",
+            },
+            required_env=("HF_ASSETS_PATH",),
+            expected_steps=(tuple(range(1, 41)),),
+            check_loss=False,
+            timeout=1800,
+        )
+    ]
+
+
 def build_deepseek_v4_1_quantized_test_list() -> list[OverrideDefinitions]:
     return [
         replace(

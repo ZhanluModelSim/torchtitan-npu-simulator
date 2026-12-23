@@ -17,6 +17,7 @@ from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 from torchtitan.models.common.moe import RoutedExperts
 
 from torchtitan_npu.models.common.activation import LimitedSwiGLU
+from torchtitan_npu.models.common.moe import _weight_before_w2
 
 
 class _RouterScoreAbsorbingRoutedExperts(RoutedExperts):
@@ -47,7 +48,7 @@ class _RouterScoreAbsorbingRoutedExperts(RoutedExperts):
             hidden_rf = self.activation_fn(gate_up_r2f, offsets=offsets_e)
             routed_scores_r = getattr(metadata, "routed_scores_R", None)
             if routed_scores_r is not None:
-                hidden_rf = (hidden_rf.float() * routed_scores_r.float().reshape(-1, 1)).to(hidden_rf.dtype)
+                hidden_rf = _weight_before_w2(hidden_rf, routed_scores_r)
             routed_output_rd = self.w2(hidden_rf, offsets_e)
             remat.recompute_needs_tensor(routed_output_rd)
             routed_output_rd = routed_output_rd.type_as(routed_input_rd)

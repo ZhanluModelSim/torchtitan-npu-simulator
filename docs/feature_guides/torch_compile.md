@@ -42,6 +42,42 @@ NGPU=8 HF_ASSETS_PATH=/path/to/DeepSeekV4_tokenizer \
 - 在 arch22 上启用 `CP > 1` 时，`compiles_under_cp` 返回 `False`，模型跳过 `block_compile`、输出告警并回退 eager。
 - 普通 `TrainerEx` 仍要求 `config.compile` 为 `None`；`model.block_compile` 配方默认将 `model.local_compile_regions` 置空，与 GraphTrainer 整步编译分属独立路径。
 
+## DeepSeek-V4.1 FP8 localcompile
+
+DeepSeek-V4.1 Flash 的 FP8 局部编译测试配方在 8 张 A5 卡上使用 EP8、FSDP8、40 层、24 个路由专家和全量激活重算。
+为便于和逐层编译比较，配方沿用相同的轮询路由（`RoundRobinDeepSeekV41Router`）、40 步训练计划和融合算子配置，
+关闭 `model.block_compile`，默认启用下表中的六个区域。
+
+启动前需[单独安装 torchao-npu](../user-guides/installation.md)，并将 `HF_ASSETS_PATH` 设为包含
+`tokenizer.json` 的 DeepSeek-V4.1 分词器目录。在仓库根目录运行以下命令。
+
+```bash
+NGPU=8 MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1 \
+  CONFIG=deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile \
+  HF_ASSETS_PATH="${HF_ASSETS_PATH:?请设置分词器目录}" \
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 TORCHINDUCTOR_NPU_BACKEND=ascendc TORCHINDUCTOR_COMPILE_THREADS=2 \
+  bash scripts/run_train.sh --output-dir ./outputs/a5-v41-fp8-local-compile
+```
+
+| `model.local_compile_regions` 区域名 | 编译范围 |
+| --- | --- |
+| `deepseek_v41_engram` | 第 1、14 层（从 0 开始计数）的 Engram 查表和门控计算 |
+| `deepseek_v41_qkv_projection` | `wq_a`、`q_norm`、`wq_b`、`wkv` 和 `kv_norm`，不含注意力输入归一化和 RoPE |
+| `sparse_indexer_aux_kl` | 稀疏注意力反向中的索引器辅助 KL 损失、指标累加和教师权重缩放 |
+| `moe_pre_w2_weighting` | 在路由专家的 W2 投影前，将激活值与路由分数以 FP32 相乘，再转回原类型 |
+| `deepseek_v41_final_collapse` | 在最后一层之后、最终归一化之前合并 mHC 残差分支 |
+| `fusion_limited_cross_entropy` | 每个分块的交叉熵计算 |
+
+Engram、辅助 KL 损失和分块交叉熵分别设置 `max_fusion_size=1`。为限制 A5 上反向归约的工作区大小，
+Engram 还将 `realize_opcount_threshold` 和 `realize_reads_threshold` 设为 `1`。这些限制不影响同层的其他区域。
+默认情况下，路由专家沿用融合 SwiGLU 算子，局部编译从 W2 前的分数加权开始。
+
+在其他配方中使用分块交叉熵时，先从 `torchtitan_npu.models.common.cross_entropy` 导入
+`FusionLimitedCrossEntropyLoss`，将 `config.loss.loss_fn` 配置为该类的 `Config`，再将
+`fusion_limited_cross_entropy` 加入 `model.local_compile_regions`。导入该模块时才会注册区域，
+未注册的名称会使 `apply_local_compile` 抛出 `ValueError`。仅添加区域名不会替换损失函数。
+上游 `loss` 和 `fusion_limited_cross_entropy` 分别控制各自的交叉熵实现，可独立启用。
+
 ## 1. 特性背景
 
 PyTorch eager 模式按算子执行模型。训练图中大量 pointwise、reduction、view 和 cast 等小算子会产生重复的
@@ -50,7 +86,7 @@ Host 下发和中间 Tensor 读写。`torch.compile` 使用 TorchDynamo 捕获�
 
 `torchtitan-npu` 不重新实现 PyTorch 编译器，而是在 NPU 接入层完成以下工作：
 
-- 通过 `model.local_compile_regions` 选择上游注册的编译区域；
+- 通过 `model.local_compile_regions` 选择上游或本仓注册的编译区域；
 - 选择 `torch_npu` 内置的 AscendC Inductor 后端；
 - 在包导入阶段安装当前软件栈需要的 NPU 兼容 patch。
 
@@ -67,7 +103,8 @@ Host 下发和中间 Tensor 读写。`torch.compile` 使用 TorchDynamo 捕获�
 
 ## 2. 用户使用场景与对外接口
 
-通过 `MODULE` 和 `CONFIG` 选择 Python recipe，参见[原生 DeepSeek-V4 局部编译](#原生-deepseek-v4-局部编译)。
+通过 `MODULE` 和 `CONFIG` 选择 Python recipe。上文分别给出了 DeepSeek-V4 和
+[DeepSeek-V4.1 FP8 局部编译](#deepseek-v41-fp8-localcompile) 的启动命令。
 查看 launcher 选中的配置时可追加 `--print-config`。
 
 | 环境变量 | 作用 |
@@ -96,7 +133,7 @@ torch.compile backend: inductor
 手工导入旧版独立 `inductor_npu_ext`，也不再使用旧的 `npu_bypass_triton_codegen` 方案。
 
 该后端依赖 PyTorch Inductor 内部 API，并调用配套 CANN AutoFuse。PyTorch、`torch_npu`、CANN 和
-`torchtitan` 必须按照[软件安装](../user-guides/installation.md)与 [`requirements.txt`](../../requirements.txt)
+`torchtitan` 必须按照[软件安装](../user-guides/installation.md)与仓库根目录的 `requirements.txt`
 配套使用，不能只升级其中一个组件后继续复用旧缓存。
 
 ### 3.3 局部编译区域要求完整成图
@@ -266,6 +303,7 @@ Dynamo 的 `use_recursive_dict_tags_for_guards`，加快已匹配子树的 guard
 | --- | --- | --- |
 | 原生局部编译 | `model.local_compile_regions` 选择已注册的名称 | 空列表使用 eager。选择 `loss` 编译已注册的 loss 函数。选择 `rope` 或 `fp32_to_bf16_split` 后，在实际调用对应函数时捕获图 |
 | DeepSeek-V4 按 Block 编译 | `model.block_compile = ModelCompileConfig()` | 在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 `TrainerEx` 仍要求 `config.compile` 为 `None`，配方默认将 `model.local_compile_regions` 置空。`inductor` 下仅非 Round-Robin 路由且使用 `EP > 1` 的 `AllToAllTokenDispatcher` 时降为 `fullgraph=False`；`DeepEP` 与 `EP = 1` 保持 `fullgraph=True`；arch22 上 `CP > 1` 自动跳过编译并告警回退 eager |
+| DeepSeek-V4.1 FP8 局部编译 | [配方及编译区域](#deepseek-v41-fp8-localcompile) | 默认编译 Engram、QKV 投影、索引器辅助 KL 损失、W2 前的路由分数加权、最终 mHC 合并和分块交叉熵 |
 | AscendC AutoFuse | 使用 Inductor 并设置 `TORCHINDUCTOR_NPU_BACKEND=ascendc` | 融合范围由 `torch_npu`、CANN、SoC、dtype、shape 和 layout 决定 |
 | `aot_eager` 诊断 | PyTorch 调试程序在绑定区域前设置 `torch.compiler.set_default_backend("aot_eager")` | 区域列表只选择函数。该诊断仅用于排查 Dynamo 和 AOTAutograd 的图捕获与正反向执行 |
 | GraphTrainer | 选择对应的 `graph_trainer_*` 配方 | 使用独立的整步捕获和编译配置 |

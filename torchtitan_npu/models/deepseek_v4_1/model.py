@@ -53,6 +53,7 @@ from torch import nn
 from torch._dynamo.decorators import mark_unbacked
 from torch.utils._pytree import register_dataclass
 from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.experiments.graph_trainer.model import GraphTrainerModel
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
@@ -76,6 +77,12 @@ if TYPE_CHECKING:
     from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
 
 logger = logging.getLogger(__name__)
+
+
+@local_compile("deepseek_v41_final_collapse", batch_invariant=False)
+def _final_collapse(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+    """Compile only the decoder output. Per-layer mHC also calls HcPre.collapse."""
+    return HcPre.collapse(x, pre_mix)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -532,7 +539,7 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
 
         # The stack has no learned output head: it collapses with the last block's
         # attention-input coefficients.
-        main_hidden = HcPre.collapse(hidden, pre_mix)
+        main_hidden = _final_collapse(hidden, pre_mix)
         main_hidden = self.norm(main_hidden) if self.norm is not None else main_hidden
 
         if self._skip_lm_head or self.lm_head is None:

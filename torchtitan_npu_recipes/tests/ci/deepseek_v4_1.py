@@ -37,6 +37,14 @@ def deepseek_v4_1_debugmodel_text_hmc_megamoe():
     return config
 
 
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile():
+    config = model_recipes.deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile()
+    config.metrics.enable_tensorboard = True
+    config.metrics.log_freq = 1
+    config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
+    return config
+
+
 def _reference_text(*, ngpu: int, sequence_length: int, steps: int) -> DeepSeekV41Trainer.Config:
     config = model_recipes.deepseek_v4_1_debugmodel_text(
         parallelism=ParallelismConfig(

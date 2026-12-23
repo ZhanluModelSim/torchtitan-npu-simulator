@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from torch.distributed.tensor import DTensor
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear  # noqa: TC002 - Resolved by config introspection.
 
@@ -380,6 +381,13 @@ class Engram(Module):
         self.table = config.table.build()
         self.gate = config.gate.build()
 
+    # Bound the A5 reduction workspace as in the Engram block-compile policy.
+    @local_compile(
+        "deepseek_v41_engram",
+        batch_invariant=False,
+        dynamic=False,
+        options={"max_fusion_size": 1, "realize_opcount_threshold": 1, "realize_reads_threshold": 1},
+    )
     def forward(
         self,
         hidden_states_TMD: torch.Tensor,
