@@ -98,6 +98,7 @@ def _bd_muon_profile(args: ModelArgs) -> MuonOptimizerProfile:
     owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
 
     compute_sharding_by_fqn: dict[str, ComputeLayout] = {}
+    bucket_configs: tuple[BucketConfig, ...] = ()
     for layer_id, kind in enumerate(args.layer_types or ()):
         projections = ("q_proj", "k_proj", "v_proj", "o_proj")
         if kind == "topk_linear":
@@ -105,6 +106,10 @@ def _bd_muon_profile(args: ModelArgs) -> MuonOptimizerProfile:
         for name in projections:
             compute_sharding_by_fqn[f"layers.{layer_id}.self_attn.{name}.weight"] = owned
         compute_sharding_by_fqn[f"layers.{layer_id}.moe.router.weight"] = owned
+        layer_patterns = tuple(
+            fqn for fqn in compute_sharding_by_fqn if fqn.startswith(f"layers.{layer_id}.")
+        )
+        bucket_configs += (BucketConfig(name=f"layers.{layer_id}", patterns=layer_patterns),)
 
     return MuonOptimizerProfile(
         muon_pattern=(
@@ -114,7 +119,7 @@ def _bd_muon_profile(args: ModelArgs) -> MuonOptimizerProfile:
         optimizer_factory_kwargs={
             "DistMuon": {
                 "compute_sharding_by_fqn": compute_sharding_by_fqn,
-                "bucket_configs": (BucketConfig(name="bd-dense", patterns=("*",)),),
+                "bucket_configs": bucket_configs,
             }
         },
     )
