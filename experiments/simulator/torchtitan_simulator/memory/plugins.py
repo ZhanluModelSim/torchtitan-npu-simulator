@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         RawMemoryEvent,
         TensorLifetime,
     )
+    from torchtitan_simulator.selective_offload import ActivationPolicyRule
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,7 @@ class MemoryModelContext:
     alias_base_by_tensor_id: dict[int, int] = field(default_factory=dict)
     storage_roots: dict[str, int] = field(default_factory=dict)
     offload_ac_saved_tensors: bool = False
+    activation_policy: tuple[ActivationPolicyRule, ...] = ()
     notes: list[str] = field(default_factory=list)
 
     def tensor_root(self, tensor_id: int, storage_key: str = "") -> int:

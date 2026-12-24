@@ -69,6 +69,7 @@ def run_simulation_step(
     memory_parameter_storage_dtype: str = "",
     memory_device_type: str = "",
     memory_offload_ac_saved_tensors: bool = False,
+    activation_policy: dict[str, Any] | None = None,
     print_memory_summary: bool = True,
     pp_schedule: Any | None = None,
     microbatches: list[tuple[dict[str, torch.Tensor], torch.Tensor]] | None = None,
@@ -404,6 +405,7 @@ def run_simulation_step(
             counted_device_type=memory_device_type,
             parameter_storage_dtype=memory_parameter_storage_dtype or None,
             offload_ac_saved_tensors=memory_offload_ac_saved_tensors,
+            activation_policy=activation_policy,
         )
         if capture_metadata:
             memory_plan.capture_metadata = capture_metadata

@@ -11,7 +11,20 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import torch
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+    checkpoint_wrapper as ptd_checkpoint_wrapper,
+)
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    create_selective_checkpoint_contexts,
+)
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
+
+from torchtitan_simulator.selective_offload import (
+    activation_action,
+    normalize_op_type,
+    parse_activation_policy,
+)
 
 SelectiveACSaveOp = Literal[
     "full",
@@ -125,16 +138,65 @@ def _selected_save_ops(
 
 
 class SimulatorSelectiveAC(SelectiveAC):
-    """Use native SAC wrapping and alternating-mm behavior with explicit groups."""
+    """Use native SAC with explicit groups or explicit per-instance actions."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(SelectiveAC.Config):
         save_ops: list[SelectiveACSaveOp] | None = None
+        activation_policy: dict[str, Any] | None = None
 
     def get_save_ops(self) -> set:
         selected = cast("SimulatorSelectiveAC.Config", self.config).save_ops
+        policy = cast("SimulatorSelectiveAC.Config", self.config).activation_policy
         upstream = super().get_save_ops()
+        if policy is not None:
+            # The per-instance policy is applied in _wrap_block. Returning the
+            # upstream set is only a conservative hint for diagnostics; the
+            # decision can save ops outside the fixed group vocabulary.
+            return upstream
         if selected is None:
             return upstream
         _validate_selection(selected)
         return _selected_save_ops(selected, upstream)
+
+    def _wrap_block(self, module: Any, *, base_fqn: str | None = None) -> Any:
+        config = cast("SimulatorSelectiveAC.Config", self.config)
+        policy_config = config.activation_policy
+        if policy_config is None:
+            return super()._wrap_block(module, base_fqn=base_fqn)
+        rules = parse_activation_policy(policy_config)
+        layer = base_fqn or ""
+        counters: dict[tuple[str, str], int] = {}
+
+        def wrapped_policy(ctx: Any, func: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
+            # Preserve the upstream escape hatch for MoE CPU metadata.
+            if (
+                func == torch.ops.aten._to_copy.default
+                and "cuda" in str(args[0].device)
+                and "device" in kwargs
+                and str(kwargs.get("device")) == "cpu"
+            ):
+                return CheckpointPolicy.MUST_SAVE
+            raw_op = normalize_op_type(func)
+            mode = "recompute" if ctx.is_recompute else "forward"
+            key = (mode, raw_op)
+            counters[key] = counters.get(key, 0) + 1
+            action = activation_action(
+                rules,
+                layer=layer,
+                op=raw_op,
+                occurrence=counters[key],
+            )
+            if action in {"offload", "retain"}:
+                return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        return ptd_checkpoint_wrapper(
+            module,
+            context_fn=lambda: create_selective_checkpoint_contexts(wrapped_policy),
+            preserve_rng_state=config.preserve_rng_state,
+            determinism_check=config.determinism_check,
+            early_stop=False,
+            debug=config.debug,
+            respect_saved_tensors_hooks=True,
+        )

@@ -61,6 +61,9 @@ class SimulationConfig:
     expert_parallel_degree: int = 1
     activation_checkpoint_mode: str = "none"
     selective_ac_save_ops: list[SelectiveACSaveOp] | None = None
+    # Explicit SAC placement: {"actions": [{"action":"offload","op":"aten.mm.default",
+    # "layer":"layers.0","occurrences":[1,3]}, ...]}. Missing occurrences match all.
+    activation_policy: dict[str, Any] | None = None
     memory_parameter_storage_dtype: str = ""
     memory_offload_ac_saved_tensors: bool = False
     memory_offload_optimizer_states: bool = False
@@ -144,6 +147,14 @@ class SimulationConfig:
             if self.activation_checkpoint_mode != "selective":
                 raise ValueError("selective_ac_save_ops requires selective activation checkpointing")
             _validate_selection(self.selective_ac_save_ops)
+        if self.activation_policy is not None:
+            from torchtitan_simulator.selective_offload import parse_activation_policy
+
+            if self.activation_checkpoint_mode != "selective":
+                raise ValueError("activation_policy requires selective activation checkpointing")
+            if not self.memory_offload_ac_saved_tensors:
+                raise ValueError("activation_policy requires memory_offload_ac_saved_tensors")
+            parse_activation_policy(self.activation_policy)
         for name in (
             "world_size",
             "logical_rank",
@@ -487,7 +498,10 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     policy = policies[simulation.activation_checkpoint_mode]
     trainer.activation_checkpoint = policy() if policy is not None else None
     if simulation.activation_checkpoint_mode == "selective":
-        trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
+        trainer.activation_checkpoint = SimulatorSelectiveAC.Config(
+            save_ops=simulation.selective_ac_save_ops,
+            activation_policy=simulation.activation_policy,
+        )
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
     trainer.debug.moe_force_load_balance = True
     adaptations.append("balanced round-robin routing; actual data-dependent expert imbalance is not simulated")

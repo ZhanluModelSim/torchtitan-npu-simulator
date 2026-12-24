@@ -18,6 +18,10 @@ from torchtitan_simulator.memory.records import (
     TensorLifetime,
     TensorRef,
 )
+from torchtitan_simulator.selective_offload import (
+    activation_action,
+    activation_occurrence,
+)
 
 
 def _resolve_alias(tensor_id: int, alias_base_by_tensor_id: dict[int, int]) -> int:
@@ -165,6 +169,7 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
             retained_bytes += lifetime.num_bytes
 
         checkpoint_recorded_ids = {item.tensor_id for item in context.checkpoint_tensors if item.is_saved_activation}
+        policy_rules = context.activation_policy
         recorded: set[int] = set()
         resident_sizes: dict[str, int] = {}
         for saved, lifetime in chosen_by_storage.values():
@@ -206,11 +211,22 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
                 lifetime.residency_policy = "resident"
                 resident_sizes[lifetime.tensor_id] = lifetime.num_bytes
                 continue
-            if context.offload_ac_saved_tensors:
+            should_offload = self._should_offload(
+                context,
+                saved,
+                lifetime,
+                producer_event,
+                policy_rules,
+            )
+            if should_offload:
                 lifetime.modeled_num_bytes = 0
                 lifetime.residency_policy = "offloaded"
                 if lifetime.kind == "activation":
                     lifetime.kind = "offloaded_activation"
+            else:
+                lifetime.modeled_num_bytes = None
+                lifetime.residency_policy = "resident"
+                resident_sizes[lifetime.tensor_id] = lifetime.num_bytes
 
             if (
                 not context.offload_ac_saved_tensors
@@ -275,22 +291,47 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
             )
         return []
 
+    def _should_offload(
+        self,
+        context: MemoryModelContext,
+        saved: AutogradSavedTensorEvent | None,
+        lifetime: TensorLifetime,
+        producer_event: RawMemoryEvent | None,
+        rules: tuple[Any, ...],
+    ) -> bool:
+        if not context.offload_ac_saved_tensors:
+            return False
+        if not rules:
+            return True
+        event_by_seq = {event.seq_idx: event for event in context.events}
+        layer_event = producer_event or (event_by_seq.get(saved.pack_seq) if saved is not None else None)
+        saved_layer = activation_layer_scope(saved.module_path) if saved is not None else ""
+        layer = saved_layer or activation_layer_scope(layer_event.module_path if layer_event else "")
+        op = lifetime.producer_raw_op or (layer_event.raw_op_type if layer_event else "")
+        if not layer or not op:
+            # A decision cannot be attributed; conservative residency.
+            return False
+        occurrence = activation_occurrence(
+            context.events,
+            layer=layer,
+            op=op,
+            seq_idx=layer_event.seq_idx if layer_event else saved.pack_seq,
+        )
+        return activation_action(rules, layer=layer, op=op, occurrence=occurrence) == "offload"
+
     def _apply_liveness_fallback(
         self,
         context: MemoryModelContext,
     ) -> list[TensorLifetime]:
         """Compatibility path for checkpointed or unreplayed PP captures."""
-
         event_by_seq = {event.seq_idx: event for event in context.events}
         backward_occurrences = _layer_occurrences(context.events, phase="backward")
         forward_occurrences = _layer_occurrences(context.events, phase="forward")
         checkpoint_recorded_ids = {item.tensor_id for item in context.checkpoint_tensors if item.is_saved_activation}
-
         offloaded_count = 0
         offloaded_bytes = 0
         unattributed_count = 0
         unattributed_bytes = 0
-
         for tensor_id, lifetime in context.lifetimes_by_tensor_id.items():
             if (
                 lifetime.producer_phase != "forward"
@@ -303,16 +344,10 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
                 }
             ):
                 continue
-
             producer_event = event_by_seq.get(lifetime.birth_seq)
             if producer_event is None:
                 continue
-
-            ref = _producer_ref(
-                tensor_id,
-                producer_event,
-                context.alias_base_by_tensor_id,
-            )
+            ref = _producer_ref(tensor_id, producer_event, context.alias_base_by_tensor_id)
             backward_consumers = _normal_backward_consumers(lifetime, event_by_seq)
             targets: dict[tuple[str, int, int, int], RawMemoryEvent] = {}
             for event in backward_consumers:
@@ -320,28 +355,21 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
                 if occurrence is None:
                     continue
                 scope, anchor_seq = occurrence
-                targets.setdefault(
-                    (scope, anchor_seq, event.pp_stage, event.pp_mb_idx),
-                    event,
-                )
-
+                targets.setdefault((scope, anchor_seq, event.pp_stage, event.pp_mb_idx), event)
             if not targets:
                 occurrence = forward_occurrences.get(producer_event.seq_idx)
                 if occurrence is not None:
                     scope, anchor_seq = occurrence
-                    targets[
-                        (
-                            scope,
-                            anchor_seq,
-                            producer_event.pp_stage,
-                            producer_event.pp_mb_idx,
-                        )
-                    ] = producer_event
+                    targets[(scope, anchor_seq, producer_event.pp_stage, producer_event.pp_mb_idx)] = producer_event
                 elif lifetime.tensor_id not in checkpoint_recorded_ids:
                     unattributed_count += 1
                     unattributed_bytes += lifetime.num_bytes
                     continue
-
+            should_offload = self._should_offload(context, None, lifetime, producer_event, context.activation_policy)
+            if not should_offload:
+                lifetime.modeled_num_bytes = None
+                lifetime.residency_policy = "resident"
+                continue
             lifetime.modeled_num_bytes = 0
             lifetime.residency_policy = "offloaded"
             if lifetime.kind not in {"checkpoint_saved_activation", "checkpoint_saved_for_recompute"}:
@@ -351,7 +379,6 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
             offloaded_bytes += lifetime.num_bytes
             if lifetime.tensor_id in checkpoint_recorded_ids:
                 continue
-
             for (scope, anchor_seq, pp_stage, pp_mb_idx), target_event in targets.items():
                 context.activation_offload_tensors.append(
                     CheckpointTensorRecord(
@@ -372,7 +399,6 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
                         comp_type=target_event.comp_type,
                     )
                 )
-
         if offloaded_count:
             context.notes.append(
                 "Activation-offload plugin removed "
@@ -385,4 +411,97 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
                 f"{unattributed_count} tensors ({unattributed_bytes} logical bytes) "
                 "to a transformer layer; they remain resident and are not offloaded."
             )
+        return []
+
+
+class ExplicitActivationOffloadPlugin(MemoryModelPlugin):
+    """Project explicit per-occurrence policy decisions onto captured outputs.
+
+    SAC may cache selected outputs outside ordinary saved-tensor hooks. This
+    plugin therefore consumes the same explicit decision that built the native
+    SAC policy and directly marks matching producer outputs for the transfer
+    plan, without changing captured dispatch facts.
+    """
+
+    def apply(self, context: Any) -> list[Any]:
+        if not context.offload_ac_saved_tensors or not context.activation_policy:
+            return []
+        rules = context.activation_policy
+        occurrence: dict[tuple[str, str], int] = {}
+        offloaded: set[tuple[str, str]] = set()
+        count = 0
+        for event in context.events:
+            if event.phase != "forward":
+                continue
+            layer = activation_layer_scope(event.module_path)
+            if not layer:
+                continue
+            key = (layer, event.raw_op_type)
+            occurrence[key] = occurrence.get(key, 0) + 1
+            if (
+                activation_action(
+                    rules,
+                    layer=layer,
+                    op=event.raw_op_type,
+                    occurrence=occurrence[key],
+                )
+                != "offload"
+            ):
+                continue
+            for ref in event.outputs:
+                tensor_id = context.tensor_root(ref.tensor_id, ref.storage_key)
+                lifetime = context.lifetimes_by_tensor_id.get(tensor_id)
+                if lifetime is None:
+                    continue
+                storage = lifetime.storage_key or str(tensor_id)
+                identity = (str(tensor_id), storage)
+                if identity in offloaded:
+                    continue
+                offloaded.add(identity)
+                lifetime.modeled_num_bytes = 0
+                lifetime.residency_policy = "offloaded"
+                if lifetime.kind not in {
+                    "checkpoint_saved_activation",
+                    "checkpoint_saved_for_recompute",
+                    "offloaded_activation",
+                }:
+                    lifetime.kind = "offloaded_activation"
+                    lifetime.reason = "explicit_activation_policy_offloaded"
+                context.checkpoint_tensors[:] = [
+                    replace(
+                        item,
+                        modeled_num_bytes=0,
+                        residency_policy="offloaded",
+                    )
+                    if item.is_saved_activation and item.tensor_id == lifetime.tensor_id
+                    else item
+                    for item in context.checkpoint_tensors
+                ]
+                if any(
+                    item.tensor_id == lifetime.tensor_id and item.role == "activation_saved"
+                    for item in context.activation_offload_tensors
+                ):
+                    continue
+                context.activation_offload_tensors.append(
+                    CheckpointTensorRecord(
+                        checkpoint_id=f"part0:{layer}",
+                        marker_kind="layer",
+                        seq_idx=event.seq_idx,
+                        tensor_id=str(lifetime.tensor_id),
+                        role="activation_saved",
+                        shape=ref.shape,
+                        dtype=ref.dtype,
+                        num_bytes=ref.num_bytes,
+                        modeled_num_bytes=0,
+                        requires_grad=ref.requires_grad,
+                        is_saved_activation=True,
+                        residency_policy="offloaded",
+                        pp_stage=event.pp_stage,
+                        pp_mb_idx=event.pp_mb_idx,
+                        comp_type=event.comp_type,
+                    )
+                )
+                count += 1
+        if count:
+            context.notes.append(f"Explicit activation policy selected {count} producer outputs for offload.")
         return []

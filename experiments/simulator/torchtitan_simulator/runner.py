@@ -471,6 +471,7 @@ def _simulate(simulation, timings: HostTimings):
                     memory_parameter_storage_dtype=simulation.memory_parameter_storage_dtype,
                     memory_device_type="meta",
                     memory_offload_ac_saved_tensors=simulation.memory_offload_ac_saved_tensors,
+                    activation_policy=simulation.activation_policy,
                     print_memory_summary=False,
                     scoped_backward_phases=True,
                     rank=simulation.logical_rank,
@@ -536,9 +537,7 @@ def _simulate(simulation, timings: HostTimings):
             )
 
             manifest = optimizer_parameter_manifest(optimizers.step)
-            for group, state_bytes in zip(
-                manifest, optimizer_group_state_bytes(optimizers.step), strict=True
-            ):
+            for group, state_bytes in zip(manifest, optimizer_group_state_bytes(optimizers.step), strict=True):
                 group["state_bytes"] = state_bytes
             annotations["optimizer_parameter_groups"] = manifest
             from dataclasses import asdict

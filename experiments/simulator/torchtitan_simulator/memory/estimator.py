@@ -26,7 +26,7 @@ from torchtitan_simulator.capture.tensor_utils import (
     tensor_volume_bytes,
 )
 from torchtitan_simulator.memory.activation_checkpoint import ActivationCheckpointPlugin
-from torchtitan_simulator.memory.activation_offload import ActivationOffloadPlugin
+from torchtitan_simulator.memory.activation_offload import ActivationOffloadPlugin, ExplicitActivationOffloadPlugin
 from torchtitan_simulator.memory.alias_rules import is_alias_event, is_mutation_event
 from torchtitan_simulator.memory.fsdp_residency import FSDPFullParamResidencyPlugin
 from torchtitan_simulator.memory.layer_scope import layer_scope_sort_key, parameter_layer_scope
@@ -46,6 +46,7 @@ from torchtitan_simulator.memory.records import (
     TensorLifetime,
     TensorRef,
 )
+from torchtitan_simulator.selective_offload import parse_activation_policy
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -497,6 +498,7 @@ def estimate_static_memory(
     counted_device_type: str = "",
     parameter_storage_dtype: str | None = None,
     offload_ac_saved_tensors: bool = False,
+    activation_policy: Mapping[str, Any] | None = None,
 ) -> MemoryPlan:
     events = sorted(raw_events, key=lambda event: event.seq_idx)
     parameter_storage_dtype = normalize_supported_dtype(parameter_storage_dtype) if parameter_storage_dtype else None
@@ -670,6 +672,7 @@ def estimate_static_memory(
         alias_base_by_tensor_id=alias_base_by_tensor_id,
         storage_roots=storage_roots,
         offload_ac_saved_tensors=offload_ac_saved_tensors,
+        activation_policy=parse_activation_policy(activation_policy),
         notes=notes,
     )
     plugin_lifetimes = FSDPFullParamResidencyPlugin().apply(plugin_context)
@@ -678,6 +681,8 @@ def estimate_static_memory(
 
     retain_saved_storages(plugin_context)
     ActivationOffloadPlugin().apply(plugin_context)
+    if plugin_context.activation_policy:
+        ExplicitActivationOffloadPlugin().apply(plugin_context)
     observed_storages = list(storage_lifetimes or [])
     capture_end = max(
         [

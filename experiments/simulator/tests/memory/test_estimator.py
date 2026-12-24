@@ -230,6 +230,77 @@ def test_activation_offload_covers_none_mode_and_reports_each_layer():
     ]
 
 
+def test_activation_offload_policy_selects_mm_occurrences():
+    x = tref(1)
+    first = tref(2, 64)
+    second = tref(3, 96)
+    third = tref(4, 128)
+    grad_first = tref(5, 64)
+    grad_second = tref(6, 96)
+    grad_third = tref(7, 128)
+    events = [
+        event(0, 10, "aten.mm.default", inputs=[x], outputs=[first], module_path="layers.0.attn"),
+        event(1, 11, "aten.mm.default", inputs=[first], outputs=[second], module_path="layers.0.attn"),
+        event(2, 12, "aten.mm.default", inputs=[second], outputs=[third], module_path="layers.0.attn"),
+        event(
+            5,
+            20,
+            "aten.mm.default",
+            inputs=[third],
+            outputs=[grad_third],
+            phase="backward",
+            module_path="layers.0.attn",
+        ),
+        event(
+            6,
+            21,
+            "aten.mm.default",
+            inputs=[second],
+            outputs=[grad_second],
+            phase="backward",
+            module_path="layers.0.attn",
+        ),
+        event(
+            7,
+            22,
+            "aten.mm.default",
+            inputs=[first],
+            outputs=[grad_first],
+            phase="backward",
+            module_path="layers.0.attn",
+        ),
+    ]
+    plan = estimate_static_memory(
+        events,
+        offload_ac_saved_tensors=True,
+        activation_policy={
+            "actions": [
+                {
+                    "action": "offload",
+                    "op": "aten.mm.default",
+                    "layer": "layers.0",
+                    "occurrences": [1, 3],
+                },
+                {
+                    "action": "retain",
+                    "op": "aten.mm.default",
+                    "layer": "layers.0",
+                    "occurrences": [2],
+                },
+            ]
+        },
+    )
+    lifetimes = {item.tensor_id: item for item in plan.tensor_lifetimes}
+    assert lifetimes["tensor:2"].residency_policy == "offloaded"
+    assert lifetimes["tensor:2"].resident_num_bytes == 0
+    assert lifetimes["tensor:3"].residency_policy == "resident"
+    assert lifetimes["tensor:3"].resident_num_bytes == 96
+    assert lifetimes["tensor:4"].residency_policy == "offloaded"
+    assert lifetimes["tensor:4"].resident_num_bytes == 0
+    assert [item.tensor_id for item in plan.activation_offload_tensors] == ["tensor:2", "tensor:4"]
+    assert plan.to_summary_dict()["activation_offload_by_layer"] == [{"layer": "layers.0", "transfer_bytes": 192}]
+
+
 def test_autograd_saved_slots_preserve_use_def_only_activations():
     x = tref(1)
     saved = tref(2, 64)

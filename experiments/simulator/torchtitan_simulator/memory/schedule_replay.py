@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -451,6 +452,7 @@ def estimate_schedule_memory(
     counted_device_type: str = "",
     parameter_storage_dtype: str | None = None,
     offload_ac_saved_tensors: bool = False,
+    activation_policy: Mapping[str, Any] | None = None,
 ) -> MemoryPlan:
     """Estimate memory, replaying templates only for PP schedules."""
     from torchtitan_simulator.memory.estimator import estimate_static_memory
@@ -472,6 +474,7 @@ def estimate_schedule_memory(
             counted_device_type=counted_device_type,
             parameter_storage_dtype=parameter_storage_dtype,
             offload_ac_saved_tensors=offload_ac_saved_tensors,
+            activation_policy=activation_policy,
         )
 
     autograd_saved_tensor_events = list(autograd_saved_tensor_events or [])
@@ -504,6 +507,7 @@ def estimate_schedule_memory(
         counted_device_type=counted_device_type,
         parameter_storage_dtype=parameter_storage_dtype,
         offload_ac_saved_tensors=offload_ac_saved_tensors,
+        activation_policy=activation_policy,
     )
     plan.action_spans = replayed.action_spans
     plan.notes.append(
