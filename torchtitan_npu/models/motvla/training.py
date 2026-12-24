@@ -268,6 +268,18 @@ def _trainer(geometry, *, distillation, views, num_mtp_layers, grouped_experts=F
     model = MotVLATraining.Config(
         geometry=get_config(geometry), distillation=distillation, views=views, grouped_experts=grouped_experts
     )
+    param_groups = default_adamw(lr=3e-4).param_groups
+    if not distillation:
+        # Bound DTensor metadata propagation per native fused AdamW call.
+        # The groups share all hyperparameters and update disjoint parameters.
+        (default_group,) = param_groups
+        param_groups = [
+            *(
+                replace(default_group, pattern=rf"^student\.backbone\.layers\.{layer}\.")
+                for layer in range(model.n_layers)
+            ),
+            default_group,
+        ]
     optimizer = OptimizerConfig(
         lr=3e-4,
         beta1=0.9,
@@ -275,19 +287,8 @@ def _trainer(geometry, *, distillation, views, num_mtp_layers, grouped_experts=F
         eps=1e-8,
         weight_decay=0.01,
         _muon_profile=_mot_muon_profile(model),
-        param_groups=_adamw_param_groups(model, lr=3e-4),
+        param_groups=param_groups,
     )
-    if not distillation:
-        # Bound DTensor metadata propagation per native fused AdamW call.
-        # The groups share all hyperparameters and update disjoint parameters.
-        (default_group,) = optimizer.param_groups
-        optimizer.param_groups = [
-            *(
-                replace(default_group, pattern=rf"^student\.backbone\.layers\.{layer}\.")
-                for layer in range(model.n_layers)
-            ),
-            default_group,
-        ]
     parallelism = ParallelismConfig(context_parallel_load_balancer=None)
     if grouped_experts:
         parallelism.spmd_backend = "partial_dtensor"
