@@ -27,6 +27,11 @@ from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.optimizer import LRSchedulersContainer, ParamGroupConfig, default_adamw
 from torchtitan.config import TrainingConfig
+from torchtitan.config import derive
+from torchtitan_npu.config import MuonOptimizerProfile
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torch.distributed.tensor import Shard
+from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
 from torchtitan.models.common.embedding import Embedding
@@ -576,6 +581,83 @@ def model_registry(flavor: str) -> ModelSpec:
     )
 
 
+def _sys2mot_muon_profile() -> MuonOptimizerProfile:
+    """Muon recipe for Sys2Mot following the DSV4 class pattern.
+
+    2-D matrices (attention qa/qb/oa/ob, indexer q/weights/key, compressor
+    gate/kv, routed EFD matrices, router, shared experts, Engram projections)
+    compute DistMuon; 1-D norms and the host Engram tables stay on the
+    SparseAdam/AdamW fallback groups.
+    """
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        MeshAxisName.FSDP.value,
+    )
+    owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
+    expert_sharding = ComputeLayout(
+        shardings_by_mesh_axis={
+            **{axis: Shard(0) for axis in dense_dp_axes},
+            MeshAxisName.EFSDP.value: Shard(0),
+            MeshAxisName.EP.value: Shard(0),
+        },
+        shard_order_by_tensor_dim={0: (MeshAxisName.EP.value, MeshAxisName.EFSDP.value)},
+    )
+    attn = ("qa", "qb", "oa", "ob", "kv")
+    indexer = ("q", "weights", "key")
+    compressor = ("gate", "kv")
+    routed = ("w_gate_EFD", "w_up_EFD", "w_down_EDF")
+    router_key = "weight"
+    shared = ("gate", "up", "down")
+    engram_proj = ("k_weight", "q_weight", "project")
+
+    def shardings_for_layer(prefix: str, layer_config) -> dict:
+        s = {}
+        for p in attn:
+            s[f"{prefix}.attention.{p}.weight"] = owned
+        for p in indexer:
+            s[f"{prefix}.attention.indexer.{p}.weight"] = owned
+        for p in compressor:
+            s[f"{prefix}.attention.compressor.{p}.weight"] = owned
+        for p in routed:
+            s[f"{prefix}.moe.routed_experts.inner_experts.{p}"] = expert_sharding
+        s[f"{prefix}.moe.router.weight"] = owned
+        for p in shared:
+            s[f"{prefix}.moe.shared.{p}.weight"] = owned
+        for p in engram_proj:
+            s[f"{prefix}.engram.{p}"] = owned
+        return s
+
+    per_layer = tuple(
+        shardings_for_layer(f"layers.{layer_id}", lc)
+        for layer_id, lc in enumerate([None] * 40)
+    )
+    by_fqn = {fqn: cs for ls in per_layer for fqn, cs in ls.items()}
+    marker = ".moe.routed_experts.inner_experts."
+    buckets = []
+    for i, ls in enumerate(per_layer):
+        layer_name = f"layers.{i}"
+        routed = tuple(f for f in ls if marker in f)
+        dense = tuple(f for f in ls if marker not in f)
+        buckets.append(BucketConfig(name=layer_name, patterns=dense))
+        buckets.append(BucketConfig(name=f"{layer_name}.routed-experts", patterns=routed))
+    pattern = (
+        r"(?:"
+        rf"attention\.(?:{'|'.join(attn)})\.weight|"
+        rf"attention\.indexer\.(?:{'|'.join(indexer)})\.weight|"
+        rf"attention\.compressor\.(?:{'|'.join(compressor)})\.weight|"
+        rf"moe\.routed_experts\.inner_experts\.(?:{'|'.join(routed)})|"
+        r"moe\.router\.weight|"
+        rf"moe\.shared\.(?:{'|'.join(shared)})\.weight|"
+        rf"engram\.(?:{'|'.join(engram_proj)})"
+        r")$"
+    )
+    return MuonOptimizerProfile(
+        muon_pattern=pattern,
+        optimizer_factory_kwargs={"DistMuon": {"compute_sharding_by_fqn": by_fqn, "bucket_configs": tuple(buckets)}},
+    )
+
+
 def _sys2mot_optimizer_config() -> HostSparseOptimizersContainer.Config:
     """Official Engram training paradigm: SparseAdam for the host tables.
 
@@ -587,6 +669,7 @@ def _sys2mot_optimizer_config() -> HostSparseOptimizersContainer.Config:
     adamw = default_adamw(lr=3e-4, weight_decay=0.01)
     return HostSparseOptimizersContainer.Config(
         name="AdamW",
+        _muon_profile=_sys2mot_muon_profile(),
         param_groups=[
             EngramTableParamGroupConfig(
                 pattern=r".*\.engram\.table\.weight$",

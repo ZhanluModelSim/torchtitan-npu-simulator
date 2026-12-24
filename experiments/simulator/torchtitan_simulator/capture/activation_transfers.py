@@ -106,6 +106,7 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
     lifetimes = {item.tensor_id: item for item in memory.tensor_lifetimes}
     payloads: dict[str, dict[str, int]] = {}
     producers: dict[str, set[int]] = {}
+    storage_producer: dict[str, dict[str, int]] = {}
     for record in memory._activation_prefetch_records():
         scope = record.checkpoint_id.partition(":")[2] or record.checkpoint_id
         layer = activation_layer_scope(scope)
@@ -121,6 +122,7 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
             raise ValueError(f"Activation payload producer is absent from the captured graph: {lifetime.producer_op}")
         if lifetime.producer_op in nodes:
             producers.setdefault(layer, set()).add(lifetime.producer_op)
+            storage_producer.setdefault(layer, {})[storage] = lifetime.producer_op
             if record.role == "input":
                 input_producers.setdefault(layer, set()).add(lifetime.producer_op)
     forward = _blocks(nodes, "forward", input_producers=input_producers)
@@ -133,6 +135,10 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
             for storage in event.mutated_storage_keys:
                 last_write[storage] = max(event.seq_idx, last_write.get(storage, -1))
     phase_end = max((node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "F"), default=0)
+    # Per layer: storage -> (bytes, producer op).  Recursive blocks invoke
+    # the same layer several times per step; every invocation gets its own
+    # D2H/H2D window pair, with payloads assigned to the invocation whose
+    # forward block contains their producer op.
     plans = []
     for layer, sizes in payloads.items():
         if not sum(sizes.values()):
@@ -141,38 +147,70 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
         bmatches = [i for i, block in enumerate(backward) if block.layer == layer]
         if not fmatches or not bmatches:
             raise ValueError(f"Activation offload requires forward and backward boundaries for {layer}")
-        fi, bi = fmatches[0], bmatches[0]
-        if len(fmatches) != 1 or len(bmatches) != 1:
-            raise ValueError(f"Repeated layer invocation is not supported for activation offload: {layer}")
-        fblock, bblock = forward[fi], backward[bi]
-        ready_seq = max([fblock.end_seq, *(nodes[key].seq_idx for key in producers.get(layer, ()))])
-        if any(last_write.get(storage, -1) > ready_seq for storage in sizes):
-            raise ValueError(f"Activation offload storage is mutated after its layer copy: {layer}")
-        fend = fmatches[-1]
-        window_index = next((i for i in range(fend + 1, len(forward)) if forward[i].end_seq >= ready_seq), None)
-        window = forward[window_index] if window_index is not None else None
-        wait = forward[window_index + 1] if window_index is not None and window_index + 1 < len(forward) else None
-        if ready_seq > fblock.end_seq:
-            # Late unscoped head producers cannot meet the original neighbor
-            # window. Drain at the F barrier and retain their buffers to F end.
-            window = wait = None
-        plans.append(
-            ActivationTransferPlan(
-                layer,
-                tuple(sorted(sizes.items())),
-                tuple(sorted(producers.get(layer, ()))),
-                ready_seq,
-                window.end_seq if window is not None else phase_end,
-                fblock,
-                window,
-                wait,
-                bblock,
-                backward[bi - 1] if bi else None,
-                backward[bi - 1].start_seq
-                if bi
-                else min(node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "B"),
+        if len(fmatches) != len(bmatches):
+            raise ValueError(
+                f"Activation offload forward/backward invocation mismatch for {layer}: "
+                f"{len(fmatches)} forward vs {len(bmatches)} backward boundaries"
             )
-        )
+        layer_storage_producer = storage_producer.get(layer, {})
+
+        def invocation_position(seq: int) -> int:
+            # The invocation whose forward window contains seq, or the next
+            # one when seq falls between windows (boundary inputs produced
+            # between invocations feed the following one); before the first
+            # window they feed the first invocation.
+            for position, fb_i in enumerate(fmatches):
+                if seq <= forward[fb_i].end_seq:
+                    return position
+            return len(fmatches) - 1
+
+        payloads_by_invocation: dict[int, dict[str, int]] = {}
+        for storage, size in sizes.items():
+            producer = layer_storage_producer.get(storage)
+            if producer is not None and producer in nodes:
+                seq = nodes[producer].seq_idx
+            else:
+                seq = -1
+            target = invocation_position(seq)
+            bucket = payloads_by_invocation.setdefault(target, {})
+            bucket[storage] = max(bucket.get(storage, 0), size)
+        for position, (fi, bi) in enumerate(zip(fmatches, bmatches)):
+            fblock, bblock = forward[fi], backward[bi]
+            inv_sizes = payloads_by_invocation.get(position, {})
+            inv_producers = {
+                layer_storage_producer[storage]
+                for storage in inv_sizes
+                if storage in layer_storage_producer
+            }
+            if not sum(inv_sizes.values()):
+                continue
+            ready_seq = max([fblock.end_seq, *(nodes[key].seq_idx for key in inv_producers)])
+            if any(last_write.get(storage, -1) > ready_seq for storage in inv_sizes):
+                raise ValueError(f"Activation offload storage is mutated after its layer copy: {layer}")
+            window_index = next((i for i in range(fi + 1, len(forward)) if forward[i].end_seq >= ready_seq), None)
+            window = forward[window_index] if window_index is not None else None
+            wait = forward[window_index + 1] if window_index is not None and window_index + 1 < len(forward) else None
+            if ready_seq > fblock.end_seq:
+                # Late unscoped head producers cannot meet the original neighbor
+                # window. Drain at the F barrier and retain their buffers to F end.
+                window = wait = None
+            plans.append(
+                ActivationTransferPlan(
+                    layer,
+                    tuple(sorted(inv_sizes.items())),
+                    tuple(sorted(inv_producers)),
+                    ready_seq,
+                    window.end_seq if window is not None else phase_end,
+                    fblock,
+                    window,
+                    wait,
+                    bblock,
+                    backward[bi - 1] if bi else None,
+                    backward[bi - 1].start_seq
+                    if bi
+                    else min(node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "B"),
+                )
+            )
     return sorted(plans, key=lambda plan: plan.forward.start_seq)
 
 

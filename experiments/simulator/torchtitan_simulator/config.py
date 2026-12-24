@@ -79,7 +79,7 @@ class SimulationConfig:
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
-    quantization_recipe: Literal["all_mxfp8"] = "all_mxfp8"
+    quantization_recipe: Literal["all_mxfp8", "W4A8_MXFP", "W8A8_MXFP8"] = "all_mxfp8"
     model_overrides: ModelOverrides | None = None
     kimi_k31_short_sparse: bool = False
     muon_bucket_count: int | None = None
@@ -129,8 +129,11 @@ class SimulationConfig:
                 raise ConfigurationCheckError("precision", f"{name} must be one of {sorted(choices)}", name)
         if self.model_overrides is not None:
             self.model_overrides.validate()
-        if self.quantization_recipe != "all_mxfp8":
-            raise ValueError("This simulator stage supports only the native all_mxfp8 quantization recipe")
+        if self.quantization_recipe not in {"all_mxfp8", "W4A8_MXFP", "W8A8_MXFP8"}:
+            raise ValueError(
+                "This simulator stage supports the native all_mxfp8, W4A8_MXFP and "
+                "W8A8_MXFP8 quantization recipes (per-model recipe matrices gate availability)"
+            )
         if self.activation_checkpoint_mode not in ACTIVATION_CHECKPOINT_MODES:
             raise ValueError("activation_checkpoint_mode must be none, full, or selective")
         if self.selective_ac_save_ops is not None:
@@ -380,10 +383,12 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
             optimizer.name = simulation.optimizer_name
         return
     if (
-        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1"}
+        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3", "qwen3_5", "multi_head_moe", "sys2mot", "system3"}
         or getattr(optimizer, "_muon_profile", None) is None
     ):
-        raise ValueError("Muon simulation requires a DeepSeek-V4 or DeepSeek-V4.1 recipe with a native Muon profile")
+        raise ValueError(
+            "Muon simulation requires a DeepSeek-V4, DeepSeek-V4.1 or Kimi-K3 recipe with a native Muon profile"
+        )
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:
@@ -415,6 +420,9 @@ PRESET_FACTORIES = {
     "deepseek_v4_smoketest": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_debugmodel",
     "deepseek_v4_flash": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_flash",
     "deepseek_v4_pro": "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_pro",
+    "deepseek_v4_pro_16layers_4experts": (
+        "torchtitan_npu.models.deepseek_v4.config_registry.deepseek_v4_pro_16layers_4experts"
+    ),
     "deepseek_v4_pro_20t": "torchtitan_simulator.presets.deepseek_v4_pro_20t",
     "qwen3_32b_smoketest": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b_smoketest",
     "omni20t_tiny": "torchtitan_npu.models.omni100t.config_registry.omni20t_tiny",
@@ -436,6 +444,7 @@ PRESET_FACTORIES = {
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
+    "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "deepseek_v4_1_flash_text": "torchtitan_simulator.presets.deepseek_v4_1_flash_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",

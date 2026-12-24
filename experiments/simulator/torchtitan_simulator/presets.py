@@ -7,6 +7,12 @@
 
 from dataclasses import replace
 
+from torch.distributed.tensor import Shard
+from torchtitan.config import derive
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torchtitan.distributed.parallel_dims import MeshAxisName
+
 
 def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     """Build a native Qwen3.5 Trainer.Config through the upstream factory.
@@ -39,11 +45,126 @@ def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     trainer = factory()
     assert trainer.model_spec is not None
     trainer.model_spec = replace(trainer.model_spec, parallelize_fn=_parallelize_text_capture)
+    from torchtitan.config import derive
+
+    trainer.optimizer = derive(
+        trainer.optimizer,
+        OptimizerConfig,
+        name="AdamW",
+        _muon_profile=_qwen35_muon_profile(trainer.model_spec.model),
+    )
     return trainer
 
 
 def qwen3_5_debugmodel(*, num_mtp_layers: int = 0):
     return _qwen3_5_trainer_config("qwen35_debugmodel", num_mtp_layers=num_mtp_layers)
+
+
+def qwen3_5_27b_full(*, num_mtp_layers: int = 0):
+    """The full 27B 4k-SFT geometry through the NPU capture adapter."""
+    if num_mtp_layers:
+        raise ValueError("Qwen3.5 has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.qwen3_5._fla_compat import ensure_qwen3_5_importable
+    from torchtitan_npu.models.qwen3_5.config_registry import qwen35_27b_4k_sft
+
+    ensure_qwen3_5_importable()
+    config = qwen35_27b_4k_sft()
+
+    def _parallelize_text_capture(model, **kwargs):
+        # The 4k-SFT factory is text-only; the unused multimodal tower would
+        # otherwise enter the gradient-validation manifest without gradients.
+        model.vision_encoder = None
+        from torchtitan_npu.override.qwen3_5.parallelize import parallelize_qwen3_5_npu
+
+        return parallelize_qwen3_5_npu(model, **kwargs)
+
+    config.model_spec = replace(config.model_spec, parallelize_fn=_parallelize_text_capture)
+    return config
+
+
+def _qwen35_muon_profile(model_config) -> MuonOptimizerProfile:
+    """Muon recipe for Qwen3.5 following the DSV4/V4.1/Kimi class pattern.
+
+    2-D matrices (GDN in-projections, full-attention wq/wk/wv/wo, routed
+    expert EFD matrices, router gate) compute DistMuon; 1-D KDA state
+    (A_log/dt_bias), depthwise conv kernels, norms and embeddings stay on
+    the AdamW fallback group.  Compute layouts follow the captured FSDP/EP
+    sharding: attention projections and the router gate are Owned, the
+    routed EFD matrices are sharded on the EP/EFSDP axes.
+
+    The grouping follows the DSV4/V4.1/Kimi class convention; the model
+    owner should confirm before production Muon training.
+    """
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        MeshAxisName.FSDP.value,
+    )
+    owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
+    expert_sharding = ComputeLayout(
+        shardings_by_mesh_axis={
+            **{axis: Shard(0) for axis in dense_dp_axes},
+            MeshAxisName.EFSDP.value: Shard(0),
+            MeshAxisName.EP.value: Shard(0),
+        },
+        shard_order_by_tensor_dim={0: (MeshAxisName.EP.value, MeshAxisName.EFSDP.value)},
+    )
+    gdn_projections = ("in_proj_q", "in_proj_k", "in_proj_v", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+    attn_projections = ("wq", "wk", "wv", "wo")
+    expert_projections = ("w1_EFD", "w2_EDF", "w3_EFD")
+
+    def compute_shardings_for_layer(prefix: str, layer_config) -> dict[str, ComputeLayout]:
+        attention = layer_config.attention
+        projections = gdn_projections if hasattr(attention, "in_proj_q") else attn_projections
+        shardings = {
+            f"{prefix}.attention.{projection}.weight": owned for projection in projections
+        }
+        for projection in expert_projections:
+            shardings[f"{prefix}.moe.routed_experts.inner_experts.{projection}"] = expert_sharding
+        shardings[f"{prefix}.moe.router.gate.weight"] = owned
+        return shardings
+
+    per_layer = tuple(
+        compute_shardings_for_layer(f"layers.{layer_id}", layer_config)
+        for layer_id, layer_config in enumerate(model_config.layers)
+    )
+    compute_sharding_by_fqn = {
+        fqn: compute_sharding for layer_shardings in per_layer for fqn, compute_sharding in layer_shardings.items()
+    }
+    routed_expert_marker = ".moe.routed_experts.inner_experts."
+
+    def bucket_configs_for_layers(prefix: str) -> tuple[BucketConfig, ...]:
+        layer_bucket_configs = []
+        for layer_id, shardings in enumerate(per_layer):
+            layer_name = f"{prefix}.{layer_id}"
+            routed = tuple(fqn for fqn in shardings if routed_expert_marker in fqn)
+            dense = tuple(fqn for fqn in shardings if routed_expert_marker not in fqn)
+            layer_bucket_configs.append(BucketConfig(name=layer_name, patterns=dense))
+            layer_bucket_configs.append(BucketConfig(name=f"{layer_name}.routed-experts", patterns=routed))
+        return tuple(layer_bucket_configs)
+
+    bucket_configs = bucket_configs_for_layers("layers")
+    muon_pattern = (
+        r"(?:"
+        rf"attention\.(?:{'|'.join((*gdn_projections, *attn_projections))})\.weight|"
+        rf"moe\.routed_experts\.inner_experts\.(?:{'|'.join(expert_projections)})|"
+        r"moe\.router\.gate\.weight"
+        r")$"
+    )
+    return MuonOptimizerProfile(
+        muon_pattern=muon_pattern,
+        optimizer_factory_kwargs={
+            "DistMuon": {
+                "compute_sharding_by_fqn": compute_sharding_by_fqn,
+                "bucket_configs": bucket_configs,
+            }
+        },
+    )
+
+
+def qwen3_5_397b_full(*, num_mtp_layers: int = 0):
+    """The full 397B-A17B multimodal geometry through text-only NPU capture."""
+    return _qwen3_5_trainer_config("qwen35_397b_a17b", num_mtp_layers=num_mtp_layers)
 
 
 def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):

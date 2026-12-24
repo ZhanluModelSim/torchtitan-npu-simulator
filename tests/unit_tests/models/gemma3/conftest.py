@@ -77,6 +77,7 @@ def model(recipe):
 def hf_reference():
     # Imported lazily because this independent numerical oracle is only needed
     # by parity and checkpoint tests.
+    pytest.importorskip("transformers")
     from transformers import Gemma3ForCausalLM, Gemma3TextConfig
 
     config = Gemma3TextConfig(**deepcopy(_HF_ORACLE_FIELDS))
