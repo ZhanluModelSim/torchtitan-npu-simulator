@@ -18,7 +18,6 @@ from dataclasses import dataclass
 
 import torch
 import torch_npu
-
 from torchtitan.config import derive, override
 
 from torchtitan_npu.models.multi_head_moe.model import RMSNorm

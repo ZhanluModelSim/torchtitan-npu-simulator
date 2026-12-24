@@ -43,7 +43,7 @@ def _table_host_transfers(nodes):
     return [
         n
         for n in nodes
-        if n.annotations["raw_op_type"] == "aten._to_copy.default"
+        if n.annotations["raw_op_type"] == "simulator.engram_h2d.default"
         and n.annotations.get("module_path", "").endswith("engram.hash_tables.0")
     ]
 
@@ -97,11 +97,14 @@ def test_system3_text_capture_reaches_iteration_with_reference_operators():
     # The tok embedding is the only dense lookup left: the six per-pass
     # Engram table executions no longer dispatch per-head F.embedding; each
     # one gathers its rows on the host instead, leaving a host-scratch
-    # ``empty`` and a visible rows H2D ``_to_copy`` per execution.
+    # ``empty`` and a visible rows H2D ``simulator::engram_h2d`` per execution.
     assert counts["aten.embedding.default"] == 1
     assert counts["aten.embedding_dense_backward.default"] == 1
     assert counts["aten.empty.memory_format"] == 6
-    assert len(_table_host_transfers(nodes)) == 6
+    transfers = _table_host_transfers(nodes)
+    assert len(transfers) == 6
+    assert {n.attrs["layer"] for n in transfers} == {"layers.1", "layers.5", "layers.9"}
+    assert {n.attrs["target_device"] for n in transfers} == {"meta"}
     # No foreign virtual fusions: the only virtual ops are this workspace's
     # virt family (the shared swiglu boundary included), and they are the
     # only nodes carrying ``tensor_semantics`` schema attributes.
@@ -249,6 +252,10 @@ def test_system3_ep2_dispatches_all_to_all_and_reaches_iteration():
         and "engram" in n.annotations.get("module_path", "")
     ]
     assert len(engram_a2a) == 24
+    transfers = _table_host_transfers(nodes)
+    assert len(transfers) == 6
+    assert {n.attrs["layer"] for n in transfers} == {"layers.1", "layers.5", "layers.9"}
+    assert {n.attrs["target_device"] for n in transfers} == {"meta"}
     assert counts["aten._grouped_mm.default"] == 162
     gradients = workload.iteration.schedule.annotations["gradient_validation"]
     assert len(gradients) == _TEXT_DENSE_TENSORS

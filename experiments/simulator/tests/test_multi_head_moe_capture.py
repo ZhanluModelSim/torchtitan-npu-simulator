@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Multi-head-MoE capture contracts: faithful SLA2 eager operators and memory plans."""
+"""Multi-head-MoE capture contracts: faithful BSA eager operators and memory plans."""
 
 from collections import Counter
 
@@ -14,27 +14,21 @@ from torchtitan_simulator.validation import validate_workload
 
 # Debug-model geometry (torchtitan_npu.models.multi_head_moe.config_registry):
 # dim=256, vocab=102400, 8 layers (front-2/back-2 dense FFN, MoE in between),
-# n_heads=4, head_dim=64, block=64, router proj 64, inter_dim=512,
+# n_heads=4, head_dim=64, block=64, inter_dim=512,
 # MoE heads S=4, head hidden hs=64, Es=16, Ks=4, expert mult 2 (inter=128),
 # shared inter 128, FP32 parameters.
-_SPARSE_FWD = "virt.sla2_sparse_attention.default"
-_SPARSE_BWD = "virt.sla2_sparse_attention_grad.default"
-_LINEAR_FWD = "virt.sla2_linear_attention.default"
-_LINEAR_BWD = "virt.sla2_linear_attention_grad.default"
-_ROUTER_FWD = "virt.router_soft_topk.default"
-_ROUTER_BWD = "virt.router_soft_topk_backward.default"
+_BSA_FWD = "virt.bsa_attention.default"
+_BSA_BWD = "virt.bsa_attention_grad.default"
 _SWIGLU_FWD = "virt.swiglu_clamp.default"
 _SWIGLU_BWD = "virt.swiglu_clamp_backward.default"
 
 _D, _V, _HID = 256, 102400, 512
-_H, _HD, _PROJ = 4, 64, 64
+_H, _HD = 4, 64
 _HS, _ES, _MULT = 64, 16, 2
 _SHARED = 128
 _DENSE_LAYER = (
     4 * (_H * _HD * _D)  # to_q/k/v/out
     + 2 * _HD  # norm_q + norm_k
-    + 2 * (_PROJ * _HD)  # block router proj_q/proj_k
-    + _H  # alpha [H, 1]
     + 2 * _D  # attention_norm + ffn_norm
     + 3 * (_HID * _D)  # dense w1/w2/w3
 )
@@ -48,16 +42,15 @@ _MOE_LAYER = (
     + 3 * (_SHARED * _D)  # shared w1/w2/w3
 )
 _TOTAL_PARAMS = 2 * _V * _D + _D + 4 * _DENSE_LAYER + 4 * _MOE_LAYER
-# Dense layer: qkv/out + 2 head norms + 2 router projs + alpha + 2 block norms
-# + w1/w2/w3 = 14; MoE layer: 14 attention/norm entries + proj_in + gate
-# router + 3 experts + proj_out + 3 shared = 20; plus embeddings, head and
-# final norm.
-_TOTAL_PARAM_TENSORS = 3 + 4 * 14 + 4 * 20
+# Dense layer: qkv/out + 2 head norms + 2 block norms + w1/w2/w3 = 11;
+# MoE layer: 8 attention/norm entries + proj_in + gate router + 3 experts
+# + proj_out + 3 shared = 17; plus embeddings, head and final norm.
+_TOTAL_PARAM_TENSORS = 3 + 4 * 11 + 4 * 17
 
 
 def test_multi_head_moe_param_formula_matches_debug_geometry():
-    assert _TOTAL_PARAMS == 63_395_104
-    assert _TOTAL_PARAM_TENSORS == 139
+    assert _TOTAL_PARAMS == 63_329_536
+    assert _TOTAL_PARAM_TENSORS == 115
 
 
 @pytest.mark.parametrize(
@@ -72,7 +65,7 @@ def test_multi_head_moe_param_formula_matches_debug_geometry():
     ],
     ids=["single", "fsdp-first", "fsdp-last", "hsdp", "full-ac", "selective-ac"],
 )
-def test_multi_head_moe_capture_reaches_iteration_with_sla2_eager_operators(world, replicate, rank, ac):
+def test_multi_head_moe_capture_reaches_iteration_with_bsa_eager_operators(world, replicate, rank, ac):
     workload = simulate(
         SimulationConfig(
             config="multi_head_moe_debugmodel",
@@ -87,14 +80,14 @@ def test_multi_head_moe_capture_reaches_iteration_with_sla2_eager_operators(worl
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    # The SLA2 path is the reference's own eager operators; nothing is
-    # substituted by virtual fused ops. 8 SLA2 layers. Full AC recomputes the
+    # The BSA path is the reference's own eager operators; nothing is
+    # substituted by virtual fused ops. 8 BSA layers. Full AC recomputes the
     # forward inside backward; the default selective policy saves only
     # upstream compute-intensive ops, so those are recomputed there as well.
-    # Full AC and the default selective policy both recompute the SLA2 math
+    # Full AC and the default selective policy both recompute the BSA math
     # (only the topk mask output is saved by the selective policy). (The
     # linear branch einsums decompose into permute/bmm under capture;
-    # masked_fill, topk and the RoPE complex views are the SLA2-only
+    # masked_fill, topk and the RoPE complex views are the BSA-only
     # signatures. Counts span the forward and backward graphs.)
     recompute = 2 if ac in ("full", "selective") else 1
     assert counts["aten.masked_fill.Scalar"] == 8 * recompute + 8
@@ -326,7 +319,7 @@ def test_multi_head_moe_head_parallel_config_tolerates_dense_only_model():
 
 
 def _head_parallel_two_rank_worker(rank: int, rendezvous: str, queue) -> None:
-    """Forked gloo worker: uneven token shards fail fast, even shards dispatch (PR #23 review)."""
+    """Spawned gloo worker: uneven token shards fail fast, even shards dispatch (PR #23 review)."""
     import dataclasses
     import traceback
     from datetime import timedelta
@@ -344,9 +337,9 @@ def _head_parallel_two_rank_worker(rank: int, rendezvous: str, queue) -> None:
         torch.set_num_threads(1)
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
         base_cfg = _moe_layer_module_config(bias=False)
-        # Devices=[] keeps the fork CPU-only: this worker runs meta/cpu math
+        # Devices=[] keeps the subprocess CPU-only: this worker runs meta/cpu math
         # and a default fork_rng() would touch the NPU rng state, which
-        # cannot re-initialize in a forked subprocess.
+        # cannot re-initialize outside the parent process.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(313)
             module = HeadParallelMultiHeadMoE.Config(
@@ -421,11 +414,11 @@ def test_multi_head_moe_head_parallel_two_rank_token_shard_validation(tmp_path):
     """
     import multiprocessing
 
-    from torchtitan_npu.models.multi_head_moe.head_parallel import (
-        HeadParallelMultiHeadMoE,  # noqa: F401 — loaded before the fork so workers inherit it
-    )
+    import torchtitan_npu.models.multi_head_moe.head_parallel  # noqa: F401
 
-    context = multiprocessing.get_context("fork")
+    # Spawn avoids forking a multi-threaded pytest/Torch process; the worker
+    # imports the head-parallel model itself.
+    context = multiprocessing.get_context("spawn")
     queue = context.Queue()
     workers = [
         context.Process(target=_head_parallel_two_rank_worker, args=(rank, str(tmp_path / "rendezvous"), queue))
@@ -462,14 +455,42 @@ def test_multi_head_moe_rejects_tensor_parallel_at_config_level():
         )
 
 
-def test_multi_head_moe_rejects_context_parallel():
-    with pytest.raises(NotImplementedError, match="context parallel"):
+@pytest.mark.parametrize("enable_bsa_fusion", [False, True], ids=["eager", "fused"])
+def test_multi_head_moe_cp2_dispatches_ulysses_all_to_all_and_reaches_iteration(enable_bsa_fusion):
+    workload = simulate(
+        SimulationConfig(
+            config="multi_head_moe_debugmodel",
+            seq_len=128,
+            world_size=2,
+            logical_rank=0,
+            context_parallel_degree=2,
+            enable_bsa_fusion=enable_bsa_fusion,
+        )
+    )
+    result = validate_workload(workload)
+    assert result["graph_acyclic"] and result["peak_storage_unique"]
+    nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
+    counts = Counter(n.annotations["raw_op_type"] for n in nodes)
+    # 8 BSA layers x 4 Ulysses all-to-alls (Q, K, V in + O out) forward + 4 backward = 64.
+    assert counts["c10d.alltoall_.default"] + counts["_c10d_functional.all_to_all_single.default"] == 64
+    if enable_bsa_fusion:
+        bsa_nodes = [n for n in nodes if n.annotations["raw_op_type"] == _BSA_FWD]
+        assert len(bsa_nodes) == 8
+        # CP=2 shards the 4 attention heads -> 2 heads/rank across the full seq_len=128.
+        assert tuple(bsa_nodes[0].inputs[0].shape) == (1, 2, 128, 64)
+        assert bsa_nodes[0].attrs["selected_blocks"] == 1
+    gradients = workload.iteration.schedule.annotations["gradient_validation"]
+    assert len(gradients) == _TOTAL_PARAM_TENSORS
+
+
+def test_multi_head_moe_cp_rejects_indivisible_heads():
+    with pytest.raises(ValueError, match="divisible by context_parallel_degree"):
         simulate(
             SimulationConfig(
                 config="multi_head_moe_debugmodel",
-                seq_len=16,
-                world_size=2,
-                context_parallel_degree=2,
+                seq_len=128,
+                world_size=8,
+                context_parallel_degree=8,
             )
         )
 
@@ -481,27 +502,20 @@ def test_multi_head_moe_preset_rejects_mtp_modules():
         multi_head_moe_debugmodel(num_mtp_layers=1)
 
 
-def test_multi_head_moe_opt_in_fusion_replaces_only_the_two_branch_seams():
-    workload = simulate(SimulationConfig(config="multi_head_moe_debugmodel", seq_len=16, enable_sla2_fusion=True))
+def test_multi_head_moe_opt_in_fusion_replaces_only_the_bsa_seam():
+    workload = simulate(SimulationConfig(config="multi_head_moe_debugmodel", seq_len=16, enable_bsa_fusion=True))
     result = validate_workload(workload)
     assert result["graph_acyclic"] and result["peak_storage_unique"]
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
-    # The fusion scope is the four production seams (8 SLA2 layers): the two
-    # SLA2 branch seams (8 forward + 8 backward virtual ops per branch), the
-    # router seam (topk absorbed into the soft-topk virtual pair) and the
-    # MoE FFN activation seam (swiglu virtual pair). Everything around them
-    # stays native (the remaining sigmoid is still captured eagerly).
-    assert counts[_SPARSE_FWD] == 8
-    assert counts[_LINEAR_FWD] == 8
-    assert counts[_SPARSE_BWD] == 8
-    assert counts[_LINEAR_BWD] == 8
-    assert counts[_ROUTER_FWD] == 8
-    assert counts[_ROUTER_BWD] == 8
+    # The fusion scope covers the BSA attention seam (8 forward + 8 backward),
+    # fused RoPE (npu_rotary_mul), and MoE/FFN SwiGLU activation seam (12 fwd +
+    # 12 bwd). Top-k block selection stays native dispatch.
+    assert counts[_BSA_FWD] == 8
+    assert counts[_BSA_BWD] == 8
     assert counts[_SWIGLU_FWD] == 12
     assert counts[_SWIGLU_BWD] == 12
-    assert counts["aten.sigmoid.default"] == 8
-    assert not any(raw.startswith("aten.") and "topk" in raw for raw in counts)
+    assert counts["aten.topk.default"] == 8
     assert not any(
         raw.startswith("aten.") and "masked_fill" in raw for raw in counts
     )  # the score masking now lives inside the fused boundary
@@ -509,27 +523,11 @@ def test_multi_head_moe_opt_in_fusion_replaces_only_the_two_branch_seams():
     # The fused ops carry declared tensor semantics; no eager node does.
     custom = [n for n in nodes if "tensor_semantics" in n.attrs]
     assert {n.annotations["raw_op_type"] for n in custom} == {
-        _SPARSE_FWD,
-        _SPARSE_BWD,
-        _LINEAR_FWD,
-        _LINEAR_BWD,
-        _ROUTER_FWD,
-        _ROUTER_BWD,
+        _BSA_FWD,
+        _BSA_BWD,
         _SWIGLU_FWD,
         _SWIGLU_BWD,
     }
-
-    # Mask gradient routing matches the eager reference per branch (PR #19
-    # review): the sparse mask enters the eager branch through the boolean
-    # gate ``masked_fill(mask < 1e-6)``, so the fused sparse backward feeds
-    # only the output mix, while the linear complement mask is a differentiable
-    # einsum operand and its backward joins the ``M_not = 1 - M_c`` chain.
-    sparse_bwd_ids = {n.op_id for n in nodes if n.annotations["raw_op_type"] == _SPARSE_BWD}
-    sparse_consumers = {c.annotations["raw_op_type"] for c in nodes if sparse_bwd_ids & set(c.predecessors)}
-    assert sparse_consumers == {"aten.add.Tensor"}
-    linear_bwd_ids = {n.op_id for n in nodes if n.annotations["raw_op_type"] == _LINEAR_BWD}
-    linear_consumers = {c.annotations["raw_op_type"] for c in nodes if linear_bwd_ids & set(c.predecessors)}
-    assert {"aten.neg.default"} <= linear_consumers
 
 
 def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
@@ -537,7 +535,7 @@ def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
     nodes = [n for template in workload.step_templates.values() for n in template.nodes.values()]
     counts = Counter(n.annotations["raw_op_type"] for n in nodes)
     # Two 64-token key blocks per head at seq 128; one topk block-selection
-    # per layer forward (8 SLA2 layers), and the sparse branch materializes
+    # per layer forward (8 BSA layers), and the eager BSA path materializes
     # the full [B, H, T, T] score matrix (forward + gradient fill).
     assert counts["aten.topk.default"] == 8
     score_nodes = [n for n in nodes if n.outputs and tuple(n.outputs[0].shape) == (1, 4, 128, 128)]
@@ -549,9 +547,36 @@ def test_multi_head_moe_seq_len_128_exercises_real_block_selection():
     assert sig["aten.div.Tensor"] == 16
     assert sig["aten.masked_fill.Scalar"] == 16
     assert sig["aten._softmax.default"] == 8
-    soft_mask = [
-        n
-        for n in nodes
-        if n.annotations["raw_op_type"] == "aten.sigmoid.default" and tuple(n.outputs[0].shape) == (1, 4, 2, 2)
-    ]
-    assert len(soft_mask) == 8
+
+
+def test_multi_head_moe_get_nparams_and_flops_and_1t_presets():
+    import torch
+    from torchtitan_simulator.presets import (
+        multi_head_moe_debugmodel,
+        multi_head_moe_magi_extend_1t,
+        multi_head_moe_magi_extend_1t_head_parallel,
+    )
+
+    debug_cfg = multi_head_moe_debugmodel()
+    with torch.device("meta"):
+        debug_model = debug_cfg.model_spec.model.build()
+    nparams, flops = debug_cfg.model_spec.model.get_nparams_and_flops(debug_model, seq_len=128)
+    assert nparams == _TOTAL_PARAMS
+    assert flops > 0
+
+    for factory, expected_hp in (
+        (multi_head_moe_magi_extend_1t, False),
+        (multi_head_moe_magi_extend_1t_head_parallel, True),
+    ):
+        cfg = factory()
+        m = cfg.model_spec.model
+        assert m.head_parallel is expected_hp
+        assert m.dim == 4096 and len(m.layers) == 80
+        assert m.layers[0].attention.n_heads == 64 and m.layers[0].attention.head_dim == 128
+        assert m.layers[0].attention.inner.block_size == 256
+        assert m.layers[0].attention.bsa_topk_blocks == 100
+        with torch.device("meta"):
+            model_1t = m.build()
+        nparams_1t, flops_1t = m.get_nparams_and_flops(model_1t, seq_len=131072)
+        assert nparams_1t > 1_000_000_000_000
+        assert flops_1t > 0

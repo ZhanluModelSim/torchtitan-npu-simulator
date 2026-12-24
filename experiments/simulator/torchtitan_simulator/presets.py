@@ -5,8 +5,13 @@
 
 """Retain the legacy Pro 20T geometry using native config-tree construction."""
 
-import os
 from dataclasses import replace
+
+from torch.distributed.tensor import Shard
+from torchtitan.config import derive
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torchtitan.distributed.parallel_dims import MeshAxisName
 
 
 def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
@@ -40,11 +45,126 @@ def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     trainer = factory()
     assert trainer.model_spec is not None
     trainer.model_spec = replace(trainer.model_spec, parallelize_fn=_parallelize_text_capture)
+    from torchtitan.config import derive
+
+    trainer.optimizer = derive(
+        trainer.optimizer,
+        OptimizerConfig,
+        name="AdamW",
+        _muon_profile=_qwen35_muon_profile(trainer.model_spec.model),
+    )
     return trainer
 
 
 def qwen3_5_debugmodel(*, num_mtp_layers: int = 0):
     return _qwen3_5_trainer_config("qwen35_debugmodel", num_mtp_layers=num_mtp_layers)
+
+
+def qwen3_5_27b_full(*, num_mtp_layers: int = 0):
+    """The full 27B 4k-SFT geometry through the NPU capture adapter."""
+    if num_mtp_layers:
+        raise ValueError("Qwen3.5 has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.qwen3_5._fla_compat import ensure_qwen3_5_importable
+    from torchtitan_npu.models.qwen3_5.config_registry import qwen35_27b_4k_sft
+
+    ensure_qwen3_5_importable()
+    config = qwen35_27b_4k_sft()
+
+    def _parallelize_text_capture(model, **kwargs):
+        # The 4k-SFT factory is text-only; the unused multimodal tower would
+        # otherwise enter the gradient-validation manifest without gradients.
+        model.vision_encoder = None
+        from torchtitan_npu.override.qwen3_5.parallelize import parallelize_qwen3_5_npu
+
+        return parallelize_qwen3_5_npu(model, **kwargs)
+
+    config.model_spec = replace(config.model_spec, parallelize_fn=_parallelize_text_capture)
+    return config
+
+
+def _qwen35_muon_profile(model_config) -> MuonOptimizerProfile:
+    """Muon recipe for Qwen3.5 following the DSV4/V4.1/Kimi class pattern.
+
+    2-D matrices (GDN in-projections, full-attention wq/wk/wv/wo, routed
+    expert EFD matrices, router gate) compute DistMuon; 1-D KDA state
+    (A_log/dt_bias), depthwise conv kernels, norms and embeddings stay on
+    the AdamW fallback group.  Compute layouts follow the captured FSDP/EP
+    sharding: attention projections and the router gate are Owned, the
+    routed EFD matrices are sharded on the EP/EFSDP axes.
+
+    The grouping follows the DSV4/V4.1/Kimi class convention; the model
+    owner should confirm before production Muon training.
+    """
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        MeshAxisName.FSDP.value,
+    )
+    owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
+    expert_sharding = ComputeLayout(
+        shardings_by_mesh_axis={
+            **{axis: Shard(0) for axis in dense_dp_axes},
+            MeshAxisName.EFSDP.value: Shard(0),
+            MeshAxisName.EP.value: Shard(0),
+        },
+        shard_order_by_tensor_dim={0: (MeshAxisName.EP.value, MeshAxisName.EFSDP.value)},
+    )
+    gdn_projections = ("in_proj_q", "in_proj_k", "in_proj_v", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+    attn_projections = ("wq", "wk", "wv", "wo")
+    expert_projections = ("w1_EFD", "w2_EDF", "w3_EFD")
+
+    def compute_shardings_for_layer(prefix: str, layer_config) -> dict[str, ComputeLayout]:
+        attention = layer_config.attention
+        projections = gdn_projections if hasattr(attention, "in_proj_q") else attn_projections
+        shardings = {
+            f"{prefix}.attention.{projection}.weight": owned for projection in projections
+        }
+        for projection in expert_projections:
+            shardings[f"{prefix}.moe.routed_experts.inner_experts.{projection}"] = expert_sharding
+        shardings[f"{prefix}.moe.router.gate.weight"] = owned
+        return shardings
+
+    per_layer = tuple(
+        compute_shardings_for_layer(f"layers.{layer_id}", layer_config)
+        for layer_id, layer_config in enumerate(model_config.layers)
+    )
+    compute_sharding_by_fqn = {
+        fqn: compute_sharding for layer_shardings in per_layer for fqn, compute_sharding in layer_shardings.items()
+    }
+    routed_expert_marker = ".moe.routed_experts.inner_experts."
+
+    def bucket_configs_for_layers(prefix: str) -> tuple[BucketConfig, ...]:
+        layer_bucket_configs = []
+        for layer_id, shardings in enumerate(per_layer):
+            layer_name = f"{prefix}.{layer_id}"
+            routed = tuple(fqn for fqn in shardings if routed_expert_marker in fqn)
+            dense = tuple(fqn for fqn in shardings if routed_expert_marker not in fqn)
+            layer_bucket_configs.append(BucketConfig(name=layer_name, patterns=dense))
+            layer_bucket_configs.append(BucketConfig(name=f"{layer_name}.routed-experts", patterns=routed))
+        return tuple(layer_bucket_configs)
+
+    bucket_configs = bucket_configs_for_layers("layers")
+    muon_pattern = (
+        r"(?:"
+        rf"attention\.(?:{'|'.join((*gdn_projections, *attn_projections))})\.weight|"
+        rf"moe\.routed_experts\.inner_experts\.(?:{'|'.join(expert_projections)})|"
+        r"moe\.router\.gate\.weight"
+        r")$"
+    )
+    return MuonOptimizerProfile(
+        muon_pattern=muon_pattern,
+        optimizer_factory_kwargs={
+            "DistMuon": {
+                "compute_sharding_by_fqn": compute_sharding_by_fqn,
+                "bucket_configs": bucket_configs,
+            }
+        },
+    )
+
+
+def qwen3_5_397b_full(*, num_mtp_layers: int = 0):
+    """The full 397B-A17B multimodal geometry through text-only NPU capture."""
+    return _qwen3_5_trainer_config("qwen35_397b_a17b", num_mtp_layers=num_mtp_layers)
 
 
 def qwen3_5_debugmodel_moe(*, num_mtp_layers: int = 0):
@@ -56,7 +176,7 @@ def qwen3_5_397b_a17b(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
-    """Build the SLA2 + Multi-Head-MoE debug trainer through the main package.
+    """Build the BSA + Multi-Head-MoE debug trainer through the main package.
 
     The family has no MTP modules, so the shared factory argument is rejected
     explicitly.
@@ -69,7 +189,7 @@ def multi_head_moe_debugmodel(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
-    """Head-parallel variant of the SLA2 + Multi-Head-MoE debug trainer.
+    """Head-parallel variant of the BSA + Multi-Head-MoE debug trainer.
 
     Same debug geometry; the MoE layers swap to ``HeadParallelMultiHeadMoE``
     (static head-ownership all-to-alls instead of token-choice dispatch).
@@ -83,13 +203,30 @@ def multi_head_moe_debugmodel_head_parallel(*, num_mtp_layers: int = 0):
     return _factory()
 
 
-def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
-    """SLA2 + Multi-Head-MoE trainer at the published 2.5T preview geometry.
+def multi_head_moe_magi_extend_1t(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t as _factory,
+    )
 
-    Field-for-field from the pristine reference ``ModelArgs``: dim=8192,
-    80 layers, 64 heads x 128 hd, MoE 32 heads x 896 experts-per-head with
-    K=16, 1536-wide routed experts, 4096-wide shared expert, vocab 102400.
-    """
+    return _factory()
+
+
+def multi_head_moe_magi_extend_1t_head_parallel(*, num_mtp_layers: int = 0):
+    """Magi-Extend 1T BSA + Head-Parallel Multi-Head-MoE training preset."""
+    if num_mtp_layers != 0:
+        raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
+    from torchtitan_npu.models.multi_head_moe.config_registry import (
+        multi_head_moe_magi_extend_1t_head_parallel as _factory,
+    )
+
+    return _factory()
+
+
+def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
+    """BSA + Multi-Head-MoE trainer at the published 2.5T preview geometry."""
     if num_mtp_layers:
         raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
     from torchtitan_npu.models.multi_head_moe.config_registry import multi_head_moe_2p5t as _factory
@@ -98,12 +235,7 @@ def multi_head_moe_2p5t(*, num_mtp_layers: int = 0):
 
 
 def multi_head_moe_2p5t_head_parallel(*, num_mtp_layers: int = 0):
-    """Head-parallel variant of the 2.5T-geometry SLA2 + Multi-Head-MoE trainer.
-
-    Same 2.5T geometry; the MoE layers swap to ``HeadParallelMultiHeadMoE``
-    (static head-ownership all-to-alls instead of token-choice dispatch).
-    ``moe_heads`` 32 accepts expert parallel degrees up to 32.
-    """
+    """Head-parallel variant of the 2.5T-geometry BSA + Multi-Head-MoE trainer."""
     if num_mtp_layers:
         raise ValueError("multi_head_moe has no MTP modules; num_mtp_layers must be 0")
     from torchtitan_npu.models.multi_head_moe.config_registry import (
@@ -132,19 +264,7 @@ def deepseek_v4_1_debugmodel_text(*, num_mtp_layers: int = 0):
 
 
 def deepseek_v4_1_flash_text(*, num_mtp_layers: int = 0):
-    trainer = _deepseek_v4_1_trainer_config("deepseek_v4_1_flash_text", num_mtp_layers=num_mtp_layers)
-    # The published Flash Engram geometry requires tokenizer compression to a
-    # 99092-entry canonical vocabulary, but the real DeepSeek-V4.1-Flash tokenizer
-    # assets are unavailable in the simulation environment. Point the tables at a
-    # synthetic map with the validated compressed size: require_token_id_map and
-    # compressed_vocab_size keep the published values, the map-loading path stays
-    # active, and only the token->row assignment differs -- invisible to graph
-    # structure, memory and performance simulation.
-    map_path = os.environ.get("TORCHTITAN_ENGRAM_TOKEN_ID_MAP", "/workspace/assets/engram_token_id_map.npy")
-    for layer in trainer.model_spec.model.layers:
-        if layer.engram is not None:
-            layer.engram.table.token_id_map_path = map_path
-    return trainer
+    return _deepseek_v4_1_trainer_config("deepseek_v4_1_flash_text", num_mtp_layers=num_mtp_layers)
 
 
 def deepseek_v4_pro_20t(*, num_mtp_layers=0):
@@ -162,8 +282,7 @@ def deepseek_v4_pro_20t(*, num_mtp_layers=0):
         q_lora_rank=2304,
         o_lora_rank=1536,
         n_groups=16,
-        # Legacy ratio 0 means no compressed stream; native layout uses 1.
-        compress_ratios=tuple([128, 4] * 47 + [128, 1]),
+        compress_ratios=(128, 4) * 47 + (128, 0),
         window_size=128,
         norm_eps=1e-6,
         index_n_heads=64,
@@ -246,3 +365,37 @@ def glm5_next(*, num_mtp_layers: int = 0):
 
 def glm5_next_910b_test(*, num_mtp_layers: int = 0):
     return _glm5_next_trainer_config("glm5_next_910b_test", num_mtp_layers=num_mtp_layers)
+
+
+def _omni_host_trainer(trainer):
+    from torchtitan.components.optimizer import ParamGroupConfig
+
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+
+    model = trainer.model_spec.model
+    model.geometry = replace(model.geometry, host_engram=True)
+    adamw = trainer.optimizer
+    tables = ParamGroupConfig(
+        pattern=r".*\.mem\.table\.weight$",
+        optimizer_name="SparseAdam",
+        optimizer_kwargs={"lr": 8e-4},
+    )
+    trainer.optimizer = HostSparseOptimizersContainer.Config(
+        name="AdamW",
+        param_groups=[tables, *adamw.param_groups],
+        implementation=adamw.implementation,
+        optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
+    )
+    return trainer
+
+
+def omni100t_dsa_tiny_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa_tiny
+
+    return _omni_host_trainer(omni100t_dsa_tiny(num_mtp_layers=num_mtp_layers))
+
+
+def omni100t_dsa_host(*, num_mtp_layers: int = 0):
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa
+
+    return _omni_host_trainer(omni100t_dsa(num_mtp_layers=num_mtp_layers))

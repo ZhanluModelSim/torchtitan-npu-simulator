@@ -1,6 +1,6 @@
 # 融合算子接入指南
 
-本文面向在 `torchtitan-npu` 中接入 AscendC、Triton 或者 Tilelang 等融合算子的开发者。
+本文面向在 `torchtitan-npu` 中接入 AscendC、Triton 或者 TileLang 等融合算子的开发者。
 融合算子应作为 NPU 适配层通过 [override 机制](../../torchtitan_npu/override/README.md) 接入，不修改上游 `torchtitan`；默认训练路径不受影响，只有在 `override.imports` 中显式列出入口后才会替换组件。
 
 ## 选择接入入口
@@ -37,7 +37,7 @@ torchtitan_npu.override.<scope>.<target>.<variant>
 
 注意事项：
 
-- 同一 target 有多个同类实现时，在 variant 后增加职责限定，例如
+- 同一 `target` 有多个同类实现时，在 variant 后增加职责限定，例如
 `rope.asc_complex`、`rope.asc_cossin`、`lightning_indexer.asc` / `lightning_indexer.pypto`。
 
 - replacement 类采用「variant + target」命名，并保留标准缩写大小写，例如
@@ -45,7 +45,7 @@ torchtitan_npu.override.<scope>.<target>.<variant>
 
 ### 文件组织
 
-简单 target 使用单文件；同一 target 包含多个较大的后端实现时使用 package：
+简单 `target` 使用单文件；同一 target 包含多个较大的后端实现时使用 package：
 
 ```text
 torchtitan_npu/override/<scope>/<target>/
@@ -103,7 +103,7 @@ torchtitan_npu/override/<scope>/<target>/
   `aicpu_metadata.sparse_attn.fwd` 等字段：一条 entry 就是一个几何，没有按 topk 或按几何查表的步骤。
   几何（heads/head dim/indexer 三数）是该 config 自己的必填字段、无默认值，由 override 的五个参数
   一次写入，默认值即 V4.1-Flash 的发布形状，因此没有单独的 metadata 入口。这些 metadata 是内核的
-  唯一来源——没有 inline 回退：拿着没经过 override 构建的 metadata 前向会直接失败。
+  唯一来源——没有 inline 回退：使用未经过 override 构建的 metadata 前向会直接失败。
   CP 下由 `AscV41Metadata.prepare_cp_metadata` 用 rank-local frames 重建。
   attention override 不声明任何量化：量化后的 attention 是**另一个 backend**，由量化适配层
   （`torchtitan_npu/extensions/adaptor/torchao/converter.py`）安装自己的 config 替换本节点，并由
@@ -111,18 +111,19 @@ torchtitan_npu/override/<scope>/<target>/
   ——字段名与上面同一套（`sparse_attn.fwd`/`.bwd`、`lightning_indexer.fwd`/`.bwd`），但 selector
   那一组换成量化 selector 的 QLI schedule 并多出 `fwd_sparse`（QSLI）与 `sparse_length`（逐行候选数）；
   候选池的容量与块大小从模型 config 读取，只作为 launch 参数与候选数推导的输入。因此 `asc` 在这条路径上
-  不生效，非量化 entry 的 `fwd_sparse`/`sparse_length` 保持为空，等带 candidate 的非量化算子落地后由端口填。
+  不生效。`fwd_sparse` / `sparse_length` 是 V4.1 自己那份 selector record
+  （`AscV41LightningIndexerMetadata`）的字段：非量化路径今天留空，等带 candidate 的非量化算子落地后由端口填；
+  V4 的 `AscLightningIndexerMetadata` 没有这两个字段。
 - DeepSeek-V4 的 `CompressedSparseInnerAttention.Config.build_attention_metadata` 由模型目录的
-  `build_v4_metadata` 建好这个几何的 entry（一条 entry 一个 ratio）：整行 document 边界、按自身
+  `DeepSeekV4Metadata.from_positions` 建好这个几何的 entry（一条 entry 一个 ratio）：整行 document 边界、按自身
   `compress_ratio` 折好的池网格，以及三个 kernel frame（`q`/`swa_k`/`cmp_k`）——frame 属于模型
-  metadata（`models/deepseek_v4/metadata.py`），参考内核和融合端口读同一份，entry 另带 CP 的 `cp` 计划
-  （`CPMetadata(restore)`）。`AscCompressedSparseInnerAttention.Config`
+  metadata（`models/deepseek_v4/metadata.py`），参考内核和融合端口读同一份，entry 另带 CP 的交换表
+  （`xchg.cmp: FlattenMetadata`、`xchg.swa: WindowMetadata`）。`AscCompressedSparseInnerAttention.Config`
   在其上只补四个算子的记录；`sparse_attn.asc` 桥接 SparseFlashMLA/SMLAG 的正反向，
   `lightning_indexer.asc` 桥接 `lightning_indexer`/`sparse_lightning_indexer_kl_loss_grad` 的正反向，
   几何（heads/head dim）是该 config 自己的必填字段、无默认值，由 override 参数一次写入，默认值即
-  V4-Flash 的发布形状。CP 下由 `AscV4Metadata.prepare_cp_metadata` 调 `doc_chunk_entry` 把 entry
-  换成本 rank 的 frames 与 `cp` 计划（输入已由模型的 `preprocess_inputs` 搬到 doc-chunk），再用
-  `build_aicpu_metadata` 按这些 frames 重建记录；参考契约的 hook 直接拒绝 CP。
+  V4-Flash 的发布形状。CP 下由 `prepare_cp_metadata` 重建本 rank 的 frames 与记录，见
+  [CP 切分原理](../developer_guides/context_parallel.md)。
 
 - MoE token dispatcher 的 `npu_moe_token_unpermute` 与 `npu_moe_re_routing` 在
   `torchtitan_npu/ops/ascendc/` 中以 `torch.library.custom_op` 做编译兼容封装，并提供 Fake 和
@@ -179,14 +180,16 @@ python -m torchtitan_npu.train \
   --config deepseek_v4_debugmodel \
   --override.imports \
     torchtitan_npu.override.common.rms_norm.asc \
-    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}'
+    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}' \
+    torchtitan_npu.override.deepseek_v4.lightning_indexer.asc
 ```
 
 多个无参数入口可用空格或逗号分隔。带参数的入口必须将 JSON 作为一个 shell 参数，例如：
 
 ```bash
 --override.imports \
-  'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}'
+  'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}' \
+  torchtitan_npu.override.deepseek_v4.lightning_indexer.asc
 ```
 
 同一模块包含多个 override 入口时，只会启用命令中点名的入口函数。`torchtitan` 在配置构造完成、组件
@@ -206,10 +209,16 @@ python -m torchtitan_npu.train \
   自己建（另一条 backend，见上文），池的容量与块大小取自模型 config。它与 `lightning_indexer.asc`
   必须同开（教师边只有两侧都在时才存在），见 `torchtitan_npu/override/README.md#deepseek-v41`。
 - DeepSeek-V4 的 `sparse_attn.asc` 只有一个 attention 入口，metadata（每个几何一份 entry）由该
-  config 自己构建；训练 indexer 时还必须同时启用 selector：CANN 路径用 `lightning_indexer.asc`，
+  config 自己构建；它必须与 selector 成对配置，单边启用会在模型构建前报 `ValueError`。CANN 路径用 `lightning_indexer.asc`，
   PyPTO 路径用 `lightning_indexer.pypto`。前者在 SMLAG 反向产出 teacher，后者消费它。
 - DeepSeek-V4 MHC 的 AscendC 入口声明 `HcPre.Config`/`HcPost.Config`，Triton 入口还包含
-  `HcHead.Config`；同一节点只能选择一个实现。
+  `HcHead.Config`；同一节点只能选择一个实现。DeepSeek-V4.1 另有
+  `tilelang.tilelang_hc_pre` / `tilelang.tilelang_hc_post`，分别声明 V4.1 自己的 `HcPre.Config` / `HcPost.Config`；
+  pre 侧与 `mhc.asc_sinkhorn` / `mhc.asc_hc_premix` 三者互斥，
+  post 侧与 `mhc.asc_hc_post` 互斥。AscendC 入口统一要求 `hc_mult=4`：`mhc.asc_sinkhorn`完成 `comb` 的 Sinkhorn 均衡；
+  `mhc.asc_hc_premix` 把系数推导、Sinkhorn 与压流整段融合（需 CANN 提供带 `pre_mix` 的
+  `mhc_pre_sinkhorn` 与反向 v2）；TileLang 入口要求 `bfloat16` 输入与 `hidden % 64 == 0`；
+  launcher 通过 `USE_TILELANG` 选择。
 - 两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 `fqns` 缩小范围。
 

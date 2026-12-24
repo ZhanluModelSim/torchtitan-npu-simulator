@@ -1,0 +1,41 @@
+{
+  "id": "data-prefetch",
+  "hypothesis": "若 baseline timeline 显示数据等待，worker 预取可减少该间隙；需检查样本顺序与内存。",
+  "evidence": [
+    "REPLACE_WITH_TRACE_PATH_AND_DATA_WAIT_MEASUREMENT"
+  ],
+  "config": {
+    "dataloader.num_workers": 1
+  },
+  "argv": [
+    "bash",
+    "scripts/run_train.sh",
+    "--training.steps",
+    "20",
+    "--training.global-batch-size",
+    "64",
+    "--training.local-batch-size",
+    "1",
+    "--training.seq-len",
+    "4096",
+    "--debug.seed",
+    "42",
+    "--debug.deterministic",
+    "--metrics.log-freq",
+    "1",
+    "--dataloader.num-workers",
+    "1",
+    "--hf-assets-path",
+    "/REPLACE/tokenizer",
+    "--dataloader.dataset-path",
+    "/REPLACE/data",
+    "--checkpoint.enable",
+    "--checkpoint.initial-load-path",
+    "/REPLACE/checkpoint",
+    "--checkpoint.initial-load-model-only"
+  ],
+  "numerical_change": false,
+  "dependencies": [],
+  "conflicts": [],
+  "measurement_stage": "screen"
+}

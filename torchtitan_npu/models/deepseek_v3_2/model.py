@@ -6,7 +6,7 @@
 
 import functools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import spmd_types as spmd
 import torch
@@ -14,8 +14,10 @@ import torch.nn.functional as F
 from attn_gym.sparse import gather_attn
 from attn_gym.sparse.indexer import lightning_indexer
 from torch.distributed.tensor import DTensor, Replicate
+from torchtitan.distributed.context_parallel import cp_shard
+from torchtitan.distributed.spmd_types import annotate_input_spmd_types
 from torchtitan.distributed.utils import get_spmd_backend
-from torchtitan.models.common import LayerNorm, Linear
+from torchtitan.models.common import ComplexRoPE, Decoder, LayerNorm, Linear
 from torchtitan.models.common.attention import (
     AttentionMasksType,
     VarlenAttention,
@@ -32,55 +34,24 @@ from torchtitan.models.deepseek_v3.model import (
 from torchtitan.models.deepseek_v3.mtp import MTPDecoder
 from torchtitan.protocols.module import Module
 
-from torchtitan_npu.patches.torchtitan.distributed.varlen_cp import CPVarlenMetadata
+from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_prefetch
 from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from .document_intervals import document_intervals
+from .geometry import DsaBuildOptions, DsaGeometry, GeometryValue
+from .mtp import DsaMTPBatch, DsaMTPOutput, prepare_mtp_batch
 
-# The two forms of the packed offsets the reference core reads: the row's own documents, and
-# the rank-local segments the context-parallel transform derives from them.  They are not
-# related by inheritance, but they carry the same two offset tensors.
-AttentionMetadata = VarlenMetadata | CPVarlenMetadata
-
-_REFERENCE_CP_UNSUPPORTED = (
-    "the DeepSeek-V3.2 reference core is not context-parallel: attn-gym's indexer "
-    "selects a query's prefix of its own document, while a CP rank holds a "
-    "document's middle and needs the kernels' end-aligned causal range. Use the "
-    "AscendC override (override.deepseek_v3_2.sparse_attn.asc) under context "
-    "parallel."
-)
+AttentionMetadata = VarlenMetadata
 
 
-class ReferenceVarlenMetadata(VarlenMetadata):
-    """The reference core's global packed layout, which context parallel cannot shard.
-
-    The refusal lives here, beside the layout it refuses (upstream #4617's hook, hosted
-    by the metadata rather than by the backend): a stack that cannot be sharded must say
-    so while the rank-local metadata is being prepared, or the layer would silently
-    attend to a global layout it does not hold.
-    """
-
-    @staticmethod
-    def prepare_cp_metadata(attention_metadata, *, permutation):
-        """Refuse context parallel while the rank-local metadata is prepared.
-
-        attn-gym's indexer selects a query's prefix of its own document, while a CP rank
-        holds a document's middle; the kernels need their end-aligned causal range, which
-        this core cannot express.
-        """
-        del attention_metadata, permutation
-        raise ValueError(_REFERENCE_CP_UNSUPPORTED)
-
-
-def build_reference_varlen_metadata(positions: torch.Tensor) -> ReferenceVarlenMetadata:
+def build_reference_varlen_metadata(positions: torch.Tensor) -> VarlenMetadata:
     """The packed document layout both DeepSeek-V3.2 attention cores read.
 
-    Together with :class:`ReferenceVarlenMetadata` this is the whole metadata
-    contract of the reference core; the AscendC core reads the same documents
-    and wraps the result, so the two backends' builders share this one call.
+    The AscendC core reads the same documents and wraps the result, so the two
+    backends' builders share this one call.
     """
-    return ReferenceVarlenMetadata(*create_varlen_metadata_for_document(positions))
+    return VarlenMetadata(*create_varlen_metadata_for_document(positions))
 
 
 @functools.cache
@@ -347,7 +318,7 @@ class SparseInnerAttention(VarlenAttention):
     @dataclass(kw_only=True, slots=True)
     class Config(VarlenAttention.Config):
         index_topk: int
-        indexer_loss: SparseIndexerLoss.Config = field(default_factory=SparseIndexerLoss.Config)
+        indexer_loss: SparseIndexerLoss.Config | None = field(default_factory=SparseIndexerLoss.Config)
 
         def build_attention_metadata(
             self,
@@ -356,7 +327,7 @@ class SparseInnerAttention(VarlenAttention):
             padding_mask: torch.Tensor | None = None,
             max_num_documents: int | None = None,
             max_context_length: int | None = None,
-        ) -> ReferenceVarlenMetadata:
+        ) -> VarlenMetadata:
             """The packed document layout the reference core reads.
 
             Upstream #4897 makes the attention backend own this construction, so
@@ -369,9 +340,9 @@ class SparseInnerAttention(VarlenAttention):
     def __init__(self, config: Config):
         super().__init__(config)
         self.index_topk = config.index_topk
-        self.indexer_loss = config.indexer_loss.build()
+        self.indexer_loss = config.indexer_loss.build() if config.indexer_loss is not None else None
 
-    def forward(  # pyrefly: ignore [bad-param-name-override]
+    def forward(  # pyrefly: ignore [bad-override, bad-param-name-override]
         self,
         q_nope_BLNH: torch.Tensor,
         k_nope_BL1H: torch.Tensor,
@@ -384,38 +355,65 @@ class SparseInnerAttention(VarlenAttention):
         attention_masks: AttentionMetadata,
         scale: float,
     ) -> torch.Tensor:
-        if isinstance(attention_masks, CPVarlenMetadata):
-            raise ValueError(_REFERENCE_CP_UNSUPPORTED)
-        q_BLNH = torch.cat([q_nope_BLNH, q_rope_BLNH], dim=-1)
-        k_BL1H = torch.cat([k_nope_BL1H, k_rope_BL1H], dim=-1)
-
-        topk_indices_BLqK, topk_scores_BLqK = Indexer.select(
+        return self._forward_sparse(
+            q_nope_BLNH,
+            k_nope_BL1H,
+            q_rope_BLNH,
+            k_rope_BL1H,
             idx_q_BLNH,
             idx_k_BL1H,
             idx_w_BLN,
-            attention_masks,
-            self.index_topk,
-        )
+            attention_masks=attention_masks,
+            scale=scale,
+        )[0]
+
+    def _forward_sparse(
+        self,
+        q_nope_BLNH: torch.Tensor,
+        k_nope_BL1H: torch.Tensor,
+        q_rope_BLNH: torch.Tensor,
+        k_rope_BL1H: torch.Tensor,
+        idx_q_BLNH: torch.Tensor | None,
+        idx_k_BL1H: torch.Tensor | None,
+        idx_w_BLN: torch.Tensor | None,
+        *,
+        attention_masks: AttentionMetadata,
+        scale: float,
+        sparse_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q_BLNH = torch.cat([q_nope_BLNH, q_rope_BLNH], dim=-1)
+        k_BL1H = torch.cat([k_nope_BL1H, k_rope_BL1H], dim=-1)
+
+        topk_scores = None
+        if sparse_indices is None:
+            assert idx_q_BLNH is not None and idx_k_BL1H is not None and idx_w_BLN is not None
+            sparse_indices, topk_scores = Indexer.select(
+                idx_q_BLNH,
+                idx_k_BL1H,
+                idx_w_BLN,
+                attention_masks,
+                self.index_topk,
+            )
 
         output_BLNH = self._sparse_attention(
             q_BLNH,
             k_BL1H,
-            topk_indices_BLqK,
+            sparse_indices,
             attention_masks,
             k_nope_BL1H.size(-1),
             scale,
         )
-        if self.training:
+        if self.training and topk_scores is not None and self.indexer_loss is not None:
             output_BLNH = self.indexer_loss(
                 q_BLNH.detach(),
                 k_BL1H.detach(),
                 scale,
-                topk_indices_BLqK,
-                topk_scores_BLqK,
+                sparse_indices,
+                topk_scores,
                 attention_masks,
                 carrier=output_BLNH,
             )
-        return output_BLNH
+        return output_BLNH, sparse_indices
 
     @staticmethod
     def _sparse_attention(
@@ -461,7 +459,7 @@ class Attention(V3Attention):
     class Config(V3Attention.Config):
         w_uk: BatchedLinear.Config
         w_uv: BatchedLinear.Config
-        indexer: Indexer.Config
+        indexer: Indexer.Config | None
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -469,7 +467,7 @@ class Attention(V3Attention):
 
         self.w_uk = config.w_uk.build()
         self.w_uv = config.w_uv.build()
-        self.indexer = config.indexer.build()
+        self.indexer = config.indexer.build() if config.indexer is not None else None
 
         self.register_state_dict_post_hook(self._merge_wkv_b_on_save)
         self.register_load_state_dict_pre_hook(self._split_wkv_b_on_load)
@@ -492,6 +490,22 @@ class Attention(V3Attention):
         attention_masks: AttentionMasksType,
         positions: torch.Tensor | None = None,
     ):
+        qr_BLD, q_nope, kv_nope, q_rope, k_rope = self._project_mla(x_BLD, positions)
+        idx_q, idx_k, idx_w = self._project_indexer(x_BLD, qr_BLD, positions)
+        output = self.inner_attention(
+            q_nope,
+            kv_nope,
+            q_rope,
+            k_rope,
+            idx_q,
+            idx_k,
+            idx_w,
+            attention_masks=attention_masks,
+            scale=self.softmax_scale,
+        )
+        return self._finish_mla(output)
+
+    def _project_mla(self, x_BLD: torch.Tensor, positions: torch.Tensor | None):
         bsz, seqlen, _ = x_BLD.size()
 
         qr_BLD = self.q_norm(self.wq_a(x_BLD))
@@ -513,26 +527,21 @@ class Attention(V3Attention):
         q_pe_BLNH, k_pe_BL1H = self.rope(q_pe_BLNH, k_pe_BL1H, positions)
         q_nope_BLNH = self.w_uk(q_nope_BLNH)
 
+        return qr_BLD, q_nope_BLNH, kv_nope_BL1H, q_pe_BLNH, k_pe_BL1H
+
+    def _project_indexer(self, x_BLD: torch.Tensor, qr_BLD: torch.Tensor, positions: torch.Tensor | None):
+        assert self.indexer is not None
         idx_q_BLNH, idx_k_BL1H, idx_w_BLN = self.indexer(x_BLD.detach(), qr_BLD.detach(), positions=positions)
         # ``spmd_types`` cannot yet express the required TP-CP redistribution
         # for ``idx_k``, so mark the TP transition explicitly.
         if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
             spmd.mutate_type(idx_k_BL1H, "tp", src=spmd.R, dst=spmd.I)
 
-        output_BLNH = self.inner_attention(
-            q_nope_BLNH,
-            kv_nope_BL1H,
-            q_pe_BLNH,
-            k_pe_BL1H,
-            idx_q_BLNH,
-            idx_k_BL1H,
-            idx_w_BLN,
-            attention_masks=attention_masks,
-            scale=self.softmax_scale,
-        )
+        return idx_q_BLNH, idx_k_BL1H, idx_w_BLN
 
-        output_BLNH = self.w_uv(output_BLNH)
-        output_BLNH = output_BLNH.contiguous().view(bsz, seqlen, -1)
+    def _finish_mla(self, output_BLNH: torch.Tensor):
+        bsz, seqlen = output_BLNH.shape[:2]
+        output_BLNH = self.w_uv(output_BLNH).contiguous().view(bsz, seqlen, -1)
         return self.wo(output_BLNH)
 
     @staticmethod
@@ -579,15 +588,72 @@ class DeepSeekV32Model(DeepSeekV3Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV3Model.Config):
+        geometry: DsaGeometry | None = None
+        _geometry_options: DsaBuildOptions | None = field(default=None, repr=False)
+
+        def rebuild_geometry(self, **overrides: GeometryValue) -> "DeepSeekV32Model.Config":
+            """Rebuild a preset's native tree before sharding or component conversion."""
+            if self.geometry is None or self._geometry_options is None:
+                raise ValueError("Geometry rebuilding requires a native DSA preset config.")
+            attention = self.first_attention
+            if not isinstance(attention, Attention.Config) or not isinstance(attention.rope, ComplexRoPE.Config):
+                raise ValueError("Geometry rebuilding requires the native DSA attention and RoPE configs.")
+            geometry = self.geometry.with_overrides(**overrides)
+            rebuilt = self._build_with_geometry(
+                geometry,
+                options=self._geometry_options,
+                rope=replace(attention.rope, dim=geometry.qk_rope_head_dim),
+                num_mtp_layers=len(self.mtp_layers),
+            )
+            rebuilt.enable_weight_tying = self.enable_weight_tying
+            return rebuilt
+
+        @staticmethod
+        def _build_with_geometry(
+            geometry: DsaGeometry,
+            *,
+            options: DsaBuildOptions,
+            rope: ComplexRoPE.Config,
+            num_mtp_layers: int,
+        ) -> "DeepSeekV32Model.Config":
+            from . import _build_model_from_geometry
+
+            return _build_model_from_geometry(geometry, options=options, rope=rope, num_mtp_layers=num_mtp_layers)
+
         def update_from_config(self, *, config, **kwargs):
+            parallelism = config.parallelism
+            if self.geometry is not None:
+                if self.geometry.index_n_heads % parallelism.tensor_parallel_degree:
+                    raise ValueError("tensor_parallel_degree must divide index_n_heads.")
+                has_moe = any(layer.moe is not None for layer in (*self.layers, *self.mtp_layers))
+                if has_moe and self.geometry.num_experts % parallelism.expert_parallel_degree:
+                    raise ValueError("expert_parallel_degree must divide num_experts.")
             if hasattr(config, "training"):
                 seq_len = config.training.seq_len
                 for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
                     setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
 
-            MTPDecoder.Config.update_from_config(self, config=config, **kwargs)
-            parallelism = config.parallelism
+            if parallelism.context_parallel_degree > 1:
+                if parallelism.spmd_backend != "spmd_types" or parallelism.context_parallel_load_balancer is not None:
+                    raise ValueError(
+                        "DSA context parallelism requires spmd_types and contiguous shards without load balancing."
+                    )
+                if hasattr(config, "training") and config.training.seq_len % parallelism.context_parallel_degree:
+                    raise ValueError("DSA sequence length must be divisible by the context parallel degree.")
 
+            if parallelism.context_parallel_degree > 1 and self.mtp_layers:
+                if len(self.mtp_layers) != 1 or parallelism.pipeline_parallel_degree > 1:
+                    raise ValueError("DSA context-parallel MTP requires one MTP layer and no pipeline parallelism.")
+                # Upstream's MTP guard assumes shifts are rank-local. For
+                # DSA the replicated row is shifted before context sharding.
+                main_layers = self.layers
+                self.layers = [*main_layers, *self.mtp_layers]
+                try:
+                    Decoder.Config.update_from_config(self, config=config, **kwargs)
+                finally:
+                    self.layers = main_layers
+            else:
+                MTPDecoder.Config.update_from_config(self, config=config, **kwargs)
             from torchtitan_npu.models.deepseek_v3_2.sharding import (
                 set_deepseek_v3_2_sharding_config,
             )
@@ -597,3 +663,59 @@ class DeepSeekV32Model(DeepSeekV3Model):
                 enable_sp=parallelism.enable_sequence_parallel,
                 enable_ep=parallelism.expert_parallel_degree > 1,
             )
+
+    def preprocess_inputs(self, input_dict, labels, *, parallel_dims, device, parallelism, **kwargs):
+        mtp_batch = None
+        if parallel_dims.cp_enabled:
+            inner = self.config.layers[0].attention.inner_attention
+            if isinstance(inner, SparseInnerAttention.Config):
+                raise ValueError("DSA context parallelism requires fused end-aligned causal attention.")
+            positions = input_dict.get("positions")
+            if positions is None:
+                raise ValueError("DSA context parallelism requires the global document positions.")
+            if self.mtp_layers is not None:
+                mtp_batch = prepare_mtp_batch(input_dict["input"], labels, positions)
+        tokens, labels, extra = super().preprocess_inputs(  # pyrefly: ignore [not-callable]
+            input_dict, labels, parallel_dims=parallel_dims, device=device, parallelism=parallelism, **kwargs
+        )
+        if mtp_batch is not None:
+            shifted, _ = cp_shard(parallel_dims.get_mesh("cp"), tuple(mtp_batch), None, None)
+            shifted_tokens, valid, shifted_labels = shifted
+            shifted_tokens, shifted_labels, valid_metadata = annotate_input_spmd_types(
+                parallel_dims, shifted_tokens, shifted_labels, {"positions": valid}
+            )
+            extra["mtp_batch"] = DsaMTPBatch(shifted_tokens, valid_metadata["positions"], shifted_labels)
+        return tokens, labels, extra
+
+    def forward(self, tokens, positions=None, attention_masks=None, *, attention_metadata=None, mtp_batch=None):
+        if mtp_batch is None:
+            return super().forward(
+                tokens,
+                positions,
+                attention_masks,
+                attention_metadata=attention_metadata,  # pyrefly: ignore [unexpected-keyword]
+            )
+        if self.mtp_layers is None:
+            raise ValueError("Prepared MTP input requires an MTP layer.")
+        hidden = self.tok_embeddings(tokens)
+        for layer in self.layers.values():
+            masks = (
+                attention_masks
+                if attention_metadata is None
+                else attention_metadata[layer.attention.attention_metadata_key]  # pyrefly: ignore [missing-attribute]
+            )
+            hidden = layer(hidden, masks, positions)
+        mtp = self.mtp_layers[0]
+        masks = (
+            attention_masks if attention_metadata is None else attention_metadata[mtp.attention.attention_metadata_key]  # pyrefly: ignore [missing-attribute]
+        )
+        return self._forward_sharded_mtp(hidden, masks, positions, mtp_batch)
+
+    def _forward_sharded_mtp(self, hidden, masks, positions, batch: DsaMTPBatch) -> DsaMTPOutput:
+        if self._skip_lm_head:
+            raise ValueError("DSA MTP requires the unchunked MTP loss.")
+        assert self.mtp_layers is not None
+        with suppress_fsdp_forward_prefetch(self.tok_embeddings):
+            shifted_embeddings = self.tok_embeddings(batch.tokens)
+        mtp_hidden = self.mtp_layers[0](shifted_embeddings, hidden, batch.valid, masks, positions)
+        return DsaMTPOutput(self.lm_head(self.norm(hidden)), self.lm_head(mtp_hidden), batch.labels)

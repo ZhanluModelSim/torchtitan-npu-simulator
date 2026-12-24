@@ -3,26 +3,30 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""SLA2Attention + Multi-Head-MoE decoder (MAGI-2 preview style port)."""
+"""BSAAttention + Multi-Head-MoE decoder (Magi-Extend style)."""
 
 from .model import (
-    BlockRouter,
-    InnerBlockSLA2,
+    BSAAttention,
+    InnerBlockBSA,
     MultiHeadGate,
     MultiHeadMoE,
     MultiHeadMoEModel,
-    SLA2Attention,
     TransformerBlock,
+    run_bsa_attention,
 )
+from .context_parallel import ContextParallelBSAAttention, ContextParallelConverter, CPInnerBlockBSA
 from .parallelize import parallelize_multi_head_moe
 
 __all__ = [
-    "BlockRouter",
-    "InnerBlockSLA2",
+    "BSAAttention",
+    "CPInnerBlockBSA",
+    "ContextParallelBSAAttention",
+    "ContextParallelConverter",
+    "InnerBlockBSA",
     "MultiHeadGate",
     "MultiHeadMoE",
     "MultiHeadMoEModel",
-    "SLA2Attention",
     "TransformerBlock",
     "parallelize_multi_head_moe",
+    "run_bsa_attention",
 ]

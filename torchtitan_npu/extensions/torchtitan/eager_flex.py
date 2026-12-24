@@ -246,7 +246,7 @@ def _set_determinism_preserving_eager_flex(*args, **kwargs):
 
 
 def apply() -> None:
-    flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True  # pyrefly: ignore [bad-assignment]
+    flex_attention._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True  # pyrefly: ignore [missing-attribute, bad-assignment]
 
     _install_eager_flex_attention()
     dist_utils.set_determinism = _set_determinism_preserving_eager_flex
@@ -259,7 +259,7 @@ def apply() -> None:
     common_attention._compiled_create_block_mask = _eager_create_block_mask
 
     if hasattr(flex_attention, "_validate_device"):
-        flex_attention._validate_device = (  # pyrefly: ignore [bad-assignment]
+        flex_attention._validate_device = (  # pyrefly: ignore [missing-attribute, bad-assignment]
             lambda query, key, value: None
         )
 

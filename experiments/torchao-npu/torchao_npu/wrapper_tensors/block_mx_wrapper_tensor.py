@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -47,8 +47,14 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     """
 
     _data: torch.Tensor
-    weight_config: BlockMXQuantizeConfig
-    activation_config: MXQuantizeConfig
+
+    @property
+    def _block_weight_config(self) -> BlockMXQuantizeConfig:
+        return cast("BlockMXQuantizeConfig", self.weight_config)
+
+    @property
+    def _mx_activation_config(self) -> MXQuantizeConfig:
+        return cast("MXQuantizeConfig", self.activation_config)
 
     def __init__(
         self,
@@ -85,19 +91,19 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         single-axis :class:`MXTensor` along the stored last dim (see
         :meth:`~torchao_npu.quantized_tensors.block_mx_tensor.BlockMXTensor.to_mx_tensor`).
         """
-        mxfp4_config = self.weight_config.mxfp4_fake_quantize_config
+        mxfp4_config = self._block_weight_config.mxfp4_fake_quantize_config
         if mxfp4_config is not None:
             return MXTensor.from_hp(
                 self._data,
                 quant_config=mxfp4_config,
                 axis=-1,
-                act_quant_config=self.activation_config,
+                act_quant_config=self._mx_activation_config,
             )
         else:
             return BlockMXTensor.from_hp(
                 self._data,
-                quant_config=self.weight_config,
-                act_quant_config=self.activation_config,
+                quant_config=self._block_weight_config,
+                act_quant_config=self._mx_activation_config,
             ).to_mx_tensor(quant_axis=-1)
 
     @classmethod
@@ -136,7 +142,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         outer_stride: tuple[int, ...],
         module: nn.Module,
         mp_policy: MixedPrecisionPolicy,
-    ):
+    ) -> tuple[tuple[torch.Tensor, ...], Any]:
         """Pre-quantize the local shard before all_gather.
 
         On a multi-rank mesh with ``fsdp_prequantize`` set, the shard is
@@ -155,44 +161,46 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             ValueError: If ``fsdp_prequantize_dtype`` is unsupported on a
                 multi-rank mesh.
         """
-        if self.weight_config.fsdp_prequantize is True and mesh.size() > 1:
+        if self._block_weight_config.fsdp_prequantize is True and mesh.size() > 1:
             shard_shape_error = (
                 "Cannot quantize sharded weight before FSDP: local shard shape "
-                f"{tuple(self._data.shape)}, fsdp_prequantize_dtype={self.weight_config.fsdp_prequantize_dtype}."
+                f"{tuple(self._data.shape)}, "
+                f"fsdp_prequantize_dtype={self._block_weight_config.fsdp_prequantize_dtype}."
             )
 
-            if self.weight_config.fsdp_prequantize_dtype == "fp8":
-                quant_block_size = self.weight_config.block_size * 2
+            if self._block_weight_config.fsdp_prequantize_dtype == "fp8":
+                quant_block_size = self._block_weight_config.block_size * 2
                 if self._data.shape[-2] % quant_block_size != 0 or self._data.shape[-1] % quant_block_size != 0:
                     raise RuntimeError(shard_shape_error)
 
                 quantized = BlockMXTensor.from_hp(
                     self._data,
-                    quant_config=self.weight_config,
+                    quant_config=self._block_weight_config,
                     axis=-1,
-                    act_quant_config=self.activation_config,
+                    act_quant_config=self._mx_activation_config,
                 )
 
-            elif self.weight_config.fsdp_prequantize_dtype == "mxfp4":
-                assert self.weight_config.mxfp4_fake_quantize_config is not None, "mxfp4_fake_quantize_config is None"
+            elif self._block_weight_config.fsdp_prequantize_dtype == "mxfp4":
+                mxfp4_config = self._block_weight_config.mxfp4_fake_quantize_config
+                assert mxfp4_config is not None, "mxfp4_fake_quantize_config is None"
 
-                quant_block_size = self.weight_config.mxfp4_fake_quantize_config.block_size * 2
+                quant_block_size = mxfp4_config.block_size * 2
                 if self._data.shape[-1] % quant_block_size != 0:
                     raise RuntimeError(shard_shape_error)
 
                 quantized = MXTensor.from_hp(
                     self._data,
-                    quant_config=self.weight_config.mxfp4_fake_quantize_config,
+                    quant_config=mxfp4_config,
                     axis=-1,
-                    act_quant_config=self.activation_config,
+                    act_quant_config=self._mx_activation_config,
                 )
 
             else:
                 raise ValueError(
-                    f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
+                    f"Unsupported fsdp_prequantize_dtype value '{self._block_weight_config.fsdp_prequantize_dtype}'"
                 )
 
-            quantized = quantized.to(mp_policy.param_dtype)
+            quantized = cast("BlockMXTensor | MXTensor", quantized.to(mp_policy.param_dtype))
             tensor_names, tensor_attrs = quantized.__tensor_flatten__()
             all_gather_inputs = tuple(getattr(quantized, name) for name in tensor_names)
 
@@ -213,7 +221,14 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             dtype = mp_policy.param_dtype or self._data.dtype
             return (torch.empty(0, dtype=dtype, device=self._data.device),), ()
 
-        return super().fsdp_pre_all_gather(mesh, outer_size, outer_stride, module, mp_policy)
+        all_gather_inputs, all_gather_metadata = super().fsdp_pre_all_gather(
+            mesh, outer_size, outer_stride, module, mp_policy
+        )
+        # FSDP does not trim the uneven dim-0 pad for a subclass post hook;
+        # stash the logical (EP-local) dim-0 so post can trim to it.
+        if outer_size[0] % mesh.size() != 0:
+            all_gather_metadata = {"_uneven_logical_dim0": outer_size[0]}
+        return all_gather_inputs, all_gather_metadata
 
     def fsdp_post_all_gather(
         self,
@@ -222,7 +237,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         param_dtype: torch.dtype,
         *,
         out: torch.Tensor | None = None,
-    ):
+    ) -> tuple["BlockMXTrainingWeightWrapperTensor", Any] | None:
         """Rebuild the wrapper tensor from the gathered and potentially quantized components.
 
         An empty payload marks a size-1 mesh: no collective ran, the sharded weight is
@@ -247,29 +262,34 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     f"{_SUPPORTED_HP_DTYPES}, got a {data.dtype} tensor."
                 )
 
-            if self.weight_config.fsdp_prequantize is not True:
-                inner_tensor = data
-
+            if self._block_weight_config.fsdp_prequantize is not True:
+                # Trim to the stashed EP-local dim-0; ``out.size(0)`` is the
+                # global count when ``out`` is an outer DTensor, which underflows.
+                logical_dim0 = metadata.get("_uneven_logical_dim0") if isinstance(metadata, dict) else None
+                if logical_dim0 is not None and data.size(0) > logical_dim0:
+                    inner_tensor = data.narrow(0, 0, logical_dim0)
+                else:
+                    inner_tensor = data
             else:
-                if self.weight_config.fsdp_prequantize_dtype == "fp8":
+                if self._block_weight_config.fsdp_prequantize_dtype == "fp8":
                     inner_tensor = BlockMXTensor.from_hp(
                         data,
-                        quant_config=self.weight_config,
+                        quant_config=self._block_weight_config,
                         axis=-1,
-                        act_quant_config=self.activation_config,
+                        act_quant_config=self._mx_activation_config,
                     )
-                elif self.weight_config.fsdp_prequantize_dtype == "mxfp4":
-                    mxfp4_config = self.weight_config.mxfp4_fake_quantize_config
+                elif self._block_weight_config.fsdp_prequantize_dtype == "mxfp4":
+                    mxfp4_config = self._block_weight_config.mxfp4_fake_quantize_config
                     assert mxfp4_config is not None, "mxfp4_fake_quantize_config is None"
                     inner_tensor = MXTensor.from_hp(
                         data,
                         quant_config=mxfp4_config,
                         axis=-1,
-                        act_quant_config=self.activation_config,
+                        act_quant_config=self._mx_activation_config,
                     )
                 else:
                     raise ValueError(
-                        f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
+                        f"Unsupported fsdp_prequantize_dtype value '{self._block_weight_config.fsdp_prequantize_dtype}'"
                     )
 
         else:
@@ -317,8 +337,8 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
             # is not).
             output = type(self)(
                 inner_tensor,
-                activation_config=self.activation_config,
-                weight_config=self.weight_config,
+                activation_config=self._mx_activation_config,
+                weight_config=self._block_weight_config,
             )
             return output, all_gather_outputs
 
@@ -328,15 +348,15 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         # hands over a shallow copy of it).
         if isinstance(out, BlockMXTrainingWeightWrapperTensor):
             out._data = inner_tensor
-            out.activation_config = self.activation_config
-            out.weight_config = self.weight_config
+            out.activation_config = self._mx_activation_config
+            out.weight_config = self._block_weight_config
         elif isinstance(out, DTensor) and isinstance(out._local_tensor, BlockMXTrainingWeightWrapperTensor):
             # Bind to a local: pyrefly doesn't propagate isinstance narrowing
             # through attribute accesses reliably.
             local: BlockMXTrainingWeightWrapperTensor = out._local_tensor
             local._data = inner_tensor
-            local.activation_config = self.activation_config
-            local.weight_config = self.weight_config
+            local.activation_config = self._mx_activation_config
+            local.weight_config = self._block_weight_config
         else:
             raise RuntimeError(
                 f"expected out to be {type(self).__name__} or DTensor with "
@@ -357,7 +377,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            return to_block_mx_then_mm(A, B_data, B.activation_config, B.weight_config)  # type: ignore
+            return to_block_mx_then_mm(A, B_data, B._mx_activation_config, B._block_weight_config)  # type: ignore
 
     @classmethod
     def _block_mx_grouped_mm(cls, args, kwargs):
@@ -369,7 +389,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            return to_block_mx_then_grouped_mm(A, B_data, group_list, B.activation_config, B.weight_config)  # type: ignore
+            return to_block_mx_then_grouped_mm(A, B_data, group_list, B._mx_activation_config, B._block_weight_config)  # type: ignore
 
     @classmethod
     def _block_mx_linear(cls, args, kwargs):
@@ -382,7 +402,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         bias = args[2] if len(args) > 2 else kwargs.get("bias")
 
         with torch._C.DisableTorchFunctionSubclass():
-            result = to_block_mx_then_mm(A, B_data.T, B.activation_config, B.weight_config)  # type: ignore
+            result = to_block_mx_then_mm(A, B_data.T, B._mx_activation_config, B._block_weight_config)  # type: ignore
             if bias is not None:
                 result = result + bias
             return result
@@ -397,7 +417,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            result = to_block_mx_then_mm(A, B_data, B.activation_config, B.weight_config)  # type: ignore
+            result = to_block_mx_then_mm(A, B_data, B._mx_activation_config, B._block_weight_config)  # type: ignore
             result = result + bias
             return result
 
@@ -411,7 +431,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         B_data = unwrap_weight(B)
 
         with torch._C.DisableTorchFunctionSubclass():
-            return to_block_mx_then_bmm(A, B_data, B.activation_config, B.weight_config)  # type: ignore
+            return to_block_mx_then_bmm(A, B_data, B._mx_activation_config, B._block_weight_config)  # type: ignore
 
 
 @register_parameter_swap_handler(BlockMXQuantizeConfig)

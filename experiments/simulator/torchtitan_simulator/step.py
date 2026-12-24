@@ -56,6 +56,7 @@ def run_simulation_step(
     input_dict: dict[str, torch.Tensor],
     labels: torch.Tensor,
     extra_loss_inputs: dict[str, torch.Tensor] | None = None,
+    extra_initial_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
     optimizer_step: Callable[[], None],
     lr_scheduler_step: Callable[[], None],
     local_batch_size: int,
@@ -244,7 +245,15 @@ def run_simulation_step(
         if initial_states is not None:
             initial_states, _host_initial_states = split_optimizer_state_residency(initial_states)
         capture.record_initial_memory_tensors(
-            (input_dict, labels, global_valid_tokens, initial_states, workspace, extra_loss_inputs or {})
+            (
+                input_dict,
+                labels,
+                global_valid_tokens,
+                initial_states,
+                workspace,
+                extra_loss_inputs or {},
+                extra_initial_tensors or (),
+            )
         )
         if enable_memory_tracking:
             optimizer_workspace_tensors = capture.memory_tensor_refs(workspace, name_prefix="optimizer_workspace")

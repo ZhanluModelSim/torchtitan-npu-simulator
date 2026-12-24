@@ -11,10 +11,10 @@ in one kernel.  The weight stays replicated, so the DTensor dispatch feeds
 the local shard to the vendor op exactly like the common ``AscRMSNorm``.
 """
 
-import torch
-import torch_npu
 from dataclasses import dataclass
 
+import torch
+import torch_npu
 from torchtitan.config import derive, override
 
 from torchtitan_npu.models.system3.model import System3RMSNorm

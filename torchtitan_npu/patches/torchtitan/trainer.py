@@ -1,5 +1,6 @@
 # Pending upstream PR: https://github.com/pytorch/torchtitan/pull/3634
 # Pending upstream PR: https://github.com/pytorch/torchtitan/pull/3985
+# Pending upstream PR: https://github.com/pytorch/torchtitan/pull/6290
 # Backport upstream PR: https://github.com/pytorch/torchtitan/pull/4421
 
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
@@ -9,8 +10,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import functools
+import importlib.util
 import inspect
+import json
 import logging
+import os
 import textwrap
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -21,38 +25,13 @@ from torchtitan.trainer import Trainer
 
 from torchtitan_npu.patches.torchtitan.components.checkpoint import EMACheckpointManager
 from torchtitan_npu.patches.torchtitan.components.ema import EMAOptimizersContainer
+from torchtitan_npu.patches.torchtitan.config.format import format_config
 from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 
 logger = logging.getLogger(__name__)
 
 original_post_dataloading_process = Trainer.post_dataloading_process
 original_pp_forward_backward_step = Trainer.pp_forward_backward_step
-
-
-@functools.wraps(original_post_dataloading_process)
-def _require_packing_alignment(self) -> None:
-    """First-batch guard: the loader's document padding must match the model's packing grid.
-
-    Every document is split into ``cp_degree`` equal chunks and each chunk must keep a whole
-    number of pooling groups, so ``--dataloader.per_doc_alignment`` must be a multiple of
-    ``lcm(compress_ratios) * cp_degree``.  Checked here, before the first forward, because the
-    trainer is where the model spec, the parallelism degree and the loader config meet; the
-    flag is cached so the check runs once per trainer.
-    """
-    if getattr(self, "_packing_alignment_checked", False):
-        return
-    self._packing_alignment_checked = True
-    model = getattr(getattr(self.config, "model_spec", None), "model", None)
-    compress_ratios = getattr(model, "compress_ratios", None)
-    if compress_ratios is None:
-        return
-    from torchtitan_npu.models.deepseek_v4.packing import require_per_doc_alignment
-
-    require_per_doc_alignment(
-        getattr(self.config.dataloader, "per_doc_alignment", 1),
-        compress_ratios,
-        self.config.parallelism.context_parallel_degree,
-    )
 
 
 def patched_post_dataloading_process(self, input_dict, labels):
@@ -64,7 +43,6 @@ def patched_post_dataloading_process(self, input_dict, labels):
     A model-level ``build_attention_masks`` override (transitional, the
     pre-#4116 shape of the same seam) is honored inside ``preprocess_inputs``.
     """
-    _require_packing_alignment(self)
     model = self.model_parts[0]
     preprocess_inputs = getattr(model, "preprocess_inputs", None)
     if preprocess_inputs is None:
@@ -188,6 +166,25 @@ class EMATrainer(Trainer):
         self.optimizers.register_step_post_hook(lambda *_args, **_kwargs: self.ema_optimizer.step(self.step))
 
 
+def patched_maybe_log(self: Trainer.Config) -> None:
+    """Log compact folded JSON for ``debug.print_config`` while keeping ``save_config_file`` full."""
+    if self.debug.print_config:
+        torchtitan.trainer.logger.info(f"Running with configs: {format_config(self)}")
+
+    if self.debug.save_config_file is not None:
+        config_file = os.path.join(self.dump_folder, self.debug.save_config_file)
+        if torch.distributed.is_initialized():
+            if torch.distributed.get_rank() == 0:
+                os.makedirs(os.path.dirname(config_file), exist_ok=True)
+                with open(config_file, "w") as f:
+                    json.dump(self.to_dict(), f, indent=2)
+            torchtitan.trainer.logger.info(f"Saved job configs to {config_file}")
+        else:
+            torchtitan.trainer.logger.warning(
+                "Job configs logging is disabled due to torch.distributed not initialized."
+            )
+
+
 def apply() -> None:
     logger.info("[PATCH] Trainer.post_dataloading_process -> patched_post_dataloading_process")
     Trainer.post_dataloading_process = patched_post_dataloading_process
@@ -195,6 +192,9 @@ def apply() -> None:
     patch_train_step()
     logger.info("[PATCH] Trainer.pp_forward_backward_step -> patched_pp_forward_backward_step")
     Trainer.pp_forward_backward_step = patched_pp_forward_backward_step
+    if importlib.util.find_spec("torchtitan.config.format") is None:
+        logger.info("[PATCH] Trainer.Config.maybe_log -> patched_maybe_log (upstream #6290)")
+        torchtitan.trainer.Trainer.Config.maybe_log = patched_maybe_log
     torchtitan.trainer.Trainer = EMATrainer
 
 

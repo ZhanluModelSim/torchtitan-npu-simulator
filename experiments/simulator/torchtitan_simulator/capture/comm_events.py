@@ -25,7 +25,18 @@ if TYPE_CHECKING:
     from torchtitan_simulator.ir.tensor_meta import TensorMeta
 
 _event_counter = itertools.count()
+_explicit_gradient_reduction = contextvars.ContextVar("simulator_explicit_gradient_reduction", default=False)
 _collective_dependencies = contextvars.ContextVar("simulator_collective_dependencies", default=())
+
+
+@contextmanager
+def explicit_gradient_reduction() -> Iterator[None]:
+    """Identify an owner-sharded weight reduction outside FSDPParamGroup hooks."""
+    token = _explicit_gradient_reduction.set(True)
+    try:
+        yield
+    finally:
+        _explicit_gradient_reduction.reset(token)
 
 
 @contextmanager
@@ -41,6 +52,10 @@ _default_collective_context: contextvars.ContextVar[tuple[str, object] | None] =
     "simulator_default_collective_context",
     default=None,
 )
+
+
+def _uses_default_group(group, group_name) -> bool:
+    return group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
 
 
 @contextmanager
@@ -285,9 +300,7 @@ def _resolve_world_size(group: Any) -> int:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     group_name = getattr(group, "group_name", None)
-    if active_context is not None and (
-        group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
         return _resolve_world_size(active_context[1])
     if group is None:
         return dist.get_world_size() if dist.is_initialized() else 1
@@ -322,9 +335,7 @@ def _group_name(group: object) -> str:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     raw_group_name = getattr(group, "group_name", None)
-    if active_context is not None and (
-        group is None or group is dist.group.WORLD or str(group) == "default" or str(raw_group_name) == "default"
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, raw_group_name):
         return active_context[0]
     if group is None:
         return "default"
@@ -355,9 +366,7 @@ def _resolve_comm_ranks(group: Any) -> list[list[int]]:
     group = _canonical_collective_group(group)
     active_context = _default_collective_context.get()
     group_name = getattr(group, "group_name", None)
-    if active_context is not None and (
-        group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
-    ):
+    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
         return _resolve_comm_ranks(active_context[1])
     if group is None:
         ws = dist.get_world_size() if dist.is_initialized() else 1
@@ -484,7 +493,10 @@ def _record_comm_with_l0(
                 ]
     except ImportError:
         pass
-    event.gradient_reduction = bool(event.fsdp_group_id) and comm_primitive in {"reduce_scatter", "allreduce"}
+    event.gradient_reduction = (bool(event.fsdp_group_id) or _explicit_gradient_reduction.get()) and comm_primitive in {
+        "reduce_scatter",
+        "allreduce",
+    }
     # For FSDP collective comm (allgather/reduce_scatter), record the active
     # stage so build_schedule_plan can match the plan's UNSHARD/RESHARD action
     # (by stage) to this CommEvent + its L0 op_id. (P2P events already set
@@ -519,6 +531,8 @@ def _record_comm_with_l0(
             native = capture._events[-1]
             event.src_exit_op = source_op_id or 0
             event.seq_idx = native.seq_idx
+            if not event.fsdp_group_id and (native.attrs or {}).get("native_spmd_axis") == "cp":
+                event.group_name = event.comm_dim = comm_dim = "cp"
             native.extra_annotations = {
                 **(native.extra_annotations or {}),
                 "fsdp_group_id": event.fsdp_group_id,

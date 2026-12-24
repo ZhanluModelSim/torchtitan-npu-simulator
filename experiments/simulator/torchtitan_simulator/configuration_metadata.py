@@ -7,7 +7,7 @@
 
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import fields
 from importlib import import_module
 from typing import cast
 
@@ -17,10 +17,16 @@ from torchtitan_simulator.config import (
     PRESET_FACTORIES,
     TARGET_NPU_DEVICE_TYPES,
     ConfigurationCheckError,
+    PreparedConfig,
     SimulationConfig,
     prepare_capture_config,
 )
-from torchtitan_simulator.model_overrides import ModelOverrides, MoEOverrides, describe_geometry
+from torchtitan_simulator.model_overrides import (
+    ModelOverrides,
+    MoEOverrides,
+    describe_model_override_defaults,
+    normalize_model_override_value,
+)
 
 _GROUPS = {
     "input": ("seq_len", "local_batch_size", "global_batch_size"),
@@ -53,7 +59,8 @@ _GROUPS = {
         "optimizer_name",
         "muon_ns_steps",
         "muon_bucket_count",
-        "enable_sla2_fusion",
+        "enable_bsa_fusion",
+        "enable_omni_fusion",
         "target_npu_device_type",
     ),
     "capture": ("selective_ac_save_ops", "enable_fsdp_allgather_fp8", "enable_ep_dispatch_fp8"),
@@ -127,7 +134,17 @@ def _describe_presets(presets: Sequence[str]) -> dict:
         module, factory = target.rsplit(".", 1)
         trainer = getattr(import_module(module), factory)(num_mtp_layers=simulation.num_mtp_modules)
         identity = [{"path": ["config"], "value": name}]
-        model_fields = [_field(["num_mtp_modules"], "int", simulation.num_mtp_modules, "model")]
+        mtp_count = simulation.num_mtp_modules
+        if trainer.model_spec.name == "omni100t" and trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+            mtp_count = len(trainer.model_spec.model.mtp_layers)
+        model_fields = [_field(["num_mtp_modules"], "int", mtp_count, "model")]
+        if trainer.model_spec.name == "omni100t" and trainer.model_spec.flavor in {"dsa", "dsa_tiny"}:
+            for key, group in (
+                ("omni_engram_residency", "memory"),
+                ("enable_omni_engram_prefetch", "execution"),
+                ("omni_absorb_router_scores", "execution"),
+            ):
+                model_fields.append(_field([key], str(declarations[key].type), getattr(simulation, key), group))
         for group, names in _GROUPS.items():
             for key in names:
                 if getattr(simulation, key) is not None:
@@ -142,27 +159,29 @@ def _describe_presets(presets: Sequence[str]) -> dict:
                     native_default = _optimizer_selection(simulation, trainer)
                 model_fields.append(_field([key], str(declarations[key].type), native_default, group))
         limitations = []
-        if trainer.model_spec.name == "deepseek_v4":
-            geometry = asdict(describe_geometry(trainer, num_mtp_modules=simulation.num_mtp_modules))
-            aliases = {"o_groups": "n_groups", "hc_sinkhorn_iters": "sinkhorn_iters"}
-            for prefix, cls in (([], ModelOverrides), (["moe_args"], MoEOverrides)):
+        if mtp_count != simulation.num_mtp_modules:
+            limitations.append("Omni100T DSA has two fixed MTP heads. A legacy value of 0 selects the same two heads.")
+        geometry = describe_model_override_defaults(trainer, num_mtp_modules=simulation.num_mtp_modules)
+        if geometry is not None:
+            for prefix, cls, defaults in (
+                ([], ModelOverrides, geometry),
+                (["moe_args"], MoEOverrides, geometry["moe_args"]),
+            ):
                 for item in fields(cls):
-                    if item.name == "moe_args":
+                    if item.name == "moe_args" or item.name not in defaults:
                         continue
-                    value = geometry[aliases.get(item.name, item.name)]
+                    value = defaults[item.name]
                     if isinstance(value, tuple):
                         value = list(value)
                     model_fields.append(_field(["model_overrides", *prefix, item.name], str(item.type), value, "model"))
         else:
-            limitations.append(
-                "Flat model_overrides are supported only for DeepSeek-V4; this preset retains native geometry."
-            )
+            limitations.append("This preset retains its native geometry and does not support flat model_overrides.")
         models.append(
             {
                 "id": name,
                 "label": name,
                 "identity": identity,
-                "assignments": [*identity, {"path": ["num_mtp_modules"], "value": simulation.num_mtp_modules}],
+                "assignments": [*identity, {"path": ["num_mtp_modules"], "value": mtp_count}],
                 "fields": model_fields,
                 "limitations": limitations,
             }
@@ -178,7 +197,7 @@ def _rejection(check: str, reason: str, path: Sequence[str] | None = None) -> di
     return {"valid": False, "reason": reason, "failed_check": check, "failed_path": list(path) if path else None}
 
 
-def _check_draft(simulation: SimulationConfig) -> tuple[dict, dict[str, int] | None]:
+def _check_draft(simulation: SimulationConfig) -> tuple[dict, PreparedConfig | None]:
     # Catalog discovery may only import producer-owned factories and their declared overrides.
     if simulation.config not in PRESET_FACTORIES:
         return _rejection(
@@ -193,10 +212,10 @@ def _check_draft(simulation: SimulationConfig) -> tuple[dict, dict[str, int] | N
     try:
         prepared = prepare_capture_config(simulation)
     except ConfigurationCheckError as exc:
-        return _rejection(exc.check, str(exc), [exc.field_name] if exc.field_name else None), None
+        return _rejection(exc.check, str(exc), exc.field_name.split(".") if exc.field_name else None), None
     except (ValueError, TypeError, AssertionError, NotImplementedError) as exc:
         return _rejection("native_configuration", str(exc) or type(exc).__name__), None
-    return {"valid": True, "reason": None, "failed_check": None, "failed_path": None}, prepared.batch_configuration
+    return {"valid": True, "reason": None, "failed_check": None, "failed_path": None}, prepared
 
 
 def _draft_value(simulation: SimulationConfig, path: Sequence[str], value: object) -> SimulationConfig:
@@ -206,8 +225,7 @@ def _draft_value(simulation: SimulationConfig, path: Sequence[str], value: objec
         if draft.model_overrides is None:
             draft.model_overrides = ModelOverrides()
         owner = draft.model_overrides.moe_args if len(path) == 3 else draft.model_overrides
-        if path[-1] == "compress_ratios" and isinstance(value, list):
-            value = tuple(value)
+        value = normalize_model_override_value(path[-1], value)
     setattr(owner, path[-1], value)
     return draft
 
@@ -234,7 +252,16 @@ def describe_configuration_field(
     current = simulation
     for key in path:
         current = getattr(current, key, None)
-    validation, batch = _check_draft(simulation)
+    validation, prepared = _check_draft(simulation)
+    batch = prepared.batch_configuration if prepared is not None else None
+    if (
+        prepared is not None
+        and current is None
+        and path[0] == "model_overrides"
+        and path[-1] in {"index_share_pattern", "n_dense_layers"}
+    ):
+        effective = getattr(prepared.trainer.model_spec.model.geometry, path[-1])
+        declared["default"] = list(effective) if isinstance(effective, tuple) else effective
     values = list(candidates)
     if not values:
         values = [item["value"] for item in cast("list[dict[str, object]]", declared["choices"])]

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from ..filters import ConfigFilterFn, match_config_fqn_suffix
 from . import deepseek_v4 as _deepseek_v4
 from . import deepseek_v4_1 as _deepseek_v4_1
+from . import dsa as _dsa
 from . import qwen3_5 as _qwen3_5
 
 if TYPE_CHECKING:
@@ -38,6 +39,8 @@ class ModelType(StrEnum):
 
     DSV4 = "v4"
     DSV4_1 = "v41"
+    DSV3_2 = "deepseek_v3_2"
+    GLM5_2 = "glm5_2"
     QWEN3_5 = "qwen3_5"
 
 
@@ -75,8 +78,16 @@ _DSV4_CONFIG_FILTERS = _build_filters(_deepseek_v4.V4_FILTER_SPECS)
 _DSV41_CONFIG_FILTERS = _build_filters(_deepseek_v4_1.V41_FILTER_SPECS, extra_filters=_deepseek_v4_1.V41_EXTRA_FILTERS)
 _QWEN35_CONFIG_FILTERS = _build_filters(_qwen3_5.QWEN35_FILTER_SPECS)
 
+_DSA_CONFIG = ModelQuantConfig(
+    recipe_matrix=_dsa.DSA_RECIPE_MATRIX,
+    filters={},
+    prequantize_default_fqns={},
+    unified_npu_quant_modules=_dsa.UNIFIED_NPU_QUANTIZED_MODULES,
+)
 
 _MODEL_REGISTRY: dict[ModelType, ModelQuantConfig] = {
+    ModelType.DSV3_2: _DSA_CONFIG,
+    ModelType.GLM5_2: _DSA_CONFIG,
     ModelType.DSV4: ModelQuantConfig(
         recipe_matrix=_deepseek_v4.DEEPSEEK_V4_RECIPE_MATRIX,
         filters=_DSV4_CONFIG_FILTERS,
@@ -101,6 +112,8 @@ _MODEL_REGISTRY: dict[ModelType, ModelQuantConfig] = {
 }
 
 _NAME_TO_TYPE: dict[str, ModelType] = {
+    ModelType.DSV3_2.value: ModelType.DSV3_2,
+    ModelType.GLM5_2.value: ModelType.GLM5_2,
     "deepseek_v4": ModelType.DSV4,
     "deepseek_v4_1": ModelType.DSV4_1,
     "qwen3_5": ModelType.QWEN3_5,
@@ -120,7 +133,8 @@ def _model_type_for_spec(model_spec) -> ModelType:
     try:
         return _NAME_TO_TYPE[model_spec.name]
     except KeyError as exc:
+        supported = ", ".join(sorted(_NAME_TO_TYPE))
         raise ValueError(
-            "TorchAO-NPU quantization supports DeepSeek V4, DeepSeek V4.1 and Qwen3.5 model specs, "
+            f"TorchAO-NPU quantization supports model specs {supported}, "
             f"got {getattr(model_spec, 'name', type(model_spec).__qualname__)!r}"
         ) from exc

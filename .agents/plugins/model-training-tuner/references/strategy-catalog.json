@@ -1,0 +1,463 @@
+{
+  "schema_version": 1,
+  "note": "只读方法目录，不自动判断瓶颈或硬件支持，不启动训练。各 recipe 的使用位置和适用条件须按当前目标版本核实。",
+  "topics": {
+    "kernel": {
+      "skill": "train-operator-replacement",
+      "title": "已有融合算子分析与替换",
+      "inputs": [
+        "热点 shape/dtype/stride",
+        "forward/backward/recompute 调用",
+        "关键路径区间"
+      ]
+    },
+    "memory": {
+      "skill": "train-memory-recompute-tuning",
+      "title": "显存与重算调优",
+      "inputs": [
+        "阶段峰值和 allocation stack",
+        "AC 保存集合",
+        "optimizer 状态与 buffer 生命周期"
+      ]
+    },
+    "communication": {
+      "skill": "train-parallel-tuning",
+      "title": "暴露通信与重叠",
+      "inputs": [
+        "group/rank/collective 顺序",
+        "计算重叠和暴露区间",
+        "compute/storage layout"
+      ]
+    },
+    "parallel": {
+      "skill": "train-parallel-tuning",
+      "title": "训练布局分析",
+      "inputs": [
+        "模型和有效配置",
+        "拓扑/mesh/placements",
+        "batch 与更新语义"
+      ]
+    },
+    "compile": {
+      "skill": "train-graph-optimization",
+      "title": "图执行与编译",
+      "inputs": [
+        "host/device 对应空闲、graph break 与 guard/recompile 证据",
+        "实际 Trainer/tracer/backend/pass/runtime 与编译边界",
+        "连续 batch、动态 metadata、optimizer/scale/RNG 与 AC 状态"
+      ]
+    },
+    "precision": {
+      "skill": "train-low-precision-training",
+      "title": "低精度训练",
+      "inputs": [
+        "目标 SoC/runtime 与实际 converter/FQN 命中范围",
+        "仓内精度对齐指南的阈值和 20 步整网比较要求",
+        "参数/计算/通信 dtype 与 scale/缓存/分片生命周期"
+      ]
+    },
+    "host": {
+      "skill": "train-profile-analysis",
+      "title": "数据、CPU 与下发",
+      "inputs": [
+        "等待时间及传输与计算的依赖",
+        "CPU/NUMA/队列证据",
+        "输入与 worker RNG"
+      ]
+    },
+    "lifecycle": {
+      "skill": "train-profile-analysis",
+      "title": "初始化、保存与恢复",
+      "inputs": [
+        "固定训练工作量",
+        "冷启动、缓存复用和加载时间",
+        "checkpoint flush/completion/resume"
+      ]
+    },
+    "runtime": {
+      "skill": "train-debugging",
+      "title": "运行故障与任务恢复",
+      "inputs": [
+        "首次错误和全 rank 日志",
+        "代码/实际配置",
+        "本 session 进程身份"
+      ]
+    }
+  },
+  "recipes": [
+    {
+      "id": "npu-layout-transfers",
+      "topic": "kernel",
+      "title": "NPU 格式转换、搬运与设备流水",
+      "source_search": [
+        "rg -n 'contiguous|transpose|permute|format_cast|allow_internal_format|grouped_matmul' torchtitan_npu"
+      ],
+      "steps": [
+        "按 train-operator-replacement/references/npu-device-analysis.md 对应模块、阶段、真实 shape/stride/dtype 与设备 task type",
+        "沿生产者到消费者统计 TransData/Cast/copy/pack，区分必要转换、重复物化和其他消费者",
+        "确定可替换的已有融合接口，核对输入布局与元数据，计入转换及反向成本",
+        "仍无法定界时在隔离微基准按部署版本采集 Cube/Vector/MTE 与流水证据，不能由低利用率猜计算或访存瓶颈",
+        "保存方案、完整转换及反向成本、原始事件、result.md 和实际验证记录"
+      ],
+      "acceptance": [
+        "布局、mask、索引及所有输入/参数梯度保持约定语义",
+        "真实 shape 分布、空 expert、非连续和重算路径通过",
+        "转换减少未被消费者/反向/通信退化抵消，无 profiler 整网通过"
+      ],
+      "failure": "关闭私有格式或微基准 kernel 更快不自动代表整网收益；缺关键路径时上界未知"
+    },
+    {
+      "id": "norm-residual-rope",
+      "topic": "kernel",
+      "title": "Norm/残差/RoPE 链路融合",
+      "source_search": [
+        "rg -n 'rms_norm|layer_norm|rope|residual' torchtitan_npu/ops torchtitan_npu/override torchtitan_npu/models"
+      ],
+      "steps": [
+        "检查残差、统计和旋转运算及其结果的使用位置，记录 epsilon、FP32 reduction 和 layout",
+        "按 operator-discovery.md 搜目标 torch_npu 文档与注册、CANN 扩展及底层接口，记录版本、反向路径和适配结论",
+        "查询目标 wheel 的 rms_norm/rope 文档，核对训练 backward 与动态图",
+        "保留需要的中间值，逐链路最小替换",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "输入与参数梯度、残差分支一致",
+        "非连续、真实维度和重计算",
+        "完整训练收益与原始基线"
+      ],
+      "failure": "数值差异按 train-debugging 的精度诊断步骤定位；推理-only 或无 backward 不能直接替换"
+    },
+    {
+      "id": "ffn-activation",
+      "topic": "kernel",
+      "title": "FFN/SwiGLU 短链路",
+      "source_search": [
+        "rg -n 'swiglu|silu|clamp|grouped_matmul' torchtitan_npu/ops torchtitan_npu/models"
+      ],
+      "steps": [
+        "核对 split 维、clamp/alpha/beta、BF16 舍入和权重使用方式",
+        "按 operator-discovery.md 搜目标 torch_npu 文档与注册、CANN 扩展及底层接口，记录版本、反向路径和适配结论",
+        "查询 swiglu/ffn 文档并最小验证当前 SoC",
+        "算子微基准测试必须含真实 layout 转换和 backward",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "forward 与输入/权重梯度",
+        "空输入、单 token、tail 与实际 shape",
+        "整网无 profiler 筛选"
+      ],
+      "failure": "API 配置错误不泛化为所有硬件不支持；当前不可用时记录来源"
+    },
+    {
+      "id": "moe-chain",
+      "topic": "kernel",
+      "title": "MoE dispatch/GMM/combine",
+      "source_search": [
+        "rg -n 'dispatch|combine|grouped_matmul|routing' torchtitan_npu/ops torchtitan_npu/override"
+      ],
+      "steps": [
+        "核对真实 gate/TopK、group 和 token-count metadata；按层/step统计 expert 与 rank token skew、padding、零 token 和 GMM 晚到链",
+        "按 operator-discovery.md 搜目标 torch_npu 文档与注册、CANN 扩展及底层接口，记录版本、反向路径和适配结论",
+        "分析 dispatch → GMM → combine 的格式、量化 scale 与调用方",
+        "先最小 forward/backward，再非均匀多 rank",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "不强制均衡、不丢 token、不改 aux loss",
+        "空 expert/分片、动态 token 分布、跨 rank 梯度",
+        "整网与峰值"
+      ],
+      "failure": "布局/collective 更改先进入并行分析，不能只用均衡 GMM 算子微基准测试"
+    },
+    {
+      "id": "integer-layout-selection",
+      "topic": "kernel",
+      "title": "索引、mask 与布局预处理",
+      "source_search": [
+        "rg -n 'repeat_interleave|topk|sort|gather|contiguous' torchtitan_npu/models"
+      ],
+      "steps": [
+        "记录索引范围、tie/排序、mask/无效项、真实 stride 与下游调用方",
+        "按 operator-discovery.md 搜目标 torch_npu 文档与注册、CANN 扩展及底层接口，记录版本、反向路径和适配结论",
+        "核实已有融合接口是否保持整数边界与排序语义，记录所需布局适配或不适用原因",
+        "覆盖一般边界和通用 fallback，不固定 benchmark shape",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "选择结果和整数边界精确",
+        "多 batch、空输入、单 token、非连续",
+        "原网络输入/样本/loss/grad_norm 与吞吐"
+      ],
+      "failure": "算子微基准测试更快也须通过整网收益门槛；评分误差可能改变离散选择"
+    },
+    {
+      "id": "selective-recompute",
+      "topic": "memory",
+      "title": "选择性重计算保存集合",
+      "source_search": [
+        "rg -n 'FullAC|SelectiveAC|MemoryBudgetAC|activation_checkpoint' torchtitan_npu"
+      ],
+      "steps": [
+        "按 train-memory-recompute-tuning 的 memory-budget.md 建立同一时刻存活对象预算与阶段峰值，区分显存余量和吞吐目标",
+        "从目标 TorchTitan 查实际 AC 类型、保存集合和 wrap 顺序",
+        "按真实 bytes、重算次数、GEMM/通信成本选保存项",
+        "先单一策略再与编译/MBS 组合",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "RNG/alias/mutation 与 backward",
+        "精确训练标量和输入",
+        "阶段峰值及整网收益"
+      ],
+      "failure": "保存大张量引发 OOM/NaN 或吞吐变慢则回退"
+    },
+    {
+      "id": "microbatch-accumulation",
+      "topic": "memory",
+      "title": "MBS/GA 与资源联动",
+      "source_search": [
+        "rg -n 'local_batch_size|global_batch_size|gradient_accumulation' torchtitan_npu examples"
+      ],
+      "steps": [
+        "核对实际 DP 分组、有效 batch 和每次更新样本数",
+        "选择可用内存范围内的 MBS/GA 组合，保持 loss 除数和 schedule",
+        "跨微批分组核对 sample/图像/token/RNG",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "同样本和更新语义的专用证据",
+        "真实路由/dynamic batch 与峰值",
+        "完整训练"
+      ],
+      "failure": "通用 hash 无法证明跨分组等价时不忽略差异，先补适配或 deferred"
+    },
+    {
+      "id": "optimizer-state-transfer",
+      "topic": "memory",
+      "title": "Optimizer 状态驻留与传输",
+      "source_search": [
+        "rg -n 'prefetch|H2D|D2H|momentum|exp_avg|resident' torchtitan_npu/override torchtitan_npu/extensions"
+      ],
+      "steps": [
+        "分别统计 moment/momentum、host pinned、并发预取与临时 buffer",
+        "保持 optimizer 算法、NS 次数/系数与状态 dtype，逐类或逐桶试验",
+        "核对 missing grad、step counter 和 save/load CPU view",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "更新/状态精度与生命周期",
+        "阶段峰值无 OOM",
+        "固定工作量训练与 resume 范围"
+      ],
+      "failure": "全量驻留 OOM 不代表所有分级方案无效；局部传输缩短不是收益"
+    },
+    {
+      "id": "communication-buckets",
+      "topic": "communication",
+      "title": "通信桶、聚合与预取",
+      "source_search": [
+        "rg -n 'bucket|prefetch|redistribut|all_gather|reduce_scatter' torchtitan_npu"
+      ],
+      "steps": [
+        "按 train-parallel-tuning/references/npu-communication.md 区分等待/偏斜、传输、启动延迟与串行依赖；NPU 用 msprof-analyze 匹配同次 run/group/step/rank/collective",
+        "定位暴露通信到实际 group/阶段，不以 CPU scope 相交证明因果",
+        "记录 constructor buckets 和 actual local/redistribution plans、参数覆盖/顺序",
+        "保持 compute/storage placement 与更新，逐因素验证 buffer 和 event；对照有限 overlap 与原配置以排除 HBM/Vector 资源争抢",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "每 rank 实际构造与 collective 证据",
+        "非均匀输入/空分片与精度",
+        "按阶段次数完成整网测量后 matched profile"
+      ],
+      "failure": "配置桶减少不自动说明 collective 减少；字段按部署版本读取"
+    },
+    {
+      "id": "ep-fsdp-topology",
+      "topic": "parallel",
+      "title": "EP/FSDP 与拓扑布局",
+      "source_search": [
+        "rg -n 'parallelize|expert_parallel|fsdp|device_mesh' torchtitan_npu/models torchtitan_npu/extensions"
+      ],
+      "steps": [
+        "从实际模型与 topology 建立参数/梯度/状态和通信估算",
+        "确认 EP 维与 FSDP 的共享/分解关系和 rank 组",
+        "记录各可行方案的 mesh、placement、checkpoint 设置和训练验证要求",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "有效 batch/样本和梯度归约不变",
+        "所有 rank 的实际布局与峰值",
+        "真实路由/动态输入/resume"
+      ],
+      "failure": "dense 不强制 EP；当前自动执行仅单节点，多节点单列未验证"
+    },
+    {
+      "id": "cp-tp-pp",
+      "topic": "parallel",
+      "title": "CP/TP/PP 长序列与流水布局",
+      "source_search": [
+        "rg -n 'context_parallel|tensor_parallel|pipeline_parallel|loss_parallel' torchtitan_npu"
+      ],
+      "steps": [
+        "识别 activation/attention/metadata 通信与 pipeline bubble",
+        "保持 attention mask、loss/head 归约、更新样本与 schedule",
+        "方案先核实目标实现再逐因素实施",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "连续不同 batch/动态通信 shape",
+        "跨 rank 梯度与精度",
+        "固定工作量与 checkpoint"
+      ],
+      "failure": "固定 sequence 不保证通信 shape 固定；不通过缩序列提升指标"
+    },
+    {
+      "id": "graph-host-launch",
+      "topic": "compile",
+      "title": "图编译减少下发与 graph break",
+      "source_search": [
+        "rg -n 'compile|AutoFuse|GraphTrainer|graph_break|backend' torchtitan_npu/models torchtitan_npu/extensions torchtitan_npu/config"
+      ],
+      "steps": [
+        "按 train-graph-optimization 的 compiler-diagnosis.md 区分捕图、反向、pass、lowering 和 replay，写 compile-plan.md",
+        "按首个 break/guard 或对应 host 空闲选择最小编译 region，不更换 optimizer 或真实路由",
+        "核对 custom op 的 schema/fake/meta/autograd、pytree 动态字段及 pass 前后依赖",
+        "按 dynamic-validation.md 覆盖连续不同 batch、空 expert、scale/RNG 更新和 checkpoint 恢复，写 dynamic-matrix.md",
+        "分列 cold/warm、重编译、外部 JIT、静态 buffer 与显存，计算预期训练长度能否摊销编译成本",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "forward/backward/recompute/optimizer 与 aux loss 的真实路径",
+        "连续动态输入和 replay 状态更新正确，全部 rank collective 同序",
+        "单次稳态初筛、最终 3 次集成与含编译的固定工作量对照，保留 IR/日志证据"
+      ],
+      "failure": "任务明确要求关闭 compile 时保持关闭；Dynamo 计数不证明外部 JIT 稳定"
+    },
+    {
+      "id": "low-precision-compute",
+      "topic": "precision",
+      "title": "MXFP8 等低精度计算",
+      "source_search": [
+        "rg -n 'mxfp|quantization|recipe|block_size|scale' torchtitan_npu/config torchtitan_npu/ops torchtitan_npu/extensions/adaptor/torchao torchtitan_npu/models"
+      ],
+      "steps": [
+        "按 train-low-precision-training 的 recipe-selection.md 区分计算、通信、存储和 QAT，写 precision-plan.md 与 dtype-map.md",
+        "核对目标 SoC/runtime、实际 converter/FQN、fwd/dgrad/wgrad 算子与累积 dtype",
+        "按仓内精度对齐指南确定模块级对比的对象和阈值，核对离散路由，从单模块最小范围实施",
+        "核对 scale/amax、量化缓存的更新、AC/replay 与 checkpoint 生命周期；QAT 不等于原生低位 GEMM",
+        "分别统计 quant/dequant/scale/layout 和完整训练成本，按 numerical-validation.md 逐层验证",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "真实输入分布、异常值、fwd/bwd 和参数更新",
+        "连续 step 与恢复时 scale/缓存正确，离散选择和样本不被篡改",
+        "模块级对比与 20 步整网数值比较通过，按阶段次数测量吞吐及显存，逐级证据完整"
+      ],
+      "failure": "任务未使用 tolerance 精度模式或模块级对比未通过时标为 deferred；整网阈值沿用仓内精度对齐指南"
+    },
+    {
+      "id": "low-precision-communication",
+      "topic": "precision",
+      "title": "FSDP 预量化与分片 scale",
+      "source_search": [
+        "rg -n 'prequant|scale|packing|BlockShard' torchtitan_npu"
+      ],
+      "steps": [
+        "区分权重 all-gather、激活 all-to-all 与梯度 reduction，核对编码和归约语义",
+        "核对 recipe/FQN 白名单、量化 block 与 local shard、真实长度、scale packing 及 padding",
+        "列 payload/scale/padding/metadata 字节及 quant/pack/通信/dequant/同步成本",
+        "与计算量化分开，检查反向/AC/transpose、缓存失效和 stream 生命周期",
+        "改变卡数后重新验证，覆盖空分片、不均匀 splits 和所有 rank",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "所有 rank 分片与 scale 对齐",
+        "数值验证结果",
+        "量化开销与暴露通信的整网收益"
+      ],
+      "failure": "历史卡数上的通过不能复用到新并行度"
+    },
+    {
+      "id": "data-h2d",
+      "topic": "host",
+      "title": "Dataloader/packing/H2D",
+      "source_search": [
+        "rg -n 'num_workers|prefetch|pin_memory|non_blocking|packing' torchtitan_npu examples"
+      ],
+      "steps": [
+        "定位 batch 队列等待及传输与计算的依赖",
+        "单独调整 worker/prefetch/pinned staging，跟踪 host/NPU 峰值",
+        "保持 sampler/worker RNG、样本图像关联与 mask",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "完整输入与有效 token 不变",
+        "异步 buffer/event 生命周期",
+        "整网单次初筛和最终重复，区分 CPU 耗时"
+      ],
+      "failure": "packing 改 attention/样本语义不可直接当等价性优化"
+    },
+    {
+      "id": "cpu-numa-sync",
+      "topic": "host",
+      "title": "CPU/NUMA/同步下发",
+      "source_search": [
+        "rg -n 'synchronize|\\.item\\(|\\.cpu\\(|OMP_NUM_THREADS' torchtitan_npu scripts examples"
+      ],
+      "steps": [
+        "按 NPU 诊断入口排除 profiler 膨胀和同步调试残留，用 CANN flow、host 栈/线程调度定位实际等待；AI CPU 不等于 host CPU",
+        "按 host-data-io.md 区分短算子压力、值依赖同步、task queue 背压、GC/分配和线程抢占，选可证伪的单项实验",
+        "按进程隔离亲和/线程或删除确认冗余同步",
+        "同一数据缓存条件下复测",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "不改变训练更新或观测正确性",
+        "CPU 与内存影响有记录",
+        "整网及共享资源影响"
+      ],
+      "failure": "不无差别改 BIOS/OS/网络；有证据再使用 KPBot"
+    },
+    {
+      "id": "checkpoint-startup",
+      "topic": "lifecycle",
+      "title": "启动/加载/异步 checkpoint",
+      "source_search": [
+        "rg -n 'checkpoint|async|staging|flush|initial_load' torchtitan_npu"
+      ],
+      "steps": [
+        "固定工作量、保存次数与完整加载语义",
+        "分列 cold compile/cache、初始化、staging 与完成耗时",
+        "等待完成并验证参数/optimizer/scheduler/RNG/sampler resume",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "真实 save completion 与恢复状态",
+        "host pinned/NPU 内存",
+        "启动至完成吞吐"
+      ],
+      "failure": "减少 checkpoint 频率或只测发起时间不能宣称同工作量收益"
+    },
+    {
+      "id": "failed-run-recovery",
+      "topic": "runtime",
+      "title": "配置/编译/SSH 故障恢复",
+      "source_search": [
+        "python \"$TUNER_PLUGIN/scripts/tune.py\" status --session \"$TUNER_SESSION\" --record"
+      ],
+      "steps": [
+        "读首个错误、所有 rank、实际模块与配置",
+        "SSH 失败先核实保存身份，不重复启动",
+        "修复后用新实现 ID 或明确补齐同源码重复，保留失败产物",
+        "按 train-performance-tuning-workflow 的 deliverables.md 留存计划、专项证据、result.md；执行验证后补 verification.md，失败或中断也交付"
+      ],
+      "acceptance": [
+        "本任务 worker 退出证据",
+        "入口真正生效与完整训练",
+        "失败/未验证范围明确"
+      ],
+      "failure": "remote_failed 不证明退出；不手工将未验证运行标为通过"
+    }
+  ]
+}

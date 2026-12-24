@@ -39,8 +39,11 @@ def quant_mode_for_config(config: MXQuantizeConfig | HiF8QuantizeConfig | FP8Qua
 
     for config_type, elem_dtype, quant_mode, dynamic_quant_mode in _LI_QUANT_MODE_TABLE:
         if isinstance(config, config_type) and config.elem_dtype == elem_dtype:
-            if dynamic_quant_mode is not None and config.quant_mode != dynamic_quant_mode:
-                raise ValueError(f"LI quant_mode={quant_mode} requires dynamic quant_mode={dynamic_quant_mode!r}")
+            if dynamic_quant_mode is not None:
+                # Only the FP8 and HiF8 table rows have a dynamic quant mode.
+                assert not isinstance(config, MXQuantizeConfig)
+                if config.quant_mode != dynamic_quant_mode:
+                    raise ValueError(f"LI quant_mode={quant_mode} requires dynamic quant_mode={dynamic_quant_mode!r}")
             return quant_mode
     if isinstance(config, MXQuantizeConfig):
         raise ValueError("DeepSeekV4QuantLightningIndexerConfig does not support this MX element dtype")

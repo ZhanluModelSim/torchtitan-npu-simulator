@@ -223,6 +223,8 @@ class RopeGeometry:
 
 
 class RotaryEmbedding(Module):
+    inv_freq: torch.Tensor
+
     # yarn_scale cache is shared across all ISA layers (identical config);
     # the 8M-context entry would be ~33MB, so the reference caches one copy.
     _yarn_cache: ClassVar[dict[tuple[float, int, int], torch.Tensor]] = {}
@@ -722,7 +724,9 @@ if _register_autograd_function is not None:  # pragma: no branch
         """
 
         @staticmethod
-        def forward(ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore [bad-override]
+        def forward(  # pyrefly: ignore [bad-override]
+            ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor
+        ) -> torch.Tensor:
             ctx.save_for_backward(scaled_aux)
             return carrier
 
@@ -743,7 +747,9 @@ else:  # pragma: no cover
 
     class _ZLossInjection(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor) -> torch.Tensor:  # pyrefly: ignore [bad-override]
+        def forward(  # pyrefly: ignore [bad-override]
+            ctx, carrier: torch.Tensor, scaled_aux: torch.Tensor
+        ) -> torch.Tensor:
             ctx.save_for_backward(scaled_aux)
             return carrier
 
@@ -1063,6 +1069,7 @@ class PolynomialRollingHash(Module):
     """
 
     BASE = 257
+    multipliers: torch.Tensor
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -1100,6 +1107,8 @@ class PolynomialRollingHash(Module):
 
 class MultiHeadHashTable(Module):
     """Multi-order n-gram hash lookup table: per-head offset segments."""
+
+    head_offsets: torch.Tensor
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -1147,7 +1156,7 @@ class _System3HostLookup(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
+    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):  # pyrefly: ignore [bad-override]
         if table._ep_size > 1:
             rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh.get_group())
             ctx.distributed = True
@@ -1583,9 +1592,7 @@ class EngramModule(Module):
         # static token mask (positions without a token id, id == 0, inject
         # no memory).
         x_proj = self.query_proj(self.input_norm(hidden_states))
-        return self._gate(
-            x_proj, self.key_proj(mem), self.value_proj(mem), input_ids
-        ).to(hidden_states.dtype)
+        return self._gate(x_proj, self.key_proj(mem), self.value_proj(mem), input_ids).to(hidden_states.dtype)
 
     def _gate(self, x_proj, table_proj, value_proj, input_ids):
         """rmsnorm_ssr static gate over the projected engram streams.
@@ -2312,7 +2319,7 @@ class System3Model(Decoder):
         full_labels = torch.full((b, s_total), -100, dtype=labels.dtype, device=device)
         full_labels[:, s_total - s_text :] = labels
         positions = torch.arange(s_total, device=device).unsqueeze(0).expand(b, -1)
-        kwargs = dict(extra_inputs)
+        kwargs: dict[str, object] = dict(extra_inputs)
         kwargs.update(modality_kwargs)
         kwargs.update({"layout": layout, "positions": positions})
         return tokens, full_labels, kwargs

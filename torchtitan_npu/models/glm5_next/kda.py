@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import Conv1d
 from torchtitan.protocols.module import Module
@@ -54,7 +55,9 @@ class ForgetGate(Module):
         self.num_heads = config.num_heads
         self.qkv_dim = self.head_dim * self.num_heads
         self.lower_bound = config.lower_bound
+        assert config.f_a_proj is not None
         self.f_a_proj = config.f_a_proj.build()
+        assert config.f_b_proj is not None
         self.f_b_proj = config.f_b_proj.build()
         self.dt_bias = nn.Parameter(torch.empty(self.qkv_dim))
         self.A_log = nn.Parameter(torch.empty(self.num_heads))
@@ -132,13 +135,21 @@ class KDALinearAttention(Module):
         self.conv_kernel_size = config.conv_kernel_size
         self.layer_norm_epsilon = config.norm_eps
 
+        assert config.qkv_proj is not None
         self.qkv_proj = config.qkv_proj.build()
+        assert config.conv1d is not None
         self.conv1d = config.conv1d.build()
+        assert config.forget_gate is not None
         self.forget_gate = config.forget_gate.build()
+        assert config.b_proj is not None
         self.b_proj = config.b_proj.build()
+        assert config.g_a_proj is not None
         self.g_a_proj = config.g_a_proj.build()
+        assert config.g_b_proj is not None
         self.g_b_proj = config.g_b_proj.build()
+        assert config.o_norm is not None
         self.o_norm = config.o_norm.build()
+        assert config.o_proj is not None
         self.o_proj = config.o_proj.build()
 
     def _eager_chunk_kda(
@@ -226,11 +237,11 @@ class KDALinearAttention(Module):
         # Under TP the mixer input may arrive as a replicated DTensor; the
         # mask multiply and the sharded core run on plain local tensors and
         # the row-parallel o_proj re-wraps the output (qwen3_5 GDN pattern).
-        if isinstance(hidden_states, torch.distributed.tensor.DTensor):
+        if isinstance(hidden_states, DTensor):
             hidden_states = hidden_states.to_local()
         if attention_masks is not None:
             mask = attention_masks
-            if isinstance(mask, torch.distributed.tensor.DTensor):
+            if isinstance(mask, DTensor):
                 mask = mask.to_local()
             if mask.dtype != torch.bool:
                 mask = mask.bool()

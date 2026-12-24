@@ -25,7 +25,7 @@ from torchao_npu.quantization.quant_configs import (
     HiF8QuantizeConfig,
     MXQuantizeConfig,
 )
-from torchao_npu.quantization.quant_primitives.mx import mx_fake_quantize
+from torchao_npu.quantization.quant_primitives.mx import mx_last_dim_fake_quantize
 from torchtitan.components.quantization import QuantizationConverter
 from torchtitan.config import derive
 from torchtitan.protocols.module import Module
@@ -34,6 +34,7 @@ from torchtitan.tools.logging import logger
 from ..configs import ModelType
 from ..configs.deepseek_v4 import V4FilterKeys
 from ..filters import _replace_config, match_config_fqn_suffix
+from ..logging_utils import GroupedConverterLogger
 from . import QuantComponent, component
 
 if TYPE_CHECKING:
@@ -72,20 +73,21 @@ def _prepare_quant_lightning_indexer_inputs(
 
     if type(attention_metadata) is not QuantV4Metadata:
         raise TypeError(
-            "the quantized selector consumes its own backend's entry, got "
+            "the quantized selector consumes its own backend's metadata, got "
             f"{type(attention_metadata).__name__}; build the stack with the quantized "
-            "sparse-attention selector (quantized_attention) instead of the BF16 record."
+            "sparse-attention selector (quantized_attention) instead of the BF16 metadata."
         )
     asc = attention_metadata.aicpu_metadata
     li_metadata = None if asc is None else asc.lightning_indexer.fwd
     if li_metadata is None:
-        raise RuntimeError("Quantized LI requires the quantized selector record provider")
+        raise RuntimeError("Quantized LI requires the quantized selector's AI_CPU metadata")
     cmp_k = attention_metadata.cmp_k
     if cmp_k is None or cmp_k.residual is None:
         raise ValueError("Quantized LI requires the geometry's compressed frame.")
     key = idx_k.flatten(0, 1)
-    # The quantized selector is the unsharded backend (its CP hook refuses a re-cut), and the
-    # compressor emits exactly the row's compressed blocks -- there is no container to strip.
+    # The compressor emits exactly the row's compressed blocks, and under context parallelism the
+    # metadata the selector is handed is this rank's: its grid -- and the reach behind it -- are
+    # rebuilt per rank by the quantized backend's own ``prepare_cp_metadata``.
     return DeepSeekV4QuantizedLightningIndexerInputs(
         query=idx_q.flatten(0, 1),
         key=key.unsqueeze(1).contiguous(),
@@ -130,7 +132,7 @@ def _quant_deepseek_v4_lightning_indexer(
     )
 
 
-def _v4_li_quant_mode(li_quantization: LIQuantization, dst_type_max: float) -> str:
+def _v4_li_quant_mode(li_quantization: LIQuantization, dst_type_max: float) -> int:
     """The quant-mode the quantized V4 selector and its sparse-attention backend share.
 
     Kept as one pure derivation so the ``lightning_indexer`` and
@@ -165,12 +167,12 @@ def _override_kwargs(override_config, suffix: str) -> dict[str, object] | None:
 
 
 def _v4_attention_numbers(model_config) -> dict[str, int]:
-    """The widths the quantized V4 selector's entry is sized with, off the model config.
+    """The widths the quantized V4 selector's metadata is sized with, off the model config.
 
     One config describes one geometry, so they are read once here instead of being restated by
     every layer; a stack that mixes geometries is refused, since one quantized backend cannot
-    describe two.  The selector's record operator and the fused builder both read these, and the
-    kernels are where a wrong statement surfaces.
+    describe two.  The selector's metadata operator and the fused builder both read these, and
+    the kernels are where a wrong statement surfaces.
     """
     layers = [layer for layer in model_config.layers if layer.attention.indexer is not None]
     if not layers:
@@ -229,10 +231,10 @@ class DeepSeekV4QuantLightningIndexerComponent(QuantComponent):
 
 @component("v4_sparse_attention", models=(ModelType.DSV4,))
 class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
-    """Install the quantized V4 sparse-attention backend that carries the LI records.
+    """Install the quantized V4 sparse-attention backend that carries the LI metadata.
 
     Paired with the ``lightning_indexer`` component: it fires on exactly the same
-    trigger (``ctx.li_quantization is not None``) so the selector's records and
+    trigger (``ctx.li_quantization is not None``) so the selector's metadata and
     this backend always agree on one ``quant_mode`` (shared via ``_v4_li_quant_mode``).
     """
 
@@ -249,7 +251,7 @@ class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
         assert ctx.li_quantization is not None
         logger.info("[Component] DeepSeekV4QuantSparseAttention: installing quantized V4 backend")
 
-        # The quantized selector is a backend of its own: its config owns the entry's record
+        # The quantized selector is a backend of its own: its config owns the metadata
         # operator and replaces the fused inner attention, so nothing is injected into the
         # fused config and the fused backend never learns that a quantized selector exists.
         #
@@ -267,8 +269,8 @@ class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
         for name, value in geometry.items():
             if name in asc_kwargs and asc_kwargs[name] != value:
                 raise ValueError(
-                    f"the fused attention entry states {name}={asc_kwargs[name]!r} but the model "
-                    f"config runs {value}: the quantized selector's records are sized by the "
+                    f"the fused attention config states {name}={asc_kwargs[name]!r} but the model "
+                    f"config runs {value}: the quantized selector's metadata is sized by the "
                     "model's own geometry"
                 )
         return [
@@ -294,12 +296,13 @@ class KVNormComponent(QuantComponent):
 
     def should_trigger(self, filters: dict, ctx: RecipeContext) -> bool:
         k = ctx.kv_norm_quantization
-        return k is not None and getattr(k, "format", None) is not None
+        return k is not None and k.format is not None
 
     def build_converters(self, filters: dict, ctx: RecipeContext):
         k = ctx.kv_norm_quantization
-        block_size = getattr(k, "block_size", None)
-        fqns = tuple(getattr(k, "fqns", ()) or ())
+        assert k is not None
+        block_size = k.block_size
+        fqns = tuple(k.fqns)
         logger.info("[Component] KVNorm: fake-quantizing %d norm(s), block_size=%s", len(fqns), block_size)
         return [
             KVNormFakeQuantConverter.Config(
@@ -342,6 +345,7 @@ class KVNormFakeQuantConverter(QuantizationConverter):
         ]
 
         converted = 0
+        replacement_logger = GroupedConverterLogger(self)
         for fqn, config, parent, attr in matches:
             if parent is None:
                 raise ValueError(f"the norm fake quantization does not support the root config ({fqn!r})")
@@ -373,17 +377,14 @@ class KVNormFakeQuantConverter(QuantizationConverter):
             )
             model_config = _replace_config(model_config, parent, attr, replacement)
             converted += 1
-            logger.info(
-                "[Converter] %s.%s: model_spec.model.%s %s -> %s",
-                type(self).__module__,
-                type(self).__qualname__,
-                fqn,
-                type(config).__qualname__,
-                type(replacement).__qualname__,
+            replacement_logger.record(
+                f"{type(config).__qualname__} -> {type(replacement).__qualname__}",
+                f"model_spec.model.{fqn}",
             )
 
         if converted == 0 and self.config.require_match:
             raise ValueError("KVNormFakeQuantConverter did not match any config nodes")
+        replacement_logger.flush()
         logger.info("Converted %d config node(s) for KV norm fake quantization", converted)
         return model_config
 
@@ -411,13 +412,16 @@ def _dynamic_norm_class(owner: type[Module]) -> type[Module]:
             if x.shape[-1] != self.head_dim:
                 raise ValueError(f"{type(self).__name__} expects a width-{self.head_dim} input, got {tuple(x.shape)}")
             y = super().forward(x)
-            return torch.cat(
-                [
-                    mx_fake_quantize(y[..., : self.nope_head_dim], -1, self.fake_quant_config),
-                    y[..., self.nope_head_dim :],
-                ],
-                dim=-1,
+            config = self.fake_quant_config
+            nope = mx_last_dim_fake_quantize(
+                y[..., : self.nope_head_dim],
+                config.npu_elem_dtype,
+                config.block_size,
+                config.round_mode,
+                config.scale_alg,
+                config.dst_type_max,
             )
+            return torch.cat((nope, y[..., self.nope_head_dim :]), dim=-1)
 
     FakeQuantizedNorm.__name__ = FakeQuantizedNorm.__qualname__ = f"FakeQuantized{owner.__name__}"
     _DYNAMIC_NORM_CLASS_CACHE[owner] = FakeQuantizedNorm

@@ -5,12 +5,9 @@
 
 """Fake collectives and native mesh construction for a logical Meta world."""
 
-import inspect
-import math
 from contextlib import contextmanager
 from datetime import timedelta
 from importlib import import_module
-from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -52,34 +49,6 @@ def install_meta_fsdp(scope):
         return original_validate(group)
 
     scope.replace(FSDPParamGroup, "_validate_no_meta_params", validate)
-    original_validate_cpu_offload = FSDPParamGroup._validate_cpu_offload_params
-
-    def validate_cpu_offload(group):
-        if group.device.type == "meta":
-            return
-        return original_validate_cpu_offload(group)
-
-    scope.replace(FSDPParamGroup, "_validate_cpu_offload_params", validate_cpu_offload)
-    # CPUOffloadPolicy captures parameter streaming only: the gradient D2H leg
-    # (and its optimizer-blocking event) is suppressed during post-backward so
-    # optimizer-state semantics match non-offloaded captures. The true policy
-    # state is marked per parameter so the transfer observer can still record
-    # which groups would stream gradients.
-    original_post_backward = FSDPParamGroup.post_backward
-
-    def post_backward_without_grad_offload(group, *args):
-        offloaded = [fsdp_param for fsdp_param in group.fsdp_params if getattr(fsdp_param, "offload_to_cpu", False)]
-        for fsdp_param in offloaded:
-            fsdp_param._simulator_policy_offload = True
-            fsdp_param.offload_to_cpu = False
-        try:
-            return original_post_backward(group, *args)
-        finally:
-            for fsdp_param in offloaded:
-                fsdp_param.offload_to_cpu = True
-                del fsdp_param._simulator_policy_offload
-
-    scope.replace(FSDPParamGroup, "post_backward", post_backward_without_grad_offload)
     init = import_module("torch.distributed.fsdp._fully_shard._fsdp_init")
     original_device = init._get_device_from_mesh
 
@@ -105,7 +74,7 @@ def install_meta_fsdp(scope):
 
 @contextmanager
 def logical_world(prepared, runtime, *, rank=0):
-    from torchtitan.distributed import ParallelDims, utils
+    from torchtitan.distributed import ParallelDims, parallel_dims, utils
     from torchtitan.distributed import spmd_types as spmd_runtime
 
     if dist.is_initialized():
@@ -142,15 +111,10 @@ def logical_world(prepared, runtime, *, rank=0):
             type(cached)(propagator.propagate_op_sharding_non_cached),
         )
         dims = ParallelDims.from_config(prepared.trainer.parallelism, prepared.simulation.world_size)
-        signature = inspect.signature(dims.build_mesh)
-        if "device_type" in signature.parameters:
-            cast("Any", dims.build_mesh)(device_type="meta")
-        else:
-            owner = import_module(dims.build_mesh.__module__)
-            if not hasattr(owner, "device_type"):
-                raise RuntimeError("Native mesh construction no longer exposes a device selection seam")
-            runtime.patches.replace(owner, "device_type", "meta")
-            dims.build_mesh()
+        # The NPU CP wrapper delegates to TorchTitan's builder, which reads
+        # the device type from its defining module.
+        runtime.patches.replace(parallel_dims, "device_type", "meta")
+        dims.build_mesh()
         yield dims
     finally:
         utils.set_spmd_backend(previous_backend)
@@ -160,78 +124,3 @@ def logical_world(prepared, runtime, *, rank=0):
         if previous_mesh_context is not None:
             vars(mesh_tls).clear()
             vars(mesh_tls).update(previous_mesh_context)
-
-
-_PARAM_OFFLOAD_GROUPS: list = []
-
-
-def install_param_offload_registry(scope) -> dict[str, Any]:
-    """Record FSDPParamGroup creation through the native init seam.
-
-    Selective AC wrapping hides FSDP modules from ``Module.modules()``, so the
-    scope cannot enumerate groups by walking the model; instead every
-    ``_init_param_group`` call registers the groups it appends.
-    """
-    from torch.distributed.fsdp._fully_shard import _fsdp_init, _fully_shard
-
-    original = _fsdp_init._init_param_group
-
-    def record(state, *args, **kwargs):
-        before = list(state._fsdp_param_groups)
-        result = original(state, *args, **kwargs)
-        for group in state._fsdp_param_groups:
-            if id(group) not in {id(item) for item in before}:
-                _PARAM_OFFLOAD_GROUPS.append(group)
-        return result
-
-    # fully_shard binds the helper by value, so the caller namespace is
-    # patched alongside the implementation module.
-    replaced = []
-    for owner in (_fsdp_init, _fully_shard):
-        if getattr(owner, "_init_param_group", None) is original:
-            replaced.append(owner)
-    if not replaced:
-        raise RuntimeError("_init_param_group seam not found; review the native FSDP adapter")
-    for owner in replaced:
-        scope.replace(owner, "_init_param_group", record)
-    return {"param_offload_registry": "fsdp_init_param_group_v1"}
-
-
-def reset_param_offload_registry() -> None:
-    _PARAM_OFFLOAD_GROUPS.clear()
-
-
-def apply_param_offload_scope(scope: str | float) -> dict[str, Any]:
-    """Deselect CPUOffloadPolicy streaming for groups outside the requested scope.
-
-    Groups arrive through the ``_init_param_group`` registry (selective AC
-    wrapping hides them from ``Module.modules()``) and are ordered by their
-    first parameter's fqn; a float scope keeps the earliest
-    ``ceil(ratio * groups)`` and flips the rest back to device residency (the
-    same behavioral flip the capture-time suppression uses, so Meta captures
-    stay valid).
-    """
-    if scope == "all":
-        _PARAM_OFFLOAD_GROUPS.clear()
-        return {"param_offload_scope": "all"}
-    ratio = float(scope)
-    groups = list(_PARAM_OFFLOAD_GROUPS)
-    _PARAM_OFFLOAD_GROUPS.clear()
-    if not groups:
-        raise RuntimeError("No FSDP groups registered for the parameter offload scope")
-    # Registry order is fully_shard call order (per-layer wrapping order), the
-    # stable layer ordering the fraction selects from; parameter fqns are not
-    # assigned until later init stages.
-    keep = math.ceil(ratio * len(groups))
-    deselected = 0
-    for group in groups[keep:]:
-        for fsdp_param in group.fsdp_params:
-            if getattr(fsdp_param, "offload_to_cpu", False):
-                fsdp_param.offload_to_cpu = False
-                fsdp_param.pin_memory = False
-                deselected += 1
-    return {
-        "param_offload_scope": ratio,
-        "param_offload_groups": len(groups),
-        "param_offload_deselected_params": deselected,
-    }

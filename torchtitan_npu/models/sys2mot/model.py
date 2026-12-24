@@ -355,6 +355,9 @@ class Router(Module):
     (shared debug contract, set by the simulator for every MoE family).
     """
 
+    bias_text: torch.Tensor
+    bias_image: torch.Tensor
+
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
         width: int
@@ -601,7 +604,7 @@ class _Sys2MotHostLookup(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):
+    def forward(ctx, weight, flat_ids, table, lookup_rows, lookup_grad_rows):  # pyrefly: ignore [bad-override]
         if table._ep_size > 1:
             rows = lookup_rows(ctx, weight, flat_ids, table.lookup_mesh.get_group())
             ctx.distributed = True

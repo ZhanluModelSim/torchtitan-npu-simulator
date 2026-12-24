@@ -6,15 +6,18 @@
 """Native training configuration factories for the Qwen3 dense decoder."""
 
 from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optimizer import default_adamw
 from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.models.qwen3 import model_registry
-from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.trainer import Trainer
 
-from .model import as_npu_config
+from .model import as_npu_config, parallelize_qwen3_npu
+
+if TYPE_CHECKING:
+    from torchtitan.models.qwen3.model import Qwen3Model as UpstreamQwen3Model
 
 __all__ = ["qwen3_32b", "qwen3_32b_smoketest"]
 
@@ -30,12 +33,12 @@ def _trainer_config(
     # The varlen backend matches the NPU training path (packed-document
     # metadata); flex attention has no Ascend kernel boundary.
     spec = model_registry(flavor, attn_backend="varlen")
-    model = as_npu_config(spec.model)
+    model = as_npu_config(cast("UpstreamQwen3Model.Config", spec.model))
     if num_layers is not None:
         if not 0 < num_layers < len(model.layers):
             raise ValueError(f"reduced depth must be within (0, {len(model.layers)}), got {num_layers}")
         model.layers = model.layers[:num_layers]
-    model_spec = replace(spec, model=model)
+    model_spec = replace(spec, model=model, parallelize_fn=parallelize_qwen3_npu)
     return Trainer.Config(
         model_spec=model_spec,
         loss=ChunkedLossWrapper.Config(

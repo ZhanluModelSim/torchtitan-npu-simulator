@@ -61,6 +61,7 @@ _OP_PATHS: dict[str, tuple[str, ...]] = {
         "aten._scaled_dot_product_attention_math.default",
         "aten._scaled_dot_product_fused_attention_overrideable.default",
         "cann_ops_transformer.sparse_flash_mla.default",
+        "npu.npu_sparse_flash_attention.default",
     ),
     # These are intentionally delegated to the upstream policy. Its every
     # second mm/linear recompute rule remains in effect.

@@ -21,14 +21,18 @@ from torchtitan_npu.models.deepseek_v4_1.attention import (
     CompressedSparseInnerAttention2 as DeepSeekV41CompressedSparseInnerAttention2,
 )
 from torchtitan_npu.models.deepseek_v4_1.compressor import Compressor as DeepSeekV41Compressor
-from torchtitan_npu.models.deepseek_v4_1.indexer import Selector as DeepSeekV41Selector
+from torchtitan_npu.models.deepseek_v4_1.indexer import InnerIndexer as DeepSeekV41InnerIndexer
 from torchtitan_npu.override.common.swiglu_group.ascendc import AscGroupedExperts
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from ..filters import _match_fqn_suffix, any_config_filter
 from ..param_swaps import _hif8_param_swap, block_fp8_param_swap, mxfp8_param_swap
 from ..recipes import FilterSpec, ParamSwapSpec
-from .deepseek_v4 import _DENSE, _ROUTED, NpuQuantizedAscGroupedExpertsModule, _routed_expert_block_fp8
+from .deepseek_v4 import _DENSE as _DENSE_V4
+from .deepseek_v4 import _ROUTED, NpuQuantizedAscGroupedExpertsModule, _routed_expert_block_fp8
+
+# Compared with DeepSeek-V4, DeepSeek-V4.1 also need to quantize ".engram.gate.wkv"
+_DENSE = (*_DENSE_V4, ".engram.gate.wkv")
 
 
 def _is_v41_kv_source(config, fqn: str) -> bool:
@@ -52,7 +56,7 @@ class V41FilterKeys:
 V41_FILTER_SPECS: dict[str, FilterSpec] = {
     V41FilterKeys.DENSE: {"suffixes": _DENSE},
     V41FilterKeys.ROUTED_EXPERT: {"suffixes": _ROUTED},
-    V41FilterKeys.LIGHTNING_INDEXER: {"suffixes": (".attention.indexer.selector",)},
+    V41FilterKeys.LIGHTNING_INDEXER: {"suffixes": (".attention.indexer.inner_indexer",)},
     V41FilterKeys.SPARSE_ATTENTION: {"suffixes": (".attention.inner_attention",)},
 }
 
@@ -74,7 +78,7 @@ UNIFIED_NPU_QUANTIZED_MODULES = (
     GroupedExperts.Config,
     DeepSeekV41CompressedSparseInnerAttention2.Config,
     DeepSeekV41Compressor.Config,
-    DeepSeekV41Selector.Config,
+    DeepSeekV41InnerIndexer.Config,
 )
 
 DEEPSEEK_V41_RECIPE_MATRIX = {
@@ -86,7 +90,11 @@ DEEPSEEK_V41_RECIPE_MATRIX = {
     ],
     "all_hif8": lambda filters, ctx: [
         ParamSwapSpec(
-            swap_config=_hif8_param_swap(ctx.enable_hif8_save_quant_codes),
+            swap_config=_hif8_param_swap(
+                ctx.enable_save_quant_codes,
+                ctx.hif8_scale_interval,
+                ctx.hif8_amax_history_len,
+            ),
             filter=any_config_filter(filters[V41FilterKeys.DENSE], filters[V41FilterKeys.ROUTED_EXPERT]),
         ),
     ],

@@ -29,9 +29,15 @@ class QuantizedLightningIndexerInputs:
     cu_seqlens_q: torch.Tensor
     cu_seqlens_k: torch.Tensor
     cmp_residual_k: torch.Tensor
+    seqused_q: torch.Tensor
+    seqused_k: torch.Tensor
+    """The per-document counts each side is masked by: this rank's reach under CP.
+
+    Required, not optional: the kernels mask right-down causal against them, and the
+    zero-filled default a missing value used to fall back to lets a rank select keys
+    outside its own frame.
+    """
     backward_metadata: torch.Tensor | None = None
-    seqused_q: torch.Tensor | None = None
-    seqused_k: torch.Tensor | None = None
 
 
 class _QuantLightningIndexerTND(torch.autograd.Function):
@@ -40,7 +46,7 @@ class _QuantLightningIndexerTND(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query, key, weights, inputs, config):  # pyrefly: ignore [bad-override]
         ctx.set_materialize_grads(False)
-        indices, _ = quant_lightning_indexer(
+        indices, values = quant_lightning_indexer(
             query,
             key,
             weights,
@@ -54,12 +60,22 @@ class _QuantLightningIndexerTND(torch.autograd.Function):
             cmp_ratio=config.cmp_ratio,
             cu_seqlens_q=inputs.cu_seqlens_q,
             cu_seqlens_k=inputs.cu_seqlens_k,
+            seqused_q=inputs.seqused_q,
+            seqused_k=inputs.seqused_k,
             cmp_residual_k=inputs.cmp_residual_k,
             metadata=inputs.metadata,
+            return_value=True,
         )
-        # The saved slots must match the order SMLAG uses for its teacher.
-        indices = indices.sort(dim=-1, descending=True).values
-        scores = indices.new_empty(indices.shape, dtype=torch.float32, requires_grad=True)
+        # The kernel emits the usable picks first and pads with ``-1``/``-inf``: the order and the
+        # mask the teacher edge is read in.  The carrier is fp32 -- the objective's student side
+        # and the SLIKG teacher's edge both are.  Eager casts the kernel's bf16 output; a compiled
+        # region refuses to flag an op intermediate, so there it copies into a fresh leaf.
+        if torch.compiler.is_compiling():
+            scores = indices.new_empty(values.shape, dtype=torch.float32, requires_grad=True)
+            with torch.no_grad():
+                scores.copy_(values)
+        else:
+            scores = values.float().requires_grad_(True)
         ctx.save_for_backward(query, key, weights, indices)
         ctx.inputs = inputs
         ctx.config = config
@@ -74,10 +90,9 @@ class _QuantLightningIndexerTND(torch.autograd.Function):
         query, key, weights, indices = ctx.saved_tensors
         inputs, config = ctx.inputs, ctx.config
         if inputs.backward_metadata is None:
-            raise RuntimeError("Quantized LI training requires the SLIKG backward record")
-        # SMLAG already masked padding and applied softmax_scale. Match the BF16
-        # selector's normalization by the whole microbatch's query-token count.
-        teacher = teacher / inputs.cu_seqlens_q[-1].to(torch.float32)
+            raise RuntimeError("Quantized LI training requires the SLIKG backward metadata")
+        # The teacher arrives scaled, unmasked: an unused slot keeps the operator's tiling
+        # residue, which this kernel never reads (it stops at the first ``-1``).
         dq, dk, dw, _ = torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(
             q=query,
             k=key,

@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from functools import wraps
+from functools import lru_cache, wraps
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 _FUNCTIONAL_AG = "_c10d_functional.all_gather_into_tensor.default"
 _FUNCTIONAL_RS = "_c10d_functional.reduce_scatter_tensor.default"
+_DTENSOR_A2A = "_dtensor.shard_dim_alltoall.default"
 _SUPPORTED = {
     _FUNCTIONAL_AG,
     _FUNCTIONAL_RS,
@@ -34,8 +35,14 @@ _SUPPORTED = {
     "_c10d_functional.all_to_all_single.default",
     "c10d.alltoall_.default",
     "c10d.alltoall_base_.default",
+    _DTENSOR_A2A,
 }
-_A2A = {"_c10d_functional.all_to_all_single.default", "c10d.alltoall_.default", "c10d.alltoall_base_.default"}
+_A2A = {
+    "_c10d_functional.all_to_all_single.default",
+    "c10d.alltoall_.default",
+    "c10d.alltoall_base_.default",
+    _DTENSOR_A2A,
+}
 _FUNCTIONAL_REDUCTIONS = {"sum", "avg", "product", "min", "max", "band", "bor", "bxor"}
 _PROOF_METADATA_KEY = "torchtitan_simulator.collective_facts.v1"
 _exchange_facts: ContextVar[dict[str, Any] | None] = ContextVar("simulator_collective_facts", default=None)
@@ -109,10 +116,40 @@ def _schema_argument(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any], n
     return None
 
 
+@lru_cache(maxsize=16)
+def _uniform_rows(size: int, count: int) -> tuple[tuple[int, ...], ...]:
+    return ((count,) * size,) * size
+
+
+def uniform_split_rows(size: int, count: int):
+    """Share large, immutable split plans across layers, keeping per-rank row order."""
+    if size < 32:
+        return [[count] * size for _ in range(size)]
+    return _uniform_rows(size, count)
+
+
+def _uniform_matrix(value) -> bool:
+    return (
+        type(value) is tuple
+        and bool(value)
+        and type(value[0]) is tuple
+        and len(value[0]) == len(value)
+        and type(value[0][0]) is int
+        and all(x is value[0][0] for x in value[0])
+        and all(row is value[0] for row in value)
+    )
+
+
+def _copy_facts(facts):
+    # deepcopy walks every cell of a tuple even if all ranks share one row.
+    memo = {id(rows): rows for rows in (facts.get("send_rows"), facts.get("recv_rows")) if _uniform_matrix(rows)}
+    return deepcopy(facts, memo)
+
+
 @contextmanager
 def collective_fact_scope(facts: dict[str, Any]) -> Iterator[None]:
     """Bind producer-proven full-group geometry for one native exchange."""
-    token = _exchange_facts.set(deepcopy(facts))
+    token = _exchange_facts.set(_copy_facts(facts))
     try:
         yield
     finally:
@@ -187,7 +224,7 @@ def retain_backward_facts(
             and getattr(getattr(node, "_forward_cls", None), "__module__", "") == "spmd_types._collectives"
             and node.name() == "_AllToAllUnevenBackward"
         ):
-            node.metadata[_PROOF_METADATA_KEY] = deepcopy(facts)
+            node.metadata[_PROOF_METADATA_KEY] = _copy_facts(facts)
             return None
         # wait_tensor / wrapping nodes can sit above the real collective node.
         # Stop at the first native collective; do not attach to an older input.
@@ -206,21 +243,18 @@ def retain_backward_facts(
 def _active_exchange_facts() -> dict[str, Any] | None:
     facts = _exchange_facts.get()
     if facts is not None:
-        return deepcopy(facts)
+        return _copy_facts(facts)
     current_node = getattr(torch._C, "_current_autograd_node", None)
     node = current_node() if current_node is not None else None
     if node is None or _PROOF_METADATA_KEY not in node.metadata:
         return None
-    facts = deepcopy(node.metadata[_PROOF_METADATA_KEY])
+    facts = _copy_facts(node.metadata[_PROOF_METADATA_KEY])
     if "a2a_proof" in facts:
         proof = facts["a2a_proof"]
         proof["direction"] = "combine" if proof["direction"] == "dispatch" else "dispatch"
-    if "send_rows" in facts:
-        rows = facts["send_rows"]
-        facts["send_rows"] = [list(column) for column in zip(*rows, strict=True)]
-    if "recv_rows" in facts:
-        rows = facts["recv_rows"]
-        facts["recv_rows"] = [list(column) for column in zip(*rows, strict=True)]
+    for name in ("send_rows", "recv_rows"):
+        if name in facts and not _uniform_matrix(facts[name]):
+            facts[name] = [list(column) for column in zip(*facts[name], strict=True)]
     input_shapes = facts.pop("rank_input_shapes", None)
     output_shapes = facts.pop("rank_output_shapes", None)
     if output_shapes is not None:
@@ -249,6 +283,43 @@ def _buffer_relation(primitive, inputs, outputs, group, capture_rank):
     elif len(group) == 1 and source.storage_offset() == target.storage_offset():
         return "same_region"
     return "distinct"
+
+
+def _dtensor_exchange_facts(func, args, kwargs, operands, result, group: list[int]) -> dict[str, Any]:
+    """Prove uniform packets from the native shard-dimension transpose."""
+    source = operands.inputs[0]
+    src_dim = _schema_argument(func, args, kwargs, "gather_dim")
+    dst_dim = _schema_argument(func, args, kwargs, "shard_dim")
+    if type(src_dim) is not int or type(dst_dim) is not int:
+        raise ValueError("DTensor A2A requires integer shard dimensions")
+    if source.ndim == 0 or result.ndim != source.ndim:
+        raise ValueError("DTensor A2A requires equal-rank non-scalar tensors")
+    if not -source.ndim <= src_dim < source.ndim or not -source.ndim <= dst_dim < source.ndim:
+        raise ValueError("DTensor gather/shard axis is outside the tensor rank")
+    src_dim, dst_dim = src_dim % source.ndim, dst_dim % source.ndim
+    if src_dim == dst_dim:
+        raise ValueError("DTensor A2A requires distinct source and destination shard dimensions")
+    size = len(group)
+    if (
+        source.numel() % size
+        or result.shape[src_dim] != source.shape[src_dim] * size
+        or result.shape[dst_dim] * size != source.shape[dst_dim]
+        or any(
+            result.shape[axis] != source.shape[axis] for axis in range(source.ndim) if axis not in {src_dim, dst_dim}
+        )
+    ):
+        raise ValueError("DTensor A2A shape contradicts the native shard-dimension transpose")
+    # Every peer receives the source shard with its own equal head chunk. The
+    # same proof applies to the autograd call with src/dst reversed.
+    rows = _uniform_rows(size, source.numel() // size)
+    return {
+        "source": "native_dtensor_shard_dim_alltoall_v1",
+        "uniform_across_ranks": True,
+        "send_rows": rows,
+        "recv_rows": rows,
+        "rank_input_shapes": [tuple(source.shape)] * size,
+        "rank_output_shapes": [tuple(result.shape)] * size,
+    }
 
 
 def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, Any] | None:
@@ -292,6 +363,13 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
         elif shard.ndim < 1 or full.shape != (shard.shape[0] * group_size, *shard.shape[1:]):
             missing.append("tensor_contract.uniform_across_ranks")
         facts["tensor_contract"]["uniform_across_ranks"] = not missing
+    if primitive in {"c10d._allgather_base_.default", "c10d._reduce_scatter_base_.default"} and group is not None:
+        # The c10d overload returns a work object; the buffers are the native operands.
+        source, target = operands.inputs[0], outputs[0]
+        shard, full = (source, target) if primitive == "c10d._allgather_base_.default" else (target, source)
+        if shard.ndim < 1 or full.shape != (shard.shape[0] * len(group), *shard.shape[1:]):
+            missing.append("tensor_contract.uniform_across_ranks")
+            facts["tensor_contract"]["uniform_across_ranks"] = False
     if primitive in {
         "c10d.allreduce_.default",
         "_c10d_functional.all_reduce.default",
@@ -326,7 +404,11 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
         if operation is None:
             missing.append("reduction.operation")
     if primitive in _A2A:
-        exchange = _active_exchange_facts()
+        exchange = (
+            _dtensor_exchange_facts(func, args, kwargs, operands, result, group)
+            if primitive == _DTENSOR_A2A and group is not None
+            else _active_exchange_facts()
+        )
         if exchange is None:
             if primitive == "c10d.alltoall_.default":
                 # A rank-local list establishes neither remote chunks nor their buffer relation.

@@ -68,8 +68,7 @@ def _apply_compile_v4_1(model, *, compile_config: CompileConfig) -> None:
     this collapses back to a plain call.  The regional-inductor helper is
     intentionally not used: V4.1's sparse core is the gather_attn
     reference implementation (no FlexAttention), for which it is the
-    identity.  The shared per-block code object plus role-level graphs keep
-    the recompile count within the stock recompile_limit.
+    identity.
 
     V4.1-specific pieces beyond the shared semantics:
     - dynamic=False: shapes are static for a fixed seq_len; dynamic
@@ -137,7 +136,11 @@ def _apply_compile_v4_1(model, *, compile_config: CompileConfig) -> None:
             )
 
     for layer_id, transformer_block in model.layers.named_children():
-        transformer_block.compile(backend=compile_config.backend, fullgraph=fullgraph, dynamic=False)
+        transformer_block.compile(
+            backend=compile_config.backend,
+            fullgraph=fullgraph,
+            dynamic=False,
+        )
 
     logger.info(
         f"Compiling each V4.1 TransformerBlock with torch.compile "
@@ -166,6 +169,7 @@ def parallelize_deepseek_v4_1(
     compile_config: CompileConfig,
     ac_config: ActivationCheckpointingConfig,
     dump_folder: str,
+    decoder_fsdp=None,
 ):
     """Parallelize V4.1: sharding config, AC, then the decoder FSDP wrap."""
     compile_config = skip_compile_under_cp(model, compile_config, parallel_dims)
@@ -211,7 +215,7 @@ def parallelize_deepseek_v4_1(
         edp_mesh_dims=edp_mesh_dims if parallel_dims.ep_enabled else dp_mesh_dims,
         training=training,
     )
-    apply_fsdp_to_decoder(
+    (apply_fsdp_to_decoder if decoder_fsdp is None else decoder_fsdp)(
         model,
         dp_mesh,
         ignored_params=ignored_params,
