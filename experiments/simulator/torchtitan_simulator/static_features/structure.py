@@ -7,7 +7,24 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
+from math import prod
+
+
+@dataclass(frozen=True)
+class Parameter:
+    """One unsharded device tensor. Names are relative to the decoder block or root."""
+
+    name: str
+    shape: tuple[int, ...]
+    role: str = ""
+    tp_axis: int | None = None
+    fp32: bool = False
+
+    @property
+    def elements(self) -> int:
+        return prod(self.shape)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -19,10 +36,19 @@ class Projections:
     experts: int = 0  # All resident routed experts.
     absorption: int = 0
     compressor: int = 0
+    index_compressor: int = 0
     indexer: int = 0
     pooled_key: int = 0
     mhc: int = 0
     engram_gate: int = 0
+
+    @classmethod
+    def count(cls, parameters: tuple[Parameter, ...]) -> Projections:
+        counts: Counter[str] = Counter()
+        for p in parameters:
+            if p.role:
+                counts[p.role] += p.elements
+        return cls(**counts)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -31,6 +57,7 @@ class AttentionSpec:
     q_rank: int
     qk: int
     value: int
+    rope: int
     groups: int = 1
     window: int = 0
     ratio: int = 0
@@ -63,10 +90,12 @@ class AttentionSpec:
 @dataclass(frozen=True, kw_only=True)
 class Block:
     attention: AttentionSpec
+    parameters: tuple[Parameter, ...]
     matrices: Projections
     params: int  # Device parameters, excluding any host-only embedding table.
     width: int  # Dense or single routed expert intermediate width.
     experts: int = 0
+    dispatch_scores: bool = False
     shared_width: int = 0
     top_k: int = 0
     fp32_mhc_inputs: int = 0
@@ -86,6 +115,8 @@ class ModelStructure:
     lm_head: int
     hc_head: int
     layers: tuple[Block, ...]
+    root: tuple[Parameter, ...]
+    loss_chunks: int = 8
     fsdp_reshard_after_forward: str = "default"
 
     @property

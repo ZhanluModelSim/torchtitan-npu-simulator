@@ -118,7 +118,7 @@ Muon runtime 的 local slot 和双通信 slot 工作缓冲在预热后已经分�
 
 默认 `source="auto"` 优先读取下表中的轻量声明。V4.1 文本模型与 `deepseek_v4_pro_20t` 通过 Meta 获取结构。传入 `source="config"` 只读取轻量声明，不导入 Torch，缺少声明时会报错。传入 `source="meta"` 可对下表所有预设使用[原生模型遍历](../torchtitan_simulator/static_features/extractor.py)。此时需要可加载训练仓依赖的 CPU 环境，可在启动 Python 前设置 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`。
 
-Meta 路径复用 `prepare_config` 应用训练预设、`model_overrides` 和原生模块替换，再调用模型配置的 `build()`。遍历 `named_modules()`、`named_parameters()` 和 `named_buffers()`，读取矩阵形状、归属模块和路由表大小。窗口、稀疏选择、共享关系和每 token 激活的专家数取自对应层的训练配置。矩阵元素数乘以实际消费的行数，再乘 2 得到 FLOPs。未归类矩阵、权重绑定和未支持的布局会报错。
+Meta 路径复用 `prepare_config` 应用训练预设、`model_overrides` 和原生模块替换，再调用模型配置的 `build()`。遍历 `named_modules()`、`named_parameters()` 和 `named_buffers()`，保留参数名、形状、投影类型、TP 切分轴和精度策略。Meta 路径读取模块的 `state_shardings`、V4 的原生 FP32 覆写、路由分数派发开关和损失分块数。轻量声明路径按支持的几何展开同一份参数清单。窗口、稀疏选择、共享关系和每 token 激活的专家数取自对应层的训练配置。矩阵元素数乘以实际消费的行数，再乘 2 得到 FLOPs。未归类矩阵、权重绑定和未支持的布局会报错。
 
 | 模型 | 训练预设 | 逐层结构来源 |
 | --- | --- | --- |
@@ -161,16 +161,19 @@ DeepSeek V3.2 全量预设有 61 个索引器，参数量为 671,877,929,216。G
 
 按等长、每条样本一个因果文档计算，位置从 1 起。一次乘加计 2 FLOPs。每卡一份 microbatch 的前向分项见 `compute.forward_components_per_rank_microbatch`。位置对数在展开注意力头之前统计。
 
-- V4 每个位置可见含自身在内的滑窗，HCA 另读 `floor(t/128)` 个压缩槽，CSA 另读 `min(index_topk, floor(t/4))` 个。只在 CSA 层计算索引候选打分。保留 V4 的两倍前向矩阵量反向估算，长序列下可能高估索引反向工作量。
+- V4 每个位置可见含自身在内的滑窗，HCA 另读 `floor(t/128)` 个压缩槽，CSA 另读 `min(index_topk, floor(t/4))` 个。只在 CSA 层计算索引候选打分。V4 索引器的输入已断开梯度，查询、头权重和索引压缩器只计权重梯度。主压缩器仍计算输入梯度。反向索引打分只按选中位置计算。
 - V4.1 文本模型有 2 层纯滑窗，另有 38 层同时使用滑窗和共享 KV。压缩率 2 表示每两个 token 生成一行，序列长度须是 2 的倍数。压缩率 1 仍读取共享 KV。4 个 Full 层生成 KV、投影索引键并打分，4 个 Reindex 层复用 KV 和索引键重新打分，30 个 Reuse 层沿用上一份选择。索引键投影按生成的行数计，查询和头权重投影按 token 数计。索引器输入断开梯度，反向计投影权重梯度及选中位置的 Q/K 梯度。
 - V4.1 默认的 [AscInnerIndexer](../../../torchtitan_npu/override/deepseek_v4_1/lightning_indexer/ascendc.py) 忽略候选池掩码。主结果按各生成层全部因果可见位置计分。`indexer_per_rank_microbatch.recipe_candidate_pairs_before_heads` 和 `recipe_indexer_score_flops` 另列原生 `attention_flops_for_documents` 对 Reindex 应用候选上限后的值。Flash 的上限是 16,384，Debug 的上限是 32。两种口径不能相加。
 - DSA 每层在 `min(t, index_topk)` 个位置上计算稀疏注意力。吸收投影后，QK 宽度为 `kv_lora_rank + qk_rope_head_dim`，PV 宽度为 `kv_lora_rank`。共享层仍执行 MLA 投影、吸收投影及注意力。仅生成索引的层投影索引器、扫描全部因果候选并计算辅助损失。索引器输入已断开梯度，因此其投影只计权重梯度。融合 KL 反向按选中位置的教师与学生打分和学生 Q/K 梯度估算。
-- `indexer_per_rank_microbatch` 单列固定 Hadamard 旋转的前反向 FLOPs，未并入矩阵主项。选中位置的 Q/K 梯度量用于核对索引开销，不能再次加到总量。未折算 softmax、归一化、RoPE、Sinkhorn、逐元素计算、优化器和通信耗时。
+- `compute.step_per_rank_range` 为有效矩阵 FLOPs，含显式重算。`compute.execution_matrix_step_per_rank_range` 另计每层反向重建一次 QK 和前向、反向及重算时的固定 Hadamard 旋转。对应全局值分别为 `step_global_range` 和 `execution_matrix_step_global_range`。两个总量分开使用。选中位置的 Q/K 梯度已计入有效量。
+- `vector_operations` 单列主要向量操作估计。每个元素前向和反向分别按 RMSNorm 4/8、Softmax 5/4、RoPE 3/3、SwiGLU 5/8 次标量操作计算，特殊函数按一次操作计。只覆盖残差和注意力主路径的归一化、注意力打分归一化、主 Q/K 及输出旋转和 FFN 门控。未覆盖全部逐元素操作、Sinkhorn、优化器或底层指令。
 - 全量重算计入主干层前向一次，选择性重算列出从不重算到整层重算的区间。全局训练步按各卡的执行量和梯度累积次数汇总。
 
 ### 每卡显存与适用范围
 
-`memory.peak_bytes_per_rank` 取前向、反向与优化器阶段的主要张量估算最大值，单位为字节。计入常驻权重、AdamW 的两个 FP32 状态、梯度、保存激活和当前层的主要工作张量。GLM 复用的索引表按同一份存储计量。DSA 按固定 Top-K 宽度分配索引槽，损失分块数取 8 与序列长度的最大公约数。V4 与 V4.1 的融合索引器均按固定 Top-K 宽度保存索引与得分。选择性重算区间只比较两种保留策略，未覆盖分配器碎片、内核暂存和预取并行带来的额外占用。
+`memory.peak_bytes_per_rank` 取前向、反向与优化器阶段的主要张量估算最大值，单位为字节。计入常驻权重、AdamW 的两个 FP32 状态、梯度、保存激活和当前层的主要工作张量。GLM 复用的索引表按同一份存储计量。DSA 按固定 Top-K 宽度分配索引槽，损失分块数取 8 与序列长度的最大公约数。V4 与 V4.1 的融合索引器均按固定 Top-K 宽度保存索引与得分。选择性重算区间比较两种保留策略。
+
+[显存估算](../torchtitan_simulator/static_features/memory.py)按层记录前向、FFN 反向、注意力反向、梯度分片和优化器等阶段的同时存量。反向逐层释放激活，计入 FFN 权重梯度、门控梯度、注意力梯度及 FP32 累加、预取下一组权重、归约和类型转换缓冲。工作区和预取时序采用静态近似，未覆盖分配器碎片、内核私有暂存或额外异步重叠。`peak_operation` 和 `peak_layer` 定位峰值，层号从 0 开始。`peak_components_bytes` 之和等于峰值。`peak_bytes_by_feature` 是各阶段独立峰值，不能相加。
 
 V4.1 按固定 Top-K 分配 int32 索引和 FP32 得分。跨层共享的选择和 KV 在生成层保留一次。mHC 的两个投影保留 FP32 输入，已与层边界共用的存储只计一次。Engram 的门控投影计入矩阵量。`parameters_global` 含主机表，`device_parameters_global` 只含设备权重。未设置 `TORCHTITAN_ENGRAM_TABLE_ROWS` 时，Flash 文本预设的 748,495,620,208 个参数中，196,614,815,744 个在主机。训练配置要求每张表的物理行数能被 EP 度数整除。每个 EP 分片分别列出 `host_parameter_bytes_per_rank` 和 `host_sparse_adam_moments_bytes_per_rank`，不计入设备峰值。主机稀疏梯度不计入设备显存。
 
@@ -203,14 +206,16 @@ print(report["compute"]["step_max_rank_range"], comm["by_operation"])
 | 并行方式 | 单卡计算与存储 | 每步跨卡传输 |
 | --- | --- | --- |
 | DP、FSDP | 固定全局 batch 时，均衡数据并行把样本分到各卡。普通权重在 `DP shard × CP` 内分片 | AllGather 计算权重，ReduceScatter 梯度，副本之间 AllReduce 梯度分片 |
-| TP | 按本地头数、FFN 宽度、词表分片计。低秩 Q 和共享 KV 投影保留副本。DSA 的索引 Q 按头投影后收齐打分 | 序列并行边界的 AllGather、ReduceScatter 及 DSA 索引 Q 的收集和反向分片。未计小型归约 |
+| TP | 按本地头数、FFN 宽度、词表分片计。低秩 Q 和共享 KV 投影保留副本。DSA 的索引 Q 按头投影后收齐打分 | 序列并行边界的 AllGather、ReduceScatter 及复制参数梯度 AllReduce。DSA 索引 Q 收集后各卡独立打分，反向按本地切片处理 |
 | CP | 取连续查询区间，用两个因果前缀之差计算可见位置。V4 的 4 倍压缩额外投影上一片的 4 行 | DSA 每层收集潜在 KV，索引键仅在生成层收集。V4 系列交换窗口、收集压缩键。V4.1 复用层不重复收集 |
-| EP | 按均衡路由分配有效 token。EP 大于 1 时专家分片组大小为 `DP shard × CP × TP / EP` | 计派发、合并及反向 AllToAll。Engram 计行号、查表结果、梯度和副本间稀疏梯度同步，按无重复行号估算 |
+| EP | 按均衡路由分配有效 token。EP 大于 1 时专家分片组大小为 `DP shard × CP × TP / EP` | 计派发、合并及反向 AllToAll。Engram 计行号、查表结果、梯度和副本间稀疏梯度同步，默认按无重复行号估算，也可设置不同 ID 的比例 |
 | PP | 连续均分解码层，余层从首段依次分配。首段持有词嵌入，末段持有输出头。每段保留至多 `min(GA, PP - 段号)` 份激活 | 相邻段传递隐藏状态和梯度。若切开共享组，还需传递存活的 KV、索引键、选择和得分。V4.1 还传递混合系数。整型索引无梯度 |
 
-PP 大于 1 时仅做静态分段，按一次非交错 1F1B 调度包含 GA 个 microbatch 估算。梯度在调度结束时同步，期间按未分片的 FP32 梯度预算。普通单段训练按每次反向同步。V4 的 `always` 策略按每次前向、反向分别收集权重。其余预设的 `default` 策略在单段时保留最后的归一化与输出头，多段时按整段保留权重。重算复用反向收集的权重。选择性重算的两个端点取不重算和整层重算。静态分段不启用原生流水线执行、虚拟流水段或平台回放。V4.1 原生入口要求 TP 和 PP 均为 1。
+PP 大于 1 时仅做静态分段，按一次非交错 1F1B 调度包含 GA 个 microbatch 估算。梯度在调度结束时同步，期间按未分片的 FP32 梯度预算。普通单段训练按每次反向同步。V4 的 `always` 策略按每次前向、反向分别收集权重。其余预设的 `default` 策略在单段时保留最后的归一化与输出头，多段时按整段保留权重。分块损失在最后一块后释放共享的归一化和输出头权重，后续归一化反向的额外收集单列在 `fsdp.head_regather`。重算复用反向收集的权重。选择性重算的两个端点取不重算和整层重算。静态分段不启用原生流水线执行、虚拟流水段或平台回放。V4.1 原生入口要求 TP 和 PP 均为 1。
 
-[通信计算](../torchtitan_simulator/static_features/communication.py)按逻辑载荷计字节。组大小为 N，完整张量为 V 字节，环形 AllGather 或 ReduceScatter 每卡发送 `V × (N−1) / N`，AllReduce 为两倍。均衡 AllToAll 用发送缓冲区大小扣除发给本卡的部分。权重和激活跟随计算精度，梯度归约跟随 `mixed_precision_reduce`。忽略协议头、对齐填充、路由元数据、主机与设备之间的搬运及通信重叠。字节数不能直接换算成耗时。
+[通信计算](../torchtitan_simulator/static_features/communication.py)按逻辑载荷计字节。组大小为 N，完整张量为 V 字节，环形 AllGather 或 ReduceScatter 每卡发送 `V × (N−1) / N`，AllReduce 为两倍。均衡 AllToAll 用发送缓冲区大小扣除发给本卡的部分。[权重分片](../torchtitan_simulator/static_features/weights.py)先按 TP 或 EP 拆分，再逐张量补齐 FSDP 切分轴。专家数量不足时，按训练策略改切第 1 维。收集使用各参数计算精度，梯度归约使用 `mixed_precision_reduce`。`communication.fsdp_groups` 给出补齐前后元素数及每次收集额外的 FP32 字节。EP 计入专家 token 数交换，启用路由分数派发时计入分数和梯度。忽略协议头、主机与设备之间的搬运和通信重叠。
+
+V4.1 的真实 Engram 行号依赖输入数据。可调用 `analyze(training, engram_unique_fraction=0.5)` 假设每层有一半不同的行号。比例范围为 (0, 1]，默认取 1，并按表容量封顶。`communication.engram_send_bytes_per_rank_bounds` 在均衡路由假设下，分别按每层一个不同行号和所有行号不同估算单步发送范围。它包括查表、稀疏梯度和副本同步，已选比例的通信量计入总量。
 
 [结果汇总](../torchtitan_simulator/static_features/report.py)保留完整模型的参数总数、特性层数和压缩率分布，带 `per_rank` 的字段取 `logical_rank`。区间两个端点相等时表示单个估值。
 

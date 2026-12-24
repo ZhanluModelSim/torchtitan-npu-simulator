@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import fields
+from dataclasses import fields, replace
+from math import gcd
 from typing import TYPE_CHECKING, Literal
 
 from torchtitan_simulator.config import SimulationConfig
@@ -88,7 +89,10 @@ def _structure(s: SimulationConfig, source: Source) -> ModelStructure:
     if source == "auto":
         source = "meta" if s.config.startswith("deepseek_v4_1_") or s.config == "deepseek_v4_pro_20t" else "config"
     if source == "config":
-        return from_config(s.config, s.model_overrides)
+        g = from_config(s.config, s.model_overrides, ep=s.expert_parallel_degree)
+        if g.dsa:
+            return replace(g, loss_chunks=gcd(g.loss_chunks, s.seq_len // s.context_parallel_degree))
+        return g
     if source == "meta":
         return from_meta(s)
     raise ValueError("source must be auto, config or meta")
@@ -99,11 +103,15 @@ def describe(config: Mapping[str, object], *, source: Source = "auto") -> ModelS
     return _structure(_parse(config), source)
 
 
-def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[str, object]:
+def analyze(
+    config: Mapping[str, object], *, source: Source = "auto", engram_unique_fraction: float = 1.0
+) -> dict[str, object]:
     """Analyze one training step using native declarations or a constructor-only Meta traversal."""
     s = _parse(config)
+    if type(engram_unique_fraction) not in (float, int) or not 0 < engram_unique_fraction <= 1:
+        raise ValueError("engram_unique_fraction must be in (0, 1]")
     g = _structure(s, source)
-    report = distributed(s, g)
+    report = distributed(s, g, engram_unique_fraction)
     features: Counter[str] = Counter()
     for block in g.layers:
         features[block.attention.kind] += 1
@@ -111,7 +119,7 @@ def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[st
     specs = [block.attention for block in g.layers]
     features["indexer"] = sum(a.owns_index for a in specs)
     ratios = {} if g.dsa else dict(sorted(Counter(a.ratio for a in specs).items()))
-    chunks_note = "gcd(8, sequence length) loss chunks" if g.dsa else "8 token chunks for loss"
+    chunks_note = f"{g.loss_chunks or 1} loss chunks"
     if not g.dsa:
         features["mhc"] = sum(bool(block.matrices.mhc) for block in g.layers)
         features["hash_routing"] = sum(bool(block.hash_table_bytes) for block in g.layers)
@@ -135,7 +143,10 @@ def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[st
             "It counts index projection weight gradients and selected-slot KL teacher/student scores and Q/K gradients."
         )
     else:
-        backward_note = "Backward matrix FLOPs approximated as twice forward."
+        backward_note = (
+            "V4 indexer projections (including the index compressor) only compute weight gradients. "
+            "Q/K gradients use selected positions only."
+        )
     return {
         "scene": "training",
         "model": s.config,
@@ -150,17 +161,21 @@ def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[st
             "Communication counts logical off-rank sends, excluding self. Ring collectives, balanced EP, "
             "gradient sync per backward or once per PP schedule, and gathers per native reshard policy. "
             "Excludes protocol metadata, minor reductions and host-device transfers. "
-            "Engram lookup assumes distinct IDs.",
+            "Engram uses an estimated unique fraction for host rows and sparse gradient synchronization.",
             "Memory access counts weight passes, retained activation reads/writes, gradient writes and AdamW state IO. "
             "Excludes cache effects, communication and intermediate kernel IO.",
             "One causal document per sequence. Useful MAC=2 FLOPs. MoE routing is balanced across ranks.",
             f"{backward_note} Excludes softmax/norm/RoPE/Sinkhorn, "
             "elementwise, optimizer, communication and fused-kernel internal recompute.",
-            "Fixed Hadamard rotations are reported separately. Selected Q/K gradients are diagnostic, not additive.",
+            "execution_matrix_step adds one QK reconstruction per attention backward and fixed Hadamard rotations "
+            "including replay. Selected Q/K gradients are already counted in useful work. "
+            "vector_operations separately estimates residual/attention RMSNorm, main attention softmax, "
+            "main Q/K and output RoPE, and SwiGLU. Special functions count as one scalar operation.",
             "Selective checkpointing range spans retaining layer intermediates through whole-block replay; "
             "reported peak uses the higher storage scenario.",
             "Per-rank major-tensor estimate with FP32 parameters/gradients/AdamW moments, fused sparse attention, "
             f"gathered units per reshard policy, {chunks_note} and non-interleaved 1F1B. "
-            "Excludes allocator reserve, kernel scratch, communication buffers, casts and prefetch overlap.",
+            "One-unit prefetch, padded FSDP storage, backward workspaces and reduction/cast buffers are estimates. "
+            "Excludes allocator reserve, opaque kernel scratch and extra asynchronous overlap.",
         ],
     }

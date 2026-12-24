@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from .structure import AttentionSpec, Block, ModelStructure, Projections
+from .structure import AttentionSpec, Block, ModelStructure, Parameter, Projections
 
 if TYPE_CHECKING:
     from torchtitan_simulator.config import SimulationConfig
@@ -35,7 +35,9 @@ def _role(path: str, module: Any, ndim: int, *, hierarchical: bool) -> str | Non
     if path.endswith(".weight") and type(module).__name__ in {"Linear", "Float32Linear", "BatchedLinear"}:
         if path in {"attention.w_uk.weight", "attention.w_uv.weight"}:
             return "absorption"
-        if path.startswith(("attention.compressor.", "attention.indexer.compressor.")):
+        if path.startswith("attention.indexer.compressor."):
+            return "index_compressor"
+        if path.startswith("attention.compressor."):
             return "compressor"
         if hierarchical and path == "attention.indexer.wk.weight":
             return "pooled_key"
@@ -65,6 +67,7 @@ def _attention(a: Any, previous: list[Block]) -> AttentionSpec:
             heads=a.n_heads,
             q_rank=a.q_lora_rank,
             qk=a.kv_lora_rank + a.qk_rope_head_dim,
+            rope=a.qk_rope_head_dim,
             value=a.kv_lora_rank,
             nope=a.qk_nope_head_dim,
             output=a.v_head_dim,
@@ -105,6 +108,7 @@ def _attention(a: Any, previous: list[Block]) -> AttentionSpec:
         groups=getattr(a, "n_groups", 1),
         q_rank=a.q_lora_rank,
         qk=a.head_dim,
+        rope=a.rope.dim if hierarchical else a.rope_head_dim,
         value=a.head_dim,
         window=inner.window_size,
         ratio=ratio,
@@ -119,17 +123,24 @@ def _attention(a: Any, previous: list[Block]) -> AttentionSpec:
     )
 
 
-def _describe(cfg: Any, model: Any) -> ModelStructure:
+def _describe(cfg: Any, model: Any, fp32: set[str]) -> ModelStructure:
     if cfg.enable_weight_tying:
         raise ValueError("Tied token embeddings are unsupported in static training")
     modules = dict(model.named_modules())
     inventories: list[Counter[str]] = [Counter() for _ in cfg.layers]
     root: dict[str, int] = {}
+    root_parameters: list[Parameter] = []
+    per_layer: list[list[Parameter]] = [[] for _ in cfg.layers]
     seen = set()
     for path, p in model.named_parameters(remove_duplicate=False):
         if not p.is_meta or id(p) in seen:
             raise ValueError(f"Expected a unique Meta parameter at {path}")
         seen.add(id(p))
+        parent, _, leaf = path.rpartition(".")
+        owner = modules[parent]
+        sharding = getattr(owner, "_sharding_config", None)
+        layout = (getattr(sharding, "state_shardings", None) or {}).get(leaf)
+        tp_axis = getattr(layout.axis_types.get("tp"), "dim", None) if layout else None
         if not path.startswith("layers."):
             if path not in {
                 "tok_embeddings.weight",
@@ -141,10 +152,10 @@ def _describe(cfg: Any, model: Any) -> ModelStructure:
             }:
                 raise ValueError(f"Unsupported static parameter {path}")
             root[path] = p.numel()
+            root_parameters.append(Parameter(path, tuple(p.shape), tp_axis=tp_axis, fp32=path in fp32))
             continue
         _, number, name = path.split(".", 2)
         counts = inventories[int(number)]
-        owner = modules[path.rpartition(".")[0]]
         try:
             role = _role(name, owner, p.ndim, hierarchical=hasattr(cfg, "kv_source_layers"))
         except ValueError as exc:
@@ -154,10 +165,9 @@ def _describe(cfg: Any, model: Any) -> ModelStructure:
             counts["fp32_mhc"] += 1
         if role == "host":
             counts["columns"] = p.shape[1]
-        if role:
-            counts[role] += p.numel()
-        if role != "host":
-            counts["params"] += p.numel()
+            counts["host"] += p.numel()
+        else:
+            per_layer[int(number)].append(Parameter(name, tuple(p.shape), role or "", tp_axis, path in fp32))
     for path, buf in model.named_buffers():
         if path.endswith(".moe.router.tid2eid"):
             inventories[int(path.split(".")[1])]["table"] = buf.numel() * buf.element_size()
@@ -176,24 +186,30 @@ def _describe(cfg: Any, model: Any) -> ModelStructure:
         engram = getattr(block, "engram", None)
         if engram and (not counts["host"] or engram.table.shard_over_efsdp):
             raise ValueError("Static Engram requires an EP-sharded host table")
+        params = tuple(sorted(per_layer[i], key=lambda p: p.name))
+        matrices = Projections.count(params)
         if (
-            not counts["attention"]
-            or not counts["ffn"]
-            or bool(counts["experts"]) != bool(moe)
-            or bool(counts["indexer"]) != a.owns_index
+            not matrices.attention
+            or not matrices.ffn
+            or bool(matrices.experts) != bool(moe)
+            or bool(matrices.indexer) != a.owns_index
         ):
             raise ValueError(f"Incomplete static matrix inventory at layers.{i}")
         blocks.append(
             Block(
                 attention=a,
-                params=counts.pop("params"),
+                parameters=params,
+                params=sum(p.elements for p in params),
                 host_params=counts.pop("host", 0),
                 host_columns=counts.pop("columns", 0),
                 fp32_mhc_inputs=counts.pop("fp32_mhc", 0),
                 hash_table_bytes=counts.pop("table", 0),
-                matrices=Projections(**counts),
+                matrices=matrices,
                 width=moe.routed_experts.inner_experts.hidden_dim if moe else block.feed_forward.w1.out_features,
                 experts=moe.num_experts if moe else 0,
+                dispatch_scores=bool(
+                    moe and getattr(moe.routed_experts.token_dispatcher, "absorb_router_scores", False)
+                ),
                 top_k=moe.router.top_k if moe else 0,
                 shared_width=shared.w1.out_features if shared else 0,
                 engram_width=engram.gate.memory_dim if engram else 0,
@@ -209,6 +225,7 @@ def _describe(cfg: Any, model: Any) -> ModelStructure:
         lm_head=root["lm_head.weight"],
         hc_head=root.get("hc_head.hc_fn", 0),
         layers=tuple(blocks),
+        root=tuple(sorted(root_parameters, key=lambda p: p.name)),
     )
 
 
@@ -228,6 +245,13 @@ def from_meta(simulation: SimulationConfig) -> ModelStructure:
         # needs only constructors and never enters the capture/autograd runtime.
         with torch.device("meta"):
             model = cfg.build()
+        from torchtitan_npu.models.deepseek_v4.parallelize import _dsv4_fp32_overrides, parallelize_deepseek_v4
+
+        fp32: set[str] = set()
+        if prepared.trainer.model_spec.parallelize_fn is parallelize_deepseek_v4:
+            fp32 = set(_dsv4_fp32_overrides(model, prepared.trainer.training))
         return replace(
-            _describe(cfg, model), fsdp_reshard_after_forward=prepared.trainer.parallelism.fsdp_reshard_after_forward
+            _describe(cfg, model, fp32),
+            loss_chunks=getattr(prepared.trainer.loss, "num_chunks", 0),
+            fsdp_reshard_after_forward=prepared.trainer.parallelism.fsdp_reshard_after_forward,
         )

@@ -68,7 +68,7 @@ def compressed(block: Block, b: Batch, index: int) -> Attention:
     candidates = b.pairs(a.ratio) if a.owns_index else 0
     rows = b.size * (b.seq // a.ratio) if a.kv_source == index else 0
     carry = b.size * 4 if b.offset and a.ratio == 4 and not a.hierarchical else 0
-    index_proj = 2 * (t * m.indexer + rows * m.pooled_key)
+    index_proj = 2 * (t * m.indexer + rows * m.pooled_key + (t + carry) * m.index_compressor)
     forward = {
         "attention_projections": 2 * t * m.attention,
         "attention_qk_pv": _scores(pairs, a.heads, width + a.value),
@@ -86,10 +86,9 @@ def compressed(block: Block, b: Batch, index: int) -> Attention:
         selection = t * a.topk * 4
         saved += t * a.index_heads * (a.index_dim * b.element_bytes + 4) + 2 * selection
         kv_bytes += rows * b.cp * a.index_dim * b.element_bytes
-        if a.hierarchical:
-            # The native hierarchical indexer detaches x, qr and pooled latent.
-            # Only selected logits require Q/K gradients. All consumers share the scores.
-            adjustment = 2 * (_scores(pooled, a.index_heads, a.index_dim) - forward["indexer_scores"]) - index_proj
+        # Both selectors detach their projection inputs. The V4 index compressor
+        # also sees detached overlap rows, unlike the main KV compressor.
+        adjustment = 2 * (_scores(pooled, a.index_heads, a.index_dim) - forward["indexer_scores"]) - index_proj
     return Attention(
         a.kind,
         forward,

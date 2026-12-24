@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields
 from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, cast
 from torchtitan_simulator.config import PRESET_FACTORIES
 from torchtitan_simulator.model_overrides import ModelOverrides, dsa_geometry_changes, resolve_geometry_overrides
 
-from .structure import AttentionSpec, Block, ModelStructure, Projections
+from .structure import AttentionSpec, Block, ModelStructure, Parameter, Projections
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -94,48 +94,89 @@ def _resolve_geometry(name: str, overrides: ModelOverrides | None) -> V4Geometry
     return V4Geometry(**{f.name: values[f.name] for f in fields(V4Geometry)})
 
 
-def _compressed(g: V4Geometry, i: int) -> tuple[AttentionSpec, Projections, int]:
+def _compressed(g: V4Geometry, i: int, params: list[Parameter]) -> AttentionSpec:
     ratio = g.compress_ratios[i]
     hd, q, heads = g.head_dim, g.q_lora_rank, g.n_heads
-    attention = g.dim * (q + hd) + heads * hd * (q + g.o_lora_rank) + g.n_groups * g.o_lora_rank * g.dim
-    # Overlapping windows double both CSA compressor output widths.
-    pool = (2 * hd if ratio == 4 else hd) if ratio > 1 else 0
-    idx = 2 * g.index_head_dim if ratio == 4 else 0
-    indexer = (q * g.index_head_dim + g.dim) * g.index_n_heads if ratio == 4 else 0
-    spec = AttentionSpec(
+    groups, rank = g.n_groups, g.o_lora_rank
+    params.extend(
+        (
+            Parameter("attention.attn_sink", (heads,), tp_axis=0, fp32=True),
+            Parameter("attention.wkv.weight", (hd, g.dim), "attention"),
+            Parameter("attention.kv_norm.weight", (hd,)),
+            Parameter("attention.wq_b.weight", (heads * hd, q), "attention", 0),
+            Parameter("attention.wo_a.weight", (groups * rank, heads * hd // groups), "attention", 0),
+            Parameter("attention.wo_b.weight", (g.dim, groups * rank), "attention", 1),
+        )
+    )
+    mix = (2 + g.hc_mult) * g.hc_mult
+    for prefix in ("hc_attn_pre", "hc_ffn_pre"):
+        params.extend(
+            (
+                Parameter(f"{prefix}.hc_fn", (mix, g.hc_mult * g.dim), "mhc", fp32=True),
+                Parameter(f"{prefix}.hc_scale", (3,), fp32=True),
+                Parameter(f"{prefix}.hc_base", (mix,), fp32=True),
+            )
+        )
+
+    def compressor(prefix: str, width: int, role: str) -> None:
+        rows = width * (2 if ratio == 4 else 1)
+        params.extend(
+            (
+                Parameter(f"{prefix}.ape", (ratio, rows), fp32=True),
+                Parameter(f"{prefix}.wkv.weight", (rows, g.dim), role),
+                Parameter(f"{prefix}.wgate.weight", (rows, g.dim), role),
+                Parameter(f"{prefix}.norm.weight", (width,)),
+            )
+        )
+
+    if ratio > 1:
+        compressor("attention.compressor", hd, "compressor")
+    if ratio == 4:
+        compressor("attention.indexer.compressor", g.index_head_dim, "index_compressor")
+    return AttentionSpec(
         heads=heads,
-        groups=g.n_groups,
+        groups=groups,
         q_rank=q,
         qk=hd,
+        rope=g.rope_head_dim,
         value=hd,
         window=g.window_size,
         ratio=ratio,
-        index_heads=g.index_n_heads if idx else 0,
-        index_dim=g.index_head_dim if idx else 0,
-        topk=g.index_topk if idx else 0,
-        mode="full" if idx else "none",
-        kv_source=i if pool else None,
-        index_source=i if idx else None,
+        index_heads=g.index_n_heads if ratio == 4 else 0,
+        index_dim=g.index_head_dim if ratio == 4 else 0,
+        topk=g.index_topk if ratio == 4 else 0,
+        mode="full" if ratio == 4 else "none",
+        kv_source=i if ratio > 1 else None,
+        index_source=i if ratio == 4 else None,
     )
-    extra = q + hd + heads + (hd if pool else 0) + (g.index_head_dim if idx else 0) + ratio * (pool + idx)
-    mix = (2 + g.hc_mult) * g.hc_mult
-    weights = Projections(
-        attention=attention,
-        ffn=0,
-        compressor=2 * g.dim * (pool + idx),
-        indexer=indexer,
-        mhc=2 * mix * g.hc_mult * g.dim,
-    )
-    return spec, weights, extra + 2 * (mix + 3)
 
 
-def _sparse(g: DsaGeometry, i: int, owner: int) -> tuple[AttentionSpec, Projections, int]:
+def _sparse(g: DsaGeometry, i: int, owner: int, params: list[Parameter]) -> AttentionSpec:
     q, kv, rope = g.q_lora_rank, g.kv_lora_rank, g.qk_rope_head_dim
     h, d = g.n_heads, g.dim
-    spec = AttentionSpec(
+    params.extend(
+        (
+            Parameter("attention.wkv_a.weight", (kv + rope, d), "attention"),
+            Parameter("attention.kv_norm.weight", (kv,)),
+            Parameter("attention.wq_b.weight", (h * (g.qk_nope_head_dim + rope), q), "attention", 0),
+            Parameter("attention.wo.weight", (d, h * g.v_head_dim), "attention", 1),
+            Parameter("attention.w_uk.weight", (h * kv, g.qk_nope_head_dim), "absorption", 0),
+            Parameter("attention.w_uv.weight", (h * g.v_head_dim, kv), "absorption", 0),
+        )
+    )
+    if owner == i:
+        params.extend(
+            (
+                Parameter("attention.indexer.wk.weight", (g.index_head_dim, d), "indexer"),
+                Parameter("attention.indexer.k_norm.weight", (g.index_head_dim,)),
+                Parameter("attention.indexer.k_norm.bias", (g.index_head_dim,)),
+            )
+        )
+    return AttentionSpec(
         heads=h,
         q_rank=q,
         qk=kv + rope,
+        rope=rope,
         value=kv,
         nope=g.qk_nope_head_dim,
         output=g.v_head_dim,
@@ -145,63 +186,99 @@ def _sparse(g: DsaGeometry, i: int, owner: int) -> tuple[AttentionSpec, Projecti
         mode="full" if owner == i else "reuse",
         index_source=owner,
     )
-    indexer = q * g.index_n_heads * g.index_head_dim + d * (g.index_head_dim + g.index_n_heads)
-    weights = Projections(
-        attention=d * q + q * h * (g.qk_nope_head_dim + rope) + d * (kv + rope) + h * g.v_head_dim * d,
-        ffn=0,
-        absorption=h * kv * (g.qk_nope_head_dim + g.v_head_dim),
-        indexer=indexer if owner == i else 0,
-    )
-    return spec, weights, q + kv + (2 * g.index_head_dim if owner == i else 0)
 
 
-def from_config(name: str, overrides: ModelOverrides | None) -> ModelStructure:
-    """Project lightweight native declarations into the same structure as the Meta traversal."""
+def from_config(name: str, overrides: ModelOverrides | None, *, ep: int = 1) -> ModelStructure:
+    """Expand the torch-free geometry into the same parameter inventory as the native modules."""
     g = _resolve_geometry(name, overrides)
     blocks = []
     owner = 0
+    d = g.dim
     for i in range(g.n_layers):
+        params = [
+            Parameter("attention.wq_a.weight", (g.q_lora_rank, d), "attention"),
+            Parameter("attention.q_norm.weight", (g.q_lora_rank,)),
+            Parameter("attention_norm.weight", (d,)),
+            Parameter("ffn_norm.weight", (d,)),
+        ]
         table = 0
         if isinstance(g, V4Geometry):
-            spec, weights, extra = _compressed(g, i)
+            spec = _compressed(g, i, params)
             if i < g.n_hash_layers:
                 table = g.vocab_size * g.top_k * 8
         else:
             if g.owns_index(i):
                 owner = i
-            spec, weights, extra = _sparse(g, i, owner)
+            spec = _sparse(g, i, owner, params)
+        if spec.owns_index:
+            params.extend(
+                (
+                    Parameter(
+                        "attention.indexer.wq_b.weight",
+                        (spec.index_heads * spec.index_dim, spec.q_rank),
+                        "indexer",
+                        0 if spec.nope else None,
+                    ),
+                    Parameter("attention.indexer.weights_proj.weight", (spec.index_heads, d), "indexer"),
+                )
+            )
         if not isinstance(g, V4Geometry) and i < g.n_dense_layers:
             width, shared, experts, top_k = g.inter_dim, 0, 0, 0
-            ffn = 3 * g.dim * width
         else:
             width, shared = g.moe_inter_dim, g.moe_inter_dim * g.num_shared_experts
             experts, top_k = g.num_experts, g.top_k
-            ffn = g.dim * (experts + 3 * shared)
-        weights = replace(weights, ffn=ffn, experts=3 * g.dim * width * experts)
-        params = sum(asdict(weights).values()) + extra + 2 * g.dim
+            params.append(Parameter("moe.router.gate.weight", (experts, d), "ffn", fp32=isinstance(g, V4Geometry)))
+            for leaf, axis in (("w1_EFD", 1), ("w2_EDF", 2), ("w3_EFD", 1)):
+                dims = (experts, width, d) if axis == 1 else (experts, d, width)
+                params.append(
+                    Parameter(f"moe.routed_experts.inner_experts.{leaf}", dims, "experts", axis if ep == 1 else None)
+                )
+        intermediate = shared if experts else width
+        if intermediate:
+            prefix = "moe.shared_experts" if experts else "feed_forward"
+            for proj, axis in (("w1", 0), ("w2", 1), ("w3", 0)):
+                shape = (d, intermediate) if axis else (intermediate, d)
+                params.append(Parameter(f"{prefix}.{proj}.weight", shape, "ffn", axis))
+        inventory = tuple(sorted(params, key=lambda p: p.name))
         blocks.append(
             Block(
                 attention=spec,
-                matrices=weights,
-                params=params,
+                parameters=inventory,
+                matrices=Projections.count(inventory),
+                params=sum(p.elements for p in inventory),
                 width=width,
                 experts=experts,
                 shared_width=shared,
                 top_k=top_k,
                 hash_table_bytes=table,
+                dispatch_scores=bool(experts),
             )
         )
-    head = g.dim * g.vocab_size
+    head = d * g.vocab_size
     streams = g.hc_mult if isinstance(g, V4Geometry) else 1
-    hc_head = streams**2 * g.dim if isinstance(g, V4Geometry) else 0
+    hc_head = streams**2 * d if isinstance(g, V4Geometry) else 0
+    root = [
+        Parameter("tok_embeddings.weight", (g.vocab_size, d), tp_axis=0),
+        Parameter("lm_head.weight", (g.vocab_size, d), tp_axis=0),
+        Parameter("norm.weight", (d,)),
+    ]
+    if hc_head:
+        root.extend(
+            (
+                Parameter("hc_head.hc_fn", (streams, streams * d), fp32=True),
+                Parameter("hc_head.hc_base", (streams,), fp32=True),
+                Parameter("hc_head.hc_scale", (1,), fp32=True),
+            )
+        )
     return ModelStructure(
-        dim=g.dim,
+        dim=d,
         vocab_size=g.vocab_size,
         streams=streams,
         embedding_params=head,
-        head_params=head + g.dim + (hc_head + streams + 1 if hc_head else 0),
+        head_params=sum(p.elements for p in root) - head,
         lm_head=head,
         hc_head=hc_head,
         layers=tuple(blocks),
+        root=tuple(sorted(root, key=lambda p: p.name)),
         fsdp_reshard_after_forward="always" if isinstance(g, V4Geometry) else "default",
     )

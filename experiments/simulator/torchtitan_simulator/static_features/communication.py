@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+from math import ceil
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -22,6 +23,7 @@ def _remote(size: int, group: int) -> int:
 
 @dataclass
 class Traffic:
+    engram_bounds: list[int] = field(default_factory=lambda: [0, 0])
     send: Counter[str] = field(default_factory=Counter)
     receive: Counter[str] = field(default_factory=Counter)
 
@@ -31,32 +33,24 @@ class Traffic:
 
 
 def _weights(out: Traffic, stage: Stage, reduce_bytes: int) -> None:
-    mesh, b = stage.mesh, stage.batch
-
-    def group(name: str, params: int, degree: int, kept: int = 0) -> None:
-        # The PP estimate treats GA microbatches as a single pipeline
-        # schedule with a final REDUCE_GRAD. Ordinary training syncs each backward.
-        syncs = 1 if mesh.pp > 1 else mesh.ga
-        forward = _remote(params * b.element_bytes, degree)
-        if stage.keep_weights:
-            # The pipeline keeps gathered weights through the schedule.
-            gathers = forward
-        else:
-            backward = _remote((params - kept) * b.element_bytes, degree)
-            gathers = (forward + backward) * mesh.ga
-        grad = params * reduce_bytes
-        out.add(f"{name}.all_gather", gathers)
-        out.add(f"{name}.reduce_scatter", _remote(grad, degree) * syncs)
-        out.add("dp.all_reduce", 2 * _remote(grad // degree, mesh.replicas) * syncs)
-
-    # V4 uses "always". The default FSDP policy keeps the last norm/head group.
-    kept = stage.head if stage.model.fsdp_reshard_after_forward != "always" else 0
-    experts = mesh.local_experts(stage.experts)
-    if mesh.ep == 1:
-        group("fsdp", stage.dense + experts, mesh.fsdp, kept)
-    else:
-        group("fsdp", stage.dense, mesh.fsdp, kept)
-        group("expert_fsdp", experts, mesh.expert_fsdp)
+    mesh = stage.mesh
+    syncs = 1 if mesh.pp > 1 else mesh.ga
+    for unit in stage.weights.units:
+        for name, group in (("fsdp", unit.dense), ("expert_fsdp", unit.experts)):
+            # Native norm and LM head share a unit kept by default through backward.
+            keep_head = unit is stage.weights.head and stage.model.fsdp_reshard_after_forward != "always"
+            gathers = 1 if stage.keep_weights else (1 if keep_head else 2) * mesh.ga
+            degree = group.degree
+            out.add(f"{name}.all_gather", _remote(group.gather_bytes, degree) * gathers)
+            if unit is stage.weights.head and name == "fsdp" and stage.model.loss_chunks:
+                # ChunkedLossWrapper.reshard() releases the shared norm/head
+                # after all chunks. The following norm backward needs it again.
+                shared = group.gather_bytes - stage.weights.separate_head_bytes
+                out.add("fsdp.head_regather", _remote(shared, degree) * mesh.ga)
+            grad = group.padded * reduce_bytes
+            out.add(f"{name}.reduce_scatter", _remote(grad, degree) * syncs)
+            out.add("dp.all_reduce", 2 * _remote(grad // degree, mesh.replicas) * syncs)
+            out.add("tp.replicated_all_reduce", 2 * _remote(group.replicated_bytes, mesh.tp) * mesh.ga)
 
 
 def _pipeline(out: Traffic, stage: Stage) -> None:
@@ -108,27 +102,40 @@ def _context(out: Traffic, stage: Stage, i: int, forwards: int) -> None:
         out.add("cp.compressor", 2 * sent * forwards + received * mesh.ga, 2 * received * forwards + sent * mesh.ga)
 
 
-def _experts(out: Traffic, stage: Stage, i: int, forwards: int) -> None:
+def _experts(out: Traffic, stage: Stage, i: int, forwards: int, unique_fraction: float) -> None:
     b, mesh = stage.batch, stage.mesh
     block = stage.model.layers[i]
     rows = b.tokens // mesh.tp * block.top_k
     volume = _remote(rows * stage.model.dim * b.element_bytes, mesh.ep)
     # Each assignment dispatches a hidden state and combines one result.
     out.add("ep.all_to_all", 2 * volume * (forwards + mesh.ga))
+    # Token counts are int64, exchanged once per dispatch. Absorbed FP32
+    # router scores travel to the expert and their gradients travel back.
+    out.add("ep.token_counts", _remote(block.experts * 8, mesh.ep) * forwards)
+    if block.dispatch_scores:
+        out.add("ep.router_scores", _remote(rows * 4, mesh.ep) * (forwards + mesh.ga))
     if block.host_params:
-        # Upper estimate before lookup.py deduplicates row IDs. int64 IDs,
-        # FP32 host rows and FP32 sparse gradients. Exclude split-count metadata.
-        lookups = b.tokens * block.engram_width // block.host_columns
-        ids = _remote(lookups * 8, mesh.ep)
-        rows = _remote(lookups * block.host_columns * 4, mesh.ep)
-        out.add("ep.engram", (ids + rows) * forwards + rows * mesh.ga)
-        # The host table is sharded only on EP. Sparse gradients are
-        # all-gathered across copies of the same shard before gradient clipping.
+        # Only unique rows cross EP. The input IDs are unknown before a step.
+        width = block.host_columns
+        lookups = b.tokens * block.engram_width // width
+        upper = min(lookups, block.host_params // width)
         replicas = mesh.expert_fsdp * mesh.replicas
-        out.add("dp.engram_all_gather", lookups * (8 + 4 * block.host_columns) * mesh.ga * (replicas - 1))
+
+        def payload(unique: int) -> tuple[int, int]:
+            ids = _remote(unique * 8, mesh.ep)
+            rows = _remote(unique * width * 4, mesh.ep)
+            counts = 8 * (mesh.ep - 1)
+            sparse = unique * (8 + 4 * width) * mesh.ga * (replicas - 1)
+            return (counts + ids + rows) * forwards + rows * mesh.ga, sparse
+
+        exchange, sparse = payload(min(upper, ceil(lookups * unique_fraction)))
+        out.add("ep.engram", exchange)
+        out.add("dp.engram_all_gather", sparse)
+        for j, distinct in enumerate((1, upper)):
+            out.engram_bounds[j] += sum(payload(distinct))
 
 
-def traffic(stage: Stage, reduce_bytes: int, replay: bool) -> Traffic:
+def traffic(stage: Stage, reduce_bytes: int, replay: bool, unique_fraction: float) -> Traffic:
     out = Traffic()
     b, mesh, g = stage.batch, stage.mesh, stage.model
     forwards = mesh.ga * (1 + int(replay))
@@ -152,9 +159,10 @@ def traffic(stage: Stage, reduce_bytes: int, replay: bool) -> Traffic:
         if a.nope and a.owns_index:
             query = _remote(b.tokens * a.index_heads * a.index_dim * b.element_bytes, mesh.tp)
             out.add("tp.index_all_gather", query * forwards)
-            out.add("tp.index_reduce_scatter", query * mesh.ga)
+            # The independent (I) full index query is sliced back to the TP
+            # shard. It does not have a partial gradient to reduce.
         if mesh.cp > 1:
             _context(out, stage, i, forwards)
         if mesh.ep > 1 or block.host_params:
-            _experts(out, stage, i, forwards)
+            _experts(out, stage, i, forwards, unique_fraction)
     return out

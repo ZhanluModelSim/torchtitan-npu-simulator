@@ -37,6 +37,7 @@ def test_data_parallel_shards_weights_once_and_syncs_per_backward():
     ag = sent(hybrid, "fsdp.all_gather")[0]
     rs = sent(hybrid, "fsdp.reduce_scatter")[0]
     assert ag == (2 * params - head) * 2 // 2 * 2
+    assert sent(hybrid, "fsdp.head_regather") == [head * 2 // 2 * 2] * 2
     assert rs == params * 4 // 2 * 2
     assert sent(hybrid, "dp.all_reduce") == [params // 2 * 4 * 2] * 2
 
@@ -56,6 +57,8 @@ def test_ep_overlay_and_checkpoint_replay():
     # One MoE layer, two active experts per row. Dispatch and combine, then their gradients.
     one_exchange = 16 * 2 * 64 * 2 * 3 // 4
     assert sent(r, "ep.all_to_all") == [one_exchange * 4 * 2, one_exchange * 6 * 2]
+    assert sent(r, "ep.token_counts") == [8 * 8 * 3 // 4 * count for count in (2, 4)]
+    assert sent(r, "ep.router_scores") == [16 * 2 * 4 * 3 // 4 * count for count in (4, 6)]
     one_expert = 3 * 64 * 32
     assert sent(r, "expert_fsdp.all_gather") == [2 * one_expert * 2 // 2 * 2 * 2] * 2
     assert sent(r, "expert_fsdp.reduce_scatter") == [2 * one_expert * 2 // 2 * 2] * 2
@@ -74,6 +77,11 @@ def test_tp_preserves_replicated_projections_and_splits_heads():
     assert parts["indexer_projections"] == 2 * 16 * 2 * (32 * 64 // 2 + 64 * (16 + 4))
     assert parts["lm_head"] == 2 * 16 * 64 * 2048 // 2
     assert sent(r, "tp.index_all_gather") == [2 * 16 * 4 * 16 * 2 // 2] * 2
+    # Replicas include Q/KV low-rank projections, index K and per-head weights,
+    # the norms, and the router. Index Q is sharded on TP.
+    replicated_per_layer = 64 * (32 + 24 + 16 + 4) + 32 + 16 + 2 * 16 + 2 * 64
+    assert sent(r, "tp.replicated_all_reduce") == [(2 * replicated_per_layer + 64 * 8 + 64) * 2] * 2
+    assert "tp.index_reduce_scatter" not in r["communication"]["by_operation"]
     hidden = 16 * 64 * 2 // 2
     # Embedding and head, four decoder inputs, five outputs including both expert paths.
     assert sent(r, "tp.all_gather") == [hidden * (2 + 4 + 5)] * 2
@@ -128,8 +136,12 @@ def test_v4_compression_overlap_and_window_replay_are_directional():
     task = {"config": "deepseek_v4_pro", "seq_len": 256, "model_overrides": {"n_layers": 1, "compress_ratios": [4]}}
     r = analyze({**task, "world_size": 2, "context_parallel_degree": 2})
     # One extra four-token slab through KV and index compressors, both overlapping.
-    overlap = 2 * 4 * 2 * 7168 * (2 * 512 + 2 * 128)
-    assert r["compute"]["step_global_range"][0] - analyze(task)["compute"]["step_global_range"][0] == 3 * overlap
+    main = 2 * 4 * 2 * 7168 * (2 * 512)
+    detached = 2 * 4 * 2 * 7168 * (2 * 128)
+    assert (
+        r["compute"]["step_global_range"][0] - analyze(task)["compute"]["step_global_range"][0]
+        == 3 * main + 2 * detached
+    )
     assert sent(r, "cp.compressor") == [2 * 4 * 7168 * 2] * 2
     assert r["communication"]["by_operation"]["cp.compressor"]["receive_bytes_per_rank_range"] == [4 * 7168 * 2] * 2
     full = analyze({**task, "world_size": 2, "context_parallel_degree": 2, "activation_checkpoint_mode": "full"})
@@ -206,6 +218,9 @@ def test_native_distributed_models_and_global_conservation(preset, tp):
     assert r["gradient_accumulation"] == 4 * tp
     assert sum(group["rank_count"] for group in p["rank_groups"]) == 32
     c = r["communication"]
+    mem = r["memory"]
+    assert sum(mem["peak_components_bytes"].values()) == max(mem["peak_bytes_by_feature"].values())
+    assert max(mem["peak_bytes_by_feature"].values()) == mem["peak_bytes_per_rank"]
     for end in (0, 1):
         totals = sum(group["step_flops_range"][end] * group["rank_count"] for group in p["rank_groups"])
         assert totals == r["compute"]["step_global_range"][end]
@@ -238,3 +253,49 @@ def test_v41_cp_uses_four_sources_and_pp_forwards_reused_state(monkeypatch):
         pp["communication"]["by_operation"]["pp.gradients"]["receive_bytes_per_rank_range"]
         == [hidden + mix + keys + selection] * 2
     )
+
+
+def test_fsdp_pads_each_projection_and_switches_expert_shard_axis():
+    r = analyze({"config": "deepseek_v3_2_smoke", "world_size": 32, "seq_len": 16}, source="meta")
+    # Dense rows to pad per layer: KV (24), index K (16), index scores (4).
+    # KV norm and both index norm vectors have 16 entries. One 8-row router.
+    # The eight routed experts shard their inner matrix axis (32 or 64), with no padding.
+    extra = 2 * ((8 + 16 + 28) * 64 + 3 * 16) + 24 * 64
+    group = r["communication"]["fsdp_groups"]["dense"]
+    assert group["logical_elements"] == 375_264
+    assert group["padded_elements"] == 375_264 + extra
+    assert sent(r, "fsdp.reduce_scatter") == [(375_264 + extra) * 2 * 31 // 32] * 2
+    assert r["memory"]["fsdp_parameter_padding_bytes"] == extra // 32 * 4
+
+
+def test_v4_fp32_gather_overrides_apply_to_padded_rows_only():
+    cfg = {
+        "config": "deepseek_v4_pro",
+        "seq_len": 128,
+        "world_size": 8,
+        "model_overrides": {"n_layers": 1, "compress_ratios": [4]},
+    }
+    r = analyze(cfg, source="meta")
+    group = r["communication"]["fsdp_groups"]["dense"]
+    # Two mHC pre modules, final mHC, router, two APE tensors, sink.
+    pre = 2 * (24 * 28672 + 24 + 8)
+    head = 8 * 28672 + 8 + 8
+    extra = 2 * (pre + head + 384 * 7168 + 8 * (1024 + 256) + 128)
+    assert group["fp32_extra_bytes_per_gather"] == extra
+    assert sent(r, "fsdp.all_gather") == [(group["padded_elements"] * 2 + extra) * 7 // 8 * 2] * 2
+    fp32 = analyze({**cfg, "mixed_precision_param": "float32"}, source="meta")
+    assert fp32["communication"]["fsdp_groups"]["dense"]["fp32_extra_bytes_per_gather"] == 0
+
+
+def test_engram_unique_rows_scale_payload_but_not_split_counts():
+    cfg = {"config": "deepseek_v4_1_debugmodel_text", "world_size": 8, "expert_parallel_degree": 4, "seq_len": 128}
+    full = analyze(cfg)
+    half = analyze(cfg, engram_unique_fraction=0.5)
+    # One exchange of four int64 split counts on each of two layers, self excluded.
+    assert 2 * sent(half, "ep.engram")[0] - sent(full, "ep.engram")[0] == 2 * 3 * 8
+    assert 2 * sent(half, "dp.engram_all_gather")[0] == sent(full, "dp.engram_all_gather")[0]
+    low, high = half["communication"]["engram_send_bytes_per_rank_bounds"]
+    assert low < sent(half, "ep.engram")[0] + sent(half, "dp.engram_all_gather")[0] < high
+    assert high == sent(full, "ep.engram")[0] + sent(full, "dp.engram_all_gather")[0]
+    with pytest.raises(ValueError, match="unique_fraction"):
+        analyze(cfg, engram_unique_fraction=0)

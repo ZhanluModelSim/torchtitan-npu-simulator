@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from .attention import Batch, indexer_work
 from .communication import Traffic, traffic
-from .decoder import layer
+from .decoder import layer, vector_work
 from .memory import access_bytes, memory
 from .parallel import Mesh, Stage, tensor_partition
 
@@ -28,6 +28,8 @@ class Profile:
     rank: int
     stage: Stage
     flops: list[int]
+    execution: list[int]
+    vectors: list[int]
     peaks: list[int]
     access: list[int]
     communication: list[Traffic]
@@ -49,6 +51,8 @@ class Profile:
             "cp_rank": stage.batch.offset // stage.batch.seq,
             "layer_range": [stage.indices.start, stage.indices.stop],
             "step_flops_range": self.flops,
+            "step_execution_matrix_flops_range": self.execution,
+            "step_vector_ops_range": self.vectors,
             "peak_bytes_range": self.peaks,
             "step_access_bytes_range": self.access,
             "step_send_bytes_range": self.send,
@@ -56,7 +60,9 @@ class Profile:
         }
 
 
-def _profile(s: SimulationConfig, stage: Stage, rank: int, selected: dict[str, object] | None) -> Profile:
+def _profile(
+    s: SimulationConfig, stage: Stage, rank: int, selected: dict[str, object] | None, unique_fraction: float
+) -> Profile:
     mesh, g, b, indices = stage.mesh, stage.model, stage.batch, stage.indices
     layers = [layer(g, b, i) for i in indices]
     parts: Counter[str] = Counter()
@@ -70,14 +76,30 @@ def _profile(s: SimulationConfig, stage: Stage, rank: int, selected: dict[str, o
     low = s.activation_checkpoint_mode == "full"
     high = s.activation_checkpoint_mode != "none"
     reduce_bytes = 2 if s.mixed_precision_reduce == "bfloat16" else 4
-    budgets = {ac: memory(layers, stage, checkpointed=ac) for ac in {low, high}}
-    costs = {ac: traffic(stage, reduce_bytes, ac) for ac in budgets}
+    budgets = {ac: memory(layers, stage, checkpointed=ac, reduce_bytes=reduce_bytes) for ac in {low, high}}
+    costs = {ac: traffic(stage, reduce_bytes, ac, unique_fraction) for ac in budgets}
     replay = [blocks * int(ac) for ac in (low, high)]
     flops = [(fwd + backward + value) * mesh.ga for value in replay]
+    local = replace(g, layers=g.layers[indices.start : indices.stop])
+    indexer = indexer_work(local, b, [block.attention for block in layers])
+    rotations = indexer["hadamard_forward_flops"]
+    qk_rebuild = 0
+    vector_fwd: Counter[str] = Counter()
+    vector_bwd: Counter[str] = Counter()
+    for i, block in zip(indices, layers, strict=True):
+        a = g.layers[i].attention
+        qk_rebuild += 2 * block.attention.pairs * a.heads * a.qk
+        for key, (forward_ops, backward_ops) in vector_work(g, b, i, block).items():
+            vector_fwd[key] += forward_ops
+            vector_bwd[key] += backward_ops
+    # The checkpoint replay includes fixed rotations but no extra backward.
+    execution = [
+        value + (qk_rebuild + (2 + int(ac)) * rotations) * mesh.ga for value, ac in zip(flops, (low, high), strict=True)
+    ]
+    vectors = [(vector_bwd.total() + (1 + int(ac)) * vector_fwd.total()) * mesh.ga for ac in (low, high)]
     peaks = sorted(budgets[ac]["peak_bytes_per_rank"] for ac in (low, high))
     access = sorted(access_bytes(stage, budgets[ac], replay=ac) for ac in (low, high))
     if selected is not None:
-        local = replace(g, layers=g.layers[indices.start : indices.stop])
         spec = local.layers[0].attention
         selected.update(
             {
@@ -85,9 +107,14 @@ def _profile(s: SimulationConfig, stage: Stage, rank: int, selected: dict[str, o
                 "shared_kv_shape_bshd_per_rank": [b.size, b.seq, 1, spec.qk],
                 "attention_pairs_per_rank_before_heads": sum(block.attention.pairs for block in layers),
                 "indexer_pairs_per_rank_before_heads": sum(block.attention.index_pairs for block in layers),
-                "indexer_per_rank_microbatch": indexer_work(local, b, [block.attention for block in layers]),
+                "indexer_per_rank_microbatch": indexer,
+                "vector_operations": {
+                    "forward_per_rank_microbatch": dict(vector_fwd),
+                    "backward_per_rank_microbatch": dict(vector_bwd),
+                },
                 "compute": {
                     "unit": "FLOPs",
+                    "backward_qk_rebuild_per_rank_microbatch": qk_rebuild,
                     "forward_components_per_rank_microbatch": dict(parts),
                     "forward_per_rank_microbatch": fwd,
                     "backward_per_rank_microbatch_estimate": backward,
@@ -99,7 +126,7 @@ def _profile(s: SimulationConfig, stage: Stage, rank: int, selected: dict[str, o
                 },
             }
         )
-    return Profile(rank, stage, flops, peaks, access, [costs[low], costs[high]])
+    return Profile(rank, stage, flops, execution, vectors, peaks, access, [costs[low], costs[high]])
 
 
 def _totals(profiles: list[Profile], selected: Profile, name: str, prefix: str) -> dict[str, object]:
@@ -133,7 +160,7 @@ def _operations(profiles: list[Profile], selected: Profile) -> dict[str, object]
     }
 
 
-def distributed(s: SimulationConfig, g: ModelStructure) -> dict[str, object]:
+def distributed(s: SimulationConfig, g: ModelStructure, unique_fraction: float) -> dict[str, object]:
     mesh = Mesh.resolve(s, g)
     model = tensor_partition(g, mesh)
     profiles: list[Profile] = []
@@ -148,7 +175,7 @@ def distributed(s: SimulationConfig, g: ModelStructure) -> dict[str, object]:
             b = Batch(mesh.batch, seq, size, mesh.tp, mesh.cp, mesh.ep, j * seq)
             stage = Stage(model, mesh, b, i, indices)
             rank = i * stage_size + j * mesh.tp
-            profiles.append(_profile(s, stage, rank, result if (i, j) == (pp_rank, cp_rank) else None))
+            profiles.append(_profile(s, stage, rank, result if (i, j) == (pp_rank, cp_rank) else None, unique_fraction))
     selected = profiles[pp_rank * mesh.cp + cp_rank]
     params = g.embedding_params + g.head_params + sum(block.params for block in g.layers)
     host = sum(block.host_params for block in g.layers)
@@ -162,6 +189,10 @@ def distributed(s: SimulationConfig, g: ModelStructure) -> dict[str, object]:
     memory_report["mean_peak_bytes_range"] = [sum(p.peaks[i] for p in profiles) / len(profiles) for i in (0, 1)]
     memory_report["max_peak_rank"] = max(profiles, key=lambda p: p.peaks[1]).rank
     compute.update(_totals(profiles, selected, "flops", "step"))
+    compute.update(_totals(profiles, selected, "execution", "execution_matrix_step"))
+    vector_report = result["vector_operations"]
+    assert isinstance(vector_report, dict)
+    vector_report.update(_totals(profiles, selected, "vectors", "step"))
     return {
         **result,
         "global_batch_size": mesh.batch * mesh.ga * mesh.dp,
@@ -191,6 +222,30 @@ def distributed(s: SimulationConfig, g: ModelStructure) -> dict[str, object]:
             **_totals(profiles, selected, "send", "step_send_bytes"),
             **_totals(profiles, selected, "receive", "step_receive_bytes"),
             "by_operation": _operations(profiles, selected),
+            **(
+                {
+                    "engram_unique_fraction": unique_fraction,
+                    "engram_send_bytes_per_rank_bounds": [
+                        selected.communication[0].engram_bounds[0],
+                        selected.communication[1].engram_bounds[1],
+                    ],
+                }
+                if host
+                else {}
+            ),
+            "fsdp_groups": {
+                name: {
+                    "degree": groups[0].degree,
+                    "logical_elements": sum(group.elements for group in groups),
+                    "padded_elements": sum(group.padded for group in groups),
+                    "fp32_extra_bytes_per_gather": sum(group.fp32_extra_bytes for group in groups),
+                }
+                for name, groups in (
+                    ("dense", [unit.dense for unit in selected.stage.weights.units]),
+                    ("experts", [unit.experts for unit in selected.stage.weights.units]),
+                )
+                if any(group.elements for group in groups)
+            },
         },
         "memory_access": _totals(profiles, selected, "access", "step_bytes"),
     }

@@ -8,13 +8,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
+
+from .structure import Projections
+from .weights import StageWeights, weight_layout
 
 if TYPE_CHECKING:
     from torchtitan_simulator.config import SimulationConfig
 
     from .attention import Batch
-    from .structure import Block, ModelStructure
+    from .structure import Block, ModelStructure, Parameter
 
 
 def stage_config(s: SimulationConfig) -> SimulationConfig:
@@ -88,52 +92,51 @@ class Mesh:
     def local_experts(self, total: int) -> int:
         return total // (self.ep if self.ep > 1 else self.tp)
 
-    def persistent(self, dense: int, experts: int) -> int:
-        # EP * EFSDP == TP * FSDP. Round once for the logical parameter budget.
-        return (dense + experts // self.tp + self.fsdp - 1) // self.fsdp
-
     def stages(self, depth: int) -> list[range]:
         width, extra = divmod(depth, self.pp)
         edges = [i * width + min(i, extra) for i in range(self.pp + 1)]
         return [range(edges[i], edges[i + 1]) for i in range(self.pp)]
 
 
-def _local_block(block: Block, dim: int, mesh: Mesh) -> Block:
-    a, m, tp = block.attention, block.matrices, mesh.tp
-    # wq_a and the shared KV projection stay replicated. wo_a/wo_b, wq_b,
-    # the absorbed MLA matrices and the per-head sinks belong to local heads.
-    replicated = dim * (a.q_rank + a.qk)
-    attention = replicated + (m.attention - replicated) // tp
-    index_q = a.q_rank * a.index_heads * a.index_dim if a.nope and a.owns_index else 0
-    router = dim * block.experts
-    sink = 0 if a.nope else a.heads
-    sharded = m.attention - replicated + m.absorption + sink + index_q + m.ffn - router
-    # Leave the routed inventory global for the EP/EFSDP overlay. A replicated
-    # router consumes sequence-sharded rows when EP dispatch is enabled.
-    projections = replace(
-        m,
-        attention=attention,
-        absorption=m.absorption // tp,
-        indexer=m.indexer - index_q + index_q // tp,
-        ffn=(m.ffn - router) // tp + (router // tp if mesh.ep > 1 else router),
-    )
+def _partition(p: Parameter, tp: int) -> Parameter:
+    # Expert matrices stay global until EP or expert TP is applied by weight_layout.
+    if p.tp_axis is None or p.role == "experts":
+        return p
+    shape = list(p.shape)
+    if shape[p.tp_axis] % tp:
+        raise ValueError(f"{p.name} axis {p.tp_axis} is not divisible by tensor_parallel_degree")
+    shape[p.tp_axis] //= tp
+    return replace(p, shape=tuple(shape))
+
+
+def _local_block(block: Block, mesh: Mesh) -> Block:
+    params = tuple(_partition(p, mesh.tp) for p in block.parameters)
+    projections = Projections.count(params)
+    # Under EP the replicated router only receives the sequence-local rows.
+    if mesh.ep > 1 and block.experts:
+        router = sum(p.elements for p in params if p.name.startswith("moe.router."))
+        projections = replace(projections, ffn=projections.ffn - router + router // mesh.tp)
     return replace(
         block,
-        attention=replace(a, heads=a.heads // tp),
+        attention=replace(block.attention, heads=block.attention.heads // mesh.tp),
+        parameters=params,
         matrices=projections,
-        params=block.params - sharded + sharded // tp,
+        params=sum(p.elements for p in params),
     )
 
 
 def tensor_partition(g: ModelStructure, mesh: Mesh) -> ModelStructure:
     if mesh.tp == 1:
         return g
+    root = tuple(_partition(p, mesh.tp) for p in g.root)
+    embedding = sum(p.elements for p in root if p.name == "tok_embeddings.weight")
     return replace(
         g,
-        embedding_params=g.embedding_params // mesh.tp,
-        head_params=g.head_params - g.lm_head + g.lm_head // mesh.tp,
+        root=root,
+        embedding_params=embedding,
+        head_params=sum(p.elements for p in root) - embedding,
         lm_head=g.lm_head // mesh.tp,
-        layers=tuple(_local_block(block, g.dim, mesh) for block in g.layers),
+        layers=tuple(_local_block(block, mesh) for block in g.layers),
     )
 
 
@@ -144,6 +147,10 @@ class Stage:
     batch: Batch
     index: int
     indices: range
+
+    @cached_property
+    def weights(self) -> StageWeights:
+        return weight_layout(self)
 
     @property
     def live(self) -> int:

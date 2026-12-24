@@ -81,3 +81,24 @@ def layer(g: ModelStructure, b: Batch, index: int) -> Layer:
     workspace = max(attn.saved_bytes - retained, ffn.saved_bytes, gate) + mhc_saved
     saved = attn.saved_bytes + ffn.saved_bytes + gate + mhc_saved - retained
     return Layer(attn, ffn, block.params, forward, boundary + retained, saved, workspace, block.hash_table_bytes)
+
+
+def vector_work(g: ModelStructure, b: Batch, index: int, layer: Layer) -> dict[str, tuple[int, int]]:
+    """Leading scalar operations (forward, backward), excluding reductions of order one per row."""
+    block = g.layers[index]
+    a = block.attention
+    # Count the two residual RMSNorms on local tokens and the latent norms on gathered tokens.
+    norm = 2 * (b.tokens // b.tp) * g.dim + b.tokens * (a.q_rank + a.value)
+    if not a.nope and not a.hierarchical:
+        norm += b.tokens * a.heads * a.qk
+    positions = layer.attention.pairs * a.heads
+    # Main query, shared key and, for compressed attention, inverse rotation on O.
+    rope = b.tokens * a.rope * (1 + (1 if a.nope else 2) * a.heads)
+    width = block.top_k * block.width + block.shared_width if block.experts else block.width
+    gated = b.tokens * width // b.tp
+    return {
+        "rms_norm": (4 * norm, 8 * norm),
+        "softmax": (5 * positions, 4 * positions),
+        "rope": (3 * rope, 3 * rope),
+        "swiglu": (5 * gated, 8 * gated),
+    }

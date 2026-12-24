@@ -29,7 +29,12 @@ def test_pro_training_matches_causal_pairs_and_native_parameter_count():
     compute = result["compute"]
     assert compute["forward_components_per_rank_microbatch"]["attention_qk_pv"] == qk_pv
     assert compute["forward_components_per_rank_microbatch"]["indexer_scores"] == index_scores
-    assert compute["step_global_range"][0] == 3 * compute["forward_per_rank_microbatch"] * 64
+    # Only the 30 CSA indexers detach x and qr. The main compressor still returns dX.
+    index_weights = 64 * (1536 * 128 + 7168) + 2 * 256 * 7168
+    detached_dx = 30 * 2 * 4224 * index_weights
+    unselected = 30 * 4 * 64 * 128 * sum(max(0, t // 4 - 1024) for t in range(1, 4225))
+    useful = 3 * compute["forward_per_rank_microbatch"] - detached_dx - unselected
+    assert compute["step_global_range"][0] == useful * 64
     memory = result["memory"]
     # Independent sum(model.parameters()) for the native model constructed on Meta.
     assert memory["parameters_global"] == 1_572_997_179_491
@@ -208,8 +213,10 @@ def test_glm_shared_index_storage_is_charged_only_once(checkpoint):
         return analyze({**config, "model_overrides": {**overrides, "index_topk": k}})
 
     first, second = report(1024), report(2048)
-    for phase in ("forward_peak_bytes", "backward_peak_bytes"):
-        assert second["memory"][phase] - first["memory"][phase] == 8 * 1024 * 4
+    # The optimizer may dominate the whole step. Check the two consumers directly.
+    for phase in ("forward.decoder", "backward.DSA"):
+        delta = second["memory"]["peak_bytes_by_feature"][phase] - first["memory"]["peak_bytes_by_feature"][phase]
+        assert delta == 8 * 1024 * 4
     assert first["compute"] == second["compute"]
     assert first["indexer_per_rank_microbatch"] == {
         "selected_pairs_before_heads": 36,
@@ -259,9 +266,41 @@ def test_v4_score_slots_contribute_to_saved_and_backward_workspace():
                 "seq_len": 16,
                 "model_overrides": {"n_layers": 1, "compress_ratios": [4], "index_topk": k},
             }
-        )["memory"]["backward_peak_bytes"]
+        )["memory"]["peak_bytes_by_feature"]["backward.CSA"]
 
     # One int32 index, FP32 score and FP32 score gradient per token.
     # The native selector keeps all slots even beyond the four completed keys.
     assert backward_peak(2) - backward_peak(1) == 3 * 16 * 4
     assert backward_peak(5) - backward_peak(4) == 3 * 16 * 4
+
+
+def test_execution_work_counts_rebuild_once_and_rotations_for_each_replay():
+    task = {
+        "config": "deepseek_v3_2_smoke",
+        "seq_len": 8,
+        "global_batch_size": 3,
+        "activation_checkpoint_mode": "selective",
+    }
+    report = analyze(task)
+    c = report["compute"]
+    # Both layers own their index, with four 16-wide heads and one key.
+    rotation = 2 * 2 * 8 * (4 + 1) * 16**2
+    qk = 2 * 2 * 36 * 4 * 24
+    assert c["backward_qk_rebuild_per_rank_microbatch"] == qk
+    for j in (0, 1):
+        extra = c["execution_matrix_step_global_range"][j] - c["step_global_range"][j]
+        assert extra == 3 * (qk + (2 + j) * rotation)
+    vector = report["vector_operations"]
+    assert vector["forward_per_rank_microbatch"]["softmax"] == 5 * 2 * 36 * 4
+    assert vector["backward_per_rank_microbatch"]["rope"] == 3 * 2 * 8 * 5 * 8
+    assert vector["step_global_range"][1] - vector["step_global_range"][0] == (
+        3 * sum(vector["forward_per_rank_microbatch"].values())
+    )
+
+
+def test_v4_projection_backward_skips_detached_inputs_even_without_topk_truncation():
+    task = {"config": "deepseek_v4_pro", "seq_len": 8, "model_overrides": {"n_layers": 1, "compress_ratios": [4]}}
+    c = analyze(task)["compute"]
+    # 8 input rows to the query, scalar head weights and two overlapping compressor projections.
+    detached = 2 * 8 * (1536 * 8192 + 7168 * 64 + 2 * 7168 * 256)
+    assert 2 * c["forward_per_rank_microbatch"] - c["backward_per_rank_microbatch_estimate"] == detached
