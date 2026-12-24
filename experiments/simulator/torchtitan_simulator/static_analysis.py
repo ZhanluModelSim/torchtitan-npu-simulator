@@ -13,11 +13,10 @@ from typing import TYPE_CHECKING, Literal
 
 from torchtitan_simulator.config import SimulationConfig
 from torchtitan_simulator.model_overrides import ModelOverrides, MoEOverrides
-from torchtitan_simulator.static_features.attention import Batch, indexer_work
-from torchtitan_simulator.static_features.decoder import layer
 from torchtitan_simulator.static_features.extractor import from_meta
 from torchtitan_simulator.static_features.geometry import from_config
-from torchtitan_simulator.static_features.memory import memory
+from torchtitan_simulator.static_features.parallel import stage_config
+from torchtitan_simulator.static_features.report import distributed
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,6 +35,9 @@ def _parse(config: Mapping[str, object]) -> SimulationConfig:
         "data_parallel_replicate_degree",
         "data_parallel_shard_degree",
         "expert_parallel_degree",
+        "tensor_parallel_degree",
+        "context_parallel_degree",
+        "pipeline_parallel_degree",
         "local_batch_size",
         "global_batch_size",
         "seq_len",
@@ -71,7 +73,6 @@ def _parse(config: Mapping[str, object]) -> SimulationConfig:
         except TypeError as exc:
             raise ValueError(f"Invalid model_overrides: {exc}") from exc
     s = SimulationConfig(**options)  # type: ignore[arg-type]
-    s.validate()
     if s.optimizer_name not in (None, "AdamW"):
         raise ValueError("Static training supports AdamW")
     if s.training_dtype not in (None, "float32"):
@@ -83,6 +84,7 @@ Source = Literal["auto", "config", "meta"]
 
 
 def _structure(s: SimulationConfig, source: Source) -> ModelStructure:
+    s = stage_config(s)
     if source == "auto":
         source = "meta" if s.config.startswith("deepseek_v4_1_") or s.config == "deepseek_v4_pro_20t" else "config"
     if source == "config":
@@ -101,31 +103,14 @@ def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[st
     """Analyze one training step using native declarations or a constructor-only Meta traversal."""
     s = _parse(config)
     g = _structure(s, source)
-    if any(block.experts % s.expert_parallel_degree for block in g.layers):
-        raise ValueError("Routed experts must divide evenly across the expert parallel ranks")
-    if g.hierarchical and any(block.attention.ratio and s.seq_len % block.attention.ratio for block in g.layers):
-        raise ValueError("seq_len must be divisible by the native compressor ratio")
-    batch = s.local_batch_size or 1
-    dp = s.world_size  # TP, PP and CP are 1 in the supported training layout.
-    shard = dp // s.data_parallel_replicate_degree
-    global_batch = s.global_batch_size or batch * dp
-    if global_batch % (batch * dp):
-        raise ValueError("global_batch_size must be a multiple of local_batch_size * data_parallel_degree")
-    ga = global_batch // (batch * dp)
-    element_bytes = 4 if s.mixed_precision_param == "float32" else 2
-    b = Batch(batch, s.seq_len, element_bytes)
-    layers = [layer(g, b, i) for i in range(len(g.layers))]
-    parts: Counter[str] = Counter()
+    report = distributed(s, g)
     features: Counter[str] = Counter()
-    for block in layers:
-        parts.update(block.forward)
+    for block in g.layers:
         features[block.attention.kind] += 1
-        features[block.ffn.kind] += 1
-    block_flops = parts.total()
+        features["moe" if block.experts else "dense_ffn"] += 1
     specs = [block.attention for block in g.layers]
     features["indexer"] = sum(a.owns_index for a in specs)
     ratios = {} if g.dsa else dict(sorted(Counter(a.ratio for a in specs).items()))
-    parts["lm_head_and_hc_head" if g.hc_head else "lm_head"] = 2 * b.tokens * (g.lm_head + g.hc_head)
     chunks_note = "gcd(8, sequence length) loss chunks" if g.dsa else "8 token chunks for loss"
     if not g.dsa:
         features["mhc"] = sum(bool(block.matrices.mhc) for block in g.layers)
@@ -151,41 +136,23 @@ def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[st
         )
     else:
         backward_note = "Backward matrix FLOPs approximated as twice forward."
-    fwd = parts.total()
-    backward = 2 * fwd + sum(block.attention.backward_adjustment for block in layers)
-    replay_min = block_flops if s.activation_checkpoint_mode == "full" else 0
-    replay_max = 0 if s.activation_checkpoint_mode == "none" else block_flops
-
-    def estimate(checkpointed: bool) -> dict[str, int]:
-        return memory(layers, g, b, ep=s.expert_parallel_degree, ga=ga, shard=shard, checkpointed=checkpointed)
-
-    mem_max = estimate(s.activation_checkpoint_mode == "full")
-    mem_min = estimate(True) if s.activation_checkpoint_mode == "selective" else mem_max
     return {
         "scene": "training",
         "model": s.config,
-        "q_shape_bshd_per_rank": [batch, s.seq_len, specs[0].heads, specs[0].qk],
-        "shared_kv_shape_bshd_per_rank": [batch, s.seq_len, 1, specs[0].qk],
         "layer_counts_by_compression_ratio": ratios,
         "layers_by_feature": dict(features),
-        "attention_pairs_per_rank_before_heads": sum(block.attention.pairs for block in layers),
-        "indexer_pairs_per_rank_before_heads": sum(block.attention.index_pairs for block in layers),
-        "indexer_per_rank_microbatch": indexer_work(g, b, [block.attention for block in layers]),
-        "global_batch_size": global_batch,
-        "gradient_accumulation": ga,
-        "compute": {
-            "unit": "FLOPs",
-            "forward_components_per_rank_microbatch": dict(parts),
-            "forward_per_rank_microbatch": fwd,
-            "backward_per_rank_microbatch_estimate": backward,
-            "recompute_per_rank_microbatch_range": [replay_min, replay_max],
-            "step_global_range": [(fwd + backward + value) * ga * dp for value in (replay_min, replay_max)],
-        },
-        "memory": {
-            **mem_max,
-            "peak_bytes_per_rank_range": [mem_min["peak_bytes_per_rank"], mem_max["peak_bytes_per_rank"]],
-        },
+        **report,
         "assumptions": [
+            "Per-rank fields select logical_rank. Global FLOPs include replicated arithmetic. "
+            "Rank groups assume balanced routing and contiguous CP slabs.",
+            "PP is analytical only: contiguous balanced layers, embedding first, loss last. "
+            "No native PP execution or replay is implied.",
+            "Communication counts logical off-rank sends, excluding self. Ring collectives, balanced EP, "
+            "gradient sync per backward or once per PP schedule, and gathers per native reshard policy. "
+            "Excludes protocol metadata, minor reductions and host-device transfers. "
+            "Engram lookup assumes distinct IDs.",
+            "Memory access counts weight passes, retained activation reads/writes, gradient writes and AdamW state IO. "
+            "Excludes cache effects, communication and intermediate kernel IO.",
             "One causal document per sequence. Useful MAC=2 FLOPs. MoE routing is balanced across ranks.",
             f"{backward_note} Excludes softmax/norm/RoPE/Sinkhorn, "
             "elementwise, optimizer, communication and fused-kernel internal recompute.",
@@ -193,7 +160,7 @@ def analyze(config: Mapping[str, object], *, source: Source = "auto") -> dict[st
             "Selective checkpointing range spans retaining layer intermediates through whole-block replay; "
             "reported peak uses the higher storage scenario.",
             "Per-rank major-tensor estimate with FP32 parameters/gradients/AdamW moments, fused sparse attention, "
-            f"one gathered unit, {chunks_note} and one active microbatch. Excludes allocator reserve, "
-            "kernel-specific scratch, communication staging, cast temporaries and prefetch overlap.",
+            f"gathered units per reshard policy, {chunks_note} and non-interleaved 1F1B. "
+            "Excludes allocator reserve, kernel scratch, communication buffers, casts and prefetch overlap.",
         ],
     }

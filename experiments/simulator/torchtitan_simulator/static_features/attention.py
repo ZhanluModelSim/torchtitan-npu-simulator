@@ -19,17 +19,24 @@ class Batch:
     size: int
     seq: int
     element_bytes: int
+    tp: int = 1
+    cp: int = 1
+    ep: int = 1
+    offset: int = 0
 
     @property
     def tokens(self) -> int:
         return self.size * self.seq
 
     def pairs(self, group: int = 1, cap: int | None = None) -> int:
-        """Sum min(floor(t/group), cap) for t=1..seq without building a mask."""
-        prefix = self.seq if cap is None else min(self.seq, cap * group)
-        blocks, tail = divmod(prefix, group)
-        count = group * blocks * (blocks - 1) // 2 + blocks * (tail + 1)
-        return self.size * (count + (self.seq - prefix) * (cap or 0))
+        """Subtract causal prefixes for this contiguous CP query interval."""
+
+        def prefix(end: int) -> int:
+            length = end if cap is None else min(end, cap * group)
+            blocks, tail = divmod(length, group)
+            return group * blocks * (blocks - 1) // 2 + blocks * (tail + 1) + (end - length) * (cap or 0)
+
+        return self.size * (prefix(self.offset + self.seq) - prefix(self.offset))
 
 
 @dataclass(frozen=True)
@@ -60,33 +67,31 @@ def compressed(block: Block, b: Batch, index: int) -> Attention:
     pairs = b.pairs(cap=a.window) + pooled
     candidates = b.pairs(a.ratio) if a.owns_index else 0
     rows = b.size * (b.seq // a.ratio) if a.kv_source == index else 0
+    carry = b.size * 4 if b.offset and a.ratio == 4 and not a.hierarchical else 0
     index_proj = 2 * (t * m.indexer + rows * m.pooled_key)
     forward = {
         "attention_projections": 2 * t * m.attention,
         "attention_qk_pv": _scores(pairs, a.heads, width + a.value),
-        "compressor_and_index_projections": 2 * t * m.compressor + index_proj,
+        "compressor_and_index_projections": 2 * (t + carry) * m.compressor + index_proj,
         "indexer_scores": _scores(candidates, a.index_heads, a.index_dim),
     }
     # Fused attention retains low-rank Q, Q, shared KV, O and FP32 row LSE.
     saved = t * (a.q_rank + 2 * a.heads * width + width) * b.element_bytes + t * a.heads * 4
-    kv_bytes = rows * width * b.element_bytes
+    kv_bytes = rows * b.cp * width * b.element_bytes
+    saved += b.size * min(b.offset, a.window - 1) * width * b.element_bytes
     adjustment = selection = 0
     if a.owns_index:
-        slots = a.topk if a.hierarchical else min(b.seq // a.ratio, a.topk)
-        # V4 budgets one FP32 score per effective slot, including its backward workspace.
-        # The hierarchical backend additionally retains a separate int32 selection table.
-        score_bytes = t * slots * 4
-        saved += t * a.index_heads * a.index_dim * b.element_bytes + score_bytes
+        # Both fused selectors retain fixed-width int32 indices, FP32 scores
+        # and head weights, plus the gathered index keys (once at their source).
+        selection = t * a.topk * 4
+        saved += t * a.index_heads * (a.index_dim * b.element_bytes + 4) + 2 * selection
+        kv_bytes += rows * b.cp * a.index_dim * b.element_bytes
         if a.hierarchical:
-            selection = t * slots * 4
             # The native hierarchical indexer detaches x, qr and pooled latent.
             # Only selected logits require Q/K gradients. All consumers share the scores.
             adjustment = 2 * (_scores(pooled, a.index_heads, a.index_dim) - forward["indexer_scores"]) - index_proj
-            kv_bytes += rows * a.index_dim * b.element_bytes
-            saved += selection + t * a.index_heads * 4  # int32 indices and FP32 index head weights.
-    kind = "CSA" if indexed else "HCA" if a.kv_source is not None else "SWA"
     return Attention(
-        kind,
+        a.kind,
         forward,
         saved + kv_bytes,
         pairs,
@@ -109,9 +114,9 @@ def sparse_mla(block: Block, b: Batch) -> Attention:
         "attention_qk_pv": _scores(pairs, h, a.qk + a.value),
     }
     # Latent Q, shared KV and O, inputs to both batched linears, row max and sum.
-    saved = t * b.element_bytes * (a.q_rank + h * (a.nope + a.qk + a.value + a.output) + a.qk) + 8 * t * h
+    saved = t * b.element_bytes * (a.q_rank + h * (a.nope + a.qk + a.value + a.output) + b.cp * a.qk) + 8 * t * h
     if not a.owns_index:
-        return Attention("DSA", forward, saved, pairs, 0)
+        return Attention(a.kind, forward, saved, pairs, 0)
 
     ih, width = a.index_heads, a.index_dim
     candidates = b.pairs()
@@ -123,8 +128,8 @@ def sparse_mla(block: Block, b: Batch) -> Attention:
     adjustment = auxiliary - forward["indexer_projections"] - 2 * forward["indexer_scores"]
     # The fused indexer allocates top-k slots even for a short causal prefix.
     selection = 4 * t * a.topk
-    saved += t * b.element_bytes * (ih * width + width + ih) + selection
-    return Attention("DSA", forward, saved, pairs, candidates, pairs, adjustment, selection)
+    saved += t * b.element_bytes * (ih * width + b.cp * width + ih) + selection
+    return Attention(a.kind, forward, saved, pairs, candidates, pairs, adjustment, selection)
 
 
 def indexer_work(g: ModelStructure, b: Batch, layers: list[Attention]) -> dict[str, int]:

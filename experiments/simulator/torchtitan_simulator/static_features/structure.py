@@ -31,6 +31,7 @@ class AttentionSpec:
     q_rank: int
     qk: int
     value: int
+    groups: int = 1
     window: int = 0
     ratio: int = 0
     # DSA contracts Q_nope before attention and expands latent O afterwards.
@@ -45,6 +46,14 @@ class AttentionSpec:
     # The logical candidate pool in the recipe. AscInnerIndexer scores the entire prefix.
     recipe_candidate_limit: int | None = None
     hierarchical: bool = False
+
+    @property
+    def kind(self) -> str:
+        if self.nope:
+            return "DSA"
+        if self.index_source is not None:
+            return "CSA"
+        return "HCA" if self.kv_source is not None else "SWA"
 
     @property
     def owns_index(self) -> bool:
@@ -77,6 +86,7 @@ class ModelStructure:
     lm_head: int
     hc_head: int
     layers: tuple[Block, ...]
+    fsdp_reshard_after_forward: str = "default"
 
     @property
     def dsa(self) -> bool:

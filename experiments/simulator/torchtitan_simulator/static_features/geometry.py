@@ -104,6 +104,7 @@ def _compressed(g: V4Geometry, i: int) -> tuple[AttentionSpec, Projections, int]
     indexer = (q * g.index_head_dim + g.dim) * g.index_n_heads if ratio == 4 else 0
     spec = AttentionSpec(
         heads=heads,
+        groups=g.n_groups,
         q_rank=q,
         qk=hd,
         value=hd,
@@ -202,4 +203,5 @@ def from_config(name: str, overrides: ModelOverrides | None) -> ModelStructure:
         lm_head=head,
         hc_head=hc_head,
         layers=tuple(blocks),
+        fsdp_reshard_after_forward="always" if isinstance(g, V4Geometry) else "default",
     )

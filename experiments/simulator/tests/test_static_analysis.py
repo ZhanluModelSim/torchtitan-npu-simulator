@@ -261,5 +261,7 @@ def test_v4_score_slots_contribute_to_saved_and_backward_workspace():
             }
         )["memory"]["backward_peak_bytes"]
 
-    # One extra FP32 score and one extra FP32 score gradient per token.
-    assert backward_peak(2) - backward_peak(1) == 2 * 16 * 4
+    # One int32 index, FP32 score and FP32 score gradient per token.
+    # The native selector keeps all slots even beyond the four completed keys.
+    assert backward_peak(2) - backward_peak(1) == 3 * 16 * 4
+    assert backward_peak(5) - backward_peak(4) == 3 * 16 * 4

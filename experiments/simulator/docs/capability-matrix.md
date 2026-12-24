@@ -48,7 +48,7 @@
 | 能力 | 当前范围和边界 | 实现／验证入口 |
 | --- | --- | --- |
 | storage 生命周期 | tensor/storage/generation 分开，alias/mutation、真实保存值、原生所有权；候选通知不替代释放确认 | [test_saved_tensor_identity.py](../tests/capture/test_saved_tensor_identity.py)、[test_storage_lifetime_capture.py](../tests/test_storage_lifetime_capture.py) |
-| 无图静态分析 | DeepSeek V4、V4.1 文本模型、V3.2 和 GLM-5.2，支持 Meta 结构遍历、原生几何覆写、KV 与索引复用、主机表单列、BF16/FP32 计算、每卡 F/B/O 主要张量峰值、DP 与 EP | [说明](steady-state-memory.md#无图静态分析)、[公式测试](../tests/test_static_analysis.py)、[原生结构对照](../tests/test_static_native_geometry.py) |
+| 无图静态分析 | DeepSeek V4、V4.1 文本模型、V3.2 和 GLM-5.2，支持 Meta 结构遍历、原生几何覆写、KV 与索引复用、主机表单列、BF16/FP32 计算、每卡 F/B/O 主要张量峰值、DP/FSDP、TP、CP、EP 和静态 PP 分段及通信量，V4.1 限 TP1 | [说明](steady-state-memory.md#无图静态分析)、[公式测试](../tests/test_static_analysis.py)、[原生结构对照](../tests/test_static_native_geometry.py) |
 | FSDP full/shard 驻留 | 实际 AG staging、full allocation、wait/reshard/finalize 区间；不按 Python view 是否存活推断设备驻留 | [test_fsdp_residency.py](../tests/capture/test_fsdp_residency.py)、[内存测试](../tests/memory/) |
 | 稳态状态预算 | 实际本地 optimizer state 去重；四个峰值、权重与状态独立大小；预热后初始状态与 Muon runtime 常驻工作缓冲均计入 | [稳态内存](steady-state-memory.md)、[test_optimizer_state.py](../tests/memory/test_optimizer_state.py) |
 | 激活卸载 | 独立开关；逐层 payload、H2D/D2H/等待和派生静态驻留；head/层外值保留，晚 producer 保守处理；不执行真实 copy | [激活卸载](activation-offload-design.md)、[test_activation_transfers.py](../tests/capture/test_activation_transfers.py) |

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from .structure import AttentionSpec, Block, ModelStructure, Projections
@@ -101,6 +102,7 @@ def _attention(a: Any, previous: list[Block]) -> AttentionSpec:
             mode, index_source = "full", layer
     return AttentionSpec(
         heads=a.n_heads,
+        groups=getattr(a, "n_groups", 1),
         q_rank=a.q_lora_rank,
         qk=a.head_dim,
         value=a.head_dim,
@@ -165,6 +167,8 @@ def _describe(cfg: Any, model: Any) -> ModelStructure:
         a = _attention(block.attention, blocks)
         if a.hierarchical and a.owns_index:
             selector = modules[f"layers.{i}.attention.indexer.inner_indexer"]
+            if type(selector).__name__ == "CPIndexer":
+                selector = selector.inner
             if type(selector).__name__ != "AscInnerIndexer" or selector.index_topk != a.topk:
                 raise ValueError(f"Unsupported hierarchical selection at layers.{i}")
         moe = getattr(block, "moe", None)
@@ -224,4 +228,6 @@ def from_meta(simulation: SimulationConfig) -> ModelStructure:
         # needs only constructors and never enters the capture/autograd runtime.
         with torch.device("meta"):
             model = cfg.build()
-        return _describe(cfg, model)
+        return replace(
+            _describe(cfg, model), fsdp_reshard_after_forward=prepared.trainer.parallelism.fsdp_reshard_after_forward
+        )

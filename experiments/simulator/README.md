@@ -101,7 +101,7 @@ Fast Weights 虚拟融合与 Engram 预取可以独立配置。在上面的训�
 
 动态阈值控制器保留原计算。分布式 Meta 按平均激活数轮转分配专家，沿用[EP 交换](docs/ep-single-transport.md)的全组 split 规则。每条派发行携带一个通道组数，返回时只传专家输出。普通参数和专家存储均为 FP32，专家 gate、up、down 使用 BF16 全宽 GMM，激活按每条路由的通道前缀掩码处理。该方案包含未激活通道的矩阵计算。均衡路由仅供模拟，无法反映数据相关的专家倾斜。序列很短时各 rank 从相同的首个专家开始分配，可能造成空收包。捕获成功仅表示生成了训练负载，实际性能和可部署性还需要下游验证。
 
-DeepSeek V4、V4.1 文本模型、V3.2 和 GLM-5.2 支持从原生训练配置估算前向、反向、重算 FLOPs 和单卡主要张量峰值。静态分析可在 Meta 设备上遍历模型结构，全程无需执行训练步或抓图。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
+DeepSeek V4、V4.1 文本模型、V3.2 和 GLM-5.2 支持从原生训练配置估算前向、反向、重算 FLOPs、各卡主要张量峰值和跨卡通信量。静态分析可在 Meta 设备上遍历模型结构，全程无需执行训练步或抓图。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
 
 推荐 shell 入口为 `python -m torchtitan_simulator`。`--build-only` 仅构建模型，不能替代 F/B/O、梯度、通信或内存验收。Python 调用示例见[同进程接入](docs/upstream-integration.md)。
 

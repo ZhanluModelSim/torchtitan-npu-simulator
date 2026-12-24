@@ -27,10 +27,12 @@ class FeedForward:
 def _ffn(block: Block, b: Batch, dim: int) -> FeedForward:
     m = block.matrices
     if not block.experts:
-        return FeedForward("dense_ffn", 0, 2 * b.tokens * m.ffn, 2 * b.tokens * block.width * b.element_bytes)
+        return FeedForward("dense_ffn", 0, 2 * b.tokens * m.ffn, 2 * b.tokens * block.width * b.element_bytes // b.tp)
     # Only top_k experts are active on a row. All routed weights remain resident.
-    active = m.ffn + m.experts // block.experts * block.top_k
-    saved = b.tokens * b.element_bytes * (block.top_k * dim + 2 * (block.top_k * block.width + block.shared_width))
+    active = m.ffn + m.experts // block.experts * block.top_k // b.tp
+    dispatched = b.tokens // b.tp if b.ep > 1 else b.tokens
+    intermediate = 2 * b.tokens * (block.top_k * block.width + block.shared_width) // b.tp
+    saved = b.element_bytes * (dispatched * block.top_k * dim + intermediate)
     return FeedForward("moe", m.experts, 2 * b.tokens * active, saved)
 
 
@@ -52,15 +54,16 @@ def layer(g: ModelStructure, b: Batch, index: int) -> Layer:
     ffn = _ffn(block, b, g.dim)
     attn = sparse_mla(block, b) if block.attention.nope else compressed(block, b, index)
     forward = {ffn.kind: ffn.flops, **attn.forward}
-    boundary = b.tokens * g.dim * g.streams * b.element_bytes
+    local_tokens = b.tokens // b.tp
+    boundary = local_tokens * g.dim * g.streams * b.element_bytes
     if m.mhc:
-        forward["mhc_projections"] = 2 * b.tokens * m.mhc
+        forward["mhc_projections"] = 2 * local_tokens * m.mhc
     # Each unfused mHC projection retains an FP32 input for its weight gradient.
     # An FP32 first input aliases the layer boundary unless Engram has transformed it.
     mhc_inputs = block.fp32_mhc_inputs
     if mhc_inputs and b.element_bytes == 4 and not m.engram_gate:
         mhc_inputs -= 1
-    mhc_saved = mhc_inputs * b.tokens * g.dim * g.streams * 4
+    mhc_saved = mhc_inputs * local_tokens * g.dim * g.streams * 4
     gate = 0
     if m.engram_gate:
         forward["engram_gate"] = 2 * b.tokens * m.engram_gate
