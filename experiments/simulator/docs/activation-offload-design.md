@@ -25,6 +25,21 @@
 
 `capture/activation_transfers.py` 在捕获、内存分析和 FSDP 通信投影之后构造执行视图，不修改 `captured_workload`。内部计划由现有保存候选、storage 身份和真实 producer 生成。`memory/activation_transfer_budget.py` 消费同一计划，构造静态缓冲区预算。
 
+### 显式三态策略
+
+`SimulationConfig.activation_policy` 支持把决策结果映射到原生机制，不经过平台图手术：
+
+```python
+{
+    "actions": [
+        {"action": "offload", "op": "aten.mm.default", "layer": "layers.0", "occurrences": [1, 3]},
+        {"action": "retain", "op": "aten.mm.default", "layer": "layers.0", "occurrences": [2]},
+    ]
+}
+```
+
+`offload` 和 `retain` 都由 native SAC 保存；前者进入本文件的 activation transfer plan，后者留在 HBM。`recompute` 不保存，由原生 SAC 重放。occurrence 是 1-based 的层内 forward dispatch 计数。显式策略插件直接投影匹配的 producer outputs，避免依赖 SAC cache 是否穿过 saved-tensor hooks。
+
 - 按 `comp_type=F/B` 划分阶段，不能将 F 内 `phase=backward` 的分块 head 当成 B 预取窗口。根据已观察到的模块作用域形成计算块；当前要求同一层在各阶段只有一个连续块，有重入时明确拒绝。重计算与该层正常反向属于同一消费块。
 - 层边界取完整 DAG 可达关系上的入口／出口前沿：中间隔有通信、wait 或隐藏 FSDP 节点时，仍保持原始因果关系。不能把捕获序号直接转换成全串行依赖。入口／出口前沿在依赖序（Kahn 序）上计算：先按选中节点的邻居传播出 `[首,末]` 序号窗口内的可达节点，再把前沿映射到对应方向的依赖闭包；因序号窗口内传播不会在两个选中节点之间断路，该闭包等价于旧 contracted-frontier 计算。
 - 原生 FSDP wait 携带的跨捕获事件（预热或上一步已触发的 reshard 事件）不再记录空前沿 `simulator.stream_wait` join：空前沿会把等待流锚定到当前计算前沿，使预取 AllGather 串行到上一单元计算之后（300B 实测前向 AG 385/386 exposed）。`MetaDeviceModule.stale_event_waits_skipped` 计数器记录被跳过的 join，捕获审计可见。
