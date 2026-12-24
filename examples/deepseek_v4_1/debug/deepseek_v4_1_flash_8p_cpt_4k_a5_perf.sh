@@ -24,7 +24,7 @@ MUON_SWAP_RESIDENT_GROUPS="${MUON_SWAP_RESIDENT_GROUPS:-4}"
 export OPTIMIZER_OVERRIDES="${OPTIMIZER_OVERRIDES-torchtitan_npu.override.common.optimizer.swap_optimizer={\"muon_swap_resident_groups\":${MUON_SWAP_RESIDENT_GROUPS}}}"
 
 # Activation Checkpoint strategy (allowed: selective | full | memory-budget | none).
-AC_MODE="${AC_MODE:-selective}"
+export AC_MODE="${AC_MODE:-selective}"
 
 SAC_SAVE_OP_EDITS=(
     -torch.ops.aten.mm.default
@@ -67,14 +67,16 @@ fi
 PERF_ARGS=(
     --debug.moe-force-load-balance
     --parallelism.fsdp-reshard-after-forward default
+    --training.no-fsdp-keep-unsharded-across-ga
+    --training.no-enable-activation-offload
+    --training.novaswap-pinned-cache-gb 0
     --extension.quantization.all-to-all-quant-format mxfp8
 )
 
 export LOG_PREFIX="${LOG_PREFIX:-deepseek_v4_1_flash_8p_cpt_4k_a5_perf}"
 
-# Tyro treats activation-checkpoint:<mode> (AC_MODE) as a subcommand: it must
-# follow all regular options and override targets.
+# deepseek_v4_1_flash_8p_cpt_4k_a5.sh appends activation-checkpoint:${AC_MODE}
+# as the final Tyro subcommand automatically.
 exec bash "${SCRIPT_DIR}/deepseek_v4_1_flash_8p_cpt_4k_a5.sh" \
     "${PERF_ARGS[@]}" \
-    "$@" \
-    activation-checkpoint:"${AC_MODE}"
+    "$@"

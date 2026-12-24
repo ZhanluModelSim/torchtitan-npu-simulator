@@ -96,6 +96,7 @@ class ActivationBoundaryOffload:
         self._prefetch_depth = resolved_prefetch_depth
         self._skip_last_layers = skip_last_layers
         self._patched_compiled: list[tuple[torch.nn.Module, Any]] = []
+        self._patched_compiled_ckpt_fns: list[tuple[CheckpointWrapper, Any]] = []
         self._generation = 0
         self._group_counter = 0
         self._active_group: _ActivationGroup | None = None
@@ -162,6 +163,9 @@ class ActivationBoundaryOffload:
                 if getattr(module, "_activation_boundary_offload", False):
                     delattr(module, "_activation_boundary_offload")
             self._patched_compiled.clear()
+            for module, orig_ckpt_fn in reversed(self._patched_compiled_ckpt_fns):
+                module.checkpoint_fn = orig_ckpt_fn
+            self._patched_compiled_ckpt_fns.clear()
             self._static_module_ptrs_cache.clear()
             self._active_static_ptrs = frozenset()
             self._closed = True
@@ -312,6 +316,9 @@ class ActivationBoundaryOffload:
         targets = self._collect_compiled_targets(model_parts)
         if not targets:
             raise ValueError("compiled activation offload requires at least one compiled transformer block")
+        supports_sac_hooks = (
+            self.selective and "respect_saved_tensors_hooks" in inspect.signature(checkpoint).parameters
+        )
         installed = 0
         for layer_idx, module in enumerate(targets):
             if getattr(module, "_activation_boundary_offload", False):
@@ -370,6 +377,10 @@ class ActivationBoundaryOffload:
                     self._attach_backward_prefetch(output)
                 return output
 
+            if supports_sac_hooks and not skip_offload and isinstance(module, CheckpointWrapper):
+                orig_ckpt_fn = module.checkpoint_fn
+                module.checkpoint_fn = partial(orig_ckpt_fn, respect_saved_tensors_hooks=True)
+                self._patched_compiled_ckpt_fns.append((module, orig_ckpt_fn))
             module._compiled_call_impl = wrapped_compiled_call
             module._activation_boundary_offload = True  # type: ignore[attr-defined]
             self._patched_compiled.append((module, orig_compiled))

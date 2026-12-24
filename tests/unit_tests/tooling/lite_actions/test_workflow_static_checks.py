@@ -137,9 +137,13 @@ def test_a5_launchers_carry_deepep_config_and_site_assets():
             f"{test.test_name}: no *_deepep CONFIG default in "
             f"{[str(path.relative_to(REPO_ROOT)) for path in chain]}")
         overrides = "\n".join(path.read_text(encoding="utf-8") for path in chain)
-        assert "token_dispatcher.asc_deepep" in overrides, (
-            f"{test.test_name}: a *_deepep CONFIG without the matching "
-            "token_dispatcher.asc_deepep override falls back to the reference dispatcher")
+        assert any(
+            dispatcher in overrides for dispatcher in ("token_dispatcher.asc_deepep", "token_dispatcher.asc_moonep")
+        ), (
+            f"{test.test_name}: a *_deepep CONFIG without a matching "
+            "token_dispatcher.asc_deepep / token_dispatcher.asc_moonep override "
+            "falls back to the reference dispatcher"
+        )
         for path in chain:
             text = path.read_text(encoding="utf-8")
             assert '--hf-assets-path "/' not in text, (

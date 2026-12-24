@@ -888,3 +888,59 @@ def test_compiled_static_param_ptr_cache_hits_and_invalidates_on_storage_change(
     manager.close()
     assert not manager._static_module_ptrs_cache
     assert not manager._active_static_ptrs
+
+
+def test_compiled_selective_enables_respect_saved_tensors_hooks_and_restores_on_close(offload_module):
+    """Compiled selective offload binds respect_saved_tensors_hooks=True on non-skipped CheckpointWrappers."""
+    from functools import partial
+
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, CheckpointWrapper
+
+    module, _ = offload_module
+
+    class _Block(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    def _make_model(num_layers: int = 3) -> nn.Module:
+        model = nn.Module()
+        layers = {}
+        for i in range(num_layers):
+            wrapper = CheckpointWrapper(_Block(), checkpoint_impl=CheckpointImpl.NO_REENTRANT)
+            wrapper._compiled_call_impl = lambda x: x  # type: ignore[attr-defined]
+            layers[str(i)] = wrapper
+        model.layers = nn.ModuleDict(layers)
+        return model
+
+    # Selective + compiled: non-skipped layers bind respect_saved_tensors_hooks=True,
+    # while skipped trailing layers remain untouched.
+    model = _make_model(3)
+    orig_fns = {k: m.checkpoint_fn for k, m in model.layers.items()}
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=True, compiled=True, skip_last_layers=1)
+    assert manager.install([model]) == 3
+
+    for k in ("0", "1"):
+        fn = model.layers[k].checkpoint_fn
+        assert isinstance(fn, partial)
+        expected_func = orig_fns[k].func if isinstance(orig_fns[k], partial) else orig_fns[k]
+        assert fn.func is expected_func
+        assert fn.keywords.get("respect_saved_tensors_hooks") is True
+    assert model.layers["2"].checkpoint_fn is orig_fns["2"]
+
+    manager.close()
+    for k in ("0", "1", "2"):
+        assert model.layers[k].checkpoint_fn is orig_fns[k]
+
+    # Non-selective + compiled: checkpoint_fn is never wrapped.
+    model_full = _make_model(2)
+    orig_full = {k: m.checkpoint_fn for k, m in model_full.layers.items()}
+    manager_full = module.ActivationBoundaryOffload(
+        min_tensor_bytes=1,
+        selective=False,
+        compiled=True,
+        skip_last_layers=0,
+    )
+    assert manager_full.install([model_full]) == 2
+    for k in ("0", "1"):
+        assert model_full.layers[k].checkpoint_fn is orig_full[k]
+    manager_full.close()
