@@ -25,7 +25,7 @@ from pathlib import Path
 
 # torchtitan-npu override: the runner consumes the case definition at runtime.
 from tests.integration_tests import OverrideDefinitions  # noqa: TC001
-from tests.integration_tests.a5 import build_a5_test_list
+from tests.integration_tests.a5 import apply_cold_start_timeout, build_a5_test_list
 from tests.integration_tests.deepseek_cp import build_deepseek_cp_test_list, build_deepseek_graph_cp_test_list
 from tests.integration_tests.deepseek_v4 import (
     build_deepseek_v4_checkpoint_resume_test_list,
@@ -670,6 +670,9 @@ def run_tests(
             log_print(f"No PR-selected case is runnable in {args.test_suite}")
             return
 
+    if getattr(args, "test_suite", None) == "a5":
+        runnable = apply_cold_start_timeout(runnable)
+
     failed_tests: list[tuple[str, str]] = []
 
     if parallel and runnable:
@@ -710,7 +713,11 @@ def run_tests(
         # behind it (Phase-2 full-suite canary: wall ~= sum of durations).
         # Threads blocked on the pool are cheap; the pool alone gates how
         # many training processes touch NPUs at once.
-        max_workers = max(1, len(scheduled))
+        # Keep deterministic FIFO order when no two cases can share the pool
+        # concurrently (e.g. 4-NPU A5 cases on a 4-NPU runner), so the
+        # cold-start timeout case always acquires the pool first.
+        can_overlap = len(scheduled) > 1 and min(t.ngpu for t in scheduled) * 2 <= len(pool_ids)
+        max_workers = len(scheduled) if can_overlap else 1
 
         def _runner(test_flavor: OverrideDefinitions) -> None:
             gpus = pool.acquire(test_flavor.ngpu)

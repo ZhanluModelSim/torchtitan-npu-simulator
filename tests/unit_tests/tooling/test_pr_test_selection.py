@@ -7,12 +7,12 @@
 
 import subprocess
 import sys
-from argparse import ArgumentTypeError
+from argparse import ArgumentTypeError, Namespace
 
 import pytest
 
 from tests import pr_test_mappings as mappings
-from tests.integration_tests import deepseek_v4_1, run_tests
+from tests.integration_tests import OverrideDefinitions, a5, deepseek_v4_1, run_tests
 from tests.pr_test_selection import REGISTERED_INPUTS, REPO, is_test, parse_filelist, select_for_changes
 
 pytestmark = pytest.mark.tooling
@@ -76,3 +76,41 @@ def test_automatic_suite_mappings(monkeypatch):
     targets = set().union(*(mappings.CASES[suite] for suite in mappings.NPU_SUITES))
     for path, names in mappings.NPU_TARGETS.items():
         assert not names - targets, path
+
+
+def test_a5_cold_start_timeout_and_non_overlapping_worker_cap(tmp_path, monkeypatch):
+    cases = [
+        OverrideDefinitions(test_name="warm_first", ngpu=4, timeout=a5.COLD_START_CASE_TIMEOUT),
+        OverrideDefinitions(test_name="subset_a", ngpu=4, timeout=180),
+        OverrideDefinitions(test_name="subset_b", ngpu=4, timeout=180),
+    ]
+    real_executor = run_tests.ThreadPoolExecutor
+
+    def _run(selected: set[str], pool_ids: list[int], out_name: str):
+        observed: list[tuple[str, int | None]] = []
+        worker_caps: list[int] = []
+
+        def _capture_executor(*args, max_workers=None, **kwargs):
+            worker_caps.append(max_workers)
+            return real_executor(*args, max_workers=max_workers, **kwargs)
+
+        monkeypatch.setattr(run_tests, "ThreadPoolExecutor", _capture_executor)
+        monkeypatch.setattr(run_tests, "_resolve_npu_pool_ids", lambda _: pool_ids)
+        monkeypatch.setattr(
+            run_tests,
+            "_run_single_test_timed",
+            lambda flavor, *_a, **_k: observed.append((flavor.test_name, flavor.timeout)),
+        )
+        args = Namespace(output_dir=str(tmp_path / out_name), test_suite="a5", test_name="all", ngpu=len(pool_ids))
+        run_tests.run_tests(args, cases, parallel=True, selected_names=selected)
+        return observed, worker_caps
+
+    # Filtering out the default 540s case promotes only the first runnable case and serializes a 4-NPU pool.
+    observed, caps = _run({"subset_a", "subset_b"}, [0, 1, 2, 3], "subset_4p")
+    assert observed == [("subset_a", a5.COLD_START_CASE_TIMEOUT), ("subset_b", 180)]
+    assert caps == [1]
+
+    # Keeping the default 540s case leaves all timeouts untouched; an 8-NPU pool still allows 2-way overlap.
+    observed, caps = _run({"warm_first", "subset_a"}, [0, 1, 2, 3, 4, 5, 6, 7], "full_8p")
+    assert dict(observed) == {"warm_first": a5.COLD_START_CASE_TIMEOUT, "subset_a": 180}
+    assert caps == [2]
