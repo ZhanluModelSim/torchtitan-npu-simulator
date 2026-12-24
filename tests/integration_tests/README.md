@@ -13,6 +13,7 @@
 ### 1.1 运行入口与基本命令
 
 #### 脚本入口
+
 CI 流水线主要通过以下脚本一键拉起集成测试：
 
 ```bash
@@ -28,6 +29,7 @@ CI 流水线主要通过以下脚本一键拉起集成测试：
 ```
 
 #### Python 原生 Runner 入口
+
 在已准备对应依赖和编译器的开发环境中，可以直接调用 Python 模块：
 
 ```bash
@@ -116,6 +118,7 @@ Python 配方通过模型默认实现和 `config.override.imports` 选择算子�
 三个 DeepSeek-V4/V4.1 golden 用例使用 30 步原生 eager Loss 基线，固定随机种子为 42。
 
 #### 2. 核心特色用例设计机制
+
 * **DCP 动态断点续训比对 (`dsv4_checkpoint_resume_ep2_fsdp2`)**：
   采用**两阶段动态自校验**设计，严格验证在分布式 AdamW NovaSwap 场景下的 Checkpoint 保存与恢复一致性：
   - **阶段一（连续基准）**：固定 `seed=42` 开启确定性模式，连续训练 4 步，并在 step 2 保存完整 DCP Checkpoint；
@@ -162,6 +165,7 @@ Python 配方通过模型默认实现和 `config.override.imports` 选择算子�
   通过 `tests/integration_tests/engram_hf.py` Python recipe 与 `run_engram_hf.sh` 在四卡上验证 EP4/FSDP4 与 EP2×EFSDP2 两种 Engram 分片布局的原生 DCP / HF safetensors 导出、重载和三步训练对齐，详见[Engram HF 专项验证](#engram-hf-专项验证)。
 
 #### 3. 4die 并发调度（`GPUPool`）、实际耗时汇总与通信端口防冲突
+
 当执行包含多个用例的套件时，`run_tests` 默认复用 TorchTitan 的 `GPUPool` 机制并发执行测试，自动按卡号切分：
 * **设备池管理**：若环境中预设了 `ASCEND_RT_VISIBLE_DEVICES`，仅在指定集合内切分卡；否则自动通过 `torch.npu.device_count()` 获取总卡数。用例按所需卡数由大到小排序提交调度；
 * **超时与安全回收**：支持为用例配置超时时间，超时后会自动向训练进程组发送 `SIGTERM`（限时后 `SIGKILL`），杜绝孤儿 `torchrun` 残留占卡；
@@ -209,58 +213,91 @@ TensorBoard 中 steps 6–10 的原始 loss 和 grad_norm 必须逐值精确相�
 
 ---
 
-## 二、集群 Nightly 全量用例测试（A3 真实集群）
+## 二、分层训练用例（Lite Actions）
 
-> Nightly 的现有用例和多机 runner 仍有旧字段 CLI，尚未完成 0.4.0 配置迁移。下述调度命令保留供维护参考，不能视为当前训练已可运行。单机 Python recipe 验证使用上文 `run_tests` 入口。
+Lite Actions 的用例清单由 [`.github/ci/suites.json`](../../.github/ci/suites.json) 管理，
+具体定义位于 [`training_cases/`](training_cases/)。当前提供 `a3`、`a5` 与 `nightly` 三套 suite；
+`nightly` 继承 `a3` 和 `a5`，本阶段不新增额外用例。
 
-### 2.1 测试矩阵与规格定义
+| Suite | 当前内容 |
+| --- | --- |
+| `a3` | 3 个 A3 基础用例 |
+| `a5` | 4 个 A5 单机用例 |
+| `nightly` | 继承 `a3` 与 `a5`，共 7 个 |
 
-Nightly CI 用例专为真实物理集群设计，由内网 Lite Actions 调度机通过 SSH 远程拉起：
+### 2.1 当前用例
 
-| Suite 名称 | Case ID | 硬件规格 | 优化器与训练配置 | 验证指标 |
-| :--- | :--- | :--- | :--- | :--- |
-| **`a3_8p_tests`** | `dsv4_flash_a3_8p_example` | A3 单机 8P | Muon，Eager，5 steps | Exit Code 0、TensorBoard 步数 |
-| **`a3_8p_tests`** | `dsv4_flash_a3_8p_adamw` | A3 单机 8P | AdamW + Virtual Optimizer，4K seq，5 steps | Exit Code 0、TensorBoard 步数 |
-| **`a3_16p_tests`** | `dsv4_flash_a3_16p_example` | A3 双机 16P | AdamW，EP16，Eager，双机各 8P，5 steps | Exit Code 0、跨机通信与步数 |
+| 编号 / Case ID | 设备与拓扑 | 组合特性 |
+| --- | --- | --- |
+| a3_01 `dsv4_flash_a3_16p_cp2_ep8_eager` | A3，1 × 16P，CP2 / EP8 | DSV4 Flash 43 层、16 experts，Muon、eager BF16 |
+| a3_03 `dsv41_flash_a3_8p_multimodal_cpt_eager` | A3，1 × 8P，EP8 | DSV4.1 Flash 40 层、16 experts，多模态 CPT、eager |
+| a3_04 `dsv41_flash_a3_8p_multimodal_cpt_compile` | A3，1 × 8P，EP8 | 同上，模型 compile |
+| a5_01 `dsv4_flash_a5_8p_cp2_ep8_eager` | A5，1 × 8P，CP2 / EP8 / DP shard4 | DSV4 Flash A5，Block-FP8、eager |
+| a5_02 `dsv4_flash_a5_8p_cp1_ep8_compile` | A5，1 × 8P，CP1 / EP8 / DP shard8 | DSV4 Flash A5，Block-FP8、compile |
+| a5_03 `dsv41_text_a5_8p_cp2_ep8_eager` | A5，1 × 8P，CP2 / EP8 / DP shard4 | DSV4.1 Flash 40 层、16 experts，文本 CPT、eager |
+| a5_04 `dsv41_flash_a5_8p_cp1_ep8_compile` | A5，1 × 8P，CP1 / EP8 | DSV4.1 Flash 24 experts，多模态 CPT、compile |
 
----
+`a3` 对应 A3 用例，`a5` 对应 A5 单机用例，`nightly` 汇总两者。
+DSV4 配置保留 43 层、16 experts；DSV4.1 A3 配置保留 40 层、16 experts，A5 多模态用例使用 40 层、24 experts，A5 文本用例使用 40 层、16 experts。
+a3_03、a3_04、a5_04 需要 CC12M 图文数据。
+每项检查均要求训练退出码为 0、TensorBoard 的 `loss_metrics/global_avg_loss` 覆盖 10 个完整且不重复的 step。
 
-### 2.2 本地极简调试入口（物理机手动直跑）
+训练参数统一由 [`training_cases/recipes.py`](training_cases/recipes.py) 中的 Python 工厂提供，
+runner 通过 `MODULE=tests.integration_tests.training_cases.recipes` 与 `CONFIG=<test_id>` 选择配方，
+不再依赖各启动脚本里的 `CLI_OVERRIDES` 环境变量。
 
-若直接在配备 NPU 的物理机器上手动自测 Nightly 用例，无需通过 GitHub Actions，使用单行命令即可拉起：
+### 2.2 资产与运行入口
 
-#### 单机 8P（单节点自测）
-单机用例无需指定跨机 IP，内部自动通过 `run_tests` 执行：
+先从仓库根目录查看清单，无需 NPU：
+
 ```bash
-python3 -m tests.integration_tests.tools.lite_actions.entrypoint launch \
-  --test-id dsv4_flash_a3_8p_adamw \
-  --output-dir /tmp/test_8p
+python -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite a3
+python -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite a5
+python -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite nightly
 ```
 
-#### 双机 16P（跨节点分布式自测）
-两台机器分别执行同一行命令，通过前置 `NODE_IPS` 指定两节点的通信 IP 即可：
+运行节点需要已安装与当前分支匹配的 TorchTitan、torch_npu、CANN 及配方所需扩展。
+`required_env` 在启动前检查路径存在；站点资产（tokenizer、CANN 环境脚本等）由调度器/运行环境注入，用例不硬编码站点路径：
+
+| 环境变量 | 使用范围 | 内容 |
+| --- | --- | --- |
+| `ASCEND_SET_ENV_PATH` | 全部 | CANN `set_env.sh` |
+| `DSV4_HF_ASSETS_PATH` | a3_01、a5_01、a5_02 | DeepSeek-V4 tokenizer 资产目录（未设置时回退到 `HF_ASSETS_PATH`） |
+| `DSV41_HF_ASSETS_PATH` | a3_03、a3_04、a5_03、a5_04 | DeepSeek-V4.1 tokenizer 资产目录（未设置时回退到 `HF_ASSETS_PATH`） |
+| `HF_ASSETS_PATH` | 全部（可选回退） | 单用例手工运行时的通用 tokenizer 资产目录 |
+| `DATASET_PATH` | a3_03、a3_04、a5_04 | CC12M 图文数据（未设置时使用仓内 `tests/assets/cc12m_test`） |
+
+其余文本用例固定使用仓内 `tests/assets/c4_test`。单机 checkpoint 自动隔离到该用例的输出目录。
+
+单机示例：
+
 ```bash
-NODE_IPS="192.168.1.3,192.168.1.4" python3 -m tests.integration_tests.tools.lite_actions.entrypoint launch \
-  --test-id dsv4_flash_a3_16p_example \
-  --output-dir /tmp/test_16p
+# 在已准备 NPU 环境的 shell 中设置资产路径（也可直接设置通用 HF_ASSETS_PATH）。
+export ASCEND_SET_ENV_PATH="${CANN_ROOT}/set_env.sh"
+export DSV4_HF_ASSETS_PATH="${DSV4_TOKENIZER_DIR}"
+python -m tests.integration_tests.tools.lite_actions.entrypoint launch \
+  --test-id dsv4_flash_a3_16p_cp2_ep8_eager --output-dir "${OUTPUT_DIR}"
 ```
-> **提示**：脚本会自动根据本机 IP 匹配并确定 Master（Rank 0）与 Worker（Rank 1）角色；环境中的单节点卡数等参数已在用例定义内配好，无需额外 export。
+
+`OUTPUT_DIR` 必须为空，并使用节点本地目录。
+一次 `launch` 已顺序执行该用例的全部训练阶段；调度器不需要另行循环 `phases`。
+单机 `launch` 内部完成 verify；跨机执行仍按 `launch`/`verify` 两阶段由调度器分别调用。
 
 ---
-
 ### 2.3 开发者实操：如何新增一个 Nightly 集成用例
 
 向 Nightly CI 系统添加新用例非常简单，**只需在模型仓修改 Python 代码，无需改动调度机配置**。
 
 #### 步骤一：找到用例定义文件
-Nightly 用例统一存放于：
-`tests/integration_tests/nightly_all_models_test/`
 
-根据用例的卡数规格，编辑对应文件（或新建文件并在 `__init__.py` 中暴露）：
-- 单机 8P 用例：`a3_8p_tests.py`
-- 双机 16P 用例：`a3_16p_tests.py`
+Lite Actions 用例统一存放于：
+`tests/integration_tests/training_cases/`
+
+`a3.py` 放 A3 用例，`a5.py` 放 A5 用例，`nightly.py` 放 Nightly 增量用例；
+新增用例后需同步更新 [`.github/ci/suites.json`](../../.github/ci/suites.json) 的分层清单。
 
 #### 步骤二：编写 `OverrideDefinitions`
+
 每个用例都是一个 `OverrideDefinitions` 对象。核心字段说明如下：
 
 | 字段名称 | 类型 | 说明 |
@@ -316,14 +353,15 @@ def build_test_list():
 `inspect` 只检查用例元数据，实际训练需在对应 NPU 拓扑上验证。
 
 #### 步骤四：本地静态语法与元数据解析自测（无需 NPU）
+
 在提交代码前，在普通的 CPU 开发机环境下执行 `inspect` 子命令，验证用例语法与参数是否合法：
 
 ```bash
 # 验证 8P suite 能够正确解析并包含你的新增用例
-python3 -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite a3_8p_tests
+python3 -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite a3
 ```
 
-输出将以 JSON 格式打印出所有用例的 `test_id`、`nnodes`、`ngpu` 及环境变量。确认你的 `test_name` 正确显示且无 Python 报错即可。
+输出将以 JSON 格式打印出所有用例的 `test_id`、`nnodes`、`ngpu`、`device` 及环境变量。确认你的 `test_name` 正确显示且无 Python 报错即可。
 
 ---
 
@@ -332,6 +370,7 @@ python3 -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite
 为了保证内网物理 NPU 集群的执行安全，防止恶意 PR 注入未经审查的代码，CI 调度实行**受控安全准入**机制：
 
 ### 3.1 组织仓 PR 自动 CI 触发
+
 1. **自动触发**：所有面向 `torchtitan-npu/torchtitan-npu:master` 提交的 PR（含来自外部 Fork 仓库的 PR）会自动触发组织仓的 GitHub Actions 工作流；
 2. **安全防护**：
    - 外部 Fork 的首次 PR 受 GitHub 官方的 Workflow 审批策略保护（需要 Maintainer 批准运行）；
@@ -340,6 +379,7 @@ python3 -m tests.integration_tests.tools.lite_actions.entrypoint inspect --suite
    - 执行机**完全不持有 GitHub Token**，仅内网调度机单点具有回写 Comment 权限。
 
 ### 3.2 手动调度（Maintainer 冒烟与调试）
+
 维护者亦可通过 GitHub Actions 网页界面或 GitHub CLI 手动发起调度：
 
 ```bash
@@ -356,9 +396,10 @@ gh workflow run a3_16p_lite_actions.yml -R torchtitan-npu/torchtitan-npu --ref m
 
 在 GitHub Actions CI 流水线中，每个 Matrix Case 是独立的调度与执行单元：
 * **并发调度**：Lite Actions 调度机会根据物理集群的空闲 NPU 资源池，将互不冲突的 Case 并发拉起执行（如单机 8P 各用例并发执行，或双机 16P 跨节点独立分配）。
-* **动态端口防冲突**：当同机或跨机并发拉起多个任务时，调度机会为每个任务动态分配互不冲突的通信端口（通过注入环境变量 `LITE_CI_MASTER_PORT`、`LITE_CI_HCCL_IF_BASE_PORT`、`LITE_CI_HCCL_HOST_PORT_RANGE` 与 `LITE_CI_HCCL_NPU_PORT_RANGE`）。仓内的 `nightly_all_models_test/runner.py` 会自动读取并映射这些变量，覆盖用例的默认端口。开发者编写用例时无需硬编码特殊端口，使用默认值即可。
+* **动态端口防冲突**：当同机或跨机并发拉起多个任务时，调度机会为每个任务动态分配互不冲突的通信端口（通过注入环境变量 `LITE_CI_MASTER_PORT`、`LITE_CI_HCCL_IF_BASE_PORT`、`LITE_CI_HCCL_HOST_PORT_RANGE` 与 `LITE_CI_HCCL_NPU_PORT_RANGE`）。仓内的 `tools/lite_actions/runner.py` 会自动读取并映射这些变量，覆盖用例的默认端口。开发者编写用例时无需硬编码特殊端口，使用默认值即可。
 
 ### 3.4 硬件环境与调度故障排障
+
 若任务长时间卡在排队状态、远端 NPU 报告 Quarantine 或出现 SSH 连接异常，属于物理集群调度机层面的环境状态问题，请参阅 Lite Actions 调度系统运维说明或联系集群管理员排查。
 
 ---

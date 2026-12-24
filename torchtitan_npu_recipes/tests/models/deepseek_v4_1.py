@@ -516,14 +516,16 @@ def deepseek_v4_1_debugmodel_multimodal_sft(
     return config
 
 
-def deepseek_v4_1_flash_40layers_16experts_text() -> TrainerEx.Config:
-    """Build the 16-expert text pretraining recipe for eight A3 ranks at 2K context."""
+def deepseek_v4_1_flash_40layers_16experts_text(
+    *, parallelism: ParallelismConfig | None = None, a5: bool = False
+) -> TrainerEx.Config:
+    """Build the 16-expert text pretraining recipe for eight ranks at 2K context."""
     config = _make_trainer_config(
         "deepseek_v4_1_flash_40layers_16experts_text",
         seq_len=2048,
-        parallelism=ParallelismConfig(data_parallel_shard_degree=8, expert_parallel_degree=8),
+        parallelism=parallelism or ParallelismConfig(data_parallel_shard_degree=8, expert_parallel_degree=8),
     )
-    config.override.imports = _flash_overrides(a5=False, fused_attention=True)
+    config.override.imports = _flash_overrides(a5=a5, fused_attention=True)
     return config
 
 

@@ -7,7 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 __all__ = [
     "OverrideDefinitions",
@@ -41,6 +41,11 @@ class OverrideDefinitions:
     required_checkpoint_keys: tuple[str, ...] = ()
     require_indexer_audit: bool = False
     skip_reason: str | None = None
+    # Lite Actions execution metadata. Ordinary local integration cases leave
+    # these at their defaults; the GitCode adapter reads them to build a plan.
+    device: str | None = None
+    ci_kind: str = "train"
+    ci_overrides: Mapping[str, str] = field(default_factory=dict)
 
     def __repr__(self):
         return self.test_descr
