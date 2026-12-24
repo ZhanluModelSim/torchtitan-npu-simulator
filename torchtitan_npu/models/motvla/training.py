@@ -14,8 +14,11 @@ from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torchtitan.components.optimizer import LRSchedulersContainer, default_adamw
 from torchtitan.config import TORCH_DTYPE_MAP, ParallelismConfig, TrainingConfig
 from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.protocols.model import BaseModel
 from torchtitan.protocols.model_spec import ModelSpec
+from torchtitan_npu.config.configs import MuonOptimizerProfile, OptimizerConfig
 from torchtitan.trainer import Trainer
 
 from torchtitan_npu.models.motvla.model import VLA, Backbone, Config, Distiller, MoE, get_config
@@ -265,7 +268,15 @@ def _trainer(geometry, *, distillation, views, num_mtp_layers, grouped_experts=F
     model = MotVLATraining.Config(
         geometry=get_config(geometry), distillation=distillation, views=views, grouped_experts=grouped_experts
     )
-    optimizer = default_adamw(lr=3e-4, betas=(0.9, 0.999), weight_decay=0.01)
+    optimizer = OptimizerConfig(
+        lr=3e-4,
+        beta1=0.9,
+        beta2=0.999,
+        eps=1e-8,
+        weight_decay=0.01,
+        _muon_profile=_mot_muon_profile(model),
+        param_groups=_adamw_param_groups(model, lr=3e-4),
+    )
     if not distillation:
         # Bound DTensor metadata propagation per native fused AdamW call.
         # The groups share all hyperparameters and update disjoint parameters.
@@ -294,6 +305,73 @@ def _trainer(geometry, *, distillation, views, num_mtp_layers, grouped_experts=F
         lr_scheduler=LRSchedulersContainer.Config(warmup_steps=0, decay_ratio=0.0),
         training=TrainingConfig(dtype="float32", seq_len=100, steps=5, local_batch_size=1, max_norm=1.0),
         parallelism=parallelism,
+    )
+
+
+def _adamw_param_groups(model, *, lr: float):
+    optimizer = default_adamw(lr=lr)
+    (default_group,) = optimizer.param_groups
+    if distillation_flag(model):
+        return optimizer.param_groups
+    # Bound DTensor metadata propagation per native fused AdamW call.
+    # The groups share all hyperparameters and update disjoint parameters.
+    return [
+        *(
+            replace(default_group, pattern=rf"^student\.backbone\.layers\.{layer}\.")
+            for layer in range(model.n_layers)
+        ),
+        default_group,
+    ]
+
+
+def distillation_flag(model) -> bool:
+    return bool(getattr(model, "distillation", False))
+
+
+def _mot_muon_profile(model) -> MuonOptimizerProfile:
+    """Muon owns the 2D hidden-matrix weights of the student's transformer
+    paths (backbone layers and action blocks). Per-head ``oa``/``sink``
+    vectors, norms, embeddings, the lm_head and the vision encoder keep the
+    AdamW fallback; stacked/expert 3D tensors are excluded until a routed
+    FlexShard layout is designed for them.
+    """
+    dense_dp_axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+        MeshAxisName.FSDP.value,
+    )
+    owned = ComputeLayout(shardings_by_mesh_axis={axis: Owned() for axis in dense_dp_axes})
+
+    compute_sharding_by_fqn: dict[str, ComputeLayout] = {}
+    for layer in range(model.n_layers):
+        for name in ("qa", "qb", "ob", "k", "v"):
+            compute_sharding_by_fqn[f"student.backbone.layers.{layer}.attention.{name}.weight"] = owned
+        for name in ("gate", "up", "down"):
+            compute_sharding_by_fqn[f"student.backbone.layers.{layer}.ffn.shared.{name}.weight"] = owned
+        compute_sharding_by_fqn[f"student.backbone.layers.{layer}.ffn.router.weight"] = owned
+        for expert in range(model.geometry.experts):
+            for name in ("gate", "up", "down"):
+                compute_sharding_by_fqn[
+                    f"student.backbone.layers.{layer}.ffn.experts.{expert}.{name}.weight"
+                ] = owned
+    for block in range(model.geometry.action_layers):
+        for name in ("qa", "qb", "ob", "k", "v", "modulation"):
+            compute_sharding_by_fqn[f"student.action.blocks.{block}.{name}.weight"] = owned
+        for name in ("gate", "up", "down"):
+            compute_sharding_by_fqn[f"student.action.blocks.{block}.ffn.{name}.weight"] = owned
+
+    return MuonOptimizerProfile(
+        muon_pattern=(
+            r"backbone\.layers\.\d+\.(?:_checkpoint_wrapped_module\.)?attention\.(?:qa|qb|ob|k|v)\.weight|"
+            r"backbone\.layers\.\d+\.(?:_checkpoint_wrapped_module\.)?ffn\.(?:(?:experts\.\d+|shared)\.)?(?:gate|up|down|router)\.weight|"
+            r"action\.blocks\.\d+\.(?:_checkpoint_wrapped_module\.)?(?:(?:qa|qb|k|v|modulation)\.weight|ob\.weight|ffn\.(?:gate|up|down)\.weight)"
+        ),
+        optimizer_factory_kwargs={
+            "DistMuon": {
+                "compute_sharding_by_fqn": compute_sharding_by_fqn,
+                "bucket_configs": (BucketConfig(name="mot-dense", patterns=("*",)),),
+            }
+        },
     )
 
 
