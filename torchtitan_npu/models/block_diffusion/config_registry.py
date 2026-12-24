@@ -79,13 +79,16 @@ def _make_optimizer(args: ModelArgs, *, lr: float) -> OptimizerConfig:
 
 
 def _bd_muon_profile(args: ModelArgs) -> MuonOptimizerProfile:
-    """Muon owns every 2D hidden-matrix weight; stacked experts stay on AdamW.
+    """Muon owns the 2D attention/router hidden weights; the retrieval index
+    projections and stacked experts stay on AdamW.
 
-    The routed-expert ``gate_up_proj``/``down_proj`` tensors are 3D stacked
-    weights: pricing them through Muon needs the routed-expert FlexShard
-    layouts (EFD) that DSV4 ships, which the Block Diffusion capture does not
-    provide yet. Embeddings, lm_head, norms and the router bias stay on the
-    AdamW fallback, matching the DSV4 profile's exclusions.
+    Two deliberate exclusions: (1) the routed-expert ``gate_up_proj``/
+    ``down_proj`` tensors are 3D stacked weights whose Muon pricing needs the
+    routed-expert FlexShard layouts (EFD) that DSV4 ships, which the Block
+    Diffusion capture does not provide yet; (2) the ``index_q``/``index_k``
+    retrieval projections have no loss path at delivery geometries shorter
+    than ``sliding_window + block_size`` — DistMuon requires every configured
+    gradient while AdamW tolerates the inactive parameters.
     """
     dense_dp_axes = (
         MeshAxisName.DP_SHARD.value,
@@ -99,15 +102,13 @@ def _bd_muon_profile(args: ModelArgs) -> MuonOptimizerProfile:
         projections = ("q_proj", "k_proj", "v_proj", "o_proj")
         if kind == "topk_linear":
             projections = tuple(f"attn.{name}" for name in projections)
-            for name in ("index_q", "index_k"):
-                compute_sharding_by_fqn[f"layers.{layer_id}.self_attn.{name}.weight"] = owned
         for name in projections:
             compute_sharding_by_fqn[f"layers.{layer_id}.self_attn.{name}.weight"] = owned
         compute_sharding_by_fqn[f"layers.{layer_id}.moe.router.weight"] = owned
 
     return MuonOptimizerProfile(
         muon_pattern=(
-            r"self_attn\.(?:(?:attn\.)?(?:q|k|v|o)_proj|index_(?:q|k))\.weight|"
+            r"self_attn\.(?:(?:attn\.)?(?:q|k|v|o)_proj)\.weight|"
             r"moe\.router\.weight"
         ),
         optimizer_factory_kwargs={
