@@ -76,9 +76,7 @@ class DeepSeekV41VisionLanguageEncoder:
         prompt: str,
         encoding_options: dict[str, Any],
     ) -> tuple[int, int]:
-        """Derive one span by changing only public message fields."""
-        if messages[index].get("tool_calls"):
-            raise RuntimeError("tool-call supervision requires a prefix-stable V4.1 encoding")
+        """Derive one span with the full conversation available to the encoder."""
         marker = f"\ue000torchtitan_sft_{index}\ue001"
         if marker in prompt:
             raise RuntimeError("SFT span probe marker occurs in the encoded prompt")
@@ -92,8 +90,22 @@ class DeepSeekV41VisionLanguageEncoder:
         self._mark_content(start_message, marker, prepend=True)
         start_prompt = self._encode_messages(start_messages, **encoding_options)
         start = start_prompt.find(marker)
-        if start < 0 or start_prompt[:start] != prompt[:start]:
+        if start < 0 or start_prompt.replace(marker, "") != prompt:
             raise RuntimeError("the official V4.1 encoding did not preserve the SFT start probe")
+
+        if messages[index].get("tool_calls"):
+            # The official encoder renders only the messages after context. Include
+            # the whole conversation as context so tool ordering and drop_thinking
+            # are resolved exactly as for the unmodified prompt.
+            boundary = index + 1
+            context = (encoding_options["context"] or []) + messages[:boundary]
+            suffix = self._encode_messages(
+                messages[boundary:], **(encoding_options | {"context": context, "add_default_bos_token": False})
+            )
+            end = len(prompt) - len(suffix)
+            if start >= end or not prompt.endswith(suffix):
+                raise RuntimeError("the official V4.1 encoding did not preserve the tool-call SFT span")
+            return start, end
 
         end_messages = copy.deepcopy(messages)
         end_message = end_messages[index]
@@ -105,8 +117,8 @@ class DeepSeekV41VisionLanguageEncoder:
         if marker_end < len(marker) or not prompt.endswith(suffix):
             raise RuntimeError("the official V4.1 encoding did not preserve the SFT end probe")
         end = len(prompt) - len(suffix)
-        if start >= end:
-            raise RuntimeError("the official V4.1 encoding produced an empty assistant span")
+        if start > end:
+            raise RuntimeError("the official V4.1 encoding produced an invalid assistant span")
         return start, end
 
     def encode_messages_with_assistant_mask(
@@ -144,9 +156,8 @@ class DeepSeekV41VisionLanguageEncoder:
         if not isinstance(images, list):
             raise RuntimeError("The V4.1 encoding did not return an images list")
 
-        # Ask the official encoder for every assistant boundary instead of
-        # reproducing its image, tool and thinking preprocessing. Prefix
-        # stability is the only contract required for multi-turn supervision.
+        # Use official prefixes when stable and recover the span against the
+        # full conversation when later messages change the prefix rendering.
         assistant_spans = []
         for index, message in enumerate(messages):
             if message.get("role") != "assistant":
@@ -154,9 +165,11 @@ class DeepSeekV41VisionLanguageEncoder:
             before = self._encode_messages(messages[:index], **encoding_options)
             through = self._encode_messages(messages[: index + 1], **encoding_options)
             if through.startswith(before) and prompt.startswith(through):
-                assistant_spans.append((len(before), len(through)))
+                start, end = len(before), len(through)
             else:
-                assistant_spans.append(self._assistant_span_by_probe(messages, index, prompt, encoding_options))
+                start, end = self._assistant_span_by_probe(messages, index, prompt, encoding_options)
+            if start < end:
+                assistant_spans.append((start, end))
 
         placeholder = self._image_placeholder
         image_spans = []
@@ -167,7 +180,8 @@ class DeepSeekV41VisionLanguageEncoder:
         if len(image_spans) != len(images):
             raise ValueError("Encoded image count does not match the prompt")
 
-        cuts = sorted(image_spans + [(end, end) for _, end in assistant_spans])
+        # Text-only conversations are tokenized as a whole, including BPE merges across messages.
+        cuts = sorted(image_spans + [(end, end) for _, end in assistant_spans]) if image_spans else []
         token_ids: list[int] = []
         assistant_mask: list[bool] = []
         image_positions: list[int] = []
@@ -194,4 +208,26 @@ class DeepSeekV41VisionLanguageEncoder:
             if end > start:
                 image_positions.append(len(token_ids))
             cursor = end
+            if not image_spans:
+                self._restore_text_eos_mask(prompt, encoded, assistant_spans, tokenizer, assistant_mask)
         return prompt, token_ids, assistant_mask, image_positions, images
+
+    @staticmethod
+    def _restore_text_eos_mask(prompt, encoded, assistant_spans, tokenizer, assistant_mask):
+        # EOS can have an empty offset. Tokenize through its atomic boundary
+        # only in that case; keep the full text's token IDs for training.
+        if not any(
+            token == tokenizer.eos_id and begin == finish
+            for token, (begin, finish) in zip(encoded.ids, encoded.offsets, strict=True)
+        ):
+            return
+        eos = tokenizer.tokenizer.id_to_token(tokenizer.eos_id)
+        if not eos:
+            return
+        for _, span_end in assistant_spans:
+            if not prompt.endswith(eos, 0, span_end):
+                continue
+            prefix = tokenizer.tokenizer.encode(prompt[:span_end]).ids
+            if not prefix or prefix[-1] != tokenizer.eos_id or encoded.ids[: len(prefix)] != prefix:
+                raise RuntimeError("the official V4.1 tokenizer did not preserve the assistant EOS")
+            assistant_mask[len(prefix) - 1] = True

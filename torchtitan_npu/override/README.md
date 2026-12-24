@@ -114,6 +114,7 @@ torchtitan_npu/override/
 
 ```text
 torchtitan_npu/override/deepseek_v4_1/
+├── chat_dataloader.py
 ├── engram/
 │   ├── __init__.py
 │   ├── ascendc.py
@@ -485,6 +486,7 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
 | `engram.shard_over_efsdp` | `HostEngramTable.Config`（精确匹配） | `HostEngramTable.Config` | 将 Host Engram 表与 SparseAdam 状态按 EFSDP 与 EP 联合分片 |
 | `vision_attn.asc` | `VisionInnerAttention.Config`（精确匹配） | `AscVisionInnerAttention.Config` | Ascend 950 ViT 注意力（`cann_ops_transformer.flash_attn`，全层共享一份 `flash_attn_metadata`） |
+| `chat_dataloader.sft` | `AlignedHuggingfaceDataloader.Config`（`fqns=["dataloader"]`，精确匹配） | `DeepSeekV41ChatDataLoader.Config` | 纯文本 SFT，复用 CPT packing 和文档对齐；`--dataloader.dataset-path` 指向 JSON/JSONL/Parquet |
 | `vision_language_dataloader.sft` | `DeepSeekV41DataLoader.Config`（`fqns=["dataloader"]`） | V4.1 结构化多模态 SFT dataloader | 数据行不覆盖 `thinking_mode` 等策略字段 |
 
 ```text

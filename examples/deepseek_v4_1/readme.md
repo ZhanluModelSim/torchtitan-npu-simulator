@@ -34,6 +34,14 @@
 
 ## 如何运行
 
+纯文本长序列 SFT 复用 1M CPT 配方，数据文件为包含 `messages` 的 JSON、JSONL 或 Parquet；编码采用对应模型目录的 `encoding/encoding.py`。
+
+```bash
+DATASET_PATH=/path/to/train.jsonl \
+CLI_OVERRIDES=torchtitan_npu.override.deepseek_v4_1.chat_dataloader.sft \
+bash examples/deepseek_v4_1/deepseek_v4_1_flash_cpt_1m_a5.sh
+```
+
 以下所有命令均在仓库根目录执行。
 
 ### 1. 单机 8 卡（CPT / 性能调优 / QAT / SFT）
