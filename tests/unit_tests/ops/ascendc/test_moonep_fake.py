@@ -41,11 +41,8 @@ def moonep_ops():
         except (ImportError, AttributeError):
             pytest.skip("PyTorch build lacks the opaque-object custom-op API")
         opaque_object.CustomClassBase = custom_class_base
-    if not hasattr(opaque_object, "register_opaque_type"):
-        register_custom_class = getattr(opaque_object, "register_custom_class", None)
-        if register_custom_class is None:
-            pytest.skip("PyTorch build lacks the opaque-object registration API")
-        opaque_object.register_opaque_type = register_custom_class
+    if not hasattr(opaque_object, "register_custom_class"):
+        pytest.skip("PyTorch build lacks the opaque-object registration API")
 
     # The shared conftest installs a call-recorder fake in place of the real
     # ``cann_ops_transformer`` package, but it has no ``ops.mc2`` submodule.

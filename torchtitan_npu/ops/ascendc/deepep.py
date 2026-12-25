@@ -22,7 +22,7 @@ import torch_npu  # noqa: F401 - registers the Ascend device type
 from cann_ops_transformer import ElasticBuffer, EPHandle
 from torch._library.opaque_object import (
     CustomClassBase,  # pyrefly: ignore [missing-module-attribute]
-    register_opaque_type,
+    register_custom_class,  # pyrefly: ignore [missing-module-attribute]
 )
 
 
@@ -39,7 +39,7 @@ class ElasticBufferHandle(CustomClassBase):
         return id(self.value)
 
 
-register_opaque_type(ElasticBufferHandle, typ="reference")
+register_custom_class(ElasticBufferHandle, typ="symbolic")
 
 
 class DispatchHandle(CustomClassBase):
@@ -58,7 +58,7 @@ class DispatchHandle(CustomClassBase):
         return "DispatchHandle()", {"DispatchHandle": DispatchHandle}
 
 
-register_opaque_type(DispatchHandle, typ="reference")
+register_custom_class(DispatchHandle, typ="symbolic")
 
 
 @torch.library.custom_op("deepep::dispatch", mutates_args=(), device_types="npu")
@@ -378,6 +378,8 @@ def _combine_setup_context(ctx, inputs, output) -> None:
 
 def _combine_backward(ctx, grad_combined):
     """Scatter combined gradients through the cached CANN dispatch path."""
+    if grad_combined is None:
+        return None, None, None, None, None
     (num_permuted_tokens_src,) = ctx.saved_tensors
     grad_x = torch.ops.deepep.combine_backward(
         grad_combined,

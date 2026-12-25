@@ -23,7 +23,7 @@ from cann_ops_transformer import EPHandle
 from cann_ops_transformer.ops.mc2.moonep import Buffer, MoonepPlan
 from torch._library.opaque_object import (
     CustomClassBase,  # pyrefly: ignore [missing-module-attribute]
-    register_opaque_type,
+    register_custom_class,  # pyrefly: ignore [missing-module-attribute]
 )
 
 
@@ -78,9 +78,9 @@ class MoonEPPlanHandle(CustomClassBase):
         return "MoonEPPlanHandle()", {"MoonEPPlanHandle": MoonEPPlanHandle}
 
 
-register_opaque_type(MoonEPBufferHandle, typ="reference")
-register_opaque_type(MoonEPDispatchHandle, typ="reference")
-register_opaque_type(MoonEPPlanHandle, typ="reference")
+register_custom_class(MoonEPBufferHandle, typ="symbolic")
+register_custom_class(MoonEPDispatchHandle, typ="symbolic")
+register_custom_class(MoonEPPlanHandle, typ="symbolic")
 
 
 def make_plan(
