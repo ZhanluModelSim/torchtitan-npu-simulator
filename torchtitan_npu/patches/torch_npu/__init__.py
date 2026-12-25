@@ -10,4 +10,5 @@ from . import (
     ema_empty_shard,  # noqa: F401
     inductor_runtime_estimation,  # noqa: F401
     multiprocessing_reductions,  # noqa: F401
+    remat_placeholder,  # noqa: F401
 )

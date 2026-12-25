@@ -129,8 +129,8 @@ def test_multimodal_parallelize_shards_all_vision_parameters(cpu_storage_world, 
     context.build_mesh()
     with torch.device("meta"):
         model = config.model.build()
-    vision_parameters = list(model.vision_encoder.parameters())
-    shapes = [tuple(parameter.shape) for parameter in vision_parameters]
+    vision_named_parameters = list(model.vision_encoder.named_parameters())
+    shapes = [(name, tuple(parameter.shape)) for name, parameter in vision_named_parameters]
 
     model.parallelize(
         parallelism_context=context,
@@ -142,11 +142,15 @@ def test_multimodal_parallelize_shards_all_vision_parameters(cpu_storage_world, 
     )
 
     # FSDP must partition every projection, bias and norm, including the patch
-    # embedding and aligner outside the checkpointed transformer blocks.
-    for parameter, shape in zip(model.vision_encoder.parameters(), shapes, strict=True):
+    # embedding outside the checkpointed transformer blocks. Stacked SwiGLU
+    # linear_fc1 weights [2, F, D] shard along matrix rows (dim 1).
+    for (name, parameter), (expected_name, shape) in zip(model.vision_encoder.named_parameters(), shapes, strict=True):
+        assert name == expected_name
+        shard_dim = 1 if name.endswith(".mlp.linear_fc1.weight") else 0
+        expected_local_shape = (*shape[:shard_dim], shape[shard_dim] // 2, *shape[shard_dim + 1 :])
         assert isinstance(parameter, DTensor)
         assert parameter.device_mesh.mesh_dim_names == ("dp_shard",)
-        assert parameter.placements == (Shard(0),)
+        assert parameter.placements == (Shard(shard_dim),)
         assert tuple(parameter.shape) == shape
-        assert tuple(parameter.to_local().shape) == (shape[0] // 2, *shape[1:])
+        assert tuple(parameter.to_local().shape) == expected_local_shape
         assert parameter.requires_grad

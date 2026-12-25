@@ -10,6 +10,8 @@
 - https://github.com/pytorch/torchtitan/pull/4763
 - https://github.com/pytorch/torchtitan/pull/5323
 - https://github.com/pytorch/torchtitan/pull/5769
+- https://github.com/pytorch/torchtitan/pull/5774
+- https://github.com/pytorch/torchtitan/pull/5789
 - https://github.com/pytorch/torchtitan/pull/6180
 - https://github.com/pytorch/torchtitan/pull/6290
 - https://github.com/pytorch/torchtitan/pull/6315
@@ -64,6 +66,8 @@ grep -L -E "(Upstream-PR:|Pending upstream PR:|Upstream PR:) https://github.com/
 | [#6290](https://github.com/pytorch/torchtitan/pull/6290) | 将 `--print-config` 与 `debug.print_config` 配置输出压缩为无损扁平折叠 JSON，对应 `config/format.py`、`config/loader.py` 和 `trainer.py` |
 | [#6315](https://github.com/pytorch/torchtitan/pull/6315) | 对分组 override 日志中的索引 FQN 做 `{start..end}` 无损范围折叠，对应 `config/format.py` 和 `config/override.py` |
 | [#5769](https://github.com/pytorch/torchtitan/pull/5769) | 将 `SDCReplayer` 重放摘要按位视为 `int64` 兼容 NPU 比较，对应 `observability/sdc_replayer.py` |
+| [#5774](https://github.com/pytorch/torchtitan/pull/5774) | 回移模块级精度保留声明与 `mixed_precision_policy` 构造，对应 `models/base/module.py` 和 `distributed/fsdp.py` |
+| [#5789](https://github.com/pytorch/torchtitan/pull/5789) | 在 `apply_fsdp_to_multimodal_encoder` 中透传 `linear_param_shard_placements`，避免堆叠 `Linear` 在多卡 FSDP 下按 dim 0 切分崩溃，对应 `distributed/fsdp.py` |
 | [#6412](https://github.com/pytorch/torchtitan/pull/6412) | 支持 `SDCReplayer` 对稀疏梯度与 buffer 先 `coalesce()` 再合并哈希 `indices` 与 `values`，对应 `observability/sdc_replayer.py` |
 
 当前依赖固定为 `requirements.txt` 中的 commit。已由该基线提供的 AuxLoss、EMA、DistMuon NPU storage 检查和 EP ready-node 去重不再保留本地 backport；随上游 EP chunk pass 删除的旧 chunk 补丁一并退役。

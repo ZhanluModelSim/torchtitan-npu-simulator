@@ -47,7 +47,7 @@ SOURCE_FEATURES = {
     "examples/qwen3_5/run_qwen_sft.sh": {"qwen_sft_launcher"},
     "torchtitan_npu/__init__.py": {"trainer", "config", "device"},
     "torchtitan_npu/patches/__init__.py": {"trainer", "device", "fsdp"},
-    "torchtitan_npu/patches/torch_npu/__init__.py": {"device", "determinism", "device_copy"},
+    "torchtitan_npu/patches/torch_npu/__init__.py": {"device", "determinism", "device_copy", "remat_placeholder"},
     "torchtitan_npu/patches/torchtitan/__init__.py": {"trainer", "config", "moe_patch", "fsdp"},
     **_modules("torchtitan_npu", {"moonep"}, "ops/ascendc/moonep", "override/common/moonep"),
     "torchtitan_npu/ops/pypto/compressed_sparse_attention/": {"pypto_csa"},
@@ -100,7 +100,6 @@ SOURCE_FEATURES = {
     "torchtitan_npu/extensions/torchtitan/components/torch_checkpointing_backend.py": {"torch_checkpointing"},
     "torchtitan_npu/tools/checkpoint_conversion/convert_to_hf.py": {"hf_export"},
     **_modules(TORCHAO, {"quant_config"}, "configs/param_swap", "quantization/quant_configs"),
-    "torchtitan_npu/patches/torchtitan/distributed/fsdp.py": {"fsdp"},
     "torchtitan_npu/patches/torch/utils/checkpoint.py": {"activation_checkpoint"},
     "torchtitan_npu/patches/torchft/torchft-0.2.0-lighthouse-preemption.patch": {"torchft"},
     "torchtitan_npu/extensions/torchtitan/tools/utils.py": {"peak_flops"},
@@ -623,8 +622,14 @@ _unit("patches/torch_npu/device", "device")
 _unit("patches/torch_npu/device_copy", "device_copy")
 _unit("patches/torch_npu/ema_empty_shard", "ema", {"checkpoint", "optimizer"})
 _unit("patches/torch_npu/inductor_runtime_estimation", "inductor_estimate")
+_unit("patches/torch_npu/remat_placeholder", "remat_placeholder", npu=_V41_VISION | _QWEN)
 _unit("patches/torchtitan/config/format", "config_format", {"config", "trainer", "v4"})
 _unit("patches/torchtitan/config/override", "config_override", {"config", "v4"})
+_unit(
+    "patches/torchtitan/distributed/fsdp",
+    "fsdp",
+    npu=_V41_VISION | _QWEN | {"dsv4_golden_ep2_fsdp2", "dsv41_flash_a5_4p_ep4_eager_bf16"},
+)
 _unit(f"{GRAPH_PATCHES}/graph_trainer_runtime_context", "graph_context", GRAPH_TRAINER, npu=_SDC | _GRAPH)
 _unit("patches/torchtitan/models/deepseek_v4/mhc", "v4")
 _unit("tools/checkpoint_conversion/export_quantized_hf", "quantized_export", {"block_fp8", "quant_config"})
