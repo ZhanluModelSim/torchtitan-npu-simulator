@@ -1,11 +1,14 @@
 name: lite-ci-nightly-alltest
 on:
+  schedule:
+    # Daily at 00:00 CST (UTC+8) = 16:00 UTC on latest default-branch commit
+    - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
       suite:
         description: 'Training suite to run'
         type: choice
-        options: ['nightly', 'pr', 'base']
+        options: ['nightly', 'a5', 'a3']
         default: 'nightly'
         required: false
 permissions:
@@ -32,13 +35,11 @@ jobs:
         uses: setup-python
         with:
           python-version: '3.12'
-      # 在云端一次性 runner 上按 suites.json 解析 Nightly 分层用例并生成 ci-request.json。
       - name: Emit Lite Actions request
         identifier: request
         env:
           CI_GITCODE_TOKEN: ${{ atomgit.token }}
         run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" emit "${{ steps.source.outputs.path }}"
-      # 上传生成的 ci-request.json 制品，供内网 Lite Actions Worker 拉取并调度训练任务。
       - name: Publish Lite Actions request
         uses: upload-artifact
         with:
@@ -49,4 +50,5 @@ jobs:
         env:
           CI_GITCODE_TOKEN: ${{ atomgit.token }}
           CI_REQUEST_ATTEMPT: ${{ steps.request.outputs.attempt }}
+          CI_REQUEST_PATH: ${{ steps.request.outputs.path }}
         run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" wait "${{ steps.source.outputs.path }}"

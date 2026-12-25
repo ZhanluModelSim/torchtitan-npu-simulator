@@ -5,48 +5,168 @@ on:
       suite:
         description: 'Training suite to run'
         type: choice
-        options: ['pr', 'base', 'nightly']
-        default: 'pr'
+        options: ['a5', 'a3']
+        default: 'a5'
         required: false
+  pull_request_comment:
+    types: [created]
+    comments: ['^/lite-ci\s+(a3|a5)\s*$']
+  pr_comment:
+    types: [created]
+    keyword: '^/lite-ci\s+(a3|a5)\s*$'
 permissions:
   repository: read
   note: read
   action: read
   project: read
-jobs:
-  per_pr:
-    name: Per-PR Alltest
-    runs-on: [ubuntu-latest, x64, small]
-    timeout-minutes: 300
-    env:
-      CI_SUITE: ${{ inputs.suite || 'pr' }}
-      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
-      CI_SOURCE_SHA: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
-    steps:
-      - name: Checkout
-        identifier: source
-        uses: checkout
-        with:
-          ref: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
-      - name: Set up Python
-        uses: setup-python
-        with:
-          python-version: '3.12'
-      # 在云端一次性 runner 上按 suites.json 解析 PR 分层用例（base A3 + pr A5）并生成 ci-request.json。
-      - name: Emit Lite Actions request
-        identifier: request
+stages:
+  # Stage 1 runs in an isolated VM with zero secrets: checks out untrusted PR
+  # code only to extract case metadata and publish a sanitized data-only artifact.
+  stage1:
+    name: Prepare
+    pre:
+      - type: auto
+    fail-fast: true
+    jobs:
+      prepare:
+        name: Prepare PR Case Metadata
+        runs-on: [ubuntu-latest, x64, small]
+        timeout-minutes: 15
+        steps:
+          - name: Set up Python
+            uses: setup-python
+            with:
+              python-version: '3.12'
+          - name: Checkout trusted control plane
+            identifier: trusted
+            uses: checkout
+            with:
+              ref: refs/heads/master
+              path: "./trusted"
+          - name: Resolve target
+            identifier: target
+            env:
+              CI_GITCODE_TOKEN: ${{ atomgit.token }}
+              CI_ALLOWED_ACTORS: ${{ vars.LITE_CI_ALLOWED_ACTORS || 'xuyujun,zhaowei1936,wanghui0,zzyyjj012,lrwei0709,hitwdy' }}
+              EVENT_NAME: ${{ atomgit.event_name }}
+              EVENT_COMMENT_ACTOR: ${{ atomgit.event.comment.user.login }}
+              EVENT_COMMENT_BODY: ${{ atomgit.event.comment.body }}
+              EVENT_ACTOR: ${{ atomgit.actor }}
+              PR_NUMBER: ${{ atomgit.event.pull_request.number }}
+              PR_HEAD_SHA: ${{ atomgit.event.pull_request.head.sha }}
+              EVENT_SHA: ${{ atomgit.sha }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" resolve-target "${{ steps.trusted.outputs.path }}"
+          - name: Resolve suite
+            identifier: suite
+            if: ${{ steps.target.outputs.authorized == 'true' }}
+            env:
+              CI_MANUAL_SUITE: ${{ inputs.suite }}
+              CI_EVENT_COMMENT: ${{ atomgit.event.comment.body }}
+              CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" resolve "${{ steps.trusted.outputs.path }}"
+          - name: Checkout PR source
+            identifier: source
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            uses: checkout
+            with:
+              ref: ${{ steps.target.outputs.ref }}
+              path: "./source"
+          - name: Inspect PR cases
+            identifier: inspected
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            env:
+              CI_SOURCE_SHA: ${{ steps.target.outputs.sha }}
+              CI_SUITE: ${{ steps.suite.outputs.suite }}
+              CI_ATTEMPT: ${{ steps.target.outputs.attempt }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" inspect-source "${{ steps.trusted.outputs.path }}" "${{ steps.source.outputs.path }}"
+          - name: Publish inspected PR cases
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            uses: upload-artifact
+            with:
+              name: lite-ci-inspected-${{ steps.target.outputs.attempt }}
+              path: ${{ steps.inspected.outputs.path }}
+              if-no-files-found: error
+
+  # Stage 2 runs in a fresh VM that never checks out or executes PR code; it
+  # independently re-verifies authorization, validates the inspected JSON data,
+  # publishes the dispatch plan, and posts PR status comments with secrets.
+  stage2:
+    name: Alltest
+    pre:
+      - type: auto
+    fail-fast: true
+    jobs:
+      per_pr:
+        name: Per-PR Alltest
+        runs-on: [ubuntu-latest, x64, small]
+        timeout-minutes: 300
         env:
-          CI_GITCODE_TOKEN: ${{ atomgit.token }}
-        run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" emit "${{ steps.source.outputs.path }}"
-      # 上传生成的 ci-request.json 制品，供内网 Lite Actions Worker 拉取并调度训练任务。
-      - name: Publish Lite Actions request
-        uses: upload-artifact
-        with:
-          name: lite-ci-request-${{ steps.request.outputs.attempt }}
-          path: ${{ steps.request.outputs.path }}
-          if-no-files-found: error
-      - name: Wait for Lite Actions
-        env:
-          CI_GITCODE_TOKEN: ${{ atomgit.token }}
-          CI_REQUEST_ATTEMPT: ${{ steps.request.outputs.attempt }}
-        run: bash "${{ steps.source.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" wait "${{ steps.source.outputs.path }}"
+          CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
+        steps:
+          - name: Set up Python
+            uses: setup-python
+            with:
+              python-version: '3.12'
+          - name: Checkout trusted control plane
+            identifier: trusted
+            uses: checkout
+            with:
+              ref: refs/heads/master
+              path: "./trusted"
+          - name: Resolve target
+            identifier: target
+            env:
+              CI_GITCODE_TOKEN: ${{ atomgit.token }}
+              CI_ALLOWED_ACTORS: ${{ vars.LITE_CI_ALLOWED_ACTORS || 'xuyujun,zhaowei1936,wanghui0,zzyyjj012,lrwei0709,hitwdy' }}
+              EVENT_NAME: ${{ atomgit.event_name }}
+              EVENT_COMMENT_ACTOR: ${{ atomgit.event.comment.user.login }}
+              EVENT_COMMENT_BODY: ${{ atomgit.event.comment.body }}
+              EVENT_ACTOR: ${{ atomgit.actor }}
+              PR_NUMBER: ${{ atomgit.event.pull_request.number }}
+              PR_HEAD_SHA: ${{ atomgit.event.pull_request.head.sha }}
+              EVENT_SHA: ${{ atomgit.sha }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" resolve-target "${{ steps.trusted.outputs.path }}"
+          - name: Resolve suite
+            identifier: suite
+            if: ${{ steps.target.outputs.authorized == 'true' }}
+            env:
+              CI_MANUAL_SUITE: ${{ inputs.suite }}
+              CI_EVENT_COMMENT: ${{ atomgit.event.comment.body }}
+              CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" resolve "${{ steps.trusted.outputs.path }}"
+          - name: Emit Lite Actions request
+            identifier: request
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            env:
+              CI_GITCODE_TOKEN: ${{ atomgit.token }}
+              CI_INSPECTED_ARTIFACT: '1'
+              CI_SOURCE_SHA: ${{ steps.target.outputs.sha }}
+              CI_SUITE: ${{ steps.suite.outputs.suite }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" emit "${{ steps.trusted.outputs.path }}"
+          - name: Publish Lite Actions request
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            uses: upload-artifact
+            with:
+              name: lite-ci-request-${{ steps.request.outputs.attempt }}
+              path: ${{ steps.request.outputs.path }}
+              if-no-files-found: error
+          - name: Notify PR started
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            env:
+              CI_GITCODE_TOKEN: ${{ atomgit.token }}
+              CI_COMMENT_TOKEN: ${{ secrets.LITE_CI_COMMENT_TOKEN }}
+              CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+              CI_SOURCE_SHA: ${{ steps.target.outputs.sha }}
+              CI_SUITE: ${{ steps.suite.outputs.suite }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" notify-start "${{ steps.trusted.outputs.path }}"
+          - name: Wait for Lite Actions
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
+            env:
+              CI_GITCODE_TOKEN: ${{ atomgit.token }}
+              CI_COMMENT_TOKEN: ${{ secrets.LITE_CI_COMMENT_TOKEN }}
+              CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+              CI_REQUEST_ATTEMPT: ${{ steps.request.outputs.attempt }}
+              CI_REQUEST_PATH: ${{ steps.request.outputs.path }}
+              CI_SOURCE_SHA: ${{ steps.target.outputs.sha }}
+              CI_SUITE: ${{ steps.suite.outputs.suite }}
+            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" wait "${{ steps.trusted.outputs.path }}"
