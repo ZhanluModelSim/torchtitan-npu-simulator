@@ -72,6 +72,12 @@ OP_MAPPING: dict[str, str] = {
     "virt.omni_fast_weights_backward.default": "omni_fast_weights",
     "virt.gated_delta_rule.default": "gated_delta_rule",
     "virt.gated_delta_rule_grad.default": "gated_delta_rule",
+    "fused.gated_retrieval_tiles.default": "gated_retrieval_tiles",
+    "fused.gated_retrieval_tiles_grad.default": "gated_retrieval_tiles",
+    "fused.linear_attention_scan.default": "linear_attention_scan",
+    "fused.linear_attention_scan_grad.default": "linear_attention_scan",
+    "fused.block_attention.default": "flash_attention_fwd",
+    "fused.block_attention_grad.default": "flash_attention_bwd",
     "situ_glu_backward": "situ_glu",
     "npu.npu_rotary_mul.default": "rope",
     # MoE dispatch

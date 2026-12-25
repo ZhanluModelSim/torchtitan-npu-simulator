@@ -59,6 +59,7 @@ _GROUPS = {
         "muon_bucket_count",
         "enable_bsa_fusion",
         "enable_omni_fusion",
+        "enable_block_diffusion_fusion",
         "target_npu_device_type",
     ),
     "capture": ("selective_ac_save_ops", "enable_fsdp_allgather_fp8", "enable_ep_dispatch_fp8"),

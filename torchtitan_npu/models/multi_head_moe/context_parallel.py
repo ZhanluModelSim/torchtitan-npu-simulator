@@ -125,7 +125,7 @@ class ContextParallelBSAAttention(BSAAttention):
     def forward(
         self,
         x_BSD: torch.Tensor,
-        rotary_emb: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         _, S_local, _ = x_BSD.shape
         q = self.to_q(x_BSD).unflatten(2, (self.n_heads, self.head_dim))
