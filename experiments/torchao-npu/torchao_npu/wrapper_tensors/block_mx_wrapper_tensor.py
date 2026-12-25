@@ -261,6 +261,14 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     quantized = data.narrow(0, 0, logical_dim0)
                 else:
                     quantized = data
+                # FSDP2 hands non-dim-0 shards a dim-0-flattened gather view on
+                # out-reuse; the buffer is logical row-major, so a plain view
+                # restores the local shape. dim-0 shards can't empty here: the
+                # FSDP plan moves sharding off dim 0 once shards > experts.
+                if out is not None and logical_dim0 is None:
+                    out_local = out._local_tensor if isinstance(out, DTensor) else out
+                    if quantized.shape != out_local.shape:
+                        quantized = quantized.view(out_local.shape)
 
         else:
             # Trim the zero pad tail that ``fsdp_pre_all_gather`` added under uneven

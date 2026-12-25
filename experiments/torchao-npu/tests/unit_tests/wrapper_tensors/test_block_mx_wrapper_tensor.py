@@ -8,6 +8,8 @@ import pytest
 import torch
 from _support.testing_utils import _SizeOnlyMesh
 from torch import nn
+from torch.distributed._tensor import DTensor, Shard
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torchao_npu import ParamSwapConfig
 from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
@@ -140,3 +142,40 @@ def test_fsdp_post_all_gather_single_payload_requires_hp_dtype():
 
     with pytest.raises(AssertionError, match="expected to be in high precision"):
         wrapper.fsdp_post_all_gather((torch.empty(64, 128, dtype=torch.float8_e4m3fn),), (), torch.bfloat16)
+
+
+@pytest.mark.parametrize("wrap_out", [False, True], ids=["bare", "dtensor"])
+def test_hp_post_all_gather_non_dim0_shard_restores_out_shape(wrap_out, mock_distributed_env):
+    """Non-dim-0 shard: the out-reuse hook must restore the dim-0-flattened gather view to the local logical shape.
+
+    local (2,4,8), logical (2,16,8), Shard(1) over 4 ranks: the gather view is (8,4,8).
+    """
+    full = torch.arange(1, 1 + 2 * 16 * 8, dtype=torch.float32).reshape(2, 16, 8)
+    local = full[:, 0:4, :].contiguous()
+    wrapper = BlockMXTrainingWeightWrapperTensor(
+        local,
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    mp = MixedPrecisionPolicy(param_dtype=torch.float32)
+
+    _, metadata = wrapper.fsdp_pre_all_gather(_SizeOnlyMesh(4), full.shape, full.stride(), None, mp)
+    assert metadata == ()  # dim 0 intact, no trim marker
+
+    # Real FSDP2 gather layout for a Shard(1) param is full.reshape(8, 4, 8).
+    gathered = full.reshape(8, 4, 8).contiguous()
+    output, _ = wrapper.fsdp_post_all_gather((gathered,), metadata, torch.float32)
+    out = torch.as_strided(output, full.shape, full.stride())
+    if wrap_out:
+        # Single-process UT runs at world size 1, so a DTensor's global shape
+        # equals its local shape; the local-vs-global restore is exercised by
+        # the multi-rank FSDP2 coverage instead.
+        out = DTensor.from_local(out, DeviceMesh("cpu", torch.arange(1)), [Shard(0)])
+    out_local = out._local_tensor if wrap_out else out
+
+    gathered2 = (full + 1).reshape(8, 4, 8).contiguous()
+    wrapper.fsdp_post_all_gather((gathered2,), metadata, torch.float32, out=out)
+    assert out_local.shape == out_local._data.shape == full.shape
+    assert torch.equal(out_local._data, full + 1)
+    # The view restore is zero-copy: _data still aliases the gather buffer.
+    assert out_local._data.data_ptr() == gathered2.data_ptr()
