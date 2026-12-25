@@ -63,6 +63,14 @@ def _collect_flags(model_config) -> dict[str, bool]:
 # unshard, which is why it shows up in ``_collect_flags`` at all.
 _STACKED_GATE_UP = ".feed_forward.shared_experts.w13"
 
+# MTP projections (``mtp_layers.N``): ordinary dim-0 shards that the dense
+# filter quantizes, but the recipe default whitelist keeps them off
+# pre-quantize as well, on the same high-precision gather.
+_MTP_PROJECTIONS = (".e_proj", ".h_proj")
+
+# Everything the dense filter quantizes without pre-quantizing it by default.
+_OFF_PREQUANTIZE_BY_DEFAULT = (_STACKED_GATE_UP, *_MTP_PROJECTIONS)
+
 
 @pytest.mark.parametrize("family", ["v4", "v41"])
 def test_default_whitelist_excludes_stacked_gate_up(family):
@@ -83,6 +91,30 @@ def test_default_whitelist_excludes_stacked_gate_up(family):
     assert not any(stacked.values()), f"stacked gate/up must keep the high-precision gather: {stacked}"
     kept = {fqn: flag for fqn, flag in flags.items() if fqn not in stacked}
     assert kept and all(kept.values()), f"default whitelist must enable every dim-0 projection: {kept}"
+
+
+def test_mtp_projections_quantize_without_prequantize():
+    """``e_proj``/``h_proj`` join the dense filter, not the default whitelist.
+
+    The MTP block's other dense projections are covered by the backbone
+    suffixes and pre-quantize like their ``layers.N`` counterparts; only the
+    two MTP-specific projections stay on the high-precision gather.
+    """
+    spec = build_model_config("debugmodel", num_mtp_layers=1, parallelism=ParallelismConfig())
+    quantization = _quantization_config(enable_fsdp_prequantize=True)
+
+    converted = apply_quantization_converter(spec, quantization)
+
+    flags = _collect_flags(converted)
+    projections = {fqn: flag for fqn, flag in flags.items() if fqn.endswith(_MTP_PROJECTIONS)}
+    assert sorted(projections) == ["mtp_layers.0.e_proj", "mtp_layers.0.h_proj"], projections
+    assert not any(projections.values()), f"MTP projections must keep the high-precision gather: {projections}"
+    block_rest = {
+        fqn: flag
+        for fqn, flag in flags.items()
+        if fqn.startswith("mtp_layers.") and not fqn.endswith(_OFF_PREQUANTIZE_BY_DEFAULT)
+    }
+    assert block_rest and all(block_rest.values()), f"the rest of the MTP block must pre-quantize: {block_rest}"
 
 
 def test_full_a5_graphtrainer_quantizes_shared_and_routed_experts():
@@ -165,17 +197,20 @@ def test_master_switch_off_leaves_policy_inert():
     assert flags and not any(flags.values()), "disabled master switch must keep every weight off pre-quantize"
 
 
-def test_default_whitelist_covers_every_prequantizable_projection():
+@pytest.mark.parametrize("num_mtp_layers", [0, 1])
+def test_default_whitelist_covers_every_prequantizable_projection(num_mtp_layers):
     """The default whitelist must stay in sync with the recipe's quantized set.
 
     Every quantized Linear the converter produces on the real debugmodel tree
-    matches a default entry -- except the stacked gate/up weight, which cannot
-    pre-quantize -- so a renamed or removed projection surfaces here (or as a
-    zero-match error) instead of silently dropping pre-quantize coverage.
+    matches a default entry -- except the weights that stay off pre-quantize by
+    design, the stacked gate/up weight and the MTP projections -- so a renamed
+    or removed projection surfaces here (or as a zero-match error) instead of
+    silently dropping pre-quantize coverage. With MTP layers the tree also
+    carries ``mtp_layers.N.*``.
     Matching the config tree, not a literal copy of the constant, is what keeps
     the whitelist and the recipe in sync.
     """
-    spec = build_model_config("debugmodel", num_mtp_layers=0, parallelism=ParallelismConfig())
+    spec = build_model_config("debugmodel", num_mtp_layers=num_mtp_layers, parallelism=ParallelismConfig())
     quantization = _quantization_config(enable_fsdp_prequantize=True)
     converted = apply_quantization_converter(spec, quantization)
 
@@ -184,7 +219,7 @@ def test_default_whitelist_covers_every_prequantizable_projection():
     flags = _collect_flags(converted)
     assert flags, "debugmodel must expose quantized Linear nodes"
     for fqn in flags:
-        if fqn.endswith(_STACKED_GATE_UP):
+        if fqn.endswith(_OFF_PREQUANTIZE_BY_DEFAULT):
             continue
         assert any(_match_fqn_suffix(fqn, pattern) for pattern in all_patterns), (
             f"quantized weight {fqn!r} matches no default whitelist entry; update the model's prequantize_default_fqns"

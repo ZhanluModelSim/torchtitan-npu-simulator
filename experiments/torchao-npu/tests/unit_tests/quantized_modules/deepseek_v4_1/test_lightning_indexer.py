@@ -5,9 +5,9 @@
 
 """The MXFP4 selector's TND forward and backward against attention metadata.
 
-The launches are all this module does: the one QLI schedule (a layer that scores every visible
-entry and the pool source, which are different schedules because the capacity sizes the candidate
-writer), QSLI's schedule plus the per-row count it is bound by, and the BF16 SLIKG metadata its
+The launches are all this module does: the two QLI schedules (a layer that scores every visible
+entry runs the default kernel, the pool source the candidate kernel, and each misreads the other's
+schedule), QSLI's schedule plus the per-row count it is bound by, and the BF16 SLIKG metadata its
 teacher edge rides.  The fakes below stand in for the kernels and record what they were handed, so
 these tests pin the wiring -- which schedule each branch launches, which options travel with it, and
 that the backward reuses the same entry.
@@ -33,6 +33,7 @@ def _indexer(*, pool=_POOL, block_size=_BLOCK_SIZE):
     """The indexer's AI_CPU metadata: the quantized pair, the teacher's backward, and the count."""
     return SimpleNamespace(
         fwd=torch.tensor([7], dtype=torch.int32),
+        fwd_candidate=torch.tensor([11], dtype=torch.int32),
         bwd=torch.tensor([5], dtype=torch.int32),
         fwd_sparse=torch.tensor([9], dtype=torch.int32),
         sparse_length=torch.tensor([[2], [1], [3], [1]], dtype=torch.int32),
@@ -117,12 +118,7 @@ def test_qli_source_aligns_selected_scores_publishes_pool_and_runs_slikg(monkeyp
             torch.empty(0),
         )
 
-    monkeypatch.setattr(
-        torch.ops.cann_ops_transformer,
-        "ds41",
-        SimpleNamespace(quant_lightning_indexer=qli),
-        raising=False,
-    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", qli, raising=False)
     monkeypatch.setattr(
         torch.ops.cann_ops_transformer,
         "sparse_lightning_indexer_kl_loss_grad",
@@ -140,7 +136,7 @@ def test_qli_source_aligns_selected_scores_publishes_pool_and_runs_slikg(monkeyp
     assert torch.equal(candidate, candidate_blocks.unsqueeze(0))
     # The pool source launches the schedule that was sized by the capacity, with the same capacity:
     # a schedule and a launch that disagree about the pool cannot be reconciled downstream.
-    assert seen["qli"][1]["metadata"] is indexer.fwd
+    assert seen["qli"][1]["metadata"] is indexer.fwd_candidate
     assert seen["qli"][1]["candidate_topk_blocks"] == _POOL
     assert seen["qli"][1]["candidate_block_size"] == _BLOCK_SIZE
     assert seen["qli"][1]["return_value"] is True
@@ -172,12 +168,7 @@ def test_qsli_searcher_searches_the_precomputed_pool_and_passes_it_through(monke
         _assert_tnd_kernel_inputs(args)
         return topk_indices, torch.ones_like(topk_indices, dtype=torch.float32)
 
-    monkeypatch.setattr(
-        torch.ops.cann_ops_transformer,
-        "ds41",
-        SimpleNamespace(quant_sparse_lightning_indexer=qsli),
-        raising=False,
-    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_sparse_lightning_indexer", qsli, raising=False)
 
     indices, scores, candidate_out = selector(q, k, w, metadata, candidates_BL1C=candidate)
 
@@ -186,11 +177,13 @@ def test_qsli_searcher_searches_the_precomputed_pool_and_passes_it_through(monke
     torch.testing.assert_close(candidate_out, candidate, rtol=0, atol=0)
     # The search is bound by the count the port derived for these frames, and by the schedule that
     # count sized: neither is rebuilt here, and neither depends on QLI having run.
-    torch.testing.assert_close(seen["qsli"][0][4], candidate.squeeze(0), rtol=0, atol=0)
-    assert seen["qsli"][0][5] is indexer.sparse_length
-    assert seen["qsli"][0][7:] == (1, _BLOCK_SIZE)
+    torch.testing.assert_close(seen["qsli"][1]["candidate_block_indices"], candidate.squeeze(0), rtol=0, atol=0)
+    assert seen["qsli"][1]["candidate_block_length"] is indexer.sparse_length
+    assert seen["qsli"][0][5:] == (4, 5) and seen["qsli"][1]["candidate_block_size"] == _BLOCK_SIZE
     assert seen["qsli"][1]["metadata"] is indexer.fwd_sparse
-    assert seen["qsli"][1]["descale_k"].numel() == 1
+    assert seen["qsli"][0][4].numel() == 1
+    # Without this the operator returns an empty second output, and only the backward fails.
+    assert seen["qsli"][1]["return_value"] is True
     torch.testing.assert_close(seen["qsli"][1]["seqused_q"], torch.tensor([4], dtype=torch.int32))
     torch.testing.assert_close(seen["qsli"][1]["seqused_k"], torch.tensor([2], dtype=torch.int32))
 
@@ -209,12 +202,7 @@ def test_qli_without_candidate_pool_runs_the_pool_free_schedule(monkeypatch, byp
         _assert_tnd_kernel_inputs(args)
         return topk_indices, topk_scores, candidate_blocks, torch.ones_like(candidate_blocks)
 
-    monkeypatch.setattr(
-        torch.ops.cann_ops_transformer,
-        "ds41",
-        SimpleNamespace(quant_lightning_indexer=qli),
-        raising=False,
-    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", qli, raising=False)
 
     indices, scores, candidate = selector(q, k, w, metadata, candidates_BL1C=None)
 
@@ -247,12 +235,7 @@ def test_a_pool_free_layer_inside_a_pool_geometry_scores_every_entry(monkeypatch
         seen["qli"] = (args, kwargs)
         return topk_indices, topk_scores, candidate_blocks, torch.ones_like(candidate_blocks)
 
-    monkeypatch.setattr(
-        torch.ops.cann_ops_transformer,
-        "ds41",
-        SimpleNamespace(quant_lightning_indexer=qli),
-        raising=False,
-    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", qli, raising=False)
 
     indices, scores, candidate = selector(q, k, w, metadata, candidates_BL1C=None)
 
@@ -294,7 +277,7 @@ def test_pack_mxfp4_uses_ds41_byte_layout(monkeypatch):
     data, scale = lightning_indexer._pack_mxfp4(q)
 
     assert data.shape == (2, 3, 32) and data.dtype is torch.uint8
-    assert scale.shape == (2, 3, 1, 2) and scale.dtype is torch.uint8
+    assert scale.shape == (2, 3, 1, 2) and scale.dtype is torch.float8_e8m0fnu
     assert calls["value"].is_contiguous()
     assert calls["kwargs"]["block_size"] == 32
 

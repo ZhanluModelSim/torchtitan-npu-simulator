@@ -36,13 +36,14 @@ Block FP8 的二维 block 路径中，两组 scale 分别覆盖最后一维和�
 
 `--extension.quantization.recipe` 决定匹配模块的量化方式：
 
-| recipe | attention linear 和 shared expert | routed grouped experts |
+| recipe | attention linear、shared expert（含 MTP 层）和 MTP 的 `e_proj` / `h_proj` | routed grouped experts |
 | --- | --- | --- |
 | `all_mxfp8` | MXFP8 | MXFP8 |
+| `all_hif8` | HiF8 | HiF8 |
 | `mix` | MXFP8 | Block FP8 |
 | `all_block_fp8` | Block FP8 | Block FP8 |
 
-recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。
+recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（`mtp_layers.N`）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 `e_proj` / `h_proj` 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。
 
 ## MXFP4 QAT
 
@@ -113,20 +114,26 @@ QLI（Quantized Lightning Indexer，量化索引器）与 QSLI（Quantized Spars
 
 候选池保存 key 的块索引，每块包含 `candidate_block_size` 个位置，最多保留 `candidate_topk_blocks` 个块。它与最终的 `index_topk` 个 key 是两级筛选：QLI 候选源层先确定候选块，后续 QSLI 层使用各自的 query 和权重在这些块内重新选分。Reuse 层直接沿用已有选择，不调用 QLI 或 QSLI。
 
-QLI/QSLI 的 metadata（一条 QLI schedule、一条 QSLI schedule 以及 QSLI 被约束的 per-row 候选数
+QLI/QSLI 的 metadata（两条 QLI schedule、一条 QSLI schedule 以及 QSLI 被约束的 per-row 候选数
 `sparse_length`）在每 microbatch 的 eager 边界预计算，随 attention metadata 下发、全层共享；候选数
 按本 rank 的 frames 推导而不是回读 QLI 的输出，所以这些 metadata 在 forward 之前就绪，层内不再
 调用任何 metadata 算子。量化后的 sparse attention 是**另一个 backend**：`li-quantization` 只在
 `enable-sparse-attention-quantization` 同开时可用（converter 直接报错），由量化适配层
 （`torchtitan_npu/extensions/adaptor/torchao/converter.py`）安装它自己的 attention config，该 config
 用 `torchao_npu` 的 provider（`quantized_modules/deepseek_v4_1/attention_metadata.py`）建整份 entry
-——SMLA 前后向、QLI schedule、QSLI schedule + 候选数、BF16 SLIKG 的 backward metadata，字段分组与
-非量化路径同一套（`sparse_attn` / `lightning_indexer`，各按 `fwd` / `bwd` 取值）。候选池的容量与块大小
+——SMLA 前后向、两条 QLI schedule（默认/候选）、QSLI schedule + 候选数、BF16 SLIKG 的 backward
+metadata，字段分组与非量化路径同一套（`sparse_attn` / `lightning_indexer`：前者按 `fwd` / `bwd` 取值，
+后者按 `fwd` / `fwd_candidate` / `fwd_sparse` / `bwd` / `sparse_length` 取值）。候选池的容量与块大小
 取自模型 config（`candidate_topk_blocks` / `candidate_block_size`，参考 selector 建池、搜池用的就是它们），
-只作为 **launch 参数**与候选数推导的输入；QLI metadata 本身与池宽度无关（实测三组宽度逐字节相同），
-所以一个几何只有一条 QLI schedule，建池层和 pool-free 层共用它。`sparse_attn.asc` 上没有任何池参数，
-在这条路径上也不生效；只跑 BF16 selector 的配方不装量化 attention，`fwd_sparse` / `sparse_length`
-保持为空（字段存在，值 `None`）。
+既是 **launch 参数**和候选数推导的输入，也用来构建建池层的 QLI schedule；候选 kernel 只为发布版的
+`(2048, 8)` 构建，量化配置阶段只接受这一组或不建池的 `(-1, -1)`，其余取值直接报错。`cann_ops_transformer` 的
+QLI 是一个 launch 入口背后的两个 kernel，各读一条 schedule：建池层运行候选 kernel，读 `.candidate`
+重载建的 schedule；候选池之外的选分层运行默认 kernel，读 `.default` 重载建的 schedule。两条 schedule
+不能互换（默认 kernel 读到候选 schedule 时，会漏写多文档 batch 中约一半的 query 行），所以有池的几何
+带两条 QLI schedule，无池的几何只带默认那条。`sparse_attn.asc` 上没有任何池参数，
+在这条路径上也不生效；无池的几何下 `fwd_candidate` / `fwd_sparse` / `sparse_length` 均为 `None`
+（字段存在）。只跑 BF16 selector 的配方不装量化 attention，entry 里是未量化 selector 的记录：`fwd_sparse` /
+`sparse_length` 保持为空（字段存在，值 `None`），没有 `fwd_candidate` 字段。
 
 `li-quantization=mxfp4` 同时启用这两种实现，由模型层的角色和候选池配置自动选择，无需分别指定。两者输出的索引交给 sparse attention 计算注意力；训练反向均使用 BF16 SLIKG 消费教师信号，QLI/QSLI 本身不替代 sparse attention。
 
@@ -135,14 +142,16 @@ V4.1 的 `attention.inner_attention` 在反向通过 `topk_scores` 的梯度提�
 - `--extension.quantization.li-quantization mxfp4`：将 BF16 LI selector 替换为 MXFP4 QLI/QSLI，SLIKG 反向保持 BF16；必须与下一条同开。
 - `--extension.quantization.enable-sparse-attention-quantization`：同时替换 KV source Compressor 和 sparse attention；sparse attention 反向继续提供 indexer teacher。该开关本身也决定 entry 由哪个 backend 建——开着就是量化 attention 自建，关着就是 `sparse_attn.asc` 那份。
 
-稀疏 attention 量化路径中，swa_kv 使用 `mxfp8_bf16`，cmp_kv 使用 `mxfp4_bf16`。该路径对 KV 量化再反量化后调用 sparse attention 算子，以引入对应的量化误差。
+稀疏 attention 量化路径中，KV 量化算子 `kv_compress_epilog` 的 `quant_mode` 按流区分：swa_kv 使用 `nope_rope_fp8_bf16`（MXFP8），cmp_kv 使用 `nope_rope_fp4_bf16`（FP4_block_16）。该路径对 KV 量化再反量化后调用 sparse attention 算子，以引入对应的量化误差。
 
-该缓存布局使用按组保存的 BF16 scale：滑窗 KV 为 8 bit E4M3 数据，每 32 个元素共享一个 BF16 scale；压缩 KV 为 4 bit E2M1 数据，每 16 个元素共享一个 BF16 scale。MXFP4 数据以 `uint8` 打包，每个字节包含两个 4 bit 值。V4.1 的反向计算使用量化反量化的 `swa_kv` 和 `cmp_kv`，并结合量化前向的输出和 LSE 计算梯度。
+该缓存布局使用按组保存的 BF16 scale：滑窗 KV 为 8 bit E4M3 数据，每 32 个元素共享一个 BF16 scale；压缩 KV 为 4 bit E2M1 数据，每 16 个元素共享一个 BF16 scale。滑窗 KV 的每组 scale 由组内最大值 / 448 向上取整到 2 的幂，与推理侧一致；压缩 KV 不涉及该取整。MXFP4 数据以 `uint8` 打包，每个字节包含两个 4 bit 值。V4.1 的反向计算使用量化反量化的 `swa_kv` 和 `cmp_kv`，并结合量化前向的输出和 LSE 计算梯度。
 
 > [!NOTE]
-> 启用 DeepSeek-V4.1 LI 量化（`li-quantization=mxfp4`）前，需参考 [cannbot-dsl 算子编译安装说明](https://gitcode.com/cann/cannbot-dsl/blob/master/net/native_package/README.md)，编译并安装 QLI 和 QSLI 算子。
+> 启用 DeepSeek-V4.1 LI 量化（`li-quantization=mxfp4`）前，需安装提供 QLI、QSLI 及其 metadata 算子的 `cann_ops_transformer`。本实现使用 `quant_mode=5`，目前只在 Ascend 950 上验证过。建池层的 QLI kernel 及其 metadata 在运行时依赖 [cannbot-dsl](https://gitcode.com/cann/cannbot-dsl/blob/master/packaging/README.md)；该包没有当前 Python 版本的预编译 binding 时，首次使用会现场编译，需要 CMake 3.20 及以上和 pybind11 2.13.6 及以上（实测 pybind11 3.0.4 编译失败，3.0.1 可用）。
 >
-> 启用稀疏 attention 量化前，需参考 [Ascend C 自定义算子编译安装说明](https://gitcode.com/cann/cann-recipes-infer/blob/master/ops/ascendc/README.md)，编译并安装 `kv_compress_epilog_v2`，并配置自定义算子环境变量。
+> 启用稀疏 attention 量化前，需安装提供 `kv_compress_epilog` 且支持 `quant_mode=3/4`（`nope_rope_fp8_bf16` / `nope_rope_fp4_bf16`）的 `cann_ops_transformer`；该路径不依赖 `custom_ops` 自定义算子包。版本过旧时调用会报 `quant_mode should be one of [...]`，且列表不含上述名称。该算子要求 KV 最后一维为 128 的倍数（伪量化入口会先行校验并抛出 `ValueError`；V4.1 发布版几何的 KV 宽度为 512，`deepseek_v4_1_debugmodel` 的 KV 宽度为 64、候选池为 4×8，不在支持范围内），其余约束见 [KvCompressEpilog 算子说明](https://gitcode.com/cann/ops-transformer/blob/master/attention/kv_compress_epilog/README.md)。
+>
+> 只开启 `enable-sparse-attention-quantization`（`li-quantization` 保持默认 `None`）同样依赖上一段的 QLI/QSLI metadata 算子：量化 attention backend 建 entry 时无条件为 selector 构建 QLI（含 `.candidate`）、QSLI 和 SLIKG 的 metadata，因此也需要带这些 metadata 算子的新版 `cann_ops_transformer`（有池几何下建池 metadata 还依赖 cannbot-dsl）；只有 `kv_compress_epilog` 的环境会在建 metadata 时报错。
 
 在 V4.1 的 CPT 命令中追加以下参数，可以同时启用两侧量化；QAT 脚本已包含这些开关：
 
@@ -192,7 +201,7 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 --extension.quantization.enable-fsdp-prequantize
 ```
 
-哪些权重保留预量化由 `--extension.quantization.fsdp-prequantize-fqns` 白名单控制：未设置时使用 recipe 默认白名单（按 dim 0 分片的 Block FP8 投影），显式空表与开关同开在配置校验时报 `ValueError`。默认白名单不含 stacked gate/up（`shared_experts.w13`）：该权重被 FSDP 按 dim 1 分片，而非 dim 0 分片的多分量 payload 无法还原，开启即报错；它仍在 unshard 之后量化，计算精度不变。白名单命中后，退出路径分为两类，行为刻意不同：
+哪些权重保留预量化由 `--extension.quantization.fsdp-prequantize-fqns` 白名单控制：未设置时使用 recipe 默认白名单（按 dim 0 分片的 Block FP8 投影，但不含 stacked gate/up 与 MTP 的 `e_proj` / `h_proj`），显式空表与开关同开在配置校验时报 `ValueError`。默认白名单不含 stacked gate/up（`shared_experts.w13`）：该权重被 FSDP 按 dim 1 分片，而非 dim 0 分片的多分量 payload 无法还原，开启即报错；它仍在 unshard 之后量化，计算精度不变。MTP 的 `e_proj` / `h_proj`（`mtp_layers.N` 下）虽按 dim 0 分片，当前也不在默认白名单内，同样只量化、不预量化。白名单命中后，退出路径分为两类，行为刻意不同：
 
 - **结构性 no-op（回退，不报错）**：没有 FSDP 分片（mesh size 1，如 EFSDP=1 的 MoE）、本地存储未分配（反向重建阶段）或本地形状即全局形状时，回退为高精度通信加运行时量化。这是并行拓扑决定的正常路径，不是错误。
 - **对齐失败（报错，不回退）**：分片后的量化维（axis=-2）须为 64 的倍数、最后一维须为 32 的倍数，不满足时抛 `ValueError` 立即终止，报错信息给出本地/全局分片形状与 mesh size，并提示从 `fsdp-prequantize-fqns` 移除该权重或调整并行度。按专家轴分片（Shard(0)）的专家权重（`w2` 为 `[E, dim, F]`、stacked `w13` 为 `[E, 2, F, D]`）本地量化维完整，不受 64 对齐约束；只有 `edp_shard * ep`（等于 `dp_shard * cp * tp`）大于 `num_experts` 时 FSDP 才改为切矩阵行维，此时与 dense stacked 权重同样无法还原。静默回退会让训练行为偏离配置，因此对齐失败是硬错误。
@@ -278,7 +287,7 @@ dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。c
 | `dst-type-max` | `0.0` | 用于 MXFP4 量化的目标类型最大值，可取值 0.0, 6.0-12.0 |
 | `enable-fsdp-prequantize` | `False` | 启用 FSDP 参数 all-gather 前预量化 |
 | `fsdp-prequantize-dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT。`all_block_fp8` 下 attention 等 dense 权重仍使用 FP8 通信，启用范围由白名单决定 |
-| `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（按 dim 0 分片、不含 stacked gate/up 的 Block FP8 投影），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
+| `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（按 dim 0 分片、不含 stacked gate/up 与 MTP `e_proj`/`h_proj` 的 Block FP8 投影），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
 | `all-to-all-quant-format` | `None` | EP token 通信量化格式；`mxfp8` 支持 Standard AllToAll 和 CANN DeepEP，需 `enable-quantized-training` 与 Block MX 专家配置 |
 | `kv-norm-quantization.format` | 未设置 | V4 nope KV Cache 量化格式，目前为 `mxfp8`（8 bit E4M3） |
 | `kv-norm-quantization.fqns` | 空列表 | V4 的量化插入位置，脚本使用 `.attention.kv_norm,.attention.compressor.norm,.attention.compressor_128.norm` |

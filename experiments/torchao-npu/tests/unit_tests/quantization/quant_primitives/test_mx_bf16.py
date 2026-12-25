@@ -65,10 +65,10 @@ def _legacy_dequantize(
         pytest.param(torch.float8_e5m2, True, id="e5m2-native"),
     ],
 )
-def test_mxfp8_bf16_decode_matches_legacy_and_independent_expected(fp8_dtype, native_storage):
+def test_nope_rope_fp8_bf16_decode_matches_legacy_and_independent_expected(fp8_dtype, native_storage):
     d = 64
     group_size = 32
-    _, _, _, row_bytes = kv_cache_layout(d, "mxfp8_bf16", group_size)
+    _, _, _, row_bytes = kv_cache_layout(d, "nope_rope_fp8_bf16", group_size)
     row = torch.tensor([-6.0, -3.0, -1.5, -0.5, -0.25, -0.0, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0])
     data = torch.stack((row.repeat(4), row.flip(0).repeat(4))).to(fp8_dtype)
     scales = torch.tensor([[0.25, 2.0], [0.5, 4.0]], dtype=torch.bfloat16)
@@ -79,7 +79,7 @@ def test_mxfp8_bf16_decode_matches_legacy_and_independent_expected(fp8_dtype, na
     result = dequantize_mx_bf16(
         cache,
         d,
-        "mxfp8_bf16",
+        "nope_rope_fp8_bf16",
         group_size,
         explicit_dtype,
     )
@@ -96,9 +96,9 @@ def test_mxfp8_bf16_decode_matches_legacy_and_independent_expected(fp8_dtype, na
 
 
 @pytest.mark.parametrize("group_size", [16, 32], ids=["group16", "group32"])
-def test_mxfp4_bf16_decode_matches_legacy_and_independent_expected(group_size):
+def test_nope_rope_fp4_bf16_decode_matches_legacy_and_independent_expected(group_size):
     d = 64
-    num_groups, _, _, row_bytes = kv_cache_layout(d, "mxfp4_bf16", group_size)
+    num_groups, _, _, row_bytes = kv_cache_layout(d, "nope_rope_fp4_bf16", group_size)
     codes = torch.arange(16, dtype=torch.uint8).repeat(4)
     codes = torch.stack((codes, codes.roll(5)))
     packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
@@ -108,7 +108,7 @@ def test_mxfp4_bf16_decode_matches_legacy_and_independent_expected(group_size):
     )[:, :num_groups]
     cache = _pack_cache(packed, scales, row_bytes)
 
-    result = dequantize_mx_bf16(cache, d, "mxfp4_bf16", group_size)
+    result = dequantize_mx_bf16(cache, d, "nope_rope_fp4_bf16", group_size)
     legacy = _legacy_dequantize(cache, d, 4, group_size)
     expected = (
         (_FP4_VALUES[codes.long()].reshape(2, num_groups, group_size) * scales.float().unsqueeze(-1))
@@ -124,7 +124,7 @@ def test_mxfp4_bf16_decode_matches_legacy_and_independent_expected(group_size):
 def test_dequantize_mx_bf16_uses_output_dtype():
     d = 32
     group_size = 32
-    _, _, _, row_bytes = kv_cache_layout(d, "mxfp4_bf16", group_size)
+    _, _, _, row_bytes = kv_cache_layout(d, "nope_rope_fp4_bf16", group_size)
     codes = torch.arange(16, dtype=torch.uint8).repeat(2).unsqueeze(0)
     packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
     scales = torch.tensor([[0.3]], dtype=torch.bfloat16)
@@ -133,7 +133,7 @@ def test_dequantize_mx_bf16_uses_output_dtype():
     result = dequantize_mx_bf16(
         cache,
         d,
-        "mxfp4_bf16",
+        "nope_rope_fp4_bf16",
         group_size,
         output_dtype=torch.float32,
     )

@@ -289,23 +289,26 @@ def test_merge_pack_axis_rebased_to_last_axis(export):
     assert t.pack_axis == t.qdata.ndim - 1
 
 
-def test_merge_layer_fqn_mapping(export):
-    """Each (layer, w) group lands in its own FQN with only that layer's values."""
+@pytest.mark.parametrize("prefix", ["layers", "mtp"])
+def test_merge_layer_fqn_mapping(export, prefix):
+    """Each (depth, w) group lands in its own FQN with only that depth's values, MTP alike."""
     sd = {}
     for layer in (0, 7):
         for group, w, rows in ((0, "1", _N), (1, "3", _N), (2, "2", _M)):
             for e in range(_N_EXPERTS):
-                sd[f"layers.{layer}.ffn.experts.{e}.w{w}.weight"] = _mk_expert(layer, group, e, rows)
+                sd[f"{prefix}.{layer}.ffn.experts.{e}.w{w}.weight"] = _mk_expert(layer, group, e, rows)
     merged, merged_plan = export._merge_routed_experts(sd, dict.fromkeys(sd, 0))
 
+    # The backbone's merged keys sit under ``model.``; the MTP depth's stay at the top level.
+    in_memory = f"model.{prefix}" if prefix == "layers" else prefix
     assert (
         set(merged)
         == set(merged_plan)
-        == {f"model.layers.{layer}.mlp.experts.gate_up_proj" for layer in (0, 7)}
-        | {f"model.layers.{layer}.mlp.experts.down_proj" for layer in (0, 7)}
+        == {f"{in_memory}.{layer}.mlp.experts.gate_up_proj" for layer in (0, 7)}
+        | {f"{in_memory}.{layer}.mlp.experts.down_proj" for layer in (0, 7)}
     )
     for layer in (0, 7):
-        t = merged[f"model.layers.{layer}.mlp.experts.gate_up_proj"]
+        t = merged[f"{in_memory}.{layer}.mlp.experts.gate_up_proj"]
         for e in range(_N_EXPERTS):
             expected = torch.cat([_values(layer, 0, e, _N), _values(layer, 1, e, _N)], dim=0)
             assert torch.equal(t.qdata[e].to(torch.int64), expected)
@@ -350,11 +353,17 @@ _DENSE_CASES = {
     "layers.5.ffn.shared_experts.w1.weight": "model.layers.5.mlp.shared_experts.gate_proj.weight",
     "layers.5.ffn.shared_experts.w2.weight": "model.layers.5.mlp.shared_experts.down_proj.weight",
     "layers.5.ffn.shared_experts.w3.weight": "model.layers.5.mlp.shared_experts.up_proj.weight",
+    # The MTP depth reuses the block's projections under a top-level ``mtp.N``, plus its two own,
+    # whose ``to_hf`` name already is their in-memory name.
+    "mtp.0.attn.wq_a.weight": "mtp.0.self_attn.q_a_proj.weight",
+    "mtp.0.ffn.shared_experts.w2.weight": "mtp.0.mlp.shared_experts.down_proj.weight",
+    "mtp.0.e_proj.weight": "mtp.0.e_proj.weight",
+    "mtp.0.h_proj.weight": "mtp.0.h_proj.weight",
 }
 
 
 def test_to_in_memory_layout_renames_dense(export):
-    """All nine dense mappings rename; non-quantized tensors pass through untouched."""
+    """Dense weights land on their in-memory names, MTP under a top-level ``mtp.N``; plain tensors pass through."""
     sd = {fqn: _mk_expert(5, 0, 0, _N) for fqn in _DENSE_CASES}
     sd["layers.5.attn.wo_b.bias"] = torch.zeros(_N, dtype=torch.bfloat16)
     sd["layers.5.rope.freqs"] = torch.zeros(8, dtype=torch.int64)
@@ -395,9 +404,9 @@ def test_to_in_memory_layout_rejects_unmapped_quantized(export):
         export._to_in_memory_layout(sd, dict.fromkeys(sd, 0))
 
 
-def test_engram_gate_weight_keeps_its_name_in_memory_layout(export):
-    """The Engram gate's ``to_hf`` name is already its in-memory name; it must not be renamed."""
-    fqn = "layers.1.engram.wkv.weight"
+@pytest.mark.parametrize("fqn", ["layers.1.engram.wkv.weight", "mtp.0.e_proj.weight", "mtp.0.h_proj.weight"])
+def test_self_named_weight_keeps_its_name_in_memory_layout(export, fqn):
+    """The Engram gate's and MTP's own projections' ``to_hf`` name is already their in-memory name."""
     tensor = _mk_expert(1, 0, 0, _N)
 
     out, quantized = export._to_in_memory_layout({fqn: tensor}, {fqn: 0})
@@ -406,8 +415,8 @@ def test_engram_gate_weight_keeps_its_name_in_memory_layout(export):
     assert quantized == {fqn: 0}
 
 
-def test_recipe_plan_covers_the_engram_gate_weight(export, monkeypatch):
-    """PTQ must plan the Engram gate the training-side ``_DENSE`` quantizes."""
+def test_recipe_plan_covers_engram_gate_and_mtp_projections(export, monkeypatch):
+    """PTQ must plan what the training-side dense filters quantize, Engram gate and MTP projections included."""
     filters = types.ModuleType("torchao_npu.quantization.filters")
     filters.match_fqn_suffix = lambda *sfx: lambda p, fqn: any(fqn.endswith(s) for s in sfx)
     filters.match_fqn_regex = lambda pat: lambda p, fqn: re.match(pat, fqn) is not None
@@ -426,6 +435,8 @@ def test_recipe_plan_covers_the_engram_gate_weight(export, monkeypatch):
         plan = export.build_recipe_plan(recipe=recipe, enable_mxfp4_qat=False, dst_type_max=0.0)
         assert any(flt(None, "layers.1.engram.wkv.weight") for _, flt in plan), recipe
         assert not any(flt(None, "layers.1.engram.embed.weight") for _, flt in plan), recipe
+        assert any(flt(None, "mtp.0.e_proj.weight") for _, flt in plan), recipe
+        assert any(flt(None, "mtp.0.h_proj.weight") for _, flt in plan), recipe
 
 
 # =========================================================================
@@ -1072,3 +1083,49 @@ def test_validate_detects_tensor_missing_from_shards(export, tmp_path):
     headers.pop(_FQNS[1])
     with pytest.raises(ValueError, match="missing from shards"):
         _validate(export, tmp_path, record, headers, quantized=_FQNS)
+
+
+def test_build_model_and_adapter_owns_mtp_layers_only_for_v4(export, monkeypatch, tmp_path):
+    """``--num_mtp_layers`` reaches the V4 builder alone; V4.1's builder has no such parameter."""
+
+    class _Raw:
+        state_dict_adapter_cls = staticmethod(lambda config, _path: config)
+
+        def __iter__(self):  # ModelWrapper caches the state dicts of the models it wraps
+            return iter(())
+
+        def state_dict(self):
+            return {}
+
+    def fake(name, **attrs):
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    def v4_builder(flavor, **kw):
+        seen.append(kw["num_mtp_layers"])
+        return _NS(build=_Raw)
+
+    def v41_builder(flavor, *, parallelism):  # V4.1's real signature: no ``num_mtp_layers``, no ``**kwargs``
+        built.append(flavor)
+        return _NS(build=_Raw)
+
+    seen, built = [], []
+    fake("torchtitan_npu.models.deepseek_v4", build_model_config=v4_builder)
+    fake("torchtitan_npu.models.deepseek_v4_1", build_model_config=v41_builder)
+    fake("torchtitan.models.llama3", model_registry=lambda flavor: _NS(build=_Raw))
+
+    for num_mtp_layers in (0, 2):
+        _, adapter, _ = export._build_model_and_adapter(
+            "torchtitan_npu.models.deepseek_v4", "debugmodel", tmp_path, num_mtp_layers=num_mtp_layers
+        )
+        assert isinstance(adapter, _NS)
+    assert seen == [0, 2]
+
+    export._build_model_and_adapter("torchtitan_npu.models.deepseek_v4_1", "debugmodel", tmp_path)
+    export._build_model_and_adapter("llama3", "8B", tmp_path)
+    assert built == ["debugmodel"]
+
+    for model_name in ("torchtitan_npu.models.deepseek_v4_1", "llama3"):
+        with pytest.raises(ValueError, match="no MTP depths"):
+            export._build_model_and_adapter(model_name, "debugmodel", tmp_path, num_mtp_layers=1)

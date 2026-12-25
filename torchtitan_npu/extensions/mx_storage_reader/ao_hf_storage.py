@@ -54,8 +54,9 @@ _SUPPORTED_BLOCK_SIZE = 32
 # Scale components are identified by dtype (E8M0 bytes), not by ``tensor_data_names``.
 _SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 
-# Dense renames, HF checkpoint FQNs -> logical DCP FQNs; inverse of
-# ``_LOGICAL_TO_HF`` in export_quantized_hf.py.
+# Dense renames, HF checkpoint FQNs -> logical DCP FQNs; inverse of ``_LOGICAL_TO_HF`` in
+# export_quantized_hf.py.  The backbone sits under ``model.layers.N.*`` and the MTP depth at the
+# top level (``mtp.N.*``), as the BF16 export and the official release spell it.
 _HF_TO_LOGICAL = (
     (re.compile(r"^model\.layers\.(\d+)\.self_attn\.q_a_proj\.weight$"), r"layers.\1.attn.wq_a.weight"),
     (re.compile(r"^model\.layers\.(\d+)\.self_attn\.q_b_proj\.weight$"), r"layers.\1.attn.wq_b.weight"),
@@ -78,12 +79,29 @@ _HF_TO_LOGICAL = (
         re.compile(r"^model\.layers\.(\d+)\.mlp\.shared_experts\.up_proj\.weight$"),
         r"layers.\1.ffn.shared_experts.w3.weight",
     ),
+    (re.compile(r"^mtp\.(\d+)\.self_attn\.q_a_proj\.weight$"), r"mtp.\1.attn.wq_a.weight"),
+    (re.compile(r"^mtp\.(\d+)\.self_attn\.q_b_proj\.weight$"), r"mtp.\1.attn.wq_b.weight"),
+    (re.compile(r"^mtp\.(\d+)\.self_attn\.kv_proj\.weight$"), r"mtp.\1.attn.wkv.weight"),
+    (re.compile(r"^mtp\.(\d+)\.self_attn\.o_a_proj\.weight$"), r"mtp.\1.attn.wo_a.weight"),
+    (re.compile(r"^mtp\.(\d+)\.self_attn\.o_b_proj\.weight$"), r"mtp.\1.attn.wo_b.weight"),
+    (re.compile(r"^mtp\.(\d+)\.self_attn\.compressor\.indexer\.q_b_proj\.weight$"), r"mtp.\1.attn.indexer.wq_b.weight"),
+    (re.compile(r"^mtp\.(\d+)\.mlp\.shared_experts\.gate_proj\.weight$"), r"mtp.\1.ffn.shared_experts.w1.weight"),
+    (re.compile(r"^mtp\.(\d+)\.mlp\.shared_experts\.down_proj\.weight$"), r"mtp.\1.ffn.shared_experts.w2.weight"),
+    (re.compile(r"^mtp\.(\d+)\.mlp\.shared_experts\.up_proj\.weight$"), r"mtp.\1.ffn.shared_experts.w3.weight"),
 )
-# Merged experts; ``gate_up_proj`` rows are ``[w1; w3]`` per expert.
-_GATE_UP_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.gate_up_proj$")
-_DOWN_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.down_proj$")
-# Engram dense weights exported under their logical DCP FQN without rename.
-_ENGRAM_WKV_RE = re.compile(r"^layers\.(\d+)\.engram\.wkv\.weight$")
+# Merged experts; ``gate_up_proj`` rows are ``[w1; w3]`` per expert.  The backbone sits under
+# ``model.layers.N`` and the MTP depth under ``mtp.N``: group 1 is ``mtp`` or empty (backbone).
+_GATE_UP_RE = re.compile(r"^(?:model\.layers|(mtp))\.(\d+)\.mlp\.experts\.gate_up_proj$")
+_DOWN_RE = re.compile(r"^(?:model\.layers|(mtp))\.(\d+)\.mlp\.experts\.down_proj$")
+# Weights exported under their logical DCP FQN without rename: the Engram gate and MTP's own
+# projections, whose ``to_hf`` name already is their in-memory name.
+_SELF_NAMED_RE = re.compile(r"^(?:layers\.\d+\.engram\.wkv|mtp\.\d+\.(?:e_proj|h_proj))\.weight$")
+
+
+def _logical_depth(match: re.Match) -> str:
+    """The logical depth of a merged-expert name: ``layers.N`` for the backbone, ``mtp.N`` for MTP."""
+    return f"{match.group(1) or 'layers'}.{match.group(2)}"
+
 
 # quant_config.elem_dtype name -> elements packed per storage byte.
 _QDATA_PACKING = {
@@ -424,36 +442,31 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
 
         gate_up = _GATE_UP_RE.match(fqn)
         if gate_up:
-            layer = gate_up.group(1)
+            layer = _logical_depth(gate_up)
             if qdata.ndim != 3:
                 raise ValueError(f"AO tensor {fqn}: merged routed experts must be 3D, got shape {qdata.size}")
             num_experts, rows, _ = qdata.size
             if rows % 2:
                 raise ValueError(f"AO tensor {fqn}: gate_up_proj row count {int(rows)} is not even")
             half = int(rows // 2)
-            return {
-                f"layers.{layer}.ffn.experts.{e}.w1.weight": make_region(e, 0, half) for e in range(int(num_experts))
-            } | {
-                f"layers.{layer}.ffn.experts.{e}.w3.weight": make_region(e, half, half) for e in range(int(num_experts))
+            return {f"{layer}.ffn.experts.{e}.w1.weight": make_region(e, 0, half) for e in range(int(num_experts))} | {
+                f"{layer}.ffn.experts.{e}.w3.weight": make_region(e, half, half) for e in range(int(num_experts))
             }
 
         down = _DOWN_RE.match(fqn)
         if down:
-            layer = down.group(1)
+            layer = _logical_depth(down)
             if qdata.ndim != 3:
                 raise ValueError(f"AO tensor {fqn}: merged routed experts must be 3D, got shape {qdata.size}")
             num_experts, rows, _ = qdata.size
-            return {
-                f"layers.{layer}.ffn.experts.{e}.w2.weight": make_region(e, 0, int(rows))
-                for e in range(int(num_experts))
-            }
+            return {f"{layer}.ffn.experts.{e}.w2.weight": make_region(e, 0, int(rows)) for e in range(int(num_experts))}
 
         for pattern, replacement in _HF_TO_LOGICAL:
             if pattern.match(fqn):
                 if qdata.ndim != 2:
                     raise ValueError(f"AO tensor {fqn}: dense MX weight must be 2D, got shape {qdata.size}")
                 return {pattern.sub(replacement, fqn): make_region(None, 0, int(qdata.size[-2]))}
-        if _ENGRAM_WKV_RE.match(fqn):
+        if _SELF_NAMED_RE.match(fqn):
             if qdata.ndim != 2:
                 raise ValueError(f"AO tensor {fqn}: dense MX weight must be 2D, got shape {qdata.size}")
             return {fqn: make_region(None, 0, int(qdata.size[-2]))}

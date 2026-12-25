@@ -36,7 +36,7 @@ from torchao_npu.quantized_modules.deepseek_v4_1.attention_metadata import smla_
 # The SWA branch's quantization: FP8 with the group size the FP4 main-KV cache does not
 # use, because the two streams carry different precision budgets.
 _SWA_QUANT_GROUP_SIZE = 32
-_SWA_QUANT_MODE = "mxfp8_bf16"
+_SWA_QUANT_MODE = "nope_rope_fp8_bf16"
 
 
 def _kernel_options(attention_metadata, ratio, window_size):

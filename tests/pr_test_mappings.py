@@ -356,7 +356,7 @@ CASES = {
 # Shared entry points run every mapped case in each affected suite.
 _COMMON_INPUTS = {".ci/pr_filelist.sh", "tests/__init__.py", "tests/pr_test_mappings.py", "tests/pr_test_selection.py"}
 _CPU_RUNNERS = _COMMON_INPUTS | {".ci/unit_test.sh", ".gitcode/scripts/torchtitan-npu_ut.sh", "tests/conftest.py"}
-_AO_TEST_INPUTS = ("conftest", "unit_tests/conftest", "_support/__init__", "_support/compat")
+_AO_TEST_INPUTS = ("conftest", "_support/__init__", "_support/compat")
 CPU_INPUTS = {
     "unit": _CPU_RUNNERS | {"tests/unit_tests/conftest.py"},
     "torchao_cpu": _CPU_RUNNERS

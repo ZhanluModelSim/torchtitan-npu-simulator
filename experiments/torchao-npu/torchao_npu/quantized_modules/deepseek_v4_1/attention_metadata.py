@@ -5,10 +5,10 @@
 
 """The quantized attention stack's AI_CPU metadata, built from one geometry's frames.
 
-The sliding window's pair, the MXFP4 selector's two schedules, and the per-row candidate count the
-sparse search is bound by: ``sparse_attn.fwd``/``.bwd``, ``lightning_indexer.fwd``/``.fwd_sparse``/
-``.bwd`` and ``.sparse_length``.  All of them are operator outputs of the frames alone, so a stack
-builds them once per microbatch instead of once per layer.
+The sliding window's pair, the MXFP4 selector's three schedules, and the per-row candidate count the
+sparse search is bound by: ``sparse_attn.fwd``/``.bwd``, ``lightning_indexer.fwd``/``.fwd_candidate``/
+``.fwd_sparse``/``.bwd`` and ``.sparse_length``.  All of them are operator outputs of the frames alone,
+so a stack builds them once per microbatch instead of once per layer.
 
 This module is the *provider*: it takes the frames and the numbers and returns one geometry's whole
 set.  Where they ride -- which node, which microbatch boundary, which rank -- is the host's
@@ -58,7 +58,7 @@ import torch_npu
 
 # The packed-MXFP4 ABI is the only one the quantized pair accepts; the number labels the storage
 # format (two E2M1 values per byte plus uE8M0 scales), it is not a precision knob.
-QUANT_MODE = 1
+QUANT_MODE = 5
 try:
     _IS_A5 = torch_npu.npu.get_device_name().startswith("Ascend950")
 except (AttributeError, TypeError):
@@ -84,8 +84,12 @@ class QuantLightningIndexerMetadata:
     """The quantized selector's schedules, and the count a sparse search is bound by."""
 
     fwd: torch.Tensor
-    """QLI's metadata: what any layer that scores visible entries launches, whether it publishes
-    the pool (the width is a launch argument) or not."""
+    """The default QLI kernel's schedule: what a layer that scores every visible entry launches."""
+
+    fwd_candidate: torch.Tensor | None
+    """The candidate kernel's schedule: what the pool source launches; absent when the geometry
+    declares no pool.  The operator's two QLI kernels read different schedules -- a pool-free launch
+    handed this one leaves every other query row unwritten on a multi-document batch."""
 
     fwd_sparse: torch.Tensor | None
     """QSLI's metadata for a layer that searches the pool, sized by ``sparse_length``; absent when
@@ -286,7 +290,7 @@ def build_attention_metadata(
 ) -> QuantAttentionMetadata:
     """This geometry's whole AI_CPU metadata set, built once per microbatch.
 
-    One entry per geometry: the sliding window's pair, the quantized selector's two forward
+    One metadata per geometry: the sliding window's pair, the quantized selector's forward
     schedules, the teacher edge's backward metadata, and the count the search is bound by.  A
     geometry with no compressed axis carries the pair and nothing else; one with no candidate pool
     keeps its QLI schedule and loses only the search.
@@ -321,33 +325,50 @@ def build_attention_metadata(
         else None
     )
     selector = kernel_options(ratio=ratio, q=q, cmp_k=cmp_k)
+
     indexer_geometry = dict(
         num_heads_q=index_num_heads,
         num_heads_k=1,
         head_dim=index_head_dim,
         topk=index_topk,
+        quant_mode=QUANT_MODE,
     )
+
+    ops = torch.ops.cann_ops_transformer
+
+    # Every layer that scores all visible entries runs the default QLI kernel, so the geometry always
+    # carries that kernel's schedule.
+    qli_fwd = ops.quant_lightning_indexer_metadata.default(
+        **indexer_geometry,
+        **selector,
+    )
+
+    if has_pool:
+        # The pool source runs the candidate kernel, which reads its own schedule: sized by the pool.
+        qli_candidate_fwd = ops.quant_lightning_indexer_metadata.candidate(
+            **indexer_geometry,
+            **selector,
+            candidate_topk_blocks=topk_blocks,
+            candidate_block_size=block_size,
+        )
+
+        qsli_fwd = ops.quant_sparse_lightning_indexer_metadata(
+            **indexer_geometry,
+            **selector,
+            candidate_block_length=sparse_length,
+            candidate_block_size=block_size,
+        )
+    else:
+        qli_candidate_fwd = None
+
+        qsli_fwd = None
+
     return QuantAttentionMetadata(
         sparse_attn=QuantSparseAttentionMetadata(fwd=smla_fwd, bwd=smla_bwd),
         lightning_indexer=QuantLightningIndexerMetadata(
-            # The candidate writer's width is not an input of this operator, so one schedule serves
-            # a pool source and a pool-free selector; the launch states the width.
-            fwd=torch.ops.cann_ops_transformer.ds41.quant_lightning_indexer_metadata(
-                **indexer_geometry,
-                **selector,
-            ),
-            # The sparse search's schedule is sized by the count, which only a pool has.
-            fwd_sparse=(
-                torch.ops.cann_ops_transformer.ds41.quant_sparse_lightning_indexer_metadata(
-                    sparse_length,
-                    **indexer_geometry,
-                    **selector,
-                    quant_mode=QUANT_MODE,
-                    candidate_block_size=block_size,
-                )
-                if has_pool
-                else None
-            ),
+            fwd=qli_fwd,
+            fwd_candidate=qli_candidate_fwd,
+            fwd_sparse=qsli_fwd,
             bwd=slikg_metadata(
                 ratio=ratio,
                 q=q,

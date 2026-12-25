@@ -667,3 +667,19 @@ def test_only_v4_selects_ao_reader(readers, monkeypatch, tmp_path):
     assert isinstance(reader, readers.hf_storage.MXHuggingFaceStorageReader)
     assert object.__new__(v4).get_hf_storage_reader(str(bf16_dir), from_quantized=True) is fallback
     assert object.__new__(v4).get_hf_storage_reader(str(ao_dir), from_quantized=False) is fallback
+
+
+def test_expand_mx_tensor_maps_the_mtp_depth(readers):
+    """MTP tensors keep the top-level ``mtp.N`` depth and take the backbone's dense and expert suffixes."""
+    reader = object.__new__(readers.ao_hf_storage.MxAOHuggingFaceStorageReader)
+    qdata = SimpleNamespace(size=(4, 96), ndim=2)
+    reader._resolve_components = lambda *args: (qdata, None)
+    reader._mx_geometry = lambda *args: (1, 32)
+    reader._validate_pair = lambda *args: None
+
+    regions = reader._expand_mx_tensor("mtp.0.e_proj.weight", {}, {})
+    assert list(regions) == ["mtp.0.e_proj.weight"]
+
+    qdata.size, qdata.ndim = (2, 4, 96), 3
+    regions = reader._expand_mx_tensor("mtp.0.mlp.experts.down_proj", {}, {})
+    assert sorted(regions) == ["mtp.0.ffn.experts.0.w2.weight", "mtp.0.ffn.experts.1.w2.weight"]

@@ -28,7 +28,7 @@ class _CompressorHost(torch.nn.Module):
         return latent + positions.unsqueeze(-1), latent
 
 
-def test_quant_compressor_preserves_latent_parameters_and_ste(monkeypatch, cpu_custom_ops):
+def test_quant_compressor_preserves_latent_parameters_and_ste(monkeypatch):
     module = _CompressorHost()
     original_weight = module.weight
     original_keys = tuple(module.state_dict())
@@ -40,18 +40,19 @@ def test_quant_compressor_preserves_latent_parameters_and_ste(monkeypatch, cpu_c
 
     def encode(cache, rows, slots, **kwargs):
         captured.append(rows.clone())
-        assert kwargs["quant_mode"] == "mxfp4_bf16"
+        assert kwargs["quant_mode"] == "nope_rope_fp4_bf16"
         assert kwargs["quant_group_size"] == 16
-        cache[:, :16] = 0x21
-        cache[:, 16:20] = torch.tensor([[0.5, 2.0]], dtype=torch.bfloat16).view(torch.uint8)
+        cache[:, :64] = 0x21
+        cache[:, 64:80] = torch.tensor([[0.5, 2.0] * 4], dtype=torch.bfloat16).view(torch.uint8)
 
     monkeypatch.setattr(
-        torch.ops.custom,
-        "kv_compress_epilog_v2",
+        torch.ops.cann_ops_transformer,
+        "kv_compress_epilog",
         SimpleNamespace(default=encode),
         raising=False,
     )
-    x = torch.linspace(0.125, 1, 64, dtype=torch.bfloat16).reshape(1, 2, 32).requires_grad_()
+    # The KV width is a multiple of 128, as kv_compress_epilog requires.
+    x = torch.linspace(0.125, 1, 256, dtype=torch.bfloat16).reshape(1, 2, 128).requires_grad_()
     positions = torch.tensor([[0, 2]], dtype=torch.bfloat16)
 
     main_kv, latent = module(x, positions, attention_metadata=None)
@@ -60,9 +61,9 @@ def test_quant_compressor_preserves_latent_parameters_and_ste(monkeypatch, cpu_c
     assert tuple(module.state_dict()) == original_keys
     assert module._torchao_npu_original_forward == original_forward
     assert len(captured) == 1
-    assert torch.equal(captured[0], (x.detach() * 2 + positions.unsqueeze(-1)).reshape(2, 32))
+    assert torch.equal(captured[0], (x.detach() * 2 + positions.unsqueeze(-1)).reshape(2, 128))
     assert torch.equal(latent, x.detach() * 2)
-    expected = torch.tensor([0.25, 0.5] * 8 + [1.0, 2.0] * 8, dtype=x.dtype).repeat(2).reshape_as(x)
+    expected = torch.tensor(([0.25, 0.5] * 8 + [1.0, 2.0] * 8) * 4, dtype=x.dtype).repeat(2).reshape_as(x)
     assert main_kv.dtype == x.dtype
     assert torch.equal(main_kv, expected)
     (main_kv.float().sum() + 3 * latent.float().sum()).backward()
@@ -77,7 +78,7 @@ def test_quant_compressor_preserves_latent_parameters_and_ste(monkeypatch, cpu_c
     assert len(captured) == 1
 
 
-def test_quant_compressor_convert_restores_host_forward(cpu_custom_ops):
+def test_quant_compressor_convert_restores_host_forward():
     module = _CompressorHost()
     quantize_(module, DeepSeekV41QuantCompressorConfig(), filter_fn=lambda candidate, _: candidate is module)
     quantize_(
