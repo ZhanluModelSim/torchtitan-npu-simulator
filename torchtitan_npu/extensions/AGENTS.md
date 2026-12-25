@@ -17,6 +17,6 @@
 | --- | --- | --- |
 | `torchtitan/` | 镜像上游结构的永久扩展 | 包入口按显式顺序导入其中的激活模块 |
 | `adaptor/` | 可选外部 distribution 适配器 | 按量化或导出调用路径导入 |
-| `affinity/` | 可选 CPU 拓扑探测、核集规划与线程绑定；见 [功能指南](../../docs/feature_guides/cpu_affinity.md) | TrainerEx 初始化和关闭路径按需调用，`CPU_AFFINITY_CONF` 的 `turbo` 子选项显式启用 |
+| `affinity/` | 可选 CPU 拓扑探测、核集规划与线程绑定；见 [功能指南](../../docs/feature_guides/cpu_affinity.md) | TrainerEx 初始化和关闭路径按需调用，`CPU_AFFINITY_CONF` 的 `turbo` 子选项显式启用，当前脚本已经默认开启`CPU_AFFINITY_CONF` 的 `turbo` 子选项 `1,turbo:auto` |
 | `components/`、`compile/`、`experiment/` | 组件、图编译和实验能力 | 由 owner 或调用路径导入 |
 | `cpu_offload/`、`distributed/`、`mx_storage_reader/`、`novaswap/` | NPU 训练、状态与 checkpoint 支持 | 按 trainer、override、模型或 checkpoint 调用路径导入 |
