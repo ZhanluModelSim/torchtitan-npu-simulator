@@ -430,6 +430,10 @@ def _simulate(simulation, timings: HostTimings):
             declare_inactive = getattr(model, "inactive_gradient_parameters", None)
             inactive_parameters = declare_inactive(seq_len) if declare_inactive is not None else ()
             gradient_manifest = {}
+            optional_gradients = getattr(model, "conditionally_unused_gradient_parameters", None)
+            expected_inactive = set(inactive_parameters)
+            optional_inactive = optional_gradients(seq_len) if optional_gradients is not None else ()
+            expected_inactive.update(optional_inactive)
             dense_gradient_exemptions = set()
             from torchtitan.distributed.utils import clip_grad_norm_, get_spmd_context
 
@@ -458,7 +462,7 @@ def _simulate(simulation, timings: HostTimings):
                         )
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
-                manifest, exemptions = _gradient_manifest(model, inactive_parameters)
+                manifest, exemptions = _gradient_manifest(model, inactive_parameters=expected_inactive)
                 gradient_manifest.update(manifest)
                 dense_gradient_exemptions.update(exemptions)
                 return loss
@@ -665,8 +669,10 @@ def _simulate(simulation, timings: HostTimings):
             }
             annotations["gradient_validation"] = gradient_manifest
             annotations["dense_gradient_exemptions"] = sorted(dense_gradient_exemptions)
-            if inactive_parameters:
-                annotations["inactive_gradient_parameters"] = sorted(inactive_parameters)
+            if expected_inactive:
+                annotations["inactive_gradient_parameters"] = sorted(
+                    expected_inactive - gradient_manifest.keys()
+                )
             annotations["runtime_capabilities"] = dict(runtime.capabilities)
             annotations["simulation_assumptions"] = prepared.adaptations
             annotations["input_source"] = (

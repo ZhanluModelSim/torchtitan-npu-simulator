@@ -76,6 +76,9 @@ class SimulationConfig:
     omni_absorb_router_scores: bool = False
     omni_engram_residency: Literal["host", "npu"] | None = None
     enable_omni_engram_prefetch: bool = False
+    # Opt-in fused retrieval/linear-scan boundaries for block_diffusion
+    # capture. Default off: the model runs its own tiled eager operators.
+    enable_block_diffusion_fusion: bool = False
     local_batch_size: int | None = None
     global_batch_size: int | None = None
     enable_quantized_training: bool = False
@@ -111,6 +114,8 @@ class SimulationConfig:
             raise ValueError("enable_omni_fusion must be boolean")
         if type(self.enable_sys2mot_fusion) is not bool:
             raise ValueError("enable_sys2mot_fusion must be boolean")
+        if type(self.enable_block_diffusion_fusion) is not bool:
+            raise ValueError("enable_block_diffusion_fusion must be boolean")
         preset, separator, precision = self.config.rpartition("_baseline_")
         if (
             separator
@@ -382,13 +387,8 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
         if materialize and simulation.optimizer_name is not None and hasattr(optimizer, "name"):
             optimizer.name = simulation.optimizer_name
         return
-    if (
-        trainer.model_spec.name not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3", "qwen3_5", "multi_head_moe", "sys2mot", "system3"}
-        or getattr(optimizer, "_muon_profile", None) is None
-    ):
-        raise ValueError(
-            "Muon simulation requires a DeepSeek-V4, DeepSeek-V4.1 or Kimi-K3 recipe with a native Muon profile"
-        )
+    if getattr(optimizer, "_muon_profile", None) is None:
+        raise ValueError("Muon simulation requires a recipe with a native Muon profile")
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:
@@ -411,6 +411,9 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
 PRESET_FACTORIES = {
     "deepseek_v3_2_smoke": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_smoke",
     "deepseek_v3_2_full": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_671b",
+    "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
+    "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
+    "block_diffusion_hybrid_10t_batched": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
     "kimi_k3_full": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_full",
     "kimi_k3_16layer_reduced": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_16layer_reduced",
@@ -531,6 +534,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "qwen3_5",
         "multi_head_moe",
         "system3",
+        "block_diffusion",
         "sys2mot",
         "glm5_next",
         "glm5_2",
@@ -538,8 +542,11 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     }:
         raise ValueError(
             "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
-            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, system3, sys2mot, glm5_next, glm5_2 and omni100t"
+            "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3, sys2mot, "
+            "glm5_next, glm5_2 and omni100t"
         )
+    if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
+        raise ValueError("Block Diffusion capture currently supports unquantized training only")
     adaptations = []
     if trainer.model_spec.name == "glm5_2":
         adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")
@@ -723,6 +730,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 # fused npu_moe_token_permute/unpermute boundary applies.
                 "sys2mot": ["torchtitan_npu.override.common.token_dispatcher.asc"],
                 "glm5_next": _GLM5_NEXT_OVERRIDES,
+                "block_diffusion": [],
                 "glm5_2": [*_COMMON_OVERRIDES, _GLM52_SPARSE_OVERRIDE],
                 "omni100t": [],
             }[trainer.model_spec.name]

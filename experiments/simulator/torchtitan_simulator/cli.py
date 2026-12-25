@@ -82,6 +82,13 @@ def main(argv=None):
         help="Opt-in the multi_head_moe BSA virtual fusion; the default runs the reference eager operators",
     )
     parser.add_argument(
+        "--simulation.enable-block-diffusion-fusion",
+        dest="enable_block_diffusion_fusion",
+        action="store_true",
+        help="Opt-in the block_diffusion retrieval/linear-scan fused boundaries; "
+        "the default runs the tiled eager operators",
+    )
+    parser.add_argument(
         "--simulation.kimi-k31-short-sparse",
         dest="kimi_k31_short_sparse",
         action="store_true",

@@ -67,4 +67,22 @@
 
 测试文件是复验入口，不是本次执行日志。代码或环境变化后按[开发指南](developer-guide.md)重跑对应范围，保留实际版本、配置、命令与结果；完整几何执行成本由调用者评估，不复用历史时间常数作为验收阈值。
 
+### Block Diffusion
+
+`block_diffusion_debugmodel` and `block_diffusion_hybrid_10t` use the
+downloaded 2030 Block 10T hybrid model. They capture its doubled clean/noisy
+sequence, inverse-noise-weighted denoising loss, next-token loss, and three
+attention layer kinds. FP32 master weights and router are required. The
+training mixed precision controls the model compute dtype and, unless
+explicitly set in the model config, retrieval K/V storage.
+
+The simulator presets support FSDP2 and native expert all-to-all via the
+partial-DTensor backend, balanced synthetic routing, and AdamW. TP, CP, PP,
+MTP and quantized training are unavailable. The 128-layer preset preserves the
+source 64 linear, 32 full and 32 block-indexed retrieval layers. At sequence
+lengths below the local window plus one complete block, the two index
+projections of each retrieval layer participate in the forward but have no
+loss path. Capture records these exact optimizer-owned names separately
+from parameters with gradients. Checkpoint and NPU training are unverified.
+
 DeepSeek-V4 的无压缩 ratio 原生表示为 `0`。模型几何覆盖仍接受旧值 `1`，并将其转换为 `0`。
