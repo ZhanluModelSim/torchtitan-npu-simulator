@@ -1,5 +1,7 @@
 # DeepSeek V4 系列 SFT
 
+> 当前 DeepSeek-V4.1 多模态实现只包含 canonical vision/caption 路径；旧 V4.1 图文 SFT dataloader 已移除，下面的 V4.1 SFT 启动示例暂不可用，待后续迁移后再恢复。需要 DeepSeek-V4.1 图文 SFT 的用户请使用 [`0.3.0` 分支的 V4.1 图文 SFT 指南](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md)。
+
 ## 1. 准备 DeepSeek 官方发布模型资产
 
 沿用所在集群的 CPT 环境。从官方权重启动 SFT 时，需要准备**完整的 DeepSeek 官方发布模型资产**，包括模型配置、权重分片及索引、tokenizer 和 `encoding/` 下的官方编码文件。**不同发布日期的 `encoding_dsv4.py` 或 `encoding.py` 即使同名也不可混用。** 编码文件须与权重和 tokenizer 来自同一发布版本。配方的 `hf_assets_path` 指向包含 tokenizer 和 `encoding/` 的目录，初始权重由原 CPT 配方加载。
@@ -46,19 +48,11 @@ env "${ENV_ARGS[@]}" \
   "${CPT_ARGS[@]}" \
   --override torchtitan_npu.override.deepseek_v4.chat_dataloader.sft
 
-# V4.1
-env "${ENV_ARGS[@]}" \
-  HF_ASSETS_PATH=/path/to/deepseek-v4.1-assets \
-  MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1 \
-  CONFIG=deepseek_v4_1_debugmodel_multimodal \
-  DATASET_PATH=/path/to/docci_sft.jsonl bash scripts/run_train.sh \
-  "${CPT_ARGS[@]}" \
-  --override torchtitan_npu.override.deepseek_v4_1.vision_language_dataloader.sft
 ```
 
 训练步数和权重设置由 Python 配方提供。
 
-V4.1 的每个微批次包含一个对话上下文，`num_tokens_per_microbatch_per_dp_rank` 须等于 `max_context_length`。
+V4.1 的图文 SFT dataloader 尚未迁移；当前 `deepseek_v4_1_debugmodel_multimodal` 使用 canonical caption loader。需要 V4.1 图文 SFT 的用户请使用 [`0.3.0` 分支的 V4.1 图文 SFT 指南](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md)。
 
 ## 4. 短测
 

@@ -70,39 +70,3 @@ def compile_transformer_blocks(model, model_compile) -> None:
     configure_model_compile()
     for block in model.layers.values():
         block.compile(backend=model_compile.backend, fullgraph=model_compile.fullgraph)
-
-
-def parallelize_with_model_compile(
-    model,
-    *,
-    parallelism_context,
-    training,
-    parallelism,
-    compile_config,
-    ac_config,
-    dump_folder,
-    skip_dp=False,
-):
-    """Run the upstream model lifecycle with the explicit NPU compile component."""
-    with parallelism_context.activate_spmd():
-        model._parallelize(parallelism_context)
-        if ac_config is not None:
-            policy = ac_config.build(dump_folder=dump_folder)
-            policy.apply(model)
-            apply_extensions = getattr(model, "apply_activation_checkpointing_extensions", None)
-            if apply_extensions is not None:
-                apply_extensions(policy)
-            for fqn in getattr(model, "multimodal_encoder_fqns", ()):
-                encoder = getattr(model, fqn)
-                if encoder is not None:
-                    policy.apply(encoder)
-        model_compile = getattr(compile_config, "model", None)
-        if model_compile is not None:
-            compiler = getattr(model, "apply_model_compile", None)
-            if compiler is None:
-                compile_transformer_blocks(model, model_compile)
-            else:
-                compiler(model_compile)
-        if not skip_dp:
-            model._apply_fsdp(parallelism_context=parallelism_context, training=training, parallelism=parallelism)
-    return model

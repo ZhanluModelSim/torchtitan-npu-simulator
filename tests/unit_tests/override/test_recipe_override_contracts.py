@@ -37,13 +37,24 @@ _RECIPE_MODULES = (
     "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
 )
 
-# Recipes gated on deferred CP migration or mandatory external dataset/asset env vars.
+# Recipes gated on deferred CP/SFT migration or mandatory external dataset/asset env vars.
 _SKIPPED_RECIPES = frozenset(
     {
         ("torchtitan_npu_recipes.tests.ci.deepseek_v4", "deepseek_v4_flash_cp"),
         ("torchtitan_npu_recipes.tests.ci.deepseek_v4", "deepseek_v4_flash_cp_cpt"),
         ("torchtitan_npu_recipes.tests.ci.deepseek_v4_1", "deepseek_v4_1_debugmodel_multimodal_sft"),
         ("torchtitan_npu_recipes.tests.ci.deepseek_v4_1", "dsv41_multimodal_sft_reference_ep2_fsdp2"),
+        ("torchtitan_npu_recipes.models.deepseek_v4_1", "deepseek_v4_1_flash_sft_4k_a3"),
+        ("torchtitan_npu_recipes.models.deepseek_v4_1", "deepseek_v4_1_flash_sft_4k_a5"),
+        ("torchtitan_npu_recipes.tests.models.deepseek_v4_1", "deepseek_v4_1_debugmodel_multimodal_sft"),
+        (
+            "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
+            "deepseek_v4_1_flash_40layers_16experts_multimodal_sft",
+        ),
+        (
+            "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
+            "deepseek_v4_1_flash_40layers_24experts_multimodal_sft",
+        ),
     }
 )
 
@@ -57,8 +68,6 @@ _NON_ZERO_ARG_PUBLIC_HELPERS = frozenset(
 
 # Ratchet baseline of recipes whose shared override lists include entries that do not match
 # any node on that specific variant:
-# - Text-only V4.1 recipes inherit ``common.rope.asc_half_rotation`` from ``_flash_overrides``
-#   even though ``HalfRotation.Config`` only exists in the vision tower.
 # - LoRA recipes wrap frozen modules into ``Frozen*`` Config subclasses, which do not match
 #   ``exact=True`` overrides (``token_dispatcher.asc``, ``mhc.asc_hc_{pre,post}``).
 # Exact-equality checking prevents any new silent no-op and forces shrinking this table when
@@ -73,43 +82,10 @@ _KNOWN_UNMATCHED_OVERRIDES: dict[tuple[str, str], frozenset[str]] = {
     ),
     ("torchtitan_npu_recipes.models.deepseek_v4_1", "deepseek_v4_1_flash_lora_4k_a3"): frozenset(
         {
-            "torchtitan_npu.override.common.rope.asc_half_rotation",
             "torchtitan_npu.override.common.token_dispatcher.asc",
             "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post",
         }
     ),
-    (
-        "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1",
-        "graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1",
-        "graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_hmc_megamoe",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1",
-        "graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1",
-        "graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_hmc_megamoe",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
-        "deepseek_v4_1_flash_40layers_16experts_text",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
-        "deepseek_v4_1_flash_40layers_16experts_text_hmc_megamoe",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
-        "deepseek_v4_1_flash_40layers_16experts_text_mega_moe",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
-    (
-        "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
-        "deepseek_v4_1_flash_40layers_24experts_text_bf16_a5_hmc_megamoe",
-    ): frozenset({"torchtitan_npu.override.common.rope.asc_half_rotation"}),
 }
 
 _PREMIX_SCHEMA = (
@@ -270,7 +246,6 @@ _REPRESENTATIVE_RECIPE_CONTRACTS = [
         {
             "torchtitan_npu.override.common.optimizer.HostSparseOptimizerStateSwapContainer.Config",
             "torchtitan_npu.override.common.rms_norm.AscRMSNorm.Config",
-            "torchtitan_npu.override.common.rope.AscHalfRotation.Config",
             "torchtitan_npu.override.common.rope.AscPartialComplexRoPE.Config",
             "torchtitan_npu.override.common.swiglu_group.ascendc.AscSwiGLU.Config",
             "torchtitan_npu.override.common.token_dispatcher.AscAllToAllTokenDispatcher.Config",
@@ -288,7 +263,6 @@ _REPRESENTATIVE_RECIPE_CONTRACTS = [
             "torchtitan_npu.override.common.optimizer.HostSparseOptimizerStateSwapContainer.Config",
             "torchtitan_npu.override.common.rms_norm.AscRMSNorm.Config",
             "torchtitan_npu.override.common.rope.AscComplexRoPE.Config",
-            "torchtitan_npu.override.common.rope.AscHalfRotation.Config",
             "torchtitan_npu.override.common.token_dispatcher.AscAllToAllTokenDispatcher.Config",
             "torchtitan_npu.override.deepseek_v4_1.mhc.AscV41HcPost.Config",
         },

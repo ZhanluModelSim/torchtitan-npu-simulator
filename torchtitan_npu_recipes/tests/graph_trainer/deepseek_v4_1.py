@@ -45,8 +45,6 @@ def _graph_example(*, a5: bool = False, multimodal: bool = False, hmc_megamoe: b
     config.override.imports = _flash_overrides(a5=a5, fused_attention=True)
     if hmc_megamoe:
         _with_hmc_megamoe(config, variant="bf16_graph")
-    if multimodal:
-        config.override.imports.append("torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa")
     config.debug.print_config = True
     config.profiler = CANNProfiler.Config(enable_profiling=False)
     config.comm.init_timeout_seconds, config.comm.train_timeout_seconds = 7200, 600

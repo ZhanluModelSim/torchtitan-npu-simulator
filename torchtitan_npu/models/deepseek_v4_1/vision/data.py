@@ -1,226 +1,449 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+"""DeepSeek-V4.1-Flash multimodal sample preprocessing.
+
+This module keeps the DeepSeek-specific tokenizer and sample processor out of
+the generic TorchTitan data pipeline. It produces sample dicts and provides a
+packing config that preserves their per-document padding masks; collation and
+model integration are separate steps.
+"""
+
+import logging
 import math
-from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Any, cast
 
 import torch
+import torchvision.transforms.v2.functional as TVF
+from PIL import Image
+from torchtitan.components.data.dataset import SampleProcessor
+from torchtitan.components.data.multimodal.mm_datasets import (
+    MMSamplePackingConfig,
+    _filter_overlong_sample,
+    _tokenize_mm_text,
+)
+from torchtitan.components.data.multimodal.utils.image import _decode_image
+from torchtitan.components.data.types import DatasetBuildContext
+from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.components.tokenizer import MultiModalTokenizer
 
-TEXT = -1
-IMAGE_START = 0
-IMAGE = 1
-IMAGE_NEW_LINE = 2
-IMAGE_END = 3
+from torchtitan_npu.models.common.alignment import validate_alignment
 
-
-@dataclass(frozen=True, slots=True)
-class VisionBatch:
-    """Device-ready multimodal metadata shared by the vision and decoder paths."""
-
-    patches: torch.Tensor
-    grid_hw: torch.Tensor
-    patch_offsets: torch.Tensor
-    image_feature_indices: torch.Tensor
-    token_types: torch.Tensor
-
-    def validate(self, *, num_tokens: int) -> None:
-        if self.grid_hw.ndim != 2 or self.grid_hw.shape[-1] != 2:
-            raise ValueError("grid_hw must have shape [num_images, 2]")
-        if self.patch_offsets.ndim != 1 or self.patch_offsets.numel() != self.grid_hw.shape[0] + 1:
-            raise ValueError("patch_offsets must have one entry per image plus a sentinel")
-        if self.image_feature_indices.shape != (num_tokens,):
-            raise ValueError("image_feature_indices must have shape [tokens]")
-        if self.token_types.shape != (num_tokens,):
-            raise ValueError("token_types must have shape [tokens]")
+logger = logging.getLogger(__name__)
 
 
-def _downsampled_grid(height: int, width: int, ratio: int) -> tuple[int, int]:
-    return (height + ratio - 1) // ratio, (width + ratio - 1) // ratio
+class DeepSeekMultiModalTokenizer(MultiModalTokenizer):
+    """MultiModalTokenizer with an extra image_newline token for DeepSeek.
 
+    DeepSeek's reference inference code uses one image token ID plus a parallel
+    token-type tensor. This implementation substitutes distinct special token
+    ids for the span roles. Every role is read from ``DEEPSEEK_V4_1_SPECIAL_TOKENS``
+    and any missing role is added as an added special token on load, so a
+    tokenizer asset without the V4.1 vocabulary extension still works. The
+    added ids can be past the original model vocabulary; the model masks the
+    span ids before tok_embeddings and writes image_special_embeddings instead.
 
-def build_image_token_layout(
-    grid_hw: Iterable[tuple[int, int]],
-    *,
-    span_start: int,
-    vocab_size: int,
-    downsample_ratio: int = 3,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build ids, token types, and feature indices for one text sample.
-
-    Each image row is encoded as IMAGE tokens followed by one NEW_LINE token,
-    wrapped by START and END markers. All image protocol ids are legal
-    vocabulary ids; token_types carries their semantic role.
+    The base class still requires video_token. DeepSeek-V4.1-Flash has no video
+    path; if the tokenizer has no video token, pass image_token for video_token.
     """
 
-    image_token_id = vocab_size - 16
-    if image_token_id < 0:
-        raise ValueError("vocab_size is too small for the reserved image token")
-    ids: list[int] = []
-    types: list[int] = []
-    feature_indices: list[int] = []
-    feature_base = 0
-    for height, width in grid_hw:
-        out_h, out_w = _downsampled_grid(int(height), int(width), downsample_ratio)
-        ids.append(image_token_id)
-        types.append(IMAGE_START)
-        feature_indices.append(-1)
-        feature = 0
-        for _ in range(out_h):
-            for _ in range(out_w):
-                ids.append(image_token_id)
-                types.append(IMAGE)
-                feature_indices.append(feature_base + feature)
-                feature += 1
-            ids.append(image_token_id)
-            types.append(IMAGE_NEW_LINE)
-            feature_indices.append(-1)
-        ids.append(image_token_id)
-        types.append(IMAGE_END)
-        feature_indices.append(-1)
-        feature_base += out_h * out_w
-    if span_start < 0:
-        raise ValueError("span_start must be non-negative")
-    prefix = [0] * span_start
-    ids = prefix + ids
-    types = [TEXT] * span_start + types
-    feature_indices = [-1] * span_start + feature_indices
+    @dataclass(kw_only=True, slots=True)
+    class Config(MultiModalTokenizer.Config):
+        image_newline_token: str
+
+    TOKEN_FIELDS = (*MultiModalTokenizer.TOKEN_FIELDS, "image_newline")
+    LOSS_MASK_TOKEN_FIELDS = (
+        *MultiModalTokenizer.LOSS_MASK_TOKEN_FIELDS,
+        "image_newline",
+    )
+    image_token: str
+    video_token: str
+    vision_start_token: str
+    vision_end_token: str
+    image_newline_token: str
+    image_id: int
+    video_id: int
+    vision_start_id: int
+    vision_end_id: int
+    image_newline_id: int
+    pad_id: int
+
+    def __init__(self, config: Config, *, tokenizer_path: str):
+        # _load_tokenizer_from_path is called by HuggingFaceTokenizer.__init__
+        # before MultiModalTokenizer validates the added-token table.
+        self._required_tokens = tuple(getattr(config, f"{name}_token") for name in self.TOKEN_FIELDS)
+        super().__init__(config, tokenizer_path=tokenizer_path)
+
+    def _load_tokenizer_from_path(self, tokenizer_path: str):
+        tokenizer = super()._load_tokenizer_from_path(tokenizer_path)
+        added_tokens = {token.content for token in tokenizer.get_added_tokens_decoder().values()}
+        missing = [token for token in self._required_tokens if token not in added_tokens]
+        if missing:
+            tokenizer.add_special_tokens(missing)
+        return tokenizer
+
+
+def _num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
+    """DeepSeek's image span token count, including row newlines and ends."""
+    return n_llm_h * (n_llm_w + 1) + 2
+
+
+def _llm_grid(
+    best_height: int,
+    best_width: int,
+    patch_size: int,
+    downsample_ratio: int,
+) -> tuple[int, int]:
+    """Return the LLM token grid after the aligner downsample."""
     return (
-        torch.tensor(ids, dtype=torch.long),
-        torch.tensor(types, dtype=torch.long),
-        torch.tensor(feature_indices, dtype=torch.long),
+        math.ceil((best_height // patch_size) / downsample_ratio),
+        math.ceil((best_width // patch_size) / downsample_ratio),
     )
 
 
-def build_shifted_labels(input_ids: torch.Tensor, token_types: torch.Tensor) -> torch.Tensor:
-    """Create next-token labels, masking targets that belong to image protocol."""
-    if input_ids.shape != token_types.shape:
-        raise ValueError("input_ids and token_types must have the same shape")
-    labels = torch.full_like(input_ids, -100)
-    if input_ids.shape[-1] > 1:
-        labels[..., :-1] = input_ids[..., 1:]
-        labels[..., :-1] = labels[..., :-1].masked_fill(token_types[..., 1:] >= 0, -100)
-    return labels
+def _solve_resize_ratio(
+    height: int,
+    width: int,
+    patch_size: int,
+    downsample_ratio: int,
+    max_n_token: int,
+) -> tuple[int, int]:
+    """Largest aspect-preserving patch-aligned size within the token budget."""
+    aspect = height / width
+    max_w_tokens = math.sqrt((max_n_token - 2) / aspect + 0.25) - 0.5
+    max_h_tokens = max_w_tokens * aspect
+    cell = patch_size * downsample_ratio
+    if max_w_tokens < 1.0:
+        return (max_n_token - 2) // 2 * cell, cell
+    if max_h_tokens < 1.0:
+        return cell, (max_n_token - 3) * cell
+    beta = min(
+        math.floor(max_w_tokens) * cell / width,
+        math.floor(max_h_tokens) * cell / height,
+    )
+    return (
+        math.floor(height * beta / patch_size) * patch_size,
+        math.floor(width * beta / patch_size) * patch_size,
+    )
 
 
-def scatter_image_features(
-    hidden: torch.Tensor,
-    visual_features: torch.Tensor,
-    image_feature_indices: torch.Tensor,
+def _safe_resize(
+    height: int,
+    width: int,
+    best_height: int,
+    best_width: int,
+    patch_size: int,
+    downsample_ratio: int,
+    max_n_token: int,
+) -> tuple[int, int, int, int]:
+    """Apply the token budget to an already patch-aligned size."""
+    n_llm_h, n_llm_w = _llm_grid(best_height, best_width, patch_size, downsample_ratio)
+    if _num_image_tokens(n_llm_h, n_llm_w) > max_n_token:
+        best_height, best_width = _solve_resize_ratio(height, width, patch_size, downsample_ratio, max_n_token)
+        n_llm_h, n_llm_w = _llm_grid(best_height, best_width, patch_size, downsample_ratio)
+        assert _num_image_tokens(n_llm_h, n_llm_w) <= max_n_token
+    return n_llm_h, n_llm_w, best_height, best_width
+
+
+def _plan_image_grid(
+    height: int,
+    width: int,
+    *,
+    patch_size: int = 14,
+    downsample_ratio: int = 3,
+    max_n_token: int = 1024,
+    min_pixels: int = 544 * 544,
+) -> tuple[int, int, int, int]:
+    """Plan the image size using DeepSeek's image-grid procedure.
+
+    Returns ``(best_h, best_w, n_llm_h, n_llm_w)``. This follows
+    ``plan_image_grid`` in DeepSeek-V4.1-Flash's
+    ``inference/image_processor.py``; its optional ``vision_max_wh_ratio``
+    branch is omitted because the released checkpoint config sets it to None.
+    """
+    if height <= 0 or width <= 0:
+        raise ValueError("image height and width must be positive")
+    if min(patch_size, downsample_ratio, max_n_token, min_pixels) <= 0:
+        raise ValueError("vision geometry settings must be positive")
+
+    if width * height < min_pixels:
+        scale = (min_pixels / (width * height)) ** 0.5
+        width = int(width * scale)
+        height = int(height * scale)
+
+    best_width = math.ceil(width / patch_size) * patch_size
+    best_height = math.ceil(height / patch_size) * patch_size
+    n_llm_h, n_llm_w, best_height, best_width = _safe_resize(
+        height,
+        width,
+        best_height,
+        best_width,
+        patch_size,
+        downsample_ratio,
+        max_n_token,
+    )
+    return best_height, best_width, n_llm_h, n_llm_w
+
+
+def _resize_and_pad_deepseek(
+    image_CHW: torch.Tensor,
+    target_h: int,
+    target_w: int,
 ) -> torch.Tensor:
-    """Differentiably write concatenated visual features into token embeddings."""
-    if hidden.ndim != 2 or image_feature_indices.shape != hidden.shape[:1]:
-        raise ValueError("hidden and image_feature_indices must describe [tokens, hidden]")
-    if visual_features.ndim != 2 or visual_features.shape[1] != hidden.shape[-1]:
-        raise ValueError("visual_features must have shape [features, hidden]")
-    positions = torch.nonzero(image_feature_indices >= 0, as_tuple=False).flatten()
-    if positions.numel() == 0:
-        return hidden + visual_features.sum() * 0
-    feature_ids = image_feature_indices.index_select(0, positions)
-    if int(feature_ids.max()) >= visual_features.shape[0]:
-        raise ValueError("image feature index exceeds visual feature count")
-    values = visual_features.index_select(0, feature_ids).to(hidden.dtype)
-    return hidden.index_copy(0, positions, values)
-
-
-@dataclass(frozen=True, slots=True)
-class ImagePatchProcessor:
-    """Convert a real image into the reference DeepSeek ViT patch contract."""
-
-    patch_size: int = 14
-    downsample_ratio: int = 3
-    min_pixels: int = 544 * 544
-    max_n_token: int = 1024
-    max_wh_ratio: float | None = None
-    mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
-    std: tuple[float, float, float] = (0.5, 0.5, 0.5)
-
-    def _llm_grid(self, height: int, width: int) -> tuple[int, int]:
-        patch_grid_h = height // self.patch_size
-        patch_grid_w = width // self.patch_size
-        return (
-            math.ceil(patch_grid_h / self.downsample_ratio),
-            math.ceil(patch_grid_w / self.downsample_ratio),
+    """Resize keeping aspect ratio, then center-pad with gray (127)."""
+    _, height, width = image_CHW.shape
+    scale = min(target_h / height, target_w / width)
+    resized_h = max(1, round(height * scale))
+    resized_w = max(1, round(width * scale))
+    if (resized_h, resized_w) != (height, width):
+        image_CHW = TVF.resize(
+            image_CHW,
+            [resized_h, resized_w],
+            interpolation=TVF.InterpolationMode.BICUBIC,
+            antialias=True,
         )
 
-    def _solve_resize_ratio(self, height: float, width: float) -> tuple[int, int]:
-        ratio = height / width
-        max_w_float = math.sqrt((self.max_n_token - 2) / ratio + 0.25) - 0.5
-        max_h_float = max_w_float * ratio
-        cell = self.patch_size * self.downsample_ratio
-        if max_w_float < 1.0:
-            return (self.max_n_token - 2) // 2 * cell, cell
-        if max_h_float < 1.0:
-            return cell, (self.max_n_token - 3) * cell
-        beta = min(
-            math.floor(max_w_float) * cell / width,
-            math.floor(max_h_float) * cell / height,
+    pad_h = target_h - resized_h
+    pad_w = target_w - resized_w
+    if pad_h or pad_w:
+        left = round(pad_w * 0.5)
+        top = round(pad_h * 0.5)
+        image_CHW = TVF.pad(
+            image_CHW,
+            [left, top, pad_w - left, pad_h - top],
+            fill=127,
         )
-        return (
-            math.floor(height * beta / self.patch_size) * self.patch_size,
-            math.floor(width * beta / self.patch_size) * self.patch_size,
+    return image_CHW
+
+
+def _process_image_deepseek(
+    image: str | bytes | Image.Image,
+    *,
+    patch_size: int = 14,
+    downsample_ratio: int = 3,
+    max_n_token: int = 1024,
+    min_pixels: int = 544 * 544,
+) -> tuple[torch.Tensor, int, int] | None:
+    """Return (pixels, n_llm_h, n_llm_w) for one image.
+
+    ``pixels`` is ``(1, H, W, 3)`` float32. Patchification is left to the
+    collator so this layer matches the existing sample-processor boundary.
+    """
+    try:
+        image_CHW = _decode_image(image)
+        height, width = image_CHW.shape[-2:]
+        best_h, best_w, n_llm_h, n_llm_w = _plan_image_grid(
+            height,
+            width,
+            patch_size=patch_size,
+            downsample_ratio=downsample_ratio,
+            max_n_token=max_n_token,
+            min_pixels=min_pixels,
+        )
+        image_CHW = _resize_and_pad_deepseek(image_CHW, best_h, best_w)
+        image_CHW = TVF.to_dtype(image_CHW, torch.float32, scale=True)
+        image_CHW = TVF.normalize(
+            image_CHW,
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            inplace=True,
+        )
+        pixels = image_CHW.permute(1, 2, 0).unsqueeze(0)
+        return pixels, n_llm_h, n_llm_w
+    except Exception as e:
+        logger.warning(f"Error processing image: {e}")
+        return None
+
+
+def _insert_vision_placeholders_deepseek(
+    input_parts: list[str | None],
+    image_grids: list[tuple[int, int]],
+    *,
+    image_start_token: str,
+    image_token: str,
+    image_newline_token: str,
+    image_end_token: str,
+    eos_token: str = "",
+) -> str:
+    """Expand each None into DeepSeek's row-aware image token layout."""
+    output_parts: list[str] = []
+    image_idx = 0
+    for part in input_parts:
+        if part is not None:
+            output_parts.append(part)
+            continue
+        if image_idx >= len(image_grids):
+            raise ValueError("more vision placeholders than processed images")
+        n_llm_h, n_llm_w = image_grids[image_idx]
+        image_idx += 1
+        row = [*([image_token] * n_llm_w), image_newline_token]
+        output_parts.extend(
+            [
+                image_start_token,
+                *([*row] * n_llm_h),
+                image_end_token,
+            ]
         )
 
-    def _safe_resize(self, height: float, width: float) -> tuple[int, int]:
-        best_height = math.ceil(height / self.patch_size) * self.patch_size
-        best_width = math.ceil(width / self.patch_size) * self.patch_size
-        llm_h, llm_w = self._llm_grid(best_height, best_width)
-        if llm_h * (llm_w + 1) + 2 > self.max_n_token:
-            best_height, best_width = self._solve_resize_ratio(height, width)
-        return best_height, best_width
+    if image_idx != len(image_grids):
+        raise ValueError("more processed images than vision placeholders")
+    result = "".join(output_parts).strip()
+    if eos_token and not result.endswith(eos_token):
+        result += eos_token
+    return result
 
-    def target_grid(self, height: float, width: float) -> tuple[int, int]:
-        """The one raw-size -> patch-grid decision.
 
-        Shared by ``from_path`` (full pixel decode) and offline
-        shape/budget calculations, so preparation and runtime can never
-        drift apart.  The aspect clamp, min-pixels upscale and
-        ``_safe_resize`` chain below are exact, in the original order.
-        """
-        if self.max_wh_ratio is not None and width > height * self.max_wh_ratio:
-            width = height * self.max_wh_ratio
-        if 0 < width * height < self.min_pixels:
-            scale = (self.min_pixels / (width * height)) ** 0.5
-            # Match the model asset's reference image planner: round down the
-            # scaled dimensions before snapping them to the patch grid.
-            width = int(width * scale)
-            height = int(height * scale)
-        target_h, target_w = self._safe_resize(height, width)
-        return target_h // self.patch_size, target_w // self.patch_size
+def _process_mm_sample_deepseek(
+    texts: list[str | None],
+    images: list[str | bytes | Image.Image | None],
+    tokenizer: DeepSeekMultiModalTokenizer,
+    *,
+    patch_size: int = 14,
+    downsample_ratio: int = 3,
+    max_n_token: int = 1024,
+    min_pixels: int = 544 * 544,
+) -> dict[str, Any] | None:
+    """Produce one DeepSeek-V4.1-Flash multimodal sample.
 
-    def from_path(self, path: str | Path) -> tuple[torch.Tensor, torch.Tensor]:
-        from PIL import Image
+    A ``None`` in ``texts`` marks the position of the corresponding image in
+    ``images``. The returned dict contains ``input_ids``, ``labels``,
+    ``positions`` and one ``(1, H, W, 3)`` float32 tensor per image in
+    ``pixel_values``.
+    """
+    if not texts or len(texts) != len(images):
+        return None
+    if any(text is None and image is None for text, image in zip(texts, images, strict=True)):
+        return None
+    texts = list(texts)
 
-        with Image.open(path) as image:
-            return self.from_image(image)
+    processed_images: list[torch.Tensor] = []
+    image_grids: list[tuple[int, int]] = []
+    for idx, image in enumerate(images):
+        if image is None:
+            continue
+        processed = _process_image_deepseek(
+            image,
+            patch_size=patch_size,
+            downsample_ratio=downsample_ratio,
+            max_n_token=max_n_token,
+            min_pixels=min_pixels,
+        )
+        if processed is None:
+            logger.warning("Cannot process all images for sample. Dropping")
+            return None
+        pixels, n_llm_h, n_llm_w = processed
+        processed_images.append(pixels)
+        image_grids.append((n_llm_h, n_llm_w))
+        texts[idx] = None
 
-    def from_image(self, image) -> tuple[torch.Tensor, torch.Tensor]:
-        """Process the decoded image returned by the upstream HF dataset."""
-        from PIL import Image, ImageOps
+    processed_text = _insert_vision_placeholders_deepseek(
+        texts,
+        image_grids,
+        image_start_token=tokenizer.vision_start_token,
+        image_token=tokenizer.image_token,
+        image_newline_token=tokenizer.image_newline_token,
+        image_end_token=tokenizer.vision_end_token,
+        eos_token=tokenizer.eos_token or "",
+    )
+    bos_token = tokenizer.bos_token
+    if bos_token and tokenizer.bos_id is not None and not (tokenizer.default_add_bos or tokenizer.hf_adds_bos):
+        processed_text = bos_token + processed_text
+    text_fields = _tokenize_mm_text(processed_text, tokenizer)
+    if text_fields is None:
+        return None
+    return {**text_fields, "pixel_values": processed_images}
 
-        image = image.convert("RGB")
-        width, height = image.size
-        grid_h, grid_w = self.target_grid(height, width)
-        target_h, target_w = grid_h * self.patch_size, grid_w * self.patch_size
-        if self.max_wh_ratio is not None and image.width >= self.max_wh_ratio * image.height:
-            image = image.resize((target_w, target_h), Image.Resampling.BICUBIC)
+
+def _align_mm_sample(sample: dict[str, Any] | None, *, multiple: int, pad_id: int) -> dict[str, Any] | None:
+    """Pad one image-caption document to a whole number of compression groups."""
+    if sample is None or multiple <= 1:
+        return sample
+    input_ids = sample["input_ids"]
+    pad_len = -input_ids.numel() % multiple
+    if pad_len == 0:
+        return sample
+
+    aligned = dict(sample)
+    aligned["input_ids"] = torch.nn.functional.pad(input_ids, (0, pad_len), value=pad_id)
+    aligned["labels"] = torch.nn.functional.pad(sample["labels"], (0, pad_len), value=IGNORE_INDEX)
+    aligned["positions"] = torch.arange(input_ids.numel() + pad_len, dtype=sample["positions"].dtype)
+    padding_mask = sample.get("padding_mask")
+    if padding_mask is None:
+        padding_mask = torch.zeros(input_ids.numel(), dtype=torch.bool)
+    aligned["padding_mask"] = torch.nn.functional.pad(padding_mask, (0, pad_len), value=True)
+    return aligned
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DeepSeekMMSamplePackingConfig(MMSamplePackingConfig):
+    """Pack whole documents and retain the alignment-pad mask inside packed rows."""
+
+    def build(self, *, context, dataset_iteration_policy):
+        dataset = MMSamplePackingConfig.build(self, context=context, dataset_iteration_policy=dataset_iteration_policy)
+        pad_id = context.tokenizer.pad_id
+        return dataset.map(
+            lambda sample: {
+                **sample,
+                "padding_mask": sample["padding_mask"] | (sample["input_ids"] == pad_id),
+            }
+        )
+
+
+class DeepSeekVisionProcessor(SampleProcessor):
+    """cc12m-test sample processor that only exposes DeepSeek vision knobs.
+
+    Unlike the generic ``VisionProcessor.Config``, this config does not carry
+    image_mean/image_std/resize_fn/max_pixels/max_patches options that the
+    DeepSeek grid planner does not use. Resize geometry is planned by
+    ``_process_image_deepseek`` from ``patch_size``, ``downsample_ratio``,
+    ``max_n_token`` and ``min_pixels``.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(SampleProcessor.Config):
+        patch_size: int = 14
+        downsample_ratio: int = 3
+        max_n_token: int = 1024
+        min_pixels: int = 544 * 544
+        per_doc_alignment: int = 1
+
+    def __init__(self, config: Config, *, context: DatasetBuildContext):
+        validate_alignment(config.per_doc_alignment, context=context)
+        self._config = config
+        self._tokenizer = cast("DeepSeekMultiModalTokenizer", context.tokenizer)
+        self._max_context_length = context.max_context_length
+
+    def __call__(self, sample: dict[str, Any], rng: Any) -> dict[str, Any] | None:
+        del rng
+        text = sample.get("txt", "") or ""
+        image = sample.get("jpg")
+        if image is None:
+            texts: list[str | None] = [text]
+            images: list[str | bytes | Image.Image | None] = [None]
         else:
-            image = ImageOps.pad(
-                image,
-                (target_w, target_h),
-                method=Image.Resampling.BICUBIC,
-                color=(127, 127, 127),
-            )
-        pixels = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8).clone()
-        pixels = pixels.view(target_h, target_w, 3).permute(2, 0, 1).float() / 255.0
-        pixels = ((pixels - torch.tensor(self.mean)[:, None, None]) / torch.tensor(self.std)[:, None, None]).to(
-            torch.bfloat16
+            texts = [None, text]
+            images = [image, None]
+
+        processed = _process_mm_sample_deepseek(
+            texts=texts,
+            images=images,
+            tokenizer=self._tokenizer,
+            patch_size=self._config.patch_size,
+            downsample_ratio=self._config.downsample_ratio,
+            max_n_token=self._config.max_n_token,
+            min_pixels=self._config.min_pixels,
         )
-        patches = (
-            pixels.view(3, grid_h, self.patch_size, grid_w, self.patch_size)
-            .permute(1, 3, 0, 2, 4)
-            .reshape(grid_h * grid_w, 3 * self.patch_size * self.patch_size)
+        processed = _align_mm_sample(
+            processed,
+            multiple=self._config.per_doc_alignment,
+            pad_id=self._tokenizer.pad_id,
         )
-        return patches, torch.tensor([grid_h, grid_w], dtype=torch.long)
+        return _filter_overlong_sample(
+            processed,
+            max_context_length=self._max_context_length,
+        )

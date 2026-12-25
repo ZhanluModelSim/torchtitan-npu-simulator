@@ -289,15 +289,10 @@ def set_deepseek_v4_1_sharding_config(
         if layer.engram is not None:
             set_engram_sharding_config(layer.engram, enable_ep=enable_ep, enable_sp=enable_sp)
 
-    # The markers exist only on the multimodal stack, so their placement follows the
-    # config's class rather than a ``None`` field.
+    # The three image-special rows are replicated like the token embedding
+    # table, but live in their own module so they need their own placement.
     if isinstance(config, DeepSeekV41MultimodalModel.Config):
-        config.image_marker_embeddings.sharding_config = ShardingConfig(
-            state_shardings=dict.fromkeys(
-                ("image_start", "image_newline", "image_end"),
-                _dense_param_rep,
-            )
-        )
+        config.image_special_embeddings.sharding_config = ShardingConfig(state_shardings={"weight": _dense_param_rep})
 
     for layer_cfg in config.layers:
         set_v41_layer_sharding(layer_cfg, enable_sp=enable_sp, enable_ep=enable_ep)

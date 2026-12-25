@@ -6,13 +6,14 @@
 
 """DeepSeek V4.1 model classes and flavor configuration entry points."""
 
-from .flavors import MODEL_FLAVORS, EngramArgs, build_model_config
+from .flavors import DEEPSEEK_V4_1_SPECIAL_TOKENS, MODEL_FLAVORS, EngramArgs, build_model_config
 from .model import DeepSeekV41Model, DeepSeekV41MultimodalModel, DeepSeekV41TransformerBlock
 from .state_dict_adapter import DeepSeekV41StateDictAdapter
 
 DeepSeekV41Model.state_dict_adapter_cls = DeepSeekV41StateDictAdapter
 
 __all__ = [
+    "DEEPSEEK_V4_1_SPECIAL_TOKENS",
     "MODEL_FLAVORS",
     "DeepSeekV41Model",
     "DeepSeekV41MultimodalModel",

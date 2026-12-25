@@ -25,23 +25,12 @@ from __future__ import annotations
 
 from functools import wraps
 
-import torchtitan.models.common.vision_encoder
-from torch.nn.attention.flex_attention import create_block_mask
 from torchtitan.models.qwen3_5 import vision_encoder as upstream_vision
 
-from torchtitan_npu.extensions.torchtitan.eager_flex import (
-    mark_dense_sdpa_mask_mod,
-)
+from torchtitan_npu.patches.torchtitan.models.common.vision_encoder import apply as _apply_mask_patch
+from torchtitan_npu.patches.torchtitan.models.common.vision_encoder import eager_create_block_mask
 
-_ORIGINAL_MASK_BUILDER = torchtitan.models.common.vision_encoder.compiled_create_block_mask
 _ORIGINAL_VISION_FORWARD = upstream_vision.Qwen35VisionEncoder.forward
-
-
-def eager_create_block_mask(mask_mod, *args, **kwargs):
-    """Use the upstream block-mask implementation without Inductor workers."""
-    mark_dense_sdpa_mask_mod(mask_mod)
-    kwargs["_compile"] = False
-    return create_block_mask(mask_mod, *args, **kwargs)
 
 
 @wraps(_ORIGINAL_VISION_FORWARD)
@@ -52,18 +41,14 @@ def owning_vision_encoder_forward(self, *args, **kwargs):
 
 def apply() -> None:
     """Install the two narrow vision fixes, rejecting an unknown API."""
-    mask_builder = torchtitan.models.common.vision_encoder.compiled_create_block_mask
+    _apply_mask_patch()
     vision_forward = upstream_vision.Qwen35VisionEncoder.forward
-    if mask_builder not in (eager_create_block_mask, _ORIGINAL_MASK_BUILDER):
-        raise RuntimeError("Unsupported upstream Qwen3.5 vision mask builder")
     if vision_forward not in (
         owning_vision_encoder_forward,
         _ORIGINAL_VISION_FORWARD,
     ):
         raise RuntimeError("Unsupported upstream Qwen3.5 vision forward")
 
-    if mask_builder is _ORIGINAL_MASK_BUILDER:
-        torchtitan.models.common.vision_encoder.compiled_create_block_mask = eager_create_block_mask
     if vision_forward is _ORIGINAL_VISION_FORWARD:
         upstream_vision.Qwen35VisionEncoder.forward = owning_vision_encoder_forward
 

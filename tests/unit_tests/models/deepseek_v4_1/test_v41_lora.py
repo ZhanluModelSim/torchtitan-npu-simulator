@@ -46,7 +46,14 @@ def test_lora_recipe_preserves_vision_and_uses_standard_adamw_and_peft(factory, 
         if hasattr(cfg, "rank"):
             adapters.append((name, cfg))
     assert adapters and all(cfg.rank == 16 for _, cfg in adapters)
-    assert not any("indexer" in name or "engram" in name or "vision" in name for name, _ in adapters)
+    assert not any(
+        "indexer" in name
+        or "engram" in name
+        or "vision" in name
+        or "aligner" in name
+        or "image_special_embeddings" in name
+        for name, _ in adapters
+    )
 
 
 def test_lora_model_meta_build_freezes_engram_vision_and_base():

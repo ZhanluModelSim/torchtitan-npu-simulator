@@ -29,6 +29,9 @@ from torch.nn.attention.flex_attention import (
 )
 from torchtitan.distributed import utils as dist_utils
 
+from torchtitan_npu.patches.torchtitan.models.common.vision_encoder import DENSE_SDPA_CACHE_ATTR as _DENSE_SDPA_CACHE
+from torchtitan_npu.patches.torchtitan.models.common.vision_encoder import DENSE_SDPA_OPT_IN_ATTR as _DENSE_SDPA_OPT_IN
+
 try:
     from torch.nn.attention.flex_attention import AuxOutput as _TorchAuxOutput
     from torch.nn.attention.flex_attention import AuxRequest as _TorchAuxRequest
@@ -36,8 +39,6 @@ except ImportError:
     _TorchAuxOutput = None
     _TorchAuxRequest = None
 
-_DENSE_SDPA_OPT_IN = "_torchtitan_npu_dense_sdpa"
-_DENSE_SDPA_CACHE = "_torchtitan_npu_dense_mask_cache"
 _MAX_DENSE_MASK_ELEMENTS = 16 * 1024 * 1024
 
 

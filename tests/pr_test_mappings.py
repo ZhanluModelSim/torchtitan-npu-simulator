@@ -63,7 +63,6 @@ SOURCE_FEATURES = {
     **_modules("torchtitan_npu", {"sdc"}, "extensions/compile/sdc_checksum", "ops/misc/sdc_checksum"),
     "tests/smoke_tests/override/mega_moe_ep_worker.py": {"mega_moe"},
     "torchtitan_npu/models/deepseek_v4_1/vision/": {"v41", "vision"},
-    "torchtitan_npu/override/deepseek_v4_1/vision.py": {"v41", "vision"},
     **_modules(V4_MODEL, {"v4", "v41"}, "indexer_loss", "lora", "peft", "peft_adapter"),
     **_modules(V4_MODEL, {"v4", "v4_cp"}, "attention", "compressor", "metadata", "model"),
     **_modules("torchtitan_npu/override/deepseek_v4", {"v4", "v41"}, "context_parallel", "cp_metadata", "metadata"),
@@ -177,7 +176,6 @@ CASES = {
         "tools/checkpoint_conversion/test_parallel_file_system_reader.py": {"hf_export", "ema", "checkpoint"},
         "config/test_config_loader.py": {"config", "trainer", "ema"},
         "config/test_muon_profile_contract.py": {"config", "muon", "v4", "v41"},
-        "recipes/test_deepseek_sft_cpt_override.py": {"config_override", "v4", "v41", "vision"},
         "models/test_mtp_cp_chunk_loss.py": {"v4", "v4_cp"},
         "extensions/test_novaswap_group.py": {"novaswap", "cpu_offload"},
         f"{TITAN_COMPONENTS}/test_fp32_master_adamw.py": {"novaswap", "optimizer", "config"},
@@ -234,10 +232,8 @@ CASES = {
         "models/deepseek_v4_1/test_grain_metadata.py": {"v41", "text_data"},
         "models/deepseek_v4_1/test_indexer_normalization.py": PREPROCESS | {"v41"},
         **_modules("models/deepseek_v4_1", {"v41", "mhc_reference"}, "test_mhc_backbone", "test_mhc_v4_1"),
-        **_modules("models/deepseek_v4_1", {"v41", "tokenizer"}, "test_migration_config", "test_vision_language_sft"),
+        **_modules("models/deepseek_v4_1", {"v41", "tokenizer"}, "test_migration_config"),
         "models/deepseek_v4_1/test_parallelize_policy.py": {"v41", "spmd", "tokenizer"},
-        "models/deepseek_v4_1/test_training_contract.py": PREPROCESS | {"v41"},
-        "models/deepseek_v4_1/test_vision_dataloader.py": {"v41", "spmd", "tokenizer"},
         "models/deepseek_v4_1/test_independence.py": PREPROCESS | {"rope_override", "spmd", "v41"},
         "models/deepseek_v4_1/test_rms_norm.py": {"rms_norm", "v41"},
         "models/deepseek_v4_1/test_text_dataloader.py": PREPROCESS | {"alignment", "c4", "spmd", "text_data", "v41"},
@@ -256,7 +252,6 @@ CASES = {
         "ops/ascendc/test_compressor_fake.py": ASCENDC | {"compressor"},
         "ops/ascendc/test_deepep_dispatch_clone.py": ASCENDC | {"deepep"},
         "override/common/": COMMON_OVERRIDES,
-        "override/common/test_external_rope.py": COMMON_OVERRIDES | {"rope_override"},
         "override/common/test_moe_score_absorption.py": COMMON_OVERRIDES | DISPATCH | {"moe_patch", "moe_routing"},
         "override/common/test_partial_rope.py": COMMON_OVERRIDES | {"partial_rotary", "rope_override", "rope_utils"},
         "override/common/test_rms_norm_buffer.py": COMMON_OVERRIDES | {"rms_norm"},
@@ -277,7 +272,6 @@ CASES = {
         "override/deepseek_v4/test_components.py": V4_QUANT
         | {"dispatcher_patch", "rms_norm", "rope_override", "torchao_converter", "v4"},
         "override/deepseek_v4_1/test_smla_teacher.py": V41_OVERRIDES | MTP,
-        "override/deepseek_v4_1/test_vision.py": V41_OVERRIDES | {"tokenizer"},
         "override/deepseek_v4_1/test_a3_csa.py": V41_OVERRIDES | {"metadata", "pypto_csa"},
         "override/deepseek_v4_1/test_lightning_indexer_fused.py": V41_OVERRIDES
         | PREPROCESS
@@ -300,7 +294,6 @@ CASES = {
         "anticipatory_routing/": {"anticipatory", "v4"},
         "checkpoint/": {"v4", "mx_loading", "checkpoint", "torch_checkpointing", "ema"},
         "cpu_offload/test_activation_offload_smoke.py": {"activation_offload"},
-        "ops/test_dsv41_vision_attention.py": {"v41", "vision", "graph"},
         "ops/test_mhc_meta_registration.py": {"v4", "v41", "dependencies", "device"},
         "ops/test_pypto_compressed_sparse_attention.py": {"pypto_csa"},
         "ops/test_mhc_triton.py": {"v4", "mhc_triton"},
@@ -374,7 +367,7 @@ _ALL_NPU = _SMOKE | _TRAINING
 
 _ROUTING = {"anticipatory_routing/"}
 _LOADING = {"checkpoint/"}
-_VISION = {"ops/test_dsv41_vision_attention.py"}
+_VISION = set()
 _MHC = {"ops/test_mhc_meta_registration.py"}
 _TRITON = {"ops/test_mhc_triton.py"}
 _GDN = {"ops/test_qwen3_5_npu_runtime.py"}
@@ -428,7 +421,6 @@ _SHARED_TARGETS = {
     "torchtitan_npu/models/common/deepseek_lora.py": ("deepseek_lora", _LORA),
     "torchtitan_npu/models/common/fsdp.py": ("expert_replication", _SWIGLU | _TRAINING),
     "torchtitan_npu/models/common/metadata.py": ("metadata", _SWIGLU | _TRAINING),
-    "torchtitan_npu/models/common/rope.py": ("model_rope", _VISION | _SWIGLU | _TRAINING),
     "torchtitan_npu/ops/ascendc/compressor.py": ("compressor", _A5_V4),
     "torchtitan_npu/ops/ascendc/deepep.py": ("deepep", _A5),
     "torchtitan_npu/ops/ascendc/inplace_partial_rotary_mul.py": ("partial_rotary", _A5_V41),

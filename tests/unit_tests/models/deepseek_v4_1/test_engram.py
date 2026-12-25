@@ -338,6 +338,18 @@ def test_image_tokens_reset_hash_history_and_receive_no_residual_gradient():
     assert torch.count_nonzero(engram.table.pending_sparse_grad().values()) == 0
 
 
+def test_image_mask_masks_out_of_vocab_special_ids_before_token_lookup():
+    table = _build_engram().table
+    ids = torch.tensor([1, 32, 33, 4], dtype=torch.int64)
+    positions = torch.arange(4)
+    image_mask = torch.tensor([False, True, True, False])
+
+    hashes = table.hash(ids, positions, image_mask=image_mask)
+    safe_ids = ids.masked_fill(image_mask, table.pad_id)
+    expected = _numpy_hash_reference(table, safe_ids, positions, image_mask=image_mask)
+    torch.testing.assert_close(hashes, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("optimizer", ["AdamW", "Muon"])
 def test_explicit_disable_preserves_selected_optimizer(optimizer):
     from torchtitan_npu.extensions.torchtitan.components.optimizer.muon import DistMuon as NpuDistMuon

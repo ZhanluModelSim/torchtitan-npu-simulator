@@ -45,29 +45,21 @@ def example_environment(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_python_recipe_controls_sft_loader_policy(tmp_path, monkeypatch):
+def test_python_recipe_uses_canonical_multimodal_loader():
     from torchtitan.components.data import GrainDataLoader
+    from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 
-    from torchtitan_npu.models.deepseek_v4_1.vision.language_dataset import _GrainSFTProcessor, _SFTCollator
+    from torchtitan_npu.models.deepseek_v4_1.vision.data import DeepSeekVisionProcessor
 
-    dataset_path = tmp_path / "train.jsonl"
-    (tmp_path / "local_vision_sft_recipe.py").write_text(
-        f"""from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_debugmodel_multimodal_sft
-
-def recipe():
-    config = deepseek_v4_1_debugmodel_multimodal_sft(dataset_path={str(dataset_path)!r})
-    config.dataloader.seed = 137
-    return config
-""",
-        encoding="utf-8",
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    config = ConfigLoader().load(["--module", "local_vision_sft_recipe", "--config", "recipe"])
+    config = ConfigLoader().load(["--module", _EAGER_MODULE, "--config", "deepseek_v4_1_debugmodel_multimodal"])
     assert isinstance(config.dataloader, GrainDataLoader.Config)
-    assert isinstance(config.dataloader.collator, _SFTCollator.Config)
-    assert isinstance(config.dataloader.dataset.processor, _GrainSFTProcessor.Config)
-    assert config.dataloader.seed == 137
-    assert config.dataloader.dataset.processor.dataset_path == str(dataset_path.resolve())
+    assert isinstance(config.dataloader.collator, MultiModalCollator.Config)
+    assert isinstance(config.dataloader.dataset.processor, DeepSeekVisionProcessor.Config)
+    assert config.dataloader.collator.patch_size == 14
+    assert config.dataloader.collator.temporal_patch_size == 1
+    assert config.dataloader.collator.spatial_merge_size == 1
+    assert config.dataloader.collator.patch_order == "raster"
+    assert config.dataloader.dataset.source.path == "tests/assets/cc12m_test"
 
 
 @pytest.fixture
@@ -87,7 +79,6 @@ def cpu_override_environment(example_environment):
         ("bf16", "asc_deepep"),
         ("bf16_moonep", "asc_moonep"),
         ("bf16_moonep_compile", "asc_moonep"),
-        ("sft", "asc_deepep"),
         ("block_fp8", "asc_deepep"),
         ("block_fp8_compile", "asc_deepep"),
     ],
@@ -149,8 +140,6 @@ def test_a5_flash_text_recipe_limits_muon_to_four_layers(example_environment, pr
     assert config.model.n_layers == len(config.model.layers) == 4
     assert config.model.kv_source_layers == config.model.index_source_layers == (2,)
     assert config.model.candidate_source_layer == -1
-    assert "torchtitan_npu.override.common.rope.asc_half_rotation" not in config.override.imports
-
     muon = next(group for group in config.optim.optimizer.optimizers if hasattr(group, "compute_sharding_by_fqn"))
     assert {int(fqn.split(".")[1]) for fqn in muon.compute_sharding_by_fqn} == {0, 1, 2, 3}
     assert len(muon.bucket_configs) == 4
@@ -281,10 +270,6 @@ def test_a5_hmc_megamoe_recipes_only_replace_routed_experts(example_environment,
         assert config.compile.pass_pipeline == "mutation-functionalization"
         assert config.compile.memory_policy == "full"
         assert config.training.num_tokens_per_train_step == -1
-        assert (
-            "torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa" in config.override.imports
-        ) == multimodal
-
     apply_overrides(config.override, config)
     moe = config.model.layers[0].feed_forward
     assert moe.router.num_experts == 24
@@ -323,7 +308,6 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     )
     from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41GraphTrainer
     from torchtitan_npu.override.common.rope import AscComplexRoPE, AscPartialComplexRoPE
-    from torchtitan_npu.override.deepseek_v4_1.vision import AscUnmaskedVisionSDPA
 
     name = f"graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_{'a5' if a5 else 'a3'}" + ("_multimodal" if multimodal else "")
     config = ConfigLoader().load(["--module", _GRAPH_MODULE, "--config", name])
@@ -344,7 +328,6 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
 
     assert callable(PASS_PIPELINE_REGISTRY["mutation-functionalization"])
     assert callable(PASS_PIPELINE_REGISTRY[config.compile.pass_pipeline])
-    assert ("torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa" in config.override.imports) == multimodal
     assert config.model.layers[0].feed_forward.router.num_experts == (24 if a5 else 16)
     assert config.extension.quantization.enable_quantized_training == a5
     if a5:
@@ -358,37 +341,11 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     apply_overrides(config.override, config)
     rope_cls = AscPartialComplexRoPE if a5 else AscComplexRoPE
     assert type(config.model.layers[0].attention.rope) is rope_cls.Config
-    if multimodal:
-        assert type(config.model.vision_encoder.unmasked_sdpa) is AscUnmaskedVisionSDPA.Config
     if a5:
         from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
 
         assert type(config.model.layers[0].feed_forward.routed_experts.activation_fn) is AscSwiGLU.Config
         assert type(config.model.layers[0].feed_forward.shared_experts.activation_fn) is AscSwiGLU.Config
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize("source", ["a3", "a5", "public"], ids=["a3", "a5", "public"])
-def test_multimodal_graph_recipe_applies_vision_leaf_override(example_environment, source):
-    from torchtitan.config import OverrideConfig
-    from torchtitan.config.override import apply_overrides
-
-    from torchtitan_npu.override.deepseek_v4_1.vision import AscUnmaskedVisionSDPA
-
-    name = f"graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_{source}_multimodal"
-    module = _GRAPH_MODULE
-    if source == "public":
-        name = "graph_trainer_deepseek_v4_1_flash_40layers_16experts_multimodal"
-        module = "torchtitan_npu_recipes.graph_trainer.deepseek_v4_1"
-    config = ConfigLoader().load(["--module", module, "--config", name])
-    target = "torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa"
-    entries = []
-    for entry in config.override.imports:
-        if (entry[0] if isinstance(entry, tuple) else entry) == target:
-            entries.append(entry)
-    assert len(entries) == 1
-    apply_overrides(OverrideConfig(imports=entries), config.model.vision_encoder)
-    assert type(config.model.vision_encoder.unmasked_sdpa) is AscUnmaskedVisionSDPA.Config
 
 
 def test_graph_recipe_preserves_base_extension_configuration(example_environment, monkeypatch):
@@ -449,3 +406,12 @@ def test_compiled_a5_block_fp8_recipe_uses_selective_remat_and_activation_offloa
     assert policy.save_regions == config.activation_remat.save_regions
     assert policy.manager.offload_block_input is True
     assert policy.manager.offload_regions == ()
+
+
+@pytest.mark.cpu
+def test_lora_multimodal_training_budget_covers_all_dp_ranks(example_environment):
+    from tests.integration_tests.v41_lora_config import deepseek_v4_1_lora_multimodal_training
+
+    config = deepseek_v4_1_lora_multimodal_training()
+    per_step = config.parallelism.data_parallel_shard_degree * config.training.num_tokens_per_microbatch_per_dp_rank
+    assert config.training.num_tokens_per_train_step == per_step == 1024

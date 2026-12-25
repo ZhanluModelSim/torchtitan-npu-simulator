@@ -52,8 +52,6 @@ def _make_graph_trainer_config(
         hf_assets_path=hf_assets_path,
     )
     base.training.num_tokens_per_train_step = -1
-    if multimodal:
-        base.override.imports.append("torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa")
     model_cls = GraphTrainerDeepSeekV41MultimodalModel if multimodal else GraphTrainerDeepSeekV41Model
     if base.parallelism.context_parallel_degree > 1:
         from torchtitan_npu.override.deepseek_v4.context_parallel import (

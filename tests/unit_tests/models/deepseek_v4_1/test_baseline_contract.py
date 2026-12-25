@@ -60,8 +60,9 @@ def test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias():
     updates ``expert_bias_E`` only, can never touch it.
     """
     from torchtitan.models.common.config_utils import make_router_config
+    from torchtitan.models.common.activation import Sigmoid
     from torchtitan.models.common.feed_forward import FeedForward
-    from torchtitan.models.common.moe import GroupedExperts, RoutedExperts, TokenChoiceTopKRouter
+    from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
 
     config = _make_v41_moe_config(
         layer_id=0,
@@ -81,13 +82,12 @@ def test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias():
         moe = build_cpu_model(config)
     assert isinstance(moe.router, TokenChoiceTopKRouter)
     assert isinstance(moe.routed_experts, RoutedExperts)
-    assert isinstance(moe.routed_experts.inner_experts, GroupedExperts)
     assert isinstance(moe.shared_experts, FeedForward)
     named_parameters = dict(moe.router.named_parameters())
     assert "bias_vl" in named_parameters
     assert named_parameters["bias_vl"].requires_grad
     assert "bias_vl" not in dict(moe.router.named_buffers())
-    assert "tokens_per_expert_E" in dict(moe.named_buffers())
+    assert "router.tokens_per_expert_E" in dict(moe.named_buffers())
 
     # The plain factory -- what the other models build -- stays bias-free and its
     # selection ignores an image mask entirely.
@@ -96,17 +96,17 @@ def test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias():
         num_experts=4,
         gate_param_init=_LINEAR_INIT,
         top_k=2,
-        score_func="sigmoid",
+        score_func=Sigmoid.Config(),
     )
     assert type(plain) is TokenChoiceTopKRouter.Config
     with torch.random.fork_rng(devices=[]):
         plain_router = build_cpu_model(plain)
     assert not hasattr(plain_router, "bias_vl")
 
-    x_BLD = torch.linspace(-1, 1, 24).reshape(1, 3, 8)
-    image_mask = torch.tensor([[True, False, True]])
-    _, masked_ids, _ = plain_router(x_BLD, image_mask=image_mask)
-    _, plain_ids, _ = plain_router(x_BLD)
+    x_TD = torch.linspace(-1, 1, 24).reshape(3, 8)
+    image_mask = torch.tensor([True, False, True])
+    _, masked_ids, _ = plain_router(x_TD, image_mask=image_mask)
+    _, plain_ids, _ = plain_router(x_TD)
     torch.testing.assert_close(masked_ids, plain_ids, rtol=0, atol=0)
 
 

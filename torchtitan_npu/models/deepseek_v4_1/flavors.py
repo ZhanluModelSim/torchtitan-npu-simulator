@@ -8,6 +8,7 @@ from __future__ import annotations
 
 __all__ = [
     "CANDIDATE_BLOCK_SIZE",
+    "DEEPSEEK_V4_1_SPECIAL_TOKENS",
     "MODEL_FLAVORS",
     "V41_CANDIDATE_SOURCE_LAYER",
     "V41_FULL_COMPRESS_RATIOS",
@@ -54,11 +55,6 @@ from .mhc import HcPost, HcPre
 from .model import DeepSeekV41Model, DeepSeekV41MultimodalModel, DeepSeekV41TransformerBlock
 from .moe import DeepSeekV41Router
 from .sharding import set_deepseek_v4_1_sharding_config
-
-# std=1.0 mirrors the reference debug initialization; the marker values
-# are the reference marker values, so changing the std changes the marker
-# parameterization.
-_MARKER_INIT = {name: partial(nn.init.normal_, std=1.0) for name in ("image_start", "image_newline", "image_end")}
 
 if TYPE_CHECKING:
     from torchtitan.config.transform import ModelConfigConverter
@@ -147,6 +143,15 @@ _SWIGLU_LIMIT = 10.0
 # Positions per candidate block of the hierarchical indexer.  A compile-time constant of
 # both fused kernels (``CANDIDATE_BLOCK_SIZE`` in the QLI and QSLI sources), not a tunable.
 CANDIDATE_BLOCK_SIZE = 8
+
+DEEPSEEK_V4_1_SPECIAL_TOKENS = {
+    "image_token": "<|image_pad|>",
+    "video_token": "<|video_pad|>",
+    "vision_start_token": "<|vision_start|>",
+    "vision_end_token": "<|vision_end|>",
+    "image_newline_token": "<|image_newline|>",
+    "pad_token": "<|pad|>",
+}
 
 
 # Flash and debug widths share the same 40-layer KV/indexer reuse topology.
@@ -748,25 +753,27 @@ def _make_v41_config(
     if not vision:
         return DeepSeekV41Model.Config(**common)
 
-    # The tower and the markers are what makes the multimodal stack a distinct class,
-    # so they are imported here rather than at module scope: a text-only run never pays
-    # for the vision module's dependencies.
-    from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
+    # Imported lazily: the vision stack pulls the encoder/sharding modules, and
+    # a text-only package import must not load them.
+    from .vision.vision_flavors import vision_aligner_config, vision_encoder_config
 
     return DeepSeekV41MultimodalModel.Config(
         **common,
-        vision_encoder=DeepSeekV41VisionEncoder.Config(
+        vision_encoder=vision_encoder_config(
             dim=vision_dim,
             num_layers=vision_layers,
             num_heads=vision_heads,
-            inter_dim=vision_inter_dim,
+            intermediate_size=vision_inter_dim,
             patch_size=patch_size,
+        ),
+        aligner=vision_aligner_config(
+            vision_dim=vision_dim,
             text_dim=dim,
             downsample_ratio=downsample_ratio,
         ),
-        image_marker_embeddings=ImageMarkerEmbeddings.Config(
-            dim=dim,
-            param_init=_MARKER_INIT,
+        image_special_embeddings=Embedding.Config(
+            num_embeddings=3,
+            embedding_dim=dim,
         ),
     )
 

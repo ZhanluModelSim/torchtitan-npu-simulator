@@ -73,7 +73,7 @@ python -m tests.integration_tests.run_tests \
 
 本轮 Router / MoE 重构的 NPU golden 验收范围为 `TP=1 / CP=1 / PP=1`、两卡 `FSDP2 / EP2`。保留的 Gloo TP2 CPU 测试只验证通用布局与计数合同，不表示 NPU TP2 支持。当前 NPU runtime 对非 gather 维度分片的 DTensor 存在 gather backward 全局形状未局部化及输入形状缓存键遗漏问题；其修复与 NPU TP2 复现测试已拆出，本轮不包含该修复。
 
-`deepseek_v4_1_reference_multimodal` 运行两卡 CPT / SFT 参考实现，使用 FullAC、Host Engram 和 virtual AdamW，并检查三步训练及 TensorBoard 步数；它也纳入默认 `models` suite。CPT 使用仓内 `cc12m_test`。只有同时设置 `DSV41_SFT_TOKENIZER_PATH` 和 `DSV41_SFT_FIXTURE_PATH` 才注册 SFT：前者指向配套的官方 `encoding.py` 与 tokenizer 目录，后者指向 JSON、JSONL 或 Parquet 数据。SFT 由 `deepseek_v4_1_debugmodel_multimodal_sft` 配方直接构造 loader，固定每 rank token 预算与 context 均为 512；缺少任一变量时 SFT 不注册。运行包含 SFT 的 suite 示例：
+`deepseek_v4_1_reference_multimodal` 运行两卡 CPT / SFT 参考实现，使用 FullAC、Host Engram 和 virtual AdamW，并检查三步训练及 TensorBoard 步数；它也纳入默认 `models` suite。CPT 使用仓内 `cc12m_test`。只有同时设置 `DSV41_SFT_TOKENIZER_PATH` 和 `DSV41_SFT_FIXTURE_PATH` 才注册 SFT：前者指向配套的官方 `encoding.py` 与 tokenizer 目录，后者指向 JSON、JSONL 或 Parquet 数据。`deepseek_v4_1_debugmodel_multimodal_sft` 当前在入口显式抛 `NotImplementedError`，SFT 数据链将在后续 PR 迁移；需要 V4.1 图文 SFT 的用户请使用 [`0.3.0` 分支的 V4.1 图文 SFT 指南](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md)；缺少任一变量时 SFT 不注册。运行包含 SFT 的 suite 示例：
 
 ```bash
 DSV41_SFT_TOKENIZER_PATH=/path/to/tokenizer-view \
@@ -95,7 +95,7 @@ python -m tests.integration_tests.run_tests ./test_reports/v41-reference-mm \
 | **`dsv4_muon_checkpoint_resume_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2 + Muon / AdamW NovaSwap | 2 | **动态比对** | 参考 attention，开启 indexer 辅助损失，逐值比较恢复后的 Loss 与 Grad Norm |
 | **`dsv4_lora_ep2_fsdp2`** | DeepSeek-V4 LoRA | EP2 + FSDP2，训练 LoRA A/B | 2 | 否 | 校验基座参数冻结、Adapter 权重更新及 PEFT 导出完整性 |
 | **`dsv41_lora_engram_ep2_fsdp2`** | DeepSeek-V4.1 LoRA | EP2 + FSDP2、AdamW | 2 | 否 | 校验基座与 Engram 冻结、adapter 更新及 PEFT 导出 |
-| **`dsv41_lora_multimodal_ep2_fsdp2`** | DeepSeek-V4.1 LoRA | EP2 + FSDP2、FullAC、图像 patch + C4 文本 | 2 | 否 | 校验实际 vision forward、vision/Engram 冻结、adapter 更新及 PEFT 导出 |
+| **`dsv41_lora_multimodal_ep2_fsdp2`** | DeepSeek-V4.1 LoRA | EP2 + FSDP2、FullAC、`cc12m_test` 图像 caption | 2 | 否 | 校验实际 vision forward、vision/Engram/aligner 冻结、adapter 更新及 PEFT 导出（当前带 vision migration skip reason） |
 | **`dsv4_muon_swap_ep2_fsdp2`** | DeepSeek-V4 | NPU 融合算子 + DistMuon NovaSwap | 2 | 否 | NPU 融合算子（RMSNorm/RoPE/SparseAttention）与 Swap 路径冒烟 |
 | **`dsv4_anticipatory_recovery`** | DeepSeek-V4 | 1 Rank 原生 Checkpoint 回滚 | 1 | 否 | 一次性扰动训练 Loss，断言 Override 机制与完整恢复周期 |
 | **`dsv4_smla_1rank_aot_eager`** | DeepSeek-V4 | 1 Rank，`aot_eager` 编译 | 1 | 否 | SMLA 算子图在单卡下的编译构图与前反向冒烟 |

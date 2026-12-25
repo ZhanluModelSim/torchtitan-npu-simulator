@@ -108,8 +108,6 @@ def dsv41_golden_2p_ep2_fsdp2() -> DeepSeekV41Trainer.Config:
 
 
 def deepseek_v4_1_debugmodel_multimodal(*, parallelism: ParallelismConfig | None = None) -> DeepSeekV41Trainer.Config:
-    from torchtitan_npu.models.deepseek_v4_1.vision.dataloader import caption_dataloader_config
-
     config = model_recipes._make_trainer_config(
         "deepseek_v4_1_debugmodel",
         parallelism=parallelism,
@@ -117,7 +115,7 @@ def deepseek_v4_1_debugmodel_multimodal(*, parallelism: ParallelismConfig | None
         hf_assets_path="tests/assets/deepseek_v3",
     )
     assert isinstance(config.model, DeepSeekV41Model.Config)
-    config.dataloader = caption_dataloader_config(
+    config.dataloader = model_recipes._vision_dataloader_config(
         dataset_path="tests/assets/cc12m_test",
         num_packing_bins=4,
         per_doc_alignment=compression_alignment(config.model.compress_ratios),
@@ -126,7 +124,8 @@ def deepseek_v4_1_debugmodel_multimodal(*, parallelism: ParallelismConfig | None
 
 
 def deepseek_v4_1_debugmodel_multimodal_sft():
-    return model_recipes.deepseek_v4_1_debugmodel_multimodal_sft(dataset_path=os.environ["DSV41_SFT_FIXTURE_PATH"])
+    """Deferred: raise before reading DSV41_SFT_FIXTURE_PATH."""
+    raise NotImplementedError(model_recipes._VISION_SFT_DEFERRED_MESSAGE)
 
 
 def _multimodal_integration_settings(config: DeepSeekV41Trainer.Config, *, steps: int) -> DeepSeekV41Trainer.Config:
@@ -158,6 +157,8 @@ def dsv41_multimodal_muon_2p() -> DeepSeekV41Trainer.Config:
 
 
 def _reference_multimodal(*, sft: bool) -> DeepSeekV41Trainer.Config:
+    if sft:
+        raise NotImplementedError(model_recipes._VISION_SFT_DEFERRED_MESSAGE)
     parallelism = ParallelismConfig(
         data_parallel_shard_degree=2,
         data_parallel_replicate_degree=1,
@@ -167,19 +168,7 @@ def _reference_multimodal(*, sft: bool) -> DeepSeekV41Trainer.Config:
         pipeline_parallel_degree=1,
         context_parallel_load_balancer=None,
     )
-    if sft:
-        config = model_recipes._make_trainer_config(
-            "deepseek_v4_1_debugmodel",
-            seq_len=512,
-            parallelism=parallelism,
-            hf_assets_path=os.environ["HF_ASSETS_PATH"],
-        )
-        config.dataloader = model_recipes._vision_sft_dataloader_config(
-            config.model,
-            dataset_path=os.environ["DSV41_SFT_FIXTURE_PATH"],
-        )
-    else:
-        config = deepseek_v4_1_debugmodel_multimodal(parallelism=parallelism)
+    config = deepseek_v4_1_debugmodel_multimodal(parallelism=parallelism)
     config = _multimodal_integration_settings(config, steps=3)
     config.override.imports = [
         "torchtitan_npu_recipes.tests.ci.deepseek_v4_1.lora_rope_workaround",
@@ -200,4 +189,5 @@ def dsv41_multimodal_cpt_reference_ep2_fsdp2() -> DeepSeekV41Trainer.Config:
 
 
 def dsv41_multimodal_sft_reference_ep2_fsdp2() -> DeepSeekV41Trainer.Config:
-    return _reference_multimodal(sft=True)
+    """Deferred: the V4.1 multimodal SFT dataloader is not available in this release."""
+    raise NotImplementedError(model_recipes._VISION_SFT_DEFERRED_MESSAGE)

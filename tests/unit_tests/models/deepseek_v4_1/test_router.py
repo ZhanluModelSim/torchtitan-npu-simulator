@@ -132,17 +132,6 @@ def _reference_forward(inputs, weight, settings, balancing_bias):
         pytest.param({"vision_enabled": True, "route_scale": 0.65}, False, id="vision-without-balancing-bias"),
         pytest.param(
             {
-                "vision_enabled": True,
-                "num_expert_groups": 2,
-                "num_limited_groups": 1,
-                "sorted_topk": True,
-                "route_norm": True,
-            },
-            False,
-            id="group-top2-sum-and-image-bias",
-        ),
-        pytest.param(
-            {
                 "hash": True,
                 "vocab_size": 8,
                 "vision_enabled": True,
@@ -180,10 +169,6 @@ def test_plain_router_scores_routes_and_gate_gradients_match_reference(settings,
     assert actual[2].shape == (4, 8)
     torch.testing.assert_close(actual[2].sum(-1), torch.full((4,), top_k))
     torch.testing.assert_close(router.tokens_per_expert_E, expected[2].sum(0).float())
-    if settings.get("num_expert_groups") and not settings.get("hash"):
-        # For row 0 the strongest single expert is in group 0, but the sum
-        # of the best two experts correctly chooses group 1.
-        assert actual[1][0].tolist() == [4, 5]
     if settings.get("hash"):
         assert actual[1][0].tolist() == actual[1][2].tolist() == [5, 0]
 

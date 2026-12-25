@@ -47,17 +47,22 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
-import torch.nn.functional as F
 import torch_remat as remat
 from torch import nn
-from torch._dynamo.decorators import mark_unbacked
 from torch.utils._pytree import register_dataclass
-from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.experiments.graph_trainer.model import GraphTrainerModel
-from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder_sharding import decoder_input_sharding
 from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.multimodal import (
+    MultimodalModel,
+    add_zero_vision_dependency,
+    build_dummy_vision_inputs,
+    build_vision_bank_indices,
+    gather_vision_embeds,
+)
+from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from torchtitan_npu.config import ModelCompileConfig  # noqa: TC001 - Resolved by config introspection.
 from torchtitan_npu.models.common.attention_metadata import GeometryAttentionMetadataMixin
@@ -69,12 +74,13 @@ from .indexer import IndexerMode
 from .mhc import HcPost, HcPre
 
 if TYPE_CHECKING:
+    from torchtitan.models.common import Embedding
     from torchtitan.models.common.moe import MoE
 
     from torchtitan_npu.models.common.attention_metadata import AttentionMetadataMap
 
     from .attention import Attention
-    from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
+    from .vision.vision_encoder import DeepSeekVisionAligner, DeepSeekVisionEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +89,31 @@ logger = logging.getLogger(__name__)
 def _final_collapse(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     """Compile only the decoder output. Per-layer mHC also calls HcPre.collapse."""
     return HcPre.collapse(x, pre_mix)
+
+
+def _apply_encoder_activation_remat(encoder, activation_remat, *, prefix: str) -> None:
+    """Checkpoint one encoder's layers with names unique to that encoder.
+
+    ``activation_remat.apply`` names every block ``layers.N``. A multimodal
+    model has decoder, vision and aligner block stacks in one forward, so use
+    an encoder-qualified region name here instead of calling that helper twice.
+    """
+    layers = encoder.get_submodule("layers")
+    transformer_blocks = list(layers.named_children())
+    if not transformer_blocks:
+        logger.info("%s found no transformer blocks in this model part", type(encoder).__name__)
+        return
+    for layer_id, transformer_block in transformer_blocks:
+        transformer_block.configure_remat_regions(
+            activation_remat.save_regions,
+            activation_remat.recompute_regions,
+        )
+        region_name = f"{prefix}.layers.{layer_id}"
+        transformer_block.forward = remat.checkpoint(
+            region_name=region_name,
+            determinism_check=activation_remat.determinism_check,
+            preserve_rng_state=False,
+        )(transformer_block.forward)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -293,7 +324,7 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
 
     supports_pipeline_parallel = False
 
-    def parallelize(self, **kwargs):
+    def _validate_parallelize_kwargs(self, **kwargs) -> None:
         from .parallelize import validate_deepseek_v4_1_parallelism
 
         parallelism = kwargs["parallelism"]
@@ -304,6 +335,9 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
             for module in self.modules():
                 if isinstance(module, HostEngramTable) and module.shard_over_efsdp:
                     module._shard_over_dp_replicate = True
+
+    def parallelize(self, **kwargs):
+        self._validate_parallelize_kwargs(**kwargs)
         return super().parallelize(**kwargs)
 
     @classmethod
@@ -377,9 +411,7 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
                 engram = cast("DeepSeekV41TransformerBlock", layer).engram
                 if engram is not None:
                     excluded.append(engram.table)
-            excluded.extend(
-                getattr(deepseek_v4_1_model, name, None) for name in ("vision_encoder", "image_marker_embeddings")
-            )
+            excluded.extend(getattr(deepseek_v4_1_model, name, None) for name in ("vision_encoder", "aligner"))
             nparams, active_nparams = get_nparams_and_active_nparams(
                 deepseek_v4_1_model, modules_excluded_from_active_params=excluded
             )
@@ -490,7 +522,7 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         variables: an attention source layer returns the tensors it produced, and every
         other layer returns what it was handed.  ``image_mask`` is the stack's only
         modality input: it is ``None`` on the text stack, which never has one, and the
-        multimodal stack hands it the mask it derives from ``token_types``.
+        multimodal stack hands it the mask it derives from ``special_tokens``.
 
         ``attention_metadata`` is the seam's per-layer map -- one entry per distinct
         attention-backend key, built once per microbatch -- and every layer reads the entry
@@ -547,196 +579,202 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         return self.lm_head(main_hidden)
 
 
-class _MultimodalActivationRemat:
-    """Apply decoder remat and vision-block remat together inside ``activate_spmd()``."""
+class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
+    """DeepSeek-V4.1 text backbone plus the canonical TorchTitan vision path."""
 
-    def __init__(self, policy: ActivationRematConfig) -> None:
-        self._policy = policy
-
-    def apply(self, model: DeepSeekV41MultimodalModel) -> None:
-        self._policy.apply(model)
-        model.apply_activation_checkpointing_extensions(self._policy)
-
-
-class DeepSeekV41MultimodalModel(DeepSeekV41Model):
-    """DeepSeek-V4.1 backbone with the vision tower wired in.
-
-    Everything the text stack does is inherited; the multimodal half is the three
-    pieces that only exist with images: the tower and the markers, the input-embedding
-    construction that scatters visual features into the token positions, and the two
-    parallelization hooks that reach the tower.  The ``image_mask`` it derives is the
-    single modality input the residual-stream consumers read.
-    """
+    multimodal_encoder_fqns = ("vision_encoder", "aligner")
+    IMAGE_SPECIAL_TOKEN_FIELDS = ("vision_start", "vision_end", "image_newline")
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV41Model.Config):
-        # Required rather than optional: a config with neither is the text stack, and
-        # that is a different class.
-        vision_encoder: DeepSeekV41VisionEncoder.Config
-        image_marker_embeddings: ImageMarkerEmbeddings.Config
+        vision_encoder: DeepSeekVisionEncoder.Config
+        aligner: DeepSeekVisionAligner.Config
+        image_special_embeddings: Embedding.Config
 
     def __init__(self, config: Config):
         super().__init__(config)
         self.vision_encoder = config.vision_encoder.build()
-        self.image_marker_embeddings = config.image_marker_embeddings.build()
-
-    def preprocess_inputs(self, input_dict, *, parallelism_context, parallelism, **kwargs):
-        # The decoder seam annotates its own inputs; the vision inputs have their
-        # own DP-local layout and must be handled by the multimodal model.
-        vision_names = ("pixel_values", "image_grid", "image_feature_indices", "token_types")
-        vision_inputs = {name: input_dict[name] for name in vision_names if name in input_dict}
-        decoder_inputs = {name: value for name, value in input_dict.items() if name not in vision_inputs}
-        inputs, labels, extra_kwargs, loss_kwargs = super().preprocess_inputs(
-            decoder_inputs, parallelism_context=parallelism_context, parallelism=parallelism, **kwargs
-        )
-        from torchtitan.distributed.spmd_types import annotate_input_spmd_types
-        from torchtitan.models.common.decoder_sharding import token_id_placement
-        from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
-
-        vision_layout = multimodal_input_sharding()["pixel_values"]
-        annotate_input_spmd_types(
-            parallelism_context,
-            vision_inputs,
-            {
-                "pixel_values": vision_layout,
-                "image_grid": vision_layout,
-                "image_feature_indices": token_id_placement(),
-                "token_types": token_id_placement(),
-            },
-        )
-        extra_kwargs.update(vision_inputs)
-        return inputs, labels, extra_kwargs, loss_kwargs
+        self.aligner = config.aligner.build()
+        self.image_special_embeddings = config.image_special_embeddings.build()
 
     def parallelize(self, **kwargs):
-        activation_remat = kwargs.get("activation_remat")
-        if activation_remat is not None:
-            if not isinstance(activation_remat, ActivationRematConfig):
-                raise TypeError(
-                    f"Vision activation remat requires ActivationRematConfig, got {type(activation_remat).__name__}"
-                )
-            kwargs = {**kwargs, "activation_remat": _MultimodalActivationRemat(activation_remat)}
-        return super().parallelize(**kwargs)
+        """Apply activation remat to the decoder and vision tower.
 
-    def apply_activation_checkpointing_extensions(
-        self,
-        policy: ActivationRematConfig,
-        *,
-        saved_tensors_hooks=None,
-    ) -> None:
-        """Apply activation remat before sharding the vision tower."""
-        if not isinstance(policy, ActivationRematConfig):
-            raise TypeError(f"Vision activation remat requires ActivationRematConfig, got {type(policy).__name__}")
-        if getattr(policy, "manager", None) is not None:
-            logger.warning(
-                "Activation offloading is not yet supported for DeepSeek V4.1 vision_encoder; "
-                "keeping vision tower activations resident on device."
-            )
-        for name, block in self.vision_encoder.blocks.named_children():
-            assert isinstance(block, Module)
-            block.configure_remat_regions(policy.save_regions, policy.recompute_regions)
-            base_fqn = f"vision_encoder.blocks.{name}"
-            block.forward = remat.checkpoint(
-                region_name=base_fqn,
-                determinism_check=policy.determinism_check,
-                preserve_rng_state=policy.preserve_rng_state,
-                saved_tensors_hooks=(saved_tensors_hooks(block, base_fqn) if saved_tensors_hooks is not None else None),
-            )(block.forward)
-
-    def apply_fsdp_extensions(self, *, dp_mesh, dp_mesh_dims, training, parallelism, parallelism_context) -> None:
-        """FSDP-wrap the V4.1 vision tower before the shared decoder wrapper."""
-        from torchtitan.config import TORCH_DTYPE_MAP
-        from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
-
-        apply_fsdp_to_multimodal_encoder(
-            self.vision_encoder,
-            dp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=training.enable_cpu_offload,
-        )
-
-    def _modality_inputs(
-        self,
-        tokens: torch.Tensor,
-        *,
-        input_embeds: torch.Tensor | None = None,
-        pixel_values: torch.Tensor | None = None,
-        image_grid: torch.Tensor | None = None,
-        image_feature_indices: torch.Tensor | None = None,
-        token_types: torch.Tensor | None = None,
-        image_patch_indices: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return ``(embeddings, image_mask)`` for one forward.
-
-        The mask is derived here rather than only where visual features are scattered,
-        so a text-only batch of the multimodal stack still masks its Engram n-grams and
-        routes with the load-balancing bias.  It is ``None`` when the batch carries no
-        token types at all, which the consumers read as "no modality".
+        Canonical ``MultimodalModel.parallelize`` calls ``activation_remat.apply``
+        on every encoder. That helper names every block ``layers.N`` and its
+        inner regions ``layers.N::...``; with the decoder and vision tower in
+        one forward those names collide. Qualify the vision regions with the
+        encoder FQN. The aligner is a single small block and is left unrematted
+        because its region would collide with the immediately preceding vision
+        tower in the same forward.
         """
-        image_mask = token_types.ge(0) if token_types is not None else None
-        if pixel_values is None:
-            if input_embeds is not None:
-                return input_embeds, image_mask
-            hidden = self.tok_embeddings(tokens)
-            return hidden, image_mask
-        if image_grid is None or image_feature_indices is None:
-            raise ValueError("pixel_values requires image_grid and image_feature_indices")
-        return self._scatter_visual_features(
-            tokens,
-            pixel_values=pixel_values,
-            image_grid=image_grid,
-            image_feature_indices=image_feature_indices,
-            token_types=token_types,
-            image_patch_indices=image_patch_indices,
-        ), image_mask
+        from torchtitan.distributed.local_compile import apply_local_compile
 
-    def _scatter_visual_features(
+        self._validate_parallelize_kwargs(**kwargs)
+        apply_local_compile(kwargs["local_compile_regions"])
+        parallelism_context = kwargs["parallelism_context"]
+        with parallelism_context.activate_spmd():
+            self._parallelize(parallelism_context)
+            activation_remat = kwargs["activation_remat"]
+            if activation_remat is not None:
+                activation_remat.apply(self)
+                for encoder_fqn in self.multimodal_encoder_fqns:
+                    # The aligner is a single two-linear block. Its region runs
+                    # immediately after the vision tower in the same forward and
+                    # is not worth the torch_remat region-name interaction there;
+                    # keep FSDP on it, but skip its activation remat.
+                    if encoder_fqn == "aligner":
+                        continue
+                    encoder = getattr(self, encoder_fqn, None)
+                    if encoder is not None:
+                        _apply_encoder_activation_remat(encoder, activation_remat, prefix=encoder_fqn)
+            self._apply_fsdp(
+                parallelism_context=parallelism_context,
+                training=kwargs["training"],
+                parallelism=kwargs["parallelism"],
+            )
+        return self
+
+    def preprocess_inputs(
         self,
-        tokens: torch.Tensor,
+        input_dict,
         *,
-        pixel_values: torch.Tensor,
-        image_grid: torch.Tensor,
-        image_feature_indices: torch.Tensor,
-        token_types: torch.Tensor | None,
-        image_patch_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run the tower and write its features into the token embeddings."""
-        if pixel_values.ndim == 4:
-            pixel_values = pixel_values.flatten(0, 1)
-        if image_grid.ndim == 3:
-            image_grid = image_grid.flatten(0, 1)
-        hidden = self.tok_embeddings(tokens)
-        if token_types is not None:
-            hidden = self.image_marker_embeddings(hidden, token_types)
-        visual = self.vision_encoder(pixel_values, image_grid, patch_indices=image_patch_indices)
-        has_feature = image_feature_indices >= 0
-        if image_patch_indices is not None:
-            visual_2d = visual
-            lookup = torch.where(has_feature, image_feature_indices.to(torch.long) + 1, 0)
-        elif visual.shape[0] == 0 or visual.shape[1] == 0:
-            return hidden + visual.sum().to(hidden.dtype) * 0
-        elif visual.shape[0] == 1:
-            visual_2d = visual[0]
-            lookup = torch.where(has_feature, image_feature_indices.to(torch.long) + 1, 0)
-        else:
-            ratio = self.vision_encoder.aligner.downsample_ratio
-            grid_long = image_grid.to(device=visual.device, dtype=torch.long)
-            counts = ((grid_long[:, 0] + ratio - 1) // ratio) * ((grid_long[:, 1] + ratio - 1) // ratio)
-            ends = counts.cumsum(0)
-            starts = ends - counts
-            clamped = image_feature_indices.to(device=visual.device, dtype=torch.long).clamp_min(0)
-            img_idx = torch.searchsorted(ends, clamped, right=True)
-            img_starts = starts.index_select(0, img_idx.reshape(-1)).view_as(img_idx)
-            padded_idx = img_idx * visual.shape[1] + (clamped - img_starts)
-            lookup = torch.where(has_feature, padded_idx + 1, 0)
-            visual_2d = visual.reshape(-1, visual.shape[-1])
-        visual_cast = visual_2d.to(hidden.dtype)
-        padded_visual = torch.cat((visual_cast.new_zeros((1, visual_cast.shape[-1])), visual_cast), dim=0)
-        features = F.embedding(lookup, padded_visual, padding_idx=0)
-        return torch.where(has_feature.unsqueeze(-1), features, hidden)
+        parallelism_context,
+        parallelism,
+        max_num_documents=None,
+        max_context_length=None,
+        global_routing_token_counts=None,
+        **kwargs,
+    ):
+        from torchtitan.distributed.spmd_types import annotate_input_spmd_types
+        from torchtitan.models.common.aux_loss import AuxLoss
+        from torchtitan.models.common.decoder_sharding import token_id_placement
+
+        del kwargs
+        loss_kwargs = input_dict.pop("loss_kwargs", {})
+        padding_mask = input_dict.get("padding_mask")
+        positions = input_dict.get("positions")
+        if positions is not None:
+            input_dict["attention_metadata"] = self._get_attention_metadata(
+                positions=positions,
+                padding_mask=padding_mask,
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+            )
+        if "mrope_positions" in input_dict:
+            raise ValueError("DeepSeek-V4.1-Flash uses ordinary 1D positions, not M-RoPE")
+
+        if parallelism_context.cp_enabled and self.tok_embeddings is not None:
+            special_tokens = input_dict.get("special_tokens")
+            if input_dict.get("pixel_values") is not None:
+                if special_tokens is None or "image_id" not in special_tokens:
+                    raise ValueError("pixel_values require special_tokens with an 'image_id' entry.")
+                input_dict["image_vision_bank_indices_T"] = build_vision_bank_indices(
+                    input_dict["input"],
+                    placeholder_id=special_tokens["image_id"],
+                )
+
+        input_shardings = {
+            **decoder_input_sharding(),
+            **multimodal_input_sharding(),
+        }
+        if "image_vision_bank_indices_T" in input_dict:
+            input_shardings["image_vision_bank_indices_T"] = token_id_placement()
+        assert positions is not None, "DeepSeek-V4.1-Flash needs positions"
+        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_dict.update(loss_kwargs)
+        if parallelism_context.cp_enabled:
+            input_dict = self._cp_shard(
+                input_dict,
+                input_shardings=input_shardings,
+                parallelism_context=parallelism_context,
+                parallelism=parallelism,
+            )
+        input_dict = annotate_input_spmd_types(parallelism_context, input_dict, input_shardings)
+        loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
+        inputs = input_dict.pop("input")
+        labels = input_dict.pop("labels")
+        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+            input_dict["aux_loss_denominators"] = global_routing_token_counts
+        return inputs, labels, input_dict, loss_kwargs
+
+    def _embed_special_tokens(self, tokens, special_tokens):
+        """Embed tokens without looking up any special-token id."""
+        if self.tok_embeddings is None:
+            return tokens
+        if self.image_special_embeddings is None or special_tokens is None:
+            return self.tok_embeddings(tokens)
+        table_indices = torch.full_like(tokens, -1)
+        for index, field in enumerate(self.IMAGE_SPECIAL_TOKEN_FIELDS):
+            token_id = special_tokens.get(f"{field}_id")
+            if token_id is None:
+                raise ValueError(f"special_tokens is missing an entry for {field}_id")
+            table_indices = torch.where(tokens == token_id, index, table_indices)
+        mask = table_indices >= 0
+        # Appended special ids (image/pad/...) may exceed tok_embeddings' size.
+        lookup_mask = mask
+        for token_id in special_tokens.values():
+            lookup_mask = lookup_mask | (tokens == token_id)
+        inputs_embeds = self.tok_embeddings(tokens.masked_fill(lookup_mask, 0))
+        special_embeds = self.image_special_embeddings(table_indices.clamp(min=0))
+        return torch.where(mask.unsqueeze(-1), special_embeds, inputs_embeds)
+
+    def _image_mask_from_tokens(self, tokens, special_tokens):
+        if special_tokens is None:
+            return None
+        ids = [special_tokens["image_id"]]
+        ids += [special_tokens[f"{field}_id"] for field in self.IMAGE_SPECIAL_TOKEN_FIELDS]
+        return torch.isin(tokens, torch.tensor(ids, device=tokens.device, dtype=torch.long))
+
+    def _prepare_multimodal_embeds(
+        self,
+        tokens,
+        *,
+        pixel_values,
+        grid_thw,
+        special_tokens,
+        image_vision_bank_indices_T,
+    ):
+        inputs_embeds = self._embed_special_tokens(tokens, special_tokens)
+        if self.vision_encoder is None:
+            return inputs_embeds
+        image_is_dummy = pixel_values is None or grid_thw is None
+        if image_is_dummy:
+            grid_size = self.aligner.downsample_ratio
+            pixel_values, grid_thw = build_dummy_vision_inputs(
+                patch_dim=self.vision_encoder.patch_embed.in_features,
+                grid_thw=(1, grid_size, grid_size),
+                device=inputs_embeds.device,
+            )
+        vision_embeds = self.vision_encoder(pixel_values, grid_thw=grid_thw)
+        vision_embeds = self.aligner(vision_embeds, grid_thw=grid_thw)
+        if image_is_dummy:
+            inputs_embeds = add_zero_vision_dependency(inputs_embeds, vision_embeds)
+            if self.image_special_embeddings is not None:
+                # The marker table also needs a zero gradient on ranks without
+                # images, otherwise FSDP ranks would have different autograd
+                # graphs for the same module.
+                inputs_embeds = inputs_embeds + 0.0 * self.image_special_embeddings.weight.sum().to(inputs_embeds.dtype)
+            return inputs_embeds
+        if special_tokens is None:
+            raise ValueError("special_tokens is required for image inputs")
+        if image_vision_bank_indices_T is None:
+            image_vision_bank_indices_T = build_vision_bank_indices(
+                tokens,
+                placeholder_id=special_tokens["image_id"],
+            )
+            num_placeholders = int((image_vision_bank_indices_T >= 0).sum())
+            if num_placeholders != vision_embeds.shape[0]:
+                raise ValueError(
+                    "multimodal misalignment: token sequence has "
+                    f"{num_placeholders} image placeholders but the aligner "
+                    f"produced {vision_embeds.shape[0]} image embeddings"
+                )
+        return gather_vision_embeds(
+            inputs_embeds,
+            vision_bank_VD=vision_embeds,
+            vision_bank_indices_T=image_vision_bank_indices_T,
+        )
 
     def forward(  # pyrefly: ignore [bad-override]
         self,
@@ -745,35 +783,38 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         *,
         attention_metadata: AttentionMetadataMap,
         pixel_values: torch.Tensor | None = None,
-        image_grid: torch.Tensor | None = None,
-        image_feature_indices: torch.Tensor | None = None,
-        token_types: torch.Tensor | None = None,
+        grid_thw: torch.Tensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        grid_thw_videos: torch.Tensor | None = None,
+        special_tokens: dict[str, int] | None = None,
+        image_vision_bank_indices_T: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
-        image_patch_indices: torch.Tensor | None = None,
     ):
-        """The text forward plus the modality inputs the vision tower consumes.
-
-        The image tensors are keyword-only and translated into the one modality value
-        the stack understands, so the rest of the forward -- the cross-layer state
-        thread, the mHC collapse and the head -- is the inherited implementation.
-        """
+        if pixel_values_videos is not None or grid_thw_videos is not None:
+            raise NotImplementedError("DeepSeek-V4.1-Flash vision path is image-only")
+        if input_embeds is not None:
+            raise ValueError("DeepSeek-V4.1 multimodal forward builds input_embeds itself")
         from torchtitan.distributed.spmd_types import spmd_local_context
 
-        # Images and their grids are independent on each data-parallel rank.
         with spmd_local_context("dp"):
-            embeds, image_mask = self._modality_inputs(
+            embeds = self._prepare_multimodal_embeds(
                 tokens,
-                input_embeds=input_embeds,
                 pixel_values=pixel_values,
-                image_grid=image_grid,
-                image_feature_indices=image_feature_indices,
-                token_types=token_types,
-                image_patch_indices=image_patch_indices,
+                grid_thw=grid_thw,
+                special_tokens=special_tokens,
+                image_vision_bank_indices_T=image_vision_bank_indices_T,
             )
+        image_mask = self._image_mask_from_tokens(tokens, special_tokens)
+        # The text backbone (notably Engram) indexes a vocabulary-sized token map.
+        # Mask special ids and padding before that lookup.
+        text_tokens = tokens if padding_mask is None else tokens.masked_fill(padding_mask, 0)
+        if special_tokens is not None:
+            for token_id in special_tokens.values():
+                text_tokens = text_tokens.masked_fill(text_tokens == token_id, 0)
         return super().forward(
-            tokens,
+            text_tokens,
             positions,
             attention_metadata=attention_metadata,
             input_embeds=embeds,
@@ -827,11 +868,11 @@ class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, Deep
 
     def __init__(self, config: Config):
         super().__init__(config)
-        # Vision creates Linear configs during construction, outside the config
-        # traversal that disables in-place WGRAD accumulation for GraphTrainer.
-        for module in self.vision_encoder.modules():
-            if isinstance(module, Linear):
-                module.inplace_wgrad_accum = False
+        # Vision and aligner Linears are built outside the GraphTrainer config traversal.
+        for encoder_fqn in self.multimodal_encoder_fqns:
+            for module in getattr(self, encoder_fqn).modules():
+                if isinstance(module, Linear):
+                    module.inplace_wgrad_accum = False
         for layer in self.layers.values():
             router = cast("DeepSeekV41TransformerBlock", layer).feed_forward.router
             bias = getattr(router, "bias_vl", None)
@@ -839,49 +880,3 @@ class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, Deep
                 # The bias only affects discrete expert selection, so eager
                 # never computes a gradient for it either.
                 bias.requires_grad_(False)
-
-    def preprocess_inputs(self, input_dict, *, parallelism_context, **kwargs):
-        inputs, labels, model_kwargs, loss_kwargs = super().preprocess_inputs(
-            input_dict, parallelism_context=parallelism_context, **kwargs
-        )
-        from torchtitan.distributed.spmd_types import annotate_input_spmd_types
-        from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
-
-        patches = model_kwargs.get("pixel_values")
-        grids = model_kwargs.get("image_grid")
-        if patches is None or grids is None or grids.shape != (1, 2) or patches.ndim != 3 or patches.shape[0] != 1:
-            raise ValueError("DeepSeek V4.1 GraphTrainer requires one image per microbatch")
-        if grids.dtype not in (torch.int32, torch.int64):
-            raise ValueError("Image grid height and width must be integers")
-
-        height, width = grids[0].tolist()
-        if height <= 0 or width <= 0:
-            raise ValueError("Image grid height and width must be positive")
-        if patches.shape[1] != height * width:
-            raise ValueError("Image patch count must equal image grid height * width; padded patches are not supported")
-        ratio = self.vision_encoder.aligner.downsample_ratio
-        feature_count = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
-        feature_indices = model_kwargs.get("image_feature_indices")
-        if not isinstance(inputs, torch.Tensor) or feature_indices is None or feature_indices.shape != inputs.shape:
-            raise ValueError("image_feature_indices must have the same shape as the input tokens")
-        if feature_indices.dtype not in (torch.int32, torch.int64):
-            raise ValueError("image_feature_indices must contain integer indices")
-        if ((feature_indices < -1) | (feature_indices >= feature_count)).any().item():
-            raise ValueError(f"image_feature_indices must be -1 or in [0, {feature_count})")
-        offsets = torch.arange(ratio, device=patches.device)
-        rows = torch.arange(0, height, ratio, device=patches.device)[:, None] + offsets
-        cols = torch.arange(0, width, ratio, device=patches.device)[:, None] + offsets
-        rows, cols = rows[:, None, :, None], cols[None, :, None, :]
-        indices = (rows * width + cols).masked_fill((rows >= height) | (cols >= width), -1)
-        indices = indices.reshape(-1, ratio * ratio)
-        annotate_input_spmd_types(
-            parallelism_context,
-            {"image_patch_indices": indices},
-            {"image_patch_indices": multimodal_input_sharding()["pixel_values"]},
-        )
-        # The memory-policy pass queries activation sizes before retracing.
-        # Unbacked dimensions keep those queries from fixing the first image size.
-        mark_unbacked(patches, 1)
-        mark_unbacked(indices, 0)
-        model_kwargs["image_patch_indices"] = indices
-        return inputs, labels, model_kwargs, loss_kwargs

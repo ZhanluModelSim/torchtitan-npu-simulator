@@ -58,6 +58,16 @@ DEEPSEEK_V4_LORA_TARGETS = (
     "h_proj",
 )
 
+_FROZEN_MODULE_ATTRS = frozenset(
+    {
+        "indexer",
+        "engram",
+        "vision_encoder",
+        "aligner",
+        "image_special_embeddings",
+    }
+)
+
 
 class BatchedLinearLoRA(BatchedLinear):
     """Per-head projection with standard named Linear LoRA factors."""
@@ -101,7 +111,7 @@ class DeepSeekLoRATransform(LoRATransform):
         for fqn, cfg, _, attr in model.traverse(Module.Config, recurse=True):
             if type(cfg) is ComplexRoPE.Config or attr == "inner_indexer":
                 parameterless_configs[fqn] = cfg
-            if attr in {"indexer", "engram"}:
+            if attr in _FROZEN_MODULE_ATTRS:
                 frozen_submodules[fqn] = freeze.transform(copy.deepcopy(cfg))
         transformed = super(DeepSeekLoRATransform, self).transform(model)
         # v0.4.0 dispatches only Linear/GroupedLinear; adapt the per-head projection here.

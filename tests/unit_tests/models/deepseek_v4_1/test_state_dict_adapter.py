@@ -22,7 +22,7 @@ from torchtitan_npu.models.deepseek_v4_1 import (
 )
 from torchtitan_npu.models.deepseek_v4_1.engram.checkpoint import checkpoint_shard
 from torchtitan_npu.models.deepseek_v4_1.state_dict_adapter import DeepSeekV41StateDictAdapter
-from torchtitan_npu.models.deepseek_v4_1.vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
+from torchtitan_npu.models.deepseek_v4_1.vision.vision_state_dict_adapter import DeepSeekV41VisionStateDictAdapter
 
 
 def _build_model_config():
@@ -39,7 +39,9 @@ def _build_model_config():
 def _vision_hf_dict() -> dict[str, torch.Tensor]:
     return {
         # Vision tower
-        "vision.patch_embed.proj.weight": torch.randn(32, 3, 14, 14),
+        # Released V4.1-Flash checkpoints store patch_embed.proj as a Linear
+        # weight, not a 4D Conv weight.
+        "vision.patch_embed.proj.weight": torch.randn(32, 588),
         "vision.norm.weight": torch.randn(32),
         "aligner.w1.weight": torch.randn(64, 32),
         "image_start": torch.randn(32),
@@ -108,10 +110,9 @@ class TestVisionAdapterOwnership:
 
     @staticmethod
     def test_owns_local_key():
-        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("vision_encoder.patch_embed.proj.weight")
-        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("vision_encoder.aligner.w1.weight")
-        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("image_marker_embeddings.image_start")
-        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("image_marker_embeddings.image_end")
+        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("vision_encoder.patch_embed.weight")
+        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("aligner.layers.0.w1.weight")
+        assert DeepSeekV41VisionStateDictAdapter.owns_local_key("image_special_embeddings.weight")
         assert DeepSeekV41VisionStateDictAdapter.owns_local_key("layers.3.feed_forward.router.bias_vl")
         assert not DeepSeekV41VisionStateDictAdapter.owns_local_key("embed.weight")
         assert not DeepSeekV41VisionStateDictAdapter.owns_local_key("layers.0.attention.wq_a.weight")
@@ -119,21 +120,24 @@ class TestVisionAdapterOwnership:
 
     @staticmethod
     def test_vision_adapter_round_trip():
-        """Vision-only: HF→local→HF preserves key set and name format."""
-        adapter = DeepSeekV41VisionStateDictAdapter()
+        """Vision-only: HF→local→HF preserves the original 2D HF layout."""
+        adapter = DeepSeekV41VisionStateDictAdapter(patch_size=14, in_channels=3)
         hf_in = _vision_hf_dict()
         local = adapter.from_hf(hf_in)
         hf_out = adapter.to_hf(local)
 
-        # Every HF key has a local counterpart (namespaced properly).
+        # Every HF key has a local counterpart (namespaced properly) and
+        # round-trips to the original released-checkpoint layout and values.
         for hf_key in hf_in:
             assert hf_key in hf_out, f"missing {hf_key} in round-trip"
+            torch.testing.assert_close(hf_out[hf_key], hf_in[hf_key], rtol=0, atol=0)
         # No raw HF-style key leaked into local.
         for lk in local:
             assert (
                 lk.startswith("vision_encoder.")
-                or lk.startswith("image_marker_embeddings.")
-                or lk.endswith(".moe.router.bias_vl")
+                or lk.startswith("aligner.")
+                or lk.startswith("image_special_embeddings.")
+                or lk.endswith(".feed_forward.router.bias_vl")
             ), f"local key {lk} is not in vision namespace"
 
 
@@ -157,7 +161,14 @@ class TestComposedAdapterPartition:
         assert "vision.patch_embed.proj.weight" not in local, "raw HF vision key leaked"
 
         # Every key in local has the expected prefix.
-        expected_prefixes = ("tok_embeddings", "layers.", "vision_encoder.", "image_marker_embeddings.", "norm.")
+        expected_prefixes = (
+            "tok_embeddings",
+            "layers.",
+            "vision_encoder.",
+            "aligner.",
+            "image_special_embeddings.",
+            "norm.",
+        )
         for lk in local:
             assert any(lk.startswith(p) for p in expected_prefixes), f"unexpected local key {lk}"
 

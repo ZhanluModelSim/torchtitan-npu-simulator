@@ -241,6 +241,12 @@ class EngramTable(Module):
                 "Engram positions must have the same shape as input_ids: "
                 f"{tuple(positions_T.shape)} vs {tuple(input_ids_T.shape)}."
             )
+        if image_mask is not None:
+            if image_mask.shape != input_ids_T.shape or image_mask.dtype != torch.bool:
+                raise ValueError("Engram image_mask must be boolean and match input_ids")
+            # Image protocol tokens may exist outside the text vocabulary.
+            # They are masked out below, but token_id_map indexing happens first.
+            input_ids_T = input_ids_T.masked_fill(image_mask, self.pad_id)
 
         token_id_map = _local_tensor(self.token_id_map)
         compressed_ids_T = token_id_map[input_ids_T.long()]
@@ -259,8 +265,6 @@ class EngramTable(Module):
             for distance in range(max(self.ngram_orders))
         ]
         if image_mask is not None:
-            if image_mask.shape != input_ids_T.shape or image_mask.dtype != torch.bool:
-                raise ValueError("Engram image_mask must be boolean and match input_ids")
             # No n-gram may cross an image token, including a multi-token image span.
             alive = ~image_mask
             for distance in range(len(shifts)):

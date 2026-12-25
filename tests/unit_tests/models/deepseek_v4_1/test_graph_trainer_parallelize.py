@@ -11,13 +11,10 @@ import torch
 from torch.distributed.tensor import DTensor
 from torchtitan.config import apply_overrides, derive
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.linear import Linear
 
 from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import tiny_v41_model
 from torchtitan_npu.models.deepseek_v4_1.parallelize import _chunk_v41_moe_forward
-from torchtitan_npu.models.deepseek_v4_1.vision.dataloader import _GrainV41Collator
 from torchtitan_npu_recipes.graph_trainer.deepseek_v4_1 import (
-    graph_trainer_deepseek_v4_1_flash_40layers_16experts_multimodal,
     graph_trainer_deepseek_v4_1_flash_40layers_16experts_text,
 )
 
@@ -126,103 +123,6 @@ def test_graph_parallelize_initializes_v040_model_parallel_axes(
     assert table.weight._engram_host_offload
     projection.weight.square().sum().backward()
     assert isinstance(projection._parameters["weight"].grad, DTensor)
-
-
-@pytest.mark.parametrize(
-    "invalid_input",
-    [None, "zero-height", "negative-width", "extra-patches", "missing-patches", "feature-oob", "invalid-sentinel"],
-    ids=[
-        "valid",
-        "zero-height",
-        "negative-width",
-        "extra-patches",
-        "missing-patches",
-        "feature-oob",
-        "invalid-sentinel",
-    ],
-)
-def test_multimodal_graph_preprocessing_preserves_v040_loss_kwargs_and_image_gradients(
-    monkeypatch, single_rank_spmd, invalid_input
-):
-    config = graph_trainer_deepseek_v4_1_flash_40layers_16experts_multimodal(hf_assets_path="tests/assets/deepseek_v3")
-    _, tiny_config = tiny_v41_model(monkeypatch, flavor="deepseek_v4_1_debugmodel")
-    model_config = derive(tiny_config, type(config.model))
-    model_config.layers = model_config.layers[:3]
-    model_config.n_layers = 3
-    model_config.compress_ratios = model_config.compress_ratios[:3]
-    model_config.vocab_size = model_config.tok_embeddings.num_embeddings = model_config.lm_head.out_features = 64
-    vision = model_config.vision_encoder
-    vision.dim, vision.inter_dim, vision.num_layers, vision.num_heads = 8, 16, 1, 2
-    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        model = model_config.build()
-        model.init_states(buffer_device=torch.device("cpu"))
-    vision_linears = [module for module in model.vision_encoder.modules() if isinstance(module, Linear)]
-    assert vision_linears
-    assert all(not module.inplace_wgrad_accum for module in vision_linears)
-    tokens = torch.arange(128) % 64
-    patches = torch.linspace(-1, 1, 9 * 588).reshape(1, 9, 588).requires_grad_()
-    collator = _GrainV41Collator.Config().build(
-        context=SimpleNamespace(
-            num_tokens_per_microbatch=128,
-            max_context_length=128,
-            tokenizer=SimpleNamespace(get_vocab_size=lambda: 64),
-        )
-    )
-    microbatch = collator(
-        [
-            {
-                "input_ids": tokens,
-                "labels": tokens.clone(),
-                "positions": torch.arange(128),
-                "pixel_values": [(patches.squeeze(0), torch.tensor([3, 3]))],
-            }
-        ]
-    )
-    batch = microbatch.as_input_dict()
-    batch["loss_kwargs"] = {"loss_mask": torch.ones(128)}
-    if invalid_input is not None:
-        if invalid_input == "zero-height":
-            batch["image_grid"][0, 0] = 0
-        elif invalid_input == "negative-width":
-            batch["image_grid"][0, 1] = -1
-        elif invalid_input == "extra-patches":
-            batch["pixel_values"] = torch.cat([batch["pixel_values"], patches[:, :1]], dim=1)
-        elif invalid_input == "missing-patches":
-            batch["pixel_values"] = batch["pixel_values"][:, :-1]
-        else:
-            batch["image_feature_indices"][0] = 1 if invalid_input == "feature-oob" else -2
-        with pytest.raises(ValueError, match=r"Image|image_feature_indices"):
-            model.preprocess_inputs(
-                batch,
-                parallelism_context=single_rank_spmd,
-                parallelism=config.parallelism,
-                global_routing_token_counts=microbatch.routing_token_counts,
-            )
-        return
-    inputs, labels, kwargs, loss_kwargs = model.preprocess_inputs(
-        batch,
-        parallelism_context=single_rank_spmd,
-        parallelism=config.parallelism,
-        global_routing_token_counts=microbatch.routing_token_counts,
-    )
-    # The real collator must provide one count per routing depth, not a scalar.
-    torch.testing.assert_close(kwargs["aux_loss_denominators"], torch.tensor([128]))
-    torch.testing.assert_close(kwargs["aux_loss_denominators"][0], torch.tensor(128))
-    assert labels.shape == (128,)
-    torch.testing.assert_close(loss_kwargs["loss_mask"], torch.ones(128))
-    torch.testing.assert_close(kwargs["image_patch_indices"], torch.arange(9).reshape(1, 9))
-    from torch.utils._pytree import tree_flatten, tree_unflatten
-
-    from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Metadata
-
-    leaves, spec = tree_flatten(kwargs["attention_metadata"])
-    assert not any(isinstance(leaf, DeepSeekV41Metadata) for leaf in leaves)
-    kwargs["attention_metadata"] = tree_unflatten(leaves, spec)
-    output = model(inputs, **kwargs)
-    assert output.shape == (128, 64)
-    output.square().mean().backward()
-    assert patches.grad is not None and torch.isfinite(patches.grad).all()
-    assert patches.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize("branch", ["hc_attn_pre", "hc_ffn_pre"], ids=["attention", "ffn"])

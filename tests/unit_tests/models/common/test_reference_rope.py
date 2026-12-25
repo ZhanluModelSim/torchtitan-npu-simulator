@@ -6,30 +6,22 @@
 import pytest
 import torch
 
-from torchtitan_npu.models.common.rope import HalfRotation
 from torchtitan_npu.override.common.rope import WorkaroundComplexRoPE
 
 
-@pytest.mark.parametrize("seam,inverse", [("interleaved", True), ("half", False)])
-def test_quarter_turn_and_gradient_on_partial_noncontiguous_input(seam, inverse):
+@pytest.mark.parametrize("inverse", [True])
+def test_quarter_turn_and_gradient_on_partial_noncontiguous_input(inverse):
     dtype = torch.bfloat16
-    if seam == "interleaved":
 
-        def apply(x, cos, sin, *, inverse=False):
-            return WorkaroundComplexRoPE.apply_rotary_emb(x, None, (cos, sin), inverse=inverse)
+    def apply(x, cos, sin, *, inverse=False):
+        return WorkaroundComplexRoPE.apply_rotary_emb(x, None, (cos, sin), inverse=inverse)
 
-        # All-zero cos / all-one sin (pair-duplicated by construction): a
-        # quarter turn whose direction flips with the batch row.
-        cos = torch.zeros(2, 3, 1, 4)
-        sin = torch.ones(2, 3, 1, 4)
-        sin[1] = -1
-        real_ids, imag_ids = [0, 2], [1, 3]
-    else:
-        apply = HalfRotation.Config().build()
-        cos = torch.zeros(2, 3, 1, 2)
-        sin = torch.ones(2, 3, 1, 2)
-        sin[1] = -1
-        real_ids, imag_ids = [0, 1], [2, 3]
+    # All-zero cos / all-one sin (pair-duplicated by construction): a
+    # quarter turn whose direction flips with the batch row.
+    cos = torch.zeros(2, 3, 1, 4)
+    sin = torch.ones(2, 3, 1, 4)
+    sin[1] = -1
+    real_ids, imag_ids = [0, 2], [1, 3]
 
     full = torch.arange(48, dtype=dtype).reshape(2, 3, 1, 8).requires_grad_()
     x = full[..., 4:]

@@ -19,7 +19,12 @@ from torchtitan.config import (
     TORCH_DTYPE_MAP,
     TrainingConfig,
 )
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder, resolve_fsdp_mesh, resolve_sparse_fsdp_mesh
+from torchtitan.distributed.fsdp import (
+    apply_fsdp_to_decoder,
+    apply_fsdp_to_multimodal_encoder,
+    resolve_fsdp_mesh,
+    resolve_sparse_fsdp_mesh,
+)
 from torchtitan.experiments.graph_trainer.common_utils import (
     annotate_graph_trainer_model,
     apply_simple_fsdp,
@@ -149,6 +154,9 @@ def _chunk_v41_moe_forward(forward, fqn: str):
 def parallelize_graph_trainer_deepseek_v4_1(
     model, *, parallelism_context, training, parallelism, compile_config, activation_remat, dump_folder
 ):
+    # GraphTrainer cannot trace the multimodal vision/aligner path yet.
+    if getattr(getattr(model, "config", None), "vision_encoder", None) is not None:
+        raise NotImplementedError("DeepSeek-V4.1 GraphTrainer does not support multimodal models yet.")
     validate_deepseek_v4_1_parallelism(
         model.config, training=training, parallelism=parallelism, allow_context_parallel=True
     )
@@ -304,15 +312,22 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
 def apply_deepseek_v4_1_fsdp(model, *, parallelism_context, training, parallelism):
     dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
     edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-    # The vision tower is wrapped as one unit before the decoder wrapper sees it; a text
-    # stack has no such submodule and goes straight to the decoder wrapper.
-    if isinstance(model, DeepSeekV41MultimodalModel):
-        model.apply_fsdp_extensions(
-            dp_mesh=dp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            training=training,
-            parallelism=parallelism,
-            parallelism_context=parallelism_context,
+    # Modality encoders are CP-invariant and small relative to the decoder; wrap
+    # each as one FSDP unit over dp_shard only, before the decoder wrapper sees it.
+    encoder_dp_mesh, encoder_dp_mesh_dims = resolve_fsdp_mesh(parallelism_context, shard_on_cp_axis=False)
+    for encoder_fqn in getattr(model, "multimodal_encoder_fqns", ()):
+        encoder = getattr(model, encoder_fqn, None)
+        if encoder is None:
+            continue
+        apply_fsdp_to_multimodal_encoder(
+            encoder,
+            encoder_dp_mesh,
+            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
+            pp_enabled=parallelism_context.pp_enabled,
+            cpu_offload=training.enable_cpu_offload,
+            dp_mesh_dims=encoder_dp_mesh_dims,
         )
 
     if getattr(parallelism, "disable_expert_replication", False):

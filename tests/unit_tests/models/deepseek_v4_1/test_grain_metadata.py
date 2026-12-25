@@ -11,51 +11,7 @@ import torch
 
 from tests.unit_tests.models.common.text_data_utils import IntegerTextTokenizer, aligned_text_config
 from torchtitan_npu.models.deepseek_v4_1 import build_model_config
-from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
-    _make_trainer_config,
-    deepseek_v4_1_debugmodel_multimodal,
-)
-
-
-def test_multimodal_preprocess_annotates_vision_inputs(monkeypatch):
-    from torchtitan.distributed import spmd_types as spmd_module
-    from torchtitan.models.common.decoder_sharding import token_id_placement
-    from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
-
-    from torchtitan_npu.patches.torchtitan.models.common import decoder as decoder_patch
-
-    calls = []
-
-    def annotate(_dims, batch, layouts):
-        calls.append((batch.copy(), layouts))
-        return batch
-
-    monkeypatch.setattr(decoder_patch, "annotate_input_spmd_types", annotate)
-    monkeypatch.setattr(spmd_module, "annotate_input_spmd_types", annotate)
-    recipe = deepseek_v4_1_debugmodel_multimodal()
-    with torch.device("meta"):
-        model = recipe.model.build()
-    monkeypatch.setattr(model, "_get_attention_metadata", lambda *_args, **_kwargs: {})
-    batch = {
-        "input": torch.arange(4),
-        "labels": torch.arange(4),
-        "pixel_values": torch.ones(1, 2, 3),
-        "image_grid": torch.tensor([[1, 2]]),
-        "image_feature_indices": torch.arange(4),
-        "token_types": torch.arange(4),
-    }
-    inputs, labels, extras = model.preprocess_inputs(
-        batch,
-        parallelism_context=SimpleNamespace(cp_enabled=False),
-        parallelism=SimpleNamespace(spmd_backend="spmd_types"),
-    )
-
-    torch.testing.assert_close(inputs, batch["input"])
-    torch.testing.assert_close(labels, batch["labels"])
-    assert set(calls[0][0]) == {"input", "labels"}
-    assert set(calls[1][0]) == set(extras) == {"pixel_values", "image_grid", "image_feature_indices", "token_types"}
-    assert calls[1][1]["pixel_values"] == multimodal_input_sharding()["pixel_values"]
-    assert calls[1][1]["token_types"] == token_id_placement()
+from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _make_trainer_config
 
 
 def test_long_document_continuation_uses_context_boundaries(tmp_path):
@@ -86,11 +42,11 @@ def test_long_document_continuation_uses_context_boundaries(tmp_path):
 
 @pytest.mark.parametrize("token_budget", (4, 8), ids=("one-context", "two-contexts"))
 def test_text_recipe_preprocess_builds_folded_metadata_map(tmp_path, token_budget, monkeypatch):
-    from torchtitan_npu.patches.torchtitan.models.common import decoder as decoder_patch
+    from torchtitan.models.common import decoder as decoder_module
 
     # SPMD annotation requires a process group; this case checks data/metadata,
     # while the decoder seam tests cover the named annotation contract.
-    monkeypatch.setattr(decoder_patch, "annotate_input_spmd_types", lambda _context, batch, _shardings: batch)
+    monkeypatch.setattr(decoder_module, "annotate_input_spmd_types", lambda _context, batch, _shardings: batch)
     dataset = tmp_path / "data.json"
     dataset.write_text('{"text":"3 4"}\n{"text":"5 6"}\n{"text":"7"}\n')
     recipe = _make_trainer_config("deepseek_v4_1_debugmodel_text")
@@ -120,15 +76,15 @@ def test_text_recipe_preprocess_builds_folded_metadata_map(tmp_path, token_budge
     positions = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3])
     for index, microbatch in enumerate(batches):
         batch = microbatch.as_input_dict()
-        inputs, actual_labels, kwargs = model.preprocess_inputs(
+        inputs, actual_labels, kwargs, loss_kwargs = model.preprocess_inputs(
             batch, parallelism_context=context, parallelism=recipe.parallelism
         )
         row = slice(index * token_budget, (index + 1) * token_budget)
         torch.testing.assert_close(inputs, tokens[row], rtol=0, atol=0)
         torch.testing.assert_close(actual_labels, labels[row], rtol=0, atol=0)
         torch.testing.assert_close(kwargs["positions"], positions[row], rtol=0, atol=0)
-        assert microbatch.num_valid_tokens == 3 * token_budget // 4
-        assert set(kwargs) == {"positions", "padding_mask", "attention_metadata"}
+        assert int(microbatch.loss_token_counts) == 3 * token_budget // 4
+        assert {"positions", "padding_mask", "attention_metadata"} <= set(kwargs)
         # The native mask marks padding, while num_valid_tokens counts its complement.
         torch.testing.assert_close(kwargs["padding_mask"], labels[row] == -100)
         backends = [layer.attention.inner_attention for layer in recipe.model.layers]

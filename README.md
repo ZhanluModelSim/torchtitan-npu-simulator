@@ -67,9 +67,11 @@ TorchTitan-NPU 定位为 CANN 社区基于 TorchTitan 在昇腾（Huawei Ascend�
 | 模型 | 仓内训练配方 | CANN Recipes 训练样例 |
 | --- | --- | --- |
 | DeepSeek-V4 | [Flash 8 卡 BF16 调试](torchtitan_npu_recipes/README.md#3-运行配置) · [Flash A5 128 卡续训练脚本](scripts/run_train_multinodes.sh) · [完整模型训练](torchtitan_npu_recipes/README.md#2-当前完整模型配置) · [对话 SFT](docs/feature_guides/deepseek_sft.md) · [LoRA 微调](docs/feature_guides/deepseek_v4_lora.md) | [Flash / Pro 多机续训练（Atlas A3，v0.2.2-dev）](https://gitcode.com/cann/cann-recipes-train/blob/master/llm_pretrain/deepseekv4/README.md)<br>Flash 裁剪模型单机 8 卡预训练（A5） · [BF16 / MXFP8](https://gitcode.com/cann/cann-recipes-train/blob/master/llm_pretrain/deepseekv4/README.md#a5-单机-bf16--mxfp8-预训练) · [HiF8](https://gitcode.com/cann/cann-recipes-train/blob/master/llm_pretrain/deepseekv4/README.md#deepseek-v4-flash-a5-hif8-低精度训练) |
-| DeepSeek-V4.1-Flash | [对话与图文 SFT](docs/feature_guides/deepseek_sft.md) · [LoRA 微调](docs/feature_guides/deepseek_v4_1_lora.md) | [续训练与监督微调部署（昇腾 950，0.3.0）](https://gitcode.com/cann/cann-recipes-train/blob/master/llm_pretrain/deepseek_v4_1/README.md) |
+| DeepSeek-V4.1-Flash | [对话与图文 SFT（0.3.0 分支）](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md) · [LoRA 微调](docs/feature_guides/deepseek_v4_1_lora.md) | [续训练与监督微调部署（昇腾 950，0.3.0）](https://gitcode.com/cann/cann-recipes-train/blob/master/llm_pretrain/deepseek_v4_1/README.md) |
 | Qwen3.5 / Qwen3.6 / Qwen3.8 | [27B 对话、推理过程与工具调用 SFT](torchtitan_npu/models/qwen3_5/README.md) | [Qwen3.6-27B Ascend C 算子生成 SFT](https://gitcode.com/cann/cann-recipes-train/blob/master/npu_opgen/sft/torchtitan/README.md) · [Qwen3.5 / Qwen3.6 的 Vime 算子生成 RL（独立环境）](https://gitcode.com/cann/cann-recipes-train/blob/master/vime-forge/examples/cann_bench_single_turn/README.md) |
 | Qwen4-35B-A3B | [纯文本训练与对话微调（0.3.0 分支）](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/torchtitan_npu/models/qwen4/README.md) | — |
+
+> DeepSeek-V4.1-Flash 的图文 SFT 数据链尚未在 0.4.0 `master` 迁移；需要该能力的用户请使用 [`0.3.0` 分支的 V4.1 图文 SFT 指南](https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md)。
 
 ## 特性支持概览
 

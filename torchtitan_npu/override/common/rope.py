@@ -24,7 +24,6 @@ from torchtitan.models.common.rope import (
     _reshape_for_broadcast,
 )
 
-from torchtitan_npu.models.common.rope import HalfRotation
 from torchtitan_npu.patches.torchtitan.models.common.rope import (
     SplitComplexRoPEConfig,
     SplitCosSinRoPEConfig,
@@ -320,26 +319,3 @@ def _npu_rotary_mul_shared_axis(
     if x.ndim == 3:
         output = output.squeeze(0)
     return output
-
-
-class AscHalfRotation(HalfRotation):
-    @dataclass(kw_only=True, slots=True)
-    class Config(HalfRotation.Config):
-        pass
-
-    def forward(self, x, cos, sin, *, inverse=False):
-        if inverse:
-            sin = -sin
-        # The seam contract is half-width tables (one entry per frequency);
-        # npu_rotary_mul consumes full-width tables.
-        cos, sin = torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
-        return _npu_rotary_mul_shared_axis(x, cos, sin, "half").to(x.dtype)
-
-
-@override(
-    target=HalfRotation.Config,
-    exact=True,
-    description="AscendC fused half rotation for external tables via torch_npu.npu_rotary_mul",
-)
-def asc_half_rotation(cfg: HalfRotation.Config) -> AscHalfRotation.Config:
-    return derive(cfg, AscHalfRotation.Config)

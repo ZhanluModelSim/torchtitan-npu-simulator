@@ -6,6 +6,7 @@
 """DeepSeek-V4.1 training recipes and shared configuration helpers."""
 
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -44,7 +45,11 @@ from torchtitan_npu.models.common.chunked_loss import FP32HeadGradChunkedLoss
 from torchtitan_npu.models.common.cross_entropy import FusionLimitedCrossEntropyLoss
 from torchtitan_npu.models.common.moe import dispatcher_capacity
 from torchtitan_npu.models.common.muon import make_expert_layout, make_owned_layout, with_lora_compute_layouts
-from torchtitan_npu.models.deepseek_v4_1 import EngramArgs, build_model_config
+from torchtitan_npu.models.deepseek_v4_1 import (
+    DEEPSEEK_V4_1_SPECIAL_TOKENS,
+    EngramArgs,
+    build_model_config,
+)
 from torchtitan_npu.models.deepseek_v4_1.checkpoint import DeepSeekV41LoRACheckpointManager
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model, DeepSeekV41MultimodalModel
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
@@ -53,12 +58,16 @@ from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41Trainer
 if TYPE_CHECKING:
     from torchtitan.components.optim.optimizer import BaseOptimizer
 
-    from torchtitan_npu.models.deepseek_v4_1.vision.language_encoder import ReasoningEffort, ThinkingMode
-
 
 _DEFAULT_HF_ASSETS_PATH = "/path/to/DeepSeekV41_tokenizer"
 _DEFAULT_TEXT_DATA_FILES = "tests/assets/c4_test/data.json"
 _DEFAULT_SFT_DATASET = "/path/to/train.jsonl"
+
+# The SFT factories stay registered so callers get this error instead of a stale import.
+_VISION_SFT_DEFERRED_MESSAGE = (
+    "V4.1 multimodal SFT dataloader is deferred to the follow-up PR; "
+    "the legacy SFT dataset path was removed with the canonical vision migration."
+)
 
 _A5_TEXT_PREQUANTIZE_FQNS = [
     ".attention.wq_b",
@@ -212,24 +221,58 @@ def _v41_optimizer_config(model: DeepSeekV41Model.Config, *, include_engram_tabl
 
 
 def _vision_dataloader_config(
-    model: DeepSeekV41Model.Config,
     *,
     dataset: str = "cc12m-test",
     dataset_path: str | None = None,
     num_packing_bins: int = 0,
+    per_doc_alignment: int = 1,
+    seed: int = 42,
+    shuffle: bool = True,
+    repeat: bool = True,
 ):
     """The image-conditioned caption loader, for a multimodal model only.
 
     Imported here rather than at module scope: the multimodal dataset stack pulls in the
     image-preprocessing dependencies, and a text-only run must not need them.
     """
-    from torchtitan_npu.models.deepseek_v4_1.vision.dataloader import caption_dataloader_config
+    if dataset not in ("cc12m", "cc12m-test"):
+        raise ValueError("V4.1 caption data requires cc12m or cc12m-test jpg/txt samples")
+    if num_packing_bins < 0:
+        raise ValueError("num_packing_bins must be nonnegative (zero disables packing)")
 
-    return caption_dataloader_config(
-        dataset=dataset,
-        dataset_path=dataset_path,
-        num_packing_bins=num_packing_bins,
-        per_doc_alignment=compression_alignment(model.compress_ratios),
+    from torchtitan.components.data import HuggingFaceStreamingSource
+    from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
+    from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS
+
+    from torchtitan_npu.models.deepseek_v4_1.vision.data import (
+        DeepSeekMMSamplePackingConfig,
+        DeepSeekVisionProcessor,
+    )
+
+    processor = DeepSeekVisionProcessor.Config(per_doc_alignment=per_doc_alignment)
+    samples = replace(MM_DATASETS[dataset], processor=processor)
+    if dataset_path is not None:
+        source = samples.source
+        assert isinstance(source, HuggingFaceStreamingSource.Config)
+        samples = replace(samples, source=replace(source, path=str(dataset_path)))
+    dataset_config = (
+        DeepSeekMMSamplePackingConfig(dataset=samples, num_packing_bins=num_packing_bins)
+        if num_packing_bins
+        else samples
+    )
+    return GrainDataLoader.Config(
+        dataset=dataset_config,
+        collator=MultiModalCollator.Config(
+            build_mrope_positions=False,
+            patch_size=processor.patch_size,
+            temporal_patch_size=1,
+            spatial_merge_size=1,
+            patch_order="raster",
+        ),
+        seed=seed,
+        shuffle=shuffle,
+        repeat=repeat,
+        streaming_shuffle_buffer_size=128,
     )
 
 
@@ -238,33 +281,13 @@ def _vision_sft_dataloader_config(
     *,
     dataset_path: str = _DEFAULT_SFT_DATASET,
     image_root: str = "",
-    thinking_mode: "ThinkingMode" = "chat",
+    thinking_mode: str = "chat",
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
-    reasoning_effort: "ReasoningEffort | None" = None,
+    reasoning_effort: str | None = None,
 ) -> GrainDataLoader.Config:
-    """The one-chat-context loader graph for a multimodal model.
-
-    This is the whole loader, not a caption-loader variant: the SFT rows carry
-    conversations and images, so the caption dataset, packer and collator do not
-    participate at all.
-    """
-    if not isinstance(model, DeepSeekV41MultimodalModel.Config):
-        raise ValueError(f"V4.1 vision SFT requires a multimodal flavor, got {type(model).__name__}")
-
-    # Imported here rather than at module scope: the vision dataset stack pulls in
-    # the image-preprocessing dependencies a text-only run must not need.
-    from torchtitan_npu.models.deepseek_v4_1.vision.language_dataset import sft_dataloader_config
-
-    return sft_dataloader_config(
-        dataset_path=dataset_path,
-        image_root=image_root,
-        thinking_mode=thinking_mode,
-        drop_thinking=drop_thinking,
-        add_default_bos_token=add_default_bos_token,
-        reasoning_effort=reasoning_effort,
-        per_doc_alignment=compression_alignment(model.compress_ratios),
-    )
+    """Raise until the V4.1 multimodal SFT dataloader returns in the follow-up PR."""
+    raise NotImplementedError(_VISION_SFT_DEFERRED_MESSAGE)
 
 
 def _flash_overrides(
@@ -274,12 +297,9 @@ def _flash_overrides(
     dispatcher: Literal["asc", "asc_deepep", "asc_moonep"] = "asc",
     swap_optimizer: bool = True,
     qat: bool = False,
-    vision_rope: bool = True,
 ) -> list[OverrideImport]:
     """Build the Flash override list for the selected hardware and training path."""
     result: list[OverrideImport] = ["torchtitan_npu.override.common.rms_norm.asc"]
-    if vision_rope:
-        result.append("torchtitan_npu.override.common.rope.asc_half_rotation")
     result.append("torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post")
     if swap_optimizer:
         result.append("torchtitan_npu.override.common.optimizer.swap_optimizer")
@@ -377,7 +397,7 @@ def _make_trainer_config(
         per_doc_alignment = compression_alignment(model.compress_ratios)
 
     if isinstance(model, DeepSeekV41MultimodalModel.Config):
-        dataloader = _vision_dataloader_config(model)
+        dataloader = _vision_dataloader_config(per_doc_alignment=per_doc_alignment)
     else:
         dataloader = GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(
@@ -393,10 +413,19 @@ def _make_trainer_config(
             ),
         )
 
+    if isinstance(model, DeepSeekV41MultimodalModel.Config):
+        # Imported locally: the vision data module pulls in the image-preprocessing
+        # dependencies, which a text-only run must not need.
+        from torchtitan_npu.models.deepseek_v4_1.vision.data import DeepSeekMultiModalTokenizer
+
+        tokenizer = DeepSeekMultiModalTokenizer.Config(**DEEPSEEK_V4_1_SPECIAL_TOKENS)
+    else:
+        tokenizer = HuggingFaceTokenizer.Config()
+
     return DeepSeekV41Trainer.Config(
         engram_enabled=engram_enabled,
         hf_assets_path=hf_assets_path,
-        tokenizer=HuggingFaceTokenizer.Config(),
+        tokenizer=tokenizer,
         dataloader=dataloader,
         model=model,
         parallelism=parallelism,
@@ -447,7 +476,7 @@ def deepseek_v4_1_flash_4layers_24experts_text_a5(
     )
     # Retain the V4.1 A5 Muon swap path in both precisions, without the vision tower.
     config.override.imports = _flash_overrides(
-        a5=True, fused_attention=True, dispatcher="asc_deepep", vision_rope=False, swap_optimizer=True
+        a5=True, fused_attention=True, dispatcher="asc_deepep", swap_optimizer=True
     )
     config = _apply_dispatcher_transforms(config, dispatcher="asc_deepep")
     model = config.model
@@ -503,17 +532,10 @@ def deepseek_v4_1_debugmodel_text_hmc_megamoe() -> TrainerEx.Config:
 def deepseek_v4_1_debugmodel_multimodal_sft(
     *,
     dataset_path: str = "/path/to/train.jsonl",
-    thinking_mode: "ThinkingMode" = "chat",
+    thinking_mode: str = "chat",
 ) -> TrainerEx.Config:
-    """Build the multimodal debug SFT recipe with a configurable thinking mode."""
-    config = _make_trainer_config("deepseek_v4_1_debugmodel")
-    assert isinstance(config.model, DeepSeekV41Model.Config)
-    config.dataloader = _vision_sft_dataloader_config(
-        config.model,
-        dataset_path=dataset_path,
-        thinking_mode=thinking_mode,
-    )
-    return config
+    """Deferred: the V4.1 multimodal SFT dataloader is not available in this release."""
+    raise NotImplementedError(_VISION_SFT_DEFERRED_MESSAGE)
 
 
 def deepseek_v4_1_flash_40layers_16experts_text(
@@ -578,16 +600,8 @@ def deepseek_v4_1_flash_40layers_16experts_multimodal_hmc_megamoe() -> TrainerEx
 
 
 def deepseek_v4_1_flash_40layers_16experts_multimodal_sft() -> TrainerEx.Config:
-    """Build the 16-expert multimodal SFT recipe for eight A3 ranks at 2K context."""
-    config = _make_trainer_config(
-        "deepseek_v4_1_flash_40layers_16experts_vision",
-        seq_len=2048,
-        parallelism=ParallelismConfig(data_parallel_shard_degree=8, expert_parallel_degree=8),
-    )
-    assert isinstance(config.model, DeepSeekV41Model.Config)
-    config.dataloader = _vision_sft_dataloader_config(config.model)
-    config.override.imports = _flash_overrides(a5=False, fused_attention=True)
-    return config
+    """Deferred: the V4.1 multimodal SFT dataloader is not available in this release."""
+    raise NotImplementedError(_VISION_SFT_DEFERRED_MESSAGE)
 
 
 def deepseek_v4_1_flash_40layers_16experts_text_lora() -> TrainerEx.Config:
@@ -736,11 +750,8 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_qat() -> TrainerEx.Config:
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_sft() -> TrainerEx.Config:
-    """Build the 24-expert multimodal SFT recipe for eight A5 ranks with DeepEP."""
-    config = deepseek_v4_1_flash_40layers_24experts_multimodal_bf16()
-    assert isinstance(config.model, DeepSeekV41Model.Config)
-    config.dataloader = _vision_sft_dataloader_config(config.model)
-    return config
+    """Deferred: the V4.1 multimodal SFT dataloader is not available in this release."""
+    raise NotImplementedError(_VISION_SFT_DEFERRED_MESSAGE)
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_lora() -> TrainerEx.Config:

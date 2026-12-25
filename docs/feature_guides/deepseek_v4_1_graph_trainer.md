@@ -92,7 +92,7 @@ NPU recipe 显式设置 `disable_passes=["cudagraph_pass"]`，不启用上游 CU
 | --- | --- |
 | 并行拓扑 | BF16 纯文本支持逐文档 CP，要求 `TP = PP = 1`；多模态仍要求 `CP = 1`。A3 八卡 `FSDP = EP` 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。 |
 | 梯度累积 | 默认每步一个 microbatch。`CP>1` 的逐文档路径保留外层实际梯度累积，图内每次回放一个 microbatch；此回退仅用于该 CP 路径，上游原生多 microbatch 图仍不支持与 EP overlap 或自定义 pass pipeline 组合。 |
-| 多模态 | 每个 microbatch 仅一张图。符号 patch 维已有实现，不代表所有分辨率组合与连续变分辨率回放都已验证。 |
+| 多模态 | 视觉实现迁移后 GraphTrainer 多模态路径尚未接回；本轮只保证纯文本图配方。 |
 | Host Engram | 默认使用 Torch Host lookup。Ascend 950 可显式选择 CANN EngramFetch 和 EngramFetchGrad，支持 FP32 与 MXFP8 查表，CPU 主权重使用 SparseAdam。发布规模表及图路径 checkpoint 保存和恢复尚未验证。 |
 
 使用 Ascend token dispatcher 时，CANN FP32 与 MXFP8 均通过 A5 双卡小规模纯文本图训练验证，覆盖默认 Auto Overlap 的校准隔离、查表、稀疏反向与主权重更新。冻结表的联合图回放在两种后端上均已验证。Torch Host 图路径已与未接入 CANN 的 GraphTrainer 基线完成百步回归，loss 和 grad_norm 比特一致。既有 CANN FP32 百步回归以首次接入 FP32 图查表的版本为基线，验证启用 MXFP8 后 FP32 图训练数值保持一致。

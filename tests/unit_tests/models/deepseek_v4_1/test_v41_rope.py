@@ -7,12 +7,11 @@ import pytest
 from torchtitan.config import ConfigLoader
 from torchtitan.config.override import OverrideConfig, apply_overrides
 
-from torchtitan_npu.models.common.rope import HalfRotation
 from torchtitan_npu.models.deepseek_v4_1.attention import CompressedSparseInnerAttention2
 from torchtitan_npu.models.deepseek_v4_1.mhc import HcPre
+from torchtitan_npu.models.deepseek_v4_1.vision.vision_encoder import VisionRotaryEmbedding
 from torchtitan_npu.override.common.rope import (
     AscComplexRoPE,
-    AscHalfRotation,
     AscPartialComplexRoPE,
     WorkaroundComplexRoPE,
 )
@@ -99,7 +98,7 @@ def test_a5_recipe_selects_the_full_fused_stack(recipe_config, monkeypatch):
     attention = model.layers[2].attention
     for rope in (layer.attention.rope, attention.compressor.rope, attention.indexer.rope):
         assert type(rope) is AscPartialComplexRoPE.Config
-    assert type(model.vision_encoder.rotary) is AscHalfRotation.Config
+    assert type(model.vision_encoder.rotary_pos_emb) is VisionRotaryEmbedding.Config
     assert type(layer.feed_forward.routed_experts.activation_fn) is AscSwiGLU.Config
     assert type(layer.feed_forward.shared_experts.activation_fn) is AscSwiGLU.Config
     assert type(layer.feed_forward.routed_experts.token_dispatcher) is AscDeepEPTokenDispatcher.Config
@@ -118,7 +117,7 @@ def test_reference_recipe_keeps_the_unfused_multimodal_stack(recipe_config):
     attention = model.layers[2].attention
     for rope in (layer.attention.rope, attention.compressor.rope, attention.indexer.rope):
         assert type(rope) is WorkaroundComplexRoPE.Config
-    assert type(model.vision_encoder.rotary) is HalfRotation.Config
+    assert type(model.vision_encoder.rotary_pos_emb) is VisionRotaryEmbedding.Config
     assert type(layer.feed_forward.routed_experts.activation_fn) is not AscSwiGLU.Config
     assert type(layer.feed_forward.shared_experts.activation_fn) is not AscSwiGLU.Config
     assert type(attention.inner_attention) is CompressedSparseInnerAttention2.Config

@@ -127,9 +127,7 @@ torchtitan_npu/override/deepseek_v4_1/
 │   ├── __init__.py
 │   ├── a3_csa.py
 │   └── ascendc.py
-├── tilelang.py
-├── vision.py
-└── vision_language_dataloader.py
+└── tilelang.py
 ```
 
 - `common/` 存放只依赖 TorchTitan 公共组件、不依赖具体模型配置或元数据契约的实现。
@@ -265,7 +263,6 @@ config.checkpointer.extensions.verify_hash_manifest = True
 | `rope.asc_complex` | `ComplexRoPE.Config` | `AscComplexRoPE.Config` | 使用 interleave 模式的 `torch_npu.npu_rotary_mul`；仅精确匹配 |
 | `rope.asc_cossin` | `CosSinRoPE.Config` | `AscCosSinRoPE.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul` |
 | `rope.asc_partial` | `SplitComplexRoPEConfig`（精确匹配） | `AscPartialComplexRoPE.Config` | 整宽（prefix + rotary）partial-RoPE 站点的 query/key 各收敛为一次 `cann_ops_transformer` 融合原地旋转；CANN 依赖在首次调用时惰性加载 |
-| `rope.asc_half_rotation` | `HalfRotation.Config`（精确匹配） | `AscHalfRotation.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul` 处理 external half-width cos/sin 表（拼接为整宽后一次旋转）；V4.1 视觉侧 RoPE 使用 |
 | `token_dispatcher.asc` | `AllToAllTokenDispatcher.Config` | `AscAllToAllTokenDispatcher.Config` | 使用 `torch_npu.npu_moe_token_permute` `npu_moe_token_unpermute` 融合 MoE dispatch/combine |
 | `token_dispatcher.asc_deepep` | `DeepEPTokenDispatcher.Config` | `AscDeepEPTokenDispatcher.Config` | 使用 `cann_ops_transformer.ElasticBuffer` 实现训练路径的 MoE DeepEP dispatch/combine；当前要求 `expert_parallel_degree > 1`；详见 [DeepEP](../../docs/feature_guides/deepep.md) |
 | `token_dispatcher.asc_moonep` | `DeepEPTokenDispatcher.Config` | `AscMoonEPTokenDispatcher.Config` | 使用 CANN MoonEP Buffer 实现专家副本规划、权重预取和 MoonEP 自有 dispatch/combine；需与 `MoonEPExpertsTransform` 配对、要求 `expert_parallel_degree > 1`；仅支持普通 BF16 专家权重（拒绝量化专家配置、量化张量子类及非 BF16 权重），并拒绝 MXFP8 通信配置 |
@@ -538,8 +535,6 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `engram.host_offload` | `HostEngramTable.Config`（精确匹配） | `HostOffloadEngramTable.Config` | CANN EngramFetch/EngramFetchGrad |
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
 | `engram.shard_over_efsdp` | `HostEngramTable.Config`（精确匹配） | `HostEngramTable.Config` | 将 Host Engram 表与 SparseAdam 状态按 EFSDP 与 EP 联合分片 |
-| `vision.asc_unmasked_sdpa` | `UnmaskedVisionSDPA.Config`（精确匹配） | `AscUnmaskedVisionSDPA.Config` | 通过 `torch_npu.npu_fusion_attention` 支持符号动态 patch 数的视觉无掩码注意力（用于多模态 GraphTrainer 配方） |
-| `vision_language_dataloader.sft` | `GrainDataLoader.Config`（`fqns=["dataloader"]`，精确匹配） | `GrainDataLoader.Config` | V4.1 结构化多模态 SFT dataloader（`image_root` / `thinking_mode` / `drop_thinking` / `add_default_bos_token` / `reasoning_effort` 可配） |
 
 ```text
 torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc

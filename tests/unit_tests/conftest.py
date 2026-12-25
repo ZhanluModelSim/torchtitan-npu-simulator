@@ -38,17 +38,10 @@ collect_ignore = [
     # Qwen runtime migration is deferred. Upstream eagerly imports CUDA-only
     # CuTeDSL code, which is not installed in the NPU test image.
     "override/qwen3_5/test_gated_delta.py",
-    # Keep model-compute suites deferred; migrated vision loaders run in CPU UT.
-    "models/deepseek_v4_1/test_training_contract.py",
-    "models/deepseek_v4_1/test_vision_attention.py",
-    "models/deepseek_v4_1/test_vision_layout.py",
     # Pre-0.4 CLI tests; the Python-recipe loader is covered by test_config_loader.py.
     "config/test_configs.py",
     # The stage-denominator AuxLoss patch was replaced by v0.4.0's inject(denominator=...).
     "patches/torchtitan/models/common/test_aux_loss.py",
-    # Multimodal / Qwen runtime migration is deferred by the upgrade plan.
-    "models/deepseek_v4_1/test_vision_language_sft.py",
-    "models/deepseek_v4_1/test_grain_metadata.py",
     "models/qwen3_5/test_qwen3_5_npu_adapter.py",
 ]
 
@@ -59,33 +52,6 @@ _DEFERRED_VISION_TESTS = {
         "test_multimodal_dependency_and_package_discovery_are_explicit",
         "test_torchvision_native_image_ops_and_v2_transforms_are_available",
         "test_qwen3_5_adapter_uses_real_torchvision_without_compat_modules",
-    },
-    "models/deepseek_v4_1/test_baseline_contract.py": {
-        "test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias",
-        "test_vision_bias_follows_the_factory_switch",
-    },
-    "models/deepseek_v4_1/test_engram.py": {
-        "test_image_tokens_reset_hash_history_and_receive_no_residual_gradient",
-    },
-    "models/deepseek_v4_1/test_grain_metadata.py": {
-        "test_multimodal_preprocess_annotates_vision_inputs",
-    },
-    "models/deepseek_v4_1/test_model_split.py": {
-        "test_only_the_multimodal_half_carries_vision_parameters",
-        "test_multimodal_rejects_context_parallel",
-        "test_parallelize_asks_the_multimodal_stack_for_both_hooks",
-        "test_multimodal_ac_hook_wraps_every_vision_block",
-    },
-    "models/deepseek_v4_1/test_rms_norm.py": {
-        "test_override_reaches_vision_and_preserves_parameter_names",
-    },
-    "models/deepseek_v4_1/test_state_dict_adapter.py": {
-        "TestVisionAdapterOwnership",
-        "TestComposedAdapterPartition",
-        "TestAdapterPartitionIsTotal",
-    },
-    "models/deepseek_v4_1/test_v41_lora.py": {
-        "test_multimodal_lora_updates_adapters_with_frozen_vision_and_engram",
     },
     "patches/torchtitan/models/common/test_hash_moe_counts.py": {
         "test_moe_forwards_image_mask_to_router",
@@ -100,35 +66,6 @@ def pytest_collection_modifyitems(items):
         relative_path = item.path.relative_to(_REPO / "tests/unit_tests").as_posix()
         vision_names = _DEFERRED_VISION_TESTS.get(relative_path, ())
         is_vision = any(getattr(node, "originalname", node.name) in vision_names for node in item.listchain())
-        if relative_path.startswith("models/deepseek_v4_1/"):
-            params = getattr(getattr(item, "callspec", None), "params", {})
-            is_vision |= (
-                params.get("vision") is True
-                or params.get("multimodal") is True
-                or params.get("modality") == "multimodal"
-                or (
-                    relative_path == "models/deepseek_v4_1/test_v41_lora.py"
-                    and params.get("flavor") == "deepseek_v4_1_debugmodel"
-                )
-                or getattr(params.get("factory"), "__name__", "").endswith("_multimodal")
-                or params.get("image_mask") is not None
-            )
-            if relative_path == "models/deepseek_v4_1/test_router.py":
-                settings = params.get("settings", {})
-                # Hash routing discards the vision flag and uses token IDs.
-                is_vision |= settings.get("vision_enabled", False) and not settings.get("hash", False)
-            if (relative_path, getattr(item, "originalname", item.name)) in {
-                (
-                    "models/deepseek_v4_1/test_migration_config.py",
-                    "test_debug_recipe_builds_with_token_budget_and_preserves_embedding_weights",
-                ),
-                (
-                    "models/deepseek_v4_1/test_v41_lora.py",
-                    "test_lora_recipe_preserves_vision_and_uses_standard_adamw_and_peft",
-                ),
-            }:
-                # These config-only nodes use the migrated target contracts.
-                is_vision = False
         if is_vision:
             item.add_marker(pytest.mark.skip(reason="vision migration is outside the current text migration"))
         if (

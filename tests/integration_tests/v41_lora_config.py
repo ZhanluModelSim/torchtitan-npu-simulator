@@ -18,11 +18,11 @@ from torchtitan.config.parallelism import ParallelismConfig
 
 from tests.integration_tests.lora_config import LoRATrainer, _cpu_tensor
 from torchtitan_npu.config import OptimizerConfig
+from torchtitan_npu.models.common.alignment import compression_alignment
 from torchtitan_npu.models.deepseek_v4.lora import is_lora_parameter
 from torchtitan_npu.models.deepseek_v4_1.checkpoint import DeepSeekV41LoRACheckpointManager
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41Trainer
-from torchtitan_npu.models.deepseek_v4_1.vision.data import build_image_token_layout
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
     _apply_lora,
     _make_trainer_config,
@@ -46,8 +46,11 @@ class V41LoRATrainer(LoRATrainer, DeepSeekV41Trainer):
             if not (base / ".metadata").exists():
                 # All ranks save the initialized, sharded base once; resumed runs reuse it.
                 dcp.save(
-                    {name: value for name, value in self.engine.model_parts[0].state_dict().items()
-                     if not is_lora_parameter(name)},
+                    {
+                        name: value
+                        for name, value in self.engine.model_parts[0].state_dict().items()
+                        if not is_lora_parameter(name)
+                    },
                     checkpoint_id=base,
                 )
 
@@ -72,8 +75,9 @@ class V41LoRATrainer(LoRATrainer, DeepSeekV41Trainer):
                 for name, value in self.engine.model_parts[0].named_parameters()
                 if is_lora_parameter(name)
             },
-            "optimizer": {name: _cpu_tensor(value) for name, value in optimizer.items()
-                          if isinstance(value, torch.Tensor)},
+            "optimizer": {
+                name: _cpu_tensor(value) for name, value in optimizer.items() if isinstance(value, torch.Tensor)
+            },
         }
         assert tensors["adapters"] and tensors["optimizer"]
         metadata = {name: value for name, value in optimizer.items() if not isinstance(value, torch.Tensor)}
@@ -164,79 +168,36 @@ def deepseek_v4_1_lora_adamw_resume():
     return _lora_adamw_recipe(resume=True)
 
 
-class V41MultimodalLoRATrainer(V41LoRATrainer):
-    @dataclass(kw_only=True, slots=True)
-    class Config(V41LoRATrainer.Config):
-        pass
-
-    def train_step(self, data_iterator):
-        model = self.model_parts[0]
-        assert model.vision_encoder is not None
-        image_forwards = []
-
-        def observe_vision(module, args, output):
-            assert args[0].shape[-2:] == (9, 588)
-            assert torch.count_nonzero(args[0]) > 0
-            image_forwards.append(output.shape)
-
-        def image_batches():
-            for inputs, labels in data_iterator:
-                inputs = dict(inputs)
-                tokens = inputs["input"].clone()
-                labels = labels.clone()
-                ids, types, indices = build_image_token_layout(
-                    [(3, 3)], span_start=2, vocab_size=self.config.model_spec.model.vocab_size,
-                )
-                image_span_end = ids.numel()
-                tokens[:, 2:image_span_end] = ids[2:].to(tokens.device)
-                labels[:, : ids.numel()] = -100
-                token_types = torch.full_like(tokens, -1)
-                feature_indices = torch.full_like(tokens, -1)
-                token_types[:, : types.numel()] = types.to(tokens.device)
-                feature_indices[:, : indices.numel()] = indices.to(tokens.device)
-                inputs.update(
-                    input=tokens,
-                    positions=torch.arange(tokens.shape[1], device=tokens.device).unsqueeze(0),
-                    pixel_values=torch.linspace(-1, 1, 9 * 588, device=tokens.device).reshape(1, 9, 588),
-                    image_grid=torch.tensor([[3, 3]], device=tokens.device),
-                    image_feature_indices=feature_indices,
-                    token_types=token_types,
-                )
-                yield inputs, labels
-
-        handle = model.vision_encoder.register_forward_hook(observe_vision)
-        try:
-            super().train_step(image_batches())
-            assert image_forwards
-        finally:
-            handle.remove()
-
-
 def deepseek_v4_1_lora_multimodal_training():
+    from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _vision_dataloader_config
+
     config = _make_trainer_config(
         "deepseek_v4_1_debugmodel",
         parallelism=ParallelismConfig(data_parallel_shard_degree=2, expert_parallel_degree=2),
-        seq_len=128,
+        seq_len=512,
         hf_assets_path="tests/assets/deepseek_v3",
     )
     config.optim.optimizer = OptimizerConfig(optimizers=[AdamW.Config(pattern=r".*", lr=1e-5, eps=1e-6)])
     config = _apply_lora(config)
-    # C4 supplies text/labels; the trainer adds a deterministic image-protocol fixture.
-    config.dataloader = _make_trainer_config("deepseek_v4_1_debugmodel_text", seq_len=128).dataloader
+    config.dataloader = _vision_dataloader_config(
+        dataset_path="tests/assets/cc12m_test",
+        num_packing_bins=0,
+        per_doc_alignment=compression_alignment(config.model.compress_ratios),
+    )
     config.checkpointer = DeepSeekV41LoRACheckpointManager.Config(
         periodic_save_adapter_only=False,
         keep_latest_k=0,
         last_save_model_only=False,
     )
     config.training.steps = 2
-    config.training.num_tokens_per_train_step = 256
+    config.training.num_tokens_per_train_step = 1024
     config.debug.seed = 42
     config.debug.deterministic = True
     config.metrics.enable_tensorboard = True
     config.metrics.log_freq = 1
     config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
     config.override.imports = ["torchtitan_npu_recipes.tests.ci.deepseek_v4_1.lora_rope_workaround"]
-    return derive(config, V41MultimodalLoRATrainer.Config)
+    return derive(config, V41LoRATrainer.Config)
 
 
 def _lora_resume_recipe(*, optimizer: str, adapter_only: bool = False, steps: int = 4, interval: int = 2):

@@ -32,7 +32,7 @@ from .peft_adapter import DeepSeekPEFTAdapter, is_lora_parameter
 
 if TYPE_CHECKING:
     from .model import DeepSeekV41Model
-    from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
+    from .vision.vision_state_dict_adapter import DeepSeekV41VisionStateDictAdapter
 
 
 class DeepSeekV41StateDictAdapter(DeepSeekPEFTAdapter, DeepSeekV3StateDictAdapter):
@@ -134,9 +134,12 @@ class DeepSeekV41StateDictAdapter(DeepSeekPEFTAdapter, DeepSeekV3StateDictAdapte
         from .model import DeepSeekV41MultimodalModel
 
         if isinstance(model_config, DeepSeekV41MultimodalModel.Config):
-            from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
+            from .vision.vision_state_dict_adapter import DeepSeekV41VisionStateDictAdapter
 
-            self._vision_adapter = DeepSeekV41VisionStateDictAdapter()
+            self._vision_adapter = DeepSeekV41VisionStateDictAdapter(
+                patch_size=model_config.vision_encoder.patch_size,
+                in_channels=model_config.vision_encoder.in_channels,
+            )
 
     def _owns_vision_hf_key(self, key: str) -> bool:
         return self._vision_adapter is not None and self._vision_adapter.owns_hf_key(key)

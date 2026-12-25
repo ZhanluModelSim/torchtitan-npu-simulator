@@ -15,13 +15,12 @@ from torchtitan.components.data import (
     SingleDatasetConfig,
 )
 from torchtitan.components.optim import AdamW, LRSchedulersContainer
-from torchtitan.config import OverrideConfig, apply_overrides, derive
+from torchtitan.config import OverrideConfig, apply_overrides
 from torchtitan.config.override import OverrideImport
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms
 
 from torchtitan_npu.config import CompileConfig, ModelCompileConfig, OptimizerConfig
-from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager as NPUCheckpointManager
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.common.alignment import AlignedTextProcessor
 from torchtitan_npu.models.common.deepseek_lora import deepseek_v4_lora_transform
@@ -30,11 +29,11 @@ from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
     _A5_PREQUANTIZE_FQNS_FULL,
     _DEFAULT_TEXT_DATA_FILES,
+    _VISION_SFT_DEFERRED_MESSAGE,
     _apply_lora,
     _flash_overrides,
     _make_trainer_config,
     _v41_optimizer_config,
-    _vision_sft_dataloader_config,
 )
 
 
@@ -110,23 +109,13 @@ def deepseek_v4_1_flash_lora_4k_a3() -> TrainerEx.Config:
 
 
 def deepseek_v4_1_flash_sft_4k_a3() -> TrainerEx.Config:
-    """Build 128-rank multimodal Flash SFT on A3 at 4K context."""
-    config = deepseek_v4_1_flash_cpt_4k_a3()
-    assert isinstance(config.model, DeepSeekV41Model.Config)
-    config.dataloader = _vision_sft_dataloader_config(config.model)
-    assert config.checkpointer is not None
-    config.checkpointer = derive(config.checkpointer, NPUCheckpointManager.Config)
-    return config
+    """Deferred: the V4.1 multimodal SFT dataloader is not available in this release."""
+    raise NotImplementedError(_VISION_SFT_DEFERRED_MESSAGE)
 
 
 def deepseek_v4_1_flash_sft_4k_a5() -> TrainerEx.Config:
-    """Build 128-rank multimodal Flash SFT on A5 at 4K context with block-FP8 training."""
-    config = deepseek_v4_1_flash_cpt_4k_a5()
-    assert isinstance(config.model, DeepSeekV41Model.Config)
-    config.dataloader = _vision_sft_dataloader_config(config.model)
-    assert config.checkpointer is not None
-    config.checkpointer = derive(config.checkpointer, NPUCheckpointManager.Config)
-    return config
+    """Deferred: the V4.1 multimodal SFT dataloader is not available in this release."""
+    raise NotImplementedError(_VISION_SFT_DEFERRED_MESSAGE)
 
 
 def deepseek_v4_1_flash_cpt_1m_a5() -> TrainerEx.Config:
@@ -157,7 +146,7 @@ def deepseek_v4_1_flash_cpt_1m_a5() -> TrainerEx.Config:
     assert isinstance(dataset.source, HuggingFaceRandomAccessSource.Config)
     assert isinstance(dataset.processor, AlignedTextProcessor.Config)
     dataset.source.load_dataset_kwargs["data_files"] = _DEFAULT_TEXT_DATA_FILES
-    config.override.imports = _flash_overrides(a5=True, fused_attention=True, vision_rope=False)
+    config.override.imports = _flash_overrides(a5=True, fused_attention=True)
     return config
 
 

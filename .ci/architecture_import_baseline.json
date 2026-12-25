@@ -26,7 +26,7 @@
     {"source": "torchtitan_npu/override/common/optimizer.py", "target_module": "torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer"},
     {"source": "torchtitan_npu/override/common/token_dispatcher.py", "target_module": "torchtitan_npu.extensions.torchtitan.ep_process_group"},
     {"source": "torchtitan_npu/override/deepseek_v4/compressor/__init__.py", "target_module": "torchtitan_npu.extensions.adaptor.torchao.components.deepseek_v4"},
-    {"source": "torchtitan_npu/patches/torchtitan/models/qwen3_5/vision_encoder.py", "target_module": "torchtitan_npu.extensions.torchtitan.eager_flex"}
+    {"source": "torchtitan_npu/extensions/torchtitan/trainer.py", "target_module": "torchtitan_npu.override.common.optimizer"}
   ],
   "activation_order": {
     "torchtitan_npu/extensions/__init__.py": [
@@ -50,6 +50,7 @@
       ".models.common.moe",
       ".models.common.rope",
       ".models.common.token_dispatcher",
+      ".models.common.vision_encoder",
       ".models.deepseek_v4",
       ".config.loader",
       ".config.override",
