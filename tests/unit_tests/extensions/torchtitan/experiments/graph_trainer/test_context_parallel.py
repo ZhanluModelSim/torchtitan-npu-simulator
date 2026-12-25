@@ -550,7 +550,11 @@ def _distributed_document_cp_rebuild_worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def test_document_cp_rebuilds_all_ranks_and_reuses_dynamic_graphs_across_two_cp_groups(tmp_path):
+def test_document_cp_rebuilds_all_ranks_and_reuses_dynamic_graphs_across_two_cp_groups(tmp_path, monkeypatch):
+    # Spawn imports the plugin before entering the worker. Make torch_npu's
+    # availability probe honor an empty device list during those imports.
+    monkeypatch.setenv("PYTORCH_HAL_BASED_NPU_CHECK", "1")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "")
     rendezvous = "file://" + str(tmp_path / "document-cp-rebuild")
     mp.spawn(_distributed_document_cp_rebuild_worker, args=(rendezvous,), nprocs=4, join=True)
 
