@@ -87,6 +87,10 @@ def lookup_rows(weight: torch.Tensor, ids: torch.Tensor, vocab: int, meshes: tup
 _VOCAB_BANDS = 8
 
 
+def _gather_weight_band(part: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
+    return funcol.all_gather_single(part.contiguous(), 0, mesh)
+
+
 def _bands(
     local: torch.Tensor, targets: torch.Tensor, vocab: int, mesh: DeviceMesh
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]:
@@ -106,7 +110,7 @@ def _bands(
         valid = whole * width + min(width, max(0, tail - start))
         cols = (owner * width + offset - start).clamp(0, valid - 1)
         hit = (targets != IGNORE_INDEX) & (offset >= start) & (offset < start + width)
-        block = funcol.all_gather_single(part.contiguous(), 0, mesh)
+        block = _gather_weight_band(part, mesh)
         yield block[:valid], cols[:, None], hit, width
         del block
 

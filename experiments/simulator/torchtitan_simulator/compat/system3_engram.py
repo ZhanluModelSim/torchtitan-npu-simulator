@@ -27,10 +27,12 @@ is untouched.
 """
 
 import math
+from functools import partial
 
 import torch
 from torch.distributed._functional_collectives import all_reduce, all_to_all_single
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor
 from torch.profiler import record_function
 
 from torchtitan_simulator.capture.collective_facts import (
@@ -391,14 +393,40 @@ def _meta_clip_grad_norm_with_host_sparse_tables(
     return total_norm.to(dense_norm.dtype)
 
 
-def _meta_container_clip_grad_norm(self, parameters, max_norm, **kwargs):
+@torch.no_grad()
+def _clip_a8_sequence_grad_norm(
+    parameters, max_norm, norm_type, *, mesh: DeviceMesh, foreach=None, pp_mesh=None, ep_enabled=False
+):
+    """Clip disjoint A8 sequence shards, including experts and TP-local heads.
+
+    The head, expert and remaining dense gradients live on different DTensor
+    meshes. Each dp_shard x cp x tp group nevertheless owns each element once.
+    Reduce only the scalar over that group, keeping DP replicas separate.
+    """
+    if norm_type != 2.0 or pp_mesh is not None or mesh.ndim != 1:
+        raise ValueError("A8 clipping requires the 2-norm, PP=1 and a flattened sequence mesh")
+    norms = []
+    for parameter in parameters:
+        grad = parameter.grad
+        if grad is not None:
+            local = grad.to_local() if isinstance(grad, DTensor) else grad
+            norms.append(torch.linalg.vector_norm(local, dtype=torch.float32))
+    local_sq = torch.stack(norms).square().sum()
+    total_norm = all_reduce(local_sq, "sum", mesh).sqrt()
+    torch.nn.utils.clip_grads_with_norm_(parameters, max_norm, total_norm, foreach=False)
+    return total_norm
+
+
+def _meta_container_clip_grad_norm(self, parameters, max_norm, *, a8_sequence_mesh=None, **kwargs):
     from torchtitan.distributed.utils import clip_grad_norm_
 
     return _meta_clip_grad_norm_with_host_sparse_tables(
         parameters,
         max_norm,
         tables=list(self._iter_host_tables()),
-        clipper=clip_grad_norm_,
+        clipper=(
+            clip_grad_norm_ if a8_sequence_mesh is None else partial(_clip_a8_sequence_grad_norm, mesh=a8_sequence_mesh)
+        ),
         scale_dense_gradients=self._scale_dense_gradients,
         **kwargs,
     )
@@ -614,7 +642,7 @@ def _balanced_omni_lookup(ctx, weight, row_ids, table):
         permutations.append(order)
         routes.append((mesh, requests, replies))
 
-    ctx.layer = f"model.layers.{table.layer_idx}.mem.table"
+    ctx.layer = getattr(table, "lookup_fqn", f"model.layers.{table.layer_idx}.mem.table")
     ctx.device_rows = getattr(weight, "_engram_device_sparse", False)
     if ctx.device_rows:
         local_ids = ids

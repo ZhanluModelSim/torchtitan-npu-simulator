@@ -5,6 +5,8 @@
 
 """Capture Kimi K3.1 absorbed SFA and its independent learned indexer."""
 
+import math
+
 import torch
 from torch.nn import functional as F
 

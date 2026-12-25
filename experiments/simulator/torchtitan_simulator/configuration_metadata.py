@@ -158,6 +158,13 @@ def _describe_presets(presets: Sequence[str]) -> dict:
                     native_default = _optimizer_selection(simulation, trainer)
                 model_fields.append(_field([key], str(declarations[key].type), native_default, group))
         limitations = []
+        if trainer.model_spec.name == "a8":
+            limitations.append(
+                "A8 text uses contiguous CP/TP sequence shards, TP attention heads, host Engram and no MTP."
+            )
+            limitations.append("Distributed capture requires EP > 1 dividing the expert count.")
+            if trainer.model_spec.flavor.startswith("20t_etd"):
+                limitations.append("Both Think passes run on the full sequence with a hard token mask.")
         if mtp_count != simulation.num_mtp_modules:
             limitations.append("Omni100T DSA has two fixed MTP heads. A legacy value of 0 selects the same two heads.")
         geometry = describe_model_override_defaults(trainer, num_mtp_modules=simulation.num_mtp_modules)

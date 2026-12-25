@@ -227,7 +227,7 @@ class RotaryEmbedding(Module):
 
     # yarn_scale cache is shared across all ISA layers (identical config);
     # the 8M-context entry would be ~33MB, so the reference caches one copy.
-    _yarn_cache: ClassVar[dict[tuple[float, int, int], torch.Tensor]] = {}
+    _yarn_cache: ClassVar[dict[tuple[float, int, int, torch.device, torch.dtype], torch.Tensor]] = {}
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -243,19 +243,26 @@ class RotaryEmbedding(Module):
         self.max_seq_len = config.max_seq_len
         inv_freq = 1.0 / (config.theta ** (torch.arange(0, config.dim, 2).float() / config.dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.original_max_seq_len = config.original_max_seq_len
+        self.yarn_factor = config.yarn_factor
+        self._yarn_scale()
+
+    def _yarn_scale(self) -> torch.Tensor:
+        # A Meta model may be materialized with to_empty. Resolve the shared
+        # scale on the current buffer device, outside the captured forward.
+        device, dtype = self.inv_freq.device, self.inv_freq.dtype
+        key = (self.yarn_factor, self.original_max_seq_len, self.max_seq_len, device, dtype)
         # Standard YaRN interpolation: positions <= original_max unscaled;
         # beyond that a 0->1 ramp stretches remote wavelengths back into the
         # trained range (inv_freq / yarn_factor**ramp).
-        key = (config.yarn_factor, config.original_max_seq_len, config.max_seq_len)
         if key not in RotaryEmbedding._yarn_cache:
-            ramp = torch.zeros(config.max_seq_len)
-            if config.max_seq_len > config.original_max_seq_len:
-                ramp[config.original_max_seq_len :] = torch.linspace(
-                    0, 1, config.max_seq_len - config.original_max_seq_len
+            ramp = torch.zeros(self.max_seq_len, device=device, dtype=dtype)
+            if self.max_seq_len > self.original_max_seq_len:
+                ramp[self.original_max_seq_len :] = torch.linspace(
+                    0, 1, self.max_seq_len - self.original_max_seq_len, device=device, dtype=dtype
                 )
-            RotaryEmbedding._yarn_cache[key] = torch.exp(ramp * math.log(config.yarn_factor))
-        self.yarn_scale = RotaryEmbedding._yarn_cache[key]  # shared tensor (not a buffer)
-        self.original_max_seq_len = config.original_max_seq_len
+            RotaryEmbedding._yarn_cache[key] = torch.exp(ramp * math.log(self.yarn_factor))
+        return RotaryEmbedding._yarn_cache[key]
 
     @torch.no_grad()
     def forward(self, seq_len, device):
@@ -272,7 +279,7 @@ class RotaryEmbedding(Module):
         t = torch.arange(seq_len, device=device).float()
         inv_freq = self.inv_freq.to(device)
         if seq_len > self.original_max_seq_len:
-            scale = self.yarn_scale[:seq_len].to(device)
+            scale = self._yarn_scale()[:seq_len].to(device)
             inv_freq = inv_freq.unsqueeze(0) / scale.unsqueeze(-1)  # [seq_len, dim/2]
             freqs = t.unsqueeze(-1) * inv_freq
         else:

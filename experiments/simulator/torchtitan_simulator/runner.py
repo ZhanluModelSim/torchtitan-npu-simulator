@@ -293,6 +293,11 @@ def _simulate(simulation, timings: HostTimings):
                     ac_config=config.activation_checkpoint,
                     dump_folder=config.dump_folder,
                 )
+            if simulation.enable_quantized_training and config.model_spec.name == "a8":
+                # A8 owns its MXFP8 wrappers in the model package.  The generic
+                # converter runs before parallelization and cannot see these
+                # hand-built projection and expert tensors.
+                quantized_parameters = getattr(model, "quantized_parameters", ())
             if simulation.enable_fsdp_allgather_fp8:
                 from torchtitan_simulator.compat.fsdp_fp8_comm import install_fsdp_fp8_comm
 
@@ -562,6 +567,7 @@ def _simulate(simulation, timings: HostTimings):
                     memory_offload_ac_saved_tensors=simulation.memory_offload_ac_saved_tensors,
                     print_memory_summary=False,
                     scoped_backward_phases=True,
+                    implicit_tp_collectives=family != "a8",
                     rank=simulation.logical_rank,
                     capture_process_rank=0,
                 )

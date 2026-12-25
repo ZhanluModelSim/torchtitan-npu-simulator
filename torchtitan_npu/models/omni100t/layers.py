@@ -14,7 +14,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 from torch import nn
@@ -247,7 +247,7 @@ class Linear(nn.Linear, Module):
         return _projection(input, weight, self.mm_dtype)
 
 
-class Embed(nn.Embedding, Module):
+class RowShardedEmbedding(nn.Embedding, Module):
     routing_meshes: tuple = ()
     vocab_reduce_dtype: torch.dtype = torch.float32
 
@@ -260,13 +260,20 @@ class Embed(nn.Embedding, Module):
             local_weight(self.weight, self.vocab_reduce_dtype), input, self.num_embeddings, self.routing_meshes
         )
 
+
+class Embed(RowShardedEmbedding):
     def __init__(self, cfg: TinyGeometry, n: int, d: int):
         super().__init__(n, d)
         nn.init.normal_(self.weight, std=cfg.init_std)
 
 
+class _NormConfig(Protocol):
+    @property
+    def norm_eps(self) -> float: ...
+
+
 class RMSNorm(Module):
-    def __init__(self, cfg: TinyGeometry, d: int):
+    def __init__(self, cfg: _NormConfig, d: int):
         super().__init__()
         self.eps = cfg.norm_eps
         self.weight = nn.Parameter(torch.ones(d))
@@ -515,7 +522,14 @@ class SWAttention(Module):
         return self.wo(o.transpose(1, 2).reshape(B, T, H * hd))
 
 
-class ChannelDispatcher(AllToAllTokenDispatcher):
+class VariableWidthDispatcher(AllToAllTokenDispatcher):
+    """The expert output can be narrower than the dispatched payload."""
+
+    def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
+        return super()._unpermute(routed_output_RD, (input_shape[0], routed_output_RD.size(1)), permuted_indices)
+
+
+class ChannelDispatcher(VariableWidthDispatcher):
     """Dispatch one channel count with each expert assignment."""
 
     def _local_reorder(self, x_TD, topk_scores_TK, topk_expert_ids_TK):
@@ -525,9 +539,12 @@ class ChannelDispatcher(AllToAllTokenDispatcher):
         payload = torch.cat((tokens[rows], widths.reshape(-1, 1)[order]), dim=1)
         return payload, rows, topk_scores_TK.reshape(-1)[order]
 
-    def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
-        # The extra channel count is consumed on the owner, not sent back.
-        return super()._unpermute(routed_output_RD, (input_shape[0], routed_output_RD.size(1)), permuted_indices)
+
+def shard_expert_weights(module: Module, mesh: DeviceMesh) -> None:
+    """Let E-FSDP split rows even with fewer local experts than data-parallel ranks."""
+    for name in ("w_gate", "w_up", "w_down"):
+        flat = getattr(module, name).detach().flatten(0, 1)
+        setattr(module, name, nn.Parameter(distribute_tensor(flat, mesh, [Shard(0)])))
 
 
 class MoE(Module):
@@ -568,12 +585,7 @@ class MoE(Module):
             )
         )
         self.token_dispatcher.wire_meshes(ep_mesh=mesh)
-        for name in ("w_gate", "w_up", "w_down"):
-            weight = getattr(self, name)
-            # Flatten the expert and row axes so E-FSDP can split even when
-            # there are fewer local experts than data-parallel ranks.
-            flat = weight.detach().flatten(0, 1)
-            setattr(self, name, nn.Parameter(distribute_tensor(flat, mesh, [Shard(0)])))
+        shard_expert_weights(self, mesh)
 
     def _grouped_experts(self, payload, counts, *, routed_scores: torch.Tensor | None = None):
         c = self.cfg

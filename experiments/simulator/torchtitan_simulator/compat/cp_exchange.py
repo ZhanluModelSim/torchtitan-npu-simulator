@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Retain full-group facts for the native DeepSeek CP exchanges."""
+"""Retain full-group facts for native CP exchanges."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import torch.distributed as dist
 from torchtitan_simulator.capture.collective_facts import (
     collective_fact_scope,
     retain_backward_facts,
+    uniform_split_rows,
 )
 from torchtitan_simulator.capture.dispatch_capture import host_only_work
 
@@ -164,6 +165,35 @@ def _retain(result: torch.Tensor, facts: dict[str, Any], source: torch.Tensor) -
     unmatched = retain_backward_facts(result, facts, source=source)
     if unmatched is not None:
         raise RuntimeError(f"CP exchange backward facts could not be retained: {unmatched}")
+
+
+def observe_a8_cp_exchange(scope):
+    """A8 pads heads before packing one equal block per CP destination."""
+    from torchtitan_npu.models.a8 import ulysses
+
+    exchange = ulysses._exchange
+
+    @wraps(exchange)
+    def observe(x, mesh):
+        if not x.is_meta:
+            return exchange(x, mesh)
+        size = mesh.size()
+        if x.size(0) != size:
+            raise ValueError("A8 CP exchange requires one leading block per destination")
+        # The native call flattens every axis except the last channel.
+        rows = uniform_split_rows(size, x.numel() // (size * x.size(-1)))
+        facts = {
+            "source": "a8_ulysses_equal_blocks_v1",
+            "uniform_across_ranks": True,
+            "send_rows": rows,
+            "recv_rows": rows,
+        }
+        with collective_fact_scope(facts):
+            result = exchange(x, mesh)
+        _retain(result, facts, x)
+        return result
+
+    scope.replace(ulysses, "_exchange", observe)
 
 
 def observe_deepseek_v4_cp_exchange(scope):

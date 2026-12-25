@@ -235,6 +235,7 @@ class MemoryPlan:
     raw_events: list[RawMemoryEvent] = field(default_factory=list)
     tensor_lifetimes: list[TensorLifetime] = field(default_factory=list)
     activation_buffer_lifetimes: list[TensorLifetime] = field(default_factory=list)
+    activation_transfer_bytes: dict[str, int] = field(default_factory=dict)
     checkpoint_tensors: list[CheckpointTensorRecord] = field(default_factory=list)
     activation_offload_tensors: list[CheckpointTensorRecord] = field(default_factory=list)
     autograd_saved_tensors: list[AutogradSavedTensorEvent] = field(default_factory=list)
@@ -288,6 +289,14 @@ class MemoryPlan:
     def _activation_offload_by_layer(self) -> list[LayerOffloadTransfer]:
         layers = {activation_layer_scope(event.module_path) for event in self.raw_events}
         layers.discard("")
+        if self.activation_transfer_bytes:
+            # Downstream residency decisions match each transfer pair by name.
+            # Keep the zero entries for layers without any transfer.
+            layers.difference_update(activation_layer_scope(key) for key in self.activation_transfer_bytes)
+            return [
+                {"layer": name, "transfer_bytes": self.activation_transfer_bytes.get(name, 0)}
+                for name in sorted(layers | self.activation_transfer_bytes.keys(), key=layer_scope_sort_key)
+            ]
         sizes: dict[str, dict[str, int]] = {layer: {} for layer in layers}
         if self.offload_ac_saved_tensors:
             lifetimes = {item.tensor_id: item for item in self.tensor_lifetimes}

@@ -129,6 +129,34 @@ def _copies(workload):
     }
 
 
+def test_repeated_module_pairs_unequal_payloads_with_reverse_backward_calls():
+    raw = _workload()
+    memory = raw.iteration.schedule.annotations["memory_plan"]
+    # Share the first and last layer. The 30-byte result of call 1 is
+    # consumed before the 10-byte result of call 0 in backward.
+    for op_id in (5, 8, 9):
+        _nodes(raw)[op_id].annotations["module_path"] = "layers.0"
+        memory.raw_events[op_id - 1] = replace(memory.raw_events[op_id - 1], module_path="layers.0")
+    memory.activation_offload_tensors[2] = replace(memory.activation_offload_tensors[2], checkpoint_id="part0:layers.0")
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    copies = _copies(result)
+    assert len(copies) == 6
+    assert result.iteration.schedule.annotations["memory_summary"]["activation_offload_by_layer"] == [
+        {"layer": "layers.0.call.0", "transfer_bytes": 10},
+        {"layer": "layers.0.call.1", "transfer_bytes": 30},
+        {"layer": "layers.1", "transfer_bytes": 20},
+    ]
+    for call, size, first_consumer in ((0, 10, 11), (1, 30, 8)):
+        key = f"layers.0.call.{call}"
+        for direction in ("d2h", "h2d"):
+            node = copies[direction, key]
+            assert node.attrs["activation_transfer"]["bytes"] == size
+            assert node.annotations["module_path"] == "layers.0"
+        nodes = _nodes(result)
+        reload_id = copies["h2d", key].op_id
+        assert any(reload_id in nodes[parent].predecessors for parent in nodes[first_consumer].predecessors)
+
+
 def test_transfers_use_full_dependency_frontiers_and_wait_before_recompute():
     raw = _workload()
     result = insert_activation_transfers(project_fsdp_communication_view(raw))

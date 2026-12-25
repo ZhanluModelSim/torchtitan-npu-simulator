@@ -9,9 +9,10 @@ from dataclasses import replace
 
 from torch.distributed.tensor import Shard
 from torchtitan.config import derive
-from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
 from torchtitan.distributed.parallel_dims import MeshAxisName
+
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 
 
 def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
@@ -45,7 +46,6 @@ def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     trainer = factory()
     assert trainer.model_spec is not None
     trainer.model_spec = replace(trainer.model_spec, parallelize_fn=_parallelize_text_capture)
-    from torchtitan.config import derive
 
     trainer.optimizer = derive(
         trainer.optimizer,
@@ -116,9 +116,7 @@ def _qwen35_muon_profile(model_config) -> MuonOptimizerProfile:
     def compute_shardings_for_layer(prefix: str, layer_config) -> dict[str, ComputeLayout]:
         attention = layer_config.attention
         projections = gdn_projections if hasattr(attention, "in_proj_q") else attn_projections
-        shardings = {
-            f"{prefix}.attention.{projection}.weight": owned for projection in projections
-        }
+        shardings = {f"{prefix}.attention.{projection}.weight": owned for projection in projections}
         for projection in expert_projections:
             shardings[f"{prefix}.moe.routed_experts.inner_experts.{projection}"] = expert_sharding
         shardings[f"{prefix}.moe.router.gate.weight"] = owned
@@ -363,7 +361,7 @@ def glm5_next_910b_test(*, num_mtp_layers: int = 0):
     return _glm5_next_trainer_config("glm5_next_910b_test", num_mtp_layers=num_mtp_layers)
 
 
-def _omni_host_trainer(trainer):
+def _host_table_trainer(trainer, *, pattern: str):
     from torchtitan.components.optimizer import ParamGroupConfig
 
     from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
@@ -372,7 +370,7 @@ def _omni_host_trainer(trainer):
     model.geometry = replace(model.geometry, host_engram=True)
     adamw = trainer.optimizer
     tables = ParamGroupConfig(
-        pattern=r".*\.mem\.table\.weight$",
+        pattern=pattern,
         optimizer_name="SparseAdam",
         optimizer_kwargs={"lr": 8e-4},
     )
@@ -383,6 +381,10 @@ def _omni_host_trainer(trainer):
         optimizer_factory_kwargs_by_name=adamw.optimizer_factory_kwargs_by_name,
     )
     return trainer
+
+
+def _omni_host_trainer(trainer):
+    return _host_table_trainer(trainer, pattern=r".*\.mem\.table\.weight$")
 
 
 def omni100t_dsa_tiny_host(*, num_mtp_layers: int = 0):

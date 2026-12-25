@@ -16,6 +16,7 @@ class OmniHostTable(System3HostHashTable):
     """Own disjoint host rows even when HBM shards are replicated."""
 
     routing_meshes: tuple[DeviceMesh, ...] = ()
+    lookup_fqn: str
 
     def forward(
         self,
@@ -51,7 +52,10 @@ class OmniHostTable(System3HostHashTable):
     def shard_meta_rows(self, dims) -> None:
         if not self.weight.is_meta:
             raise ValueError("Omni distributed host tables require Meta capture")
-        self._ep_mesh = dims.get_mesh("loss" if dims.dp_replicate_enabled else "fsdp")
+        # A8 sequence parallelism also routes across TP, unlike dense-only FSDP.
+        self._ep_mesh = (
+            dims.world_mesh if dims.tp_enabled else dims.get_mesh("loss" if dims.dp_replicate_enabled else "fsdp")
+        )
         axes = ["ep", "efsdp"]
         if dims.dp_replicate_enabled:
             axes.append("dp_replicate")

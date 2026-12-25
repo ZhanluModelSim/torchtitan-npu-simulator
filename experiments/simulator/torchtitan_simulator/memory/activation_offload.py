@@ -119,6 +119,7 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
             "checkpoint_recompute_temp",
         }
         chosen_by_storage: dict[str, tuple[AutogradSavedTensorEvent, TensorLifetime]] = {}
+        first_layer_read: dict[str, AutogradSavedTensorEvent] = {}
         consumed_in_forward: dict[str, bool] = {}
         capture_end = max((event.seq_idx for event in context.events), default=0) + 1
 
@@ -144,6 +145,11 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
             existing = chosen_by_storage.get(saved.storage_key)
             if existing is None or saved_last_use(saved) > saved_last_use(existing[0]):
                 chosen_by_storage[saved.storage_key] = (saved, lifetime)
+            reader = event_by_seq.get(saved.unpack_seq)
+            if reader is not None and reader.comp_type == "B" and activation_layer_scope(saved.module_path):
+                first = first_layer_read.get(saved.storage_key)
+                if first is None or saved.unpack_seq < first.unpack_seq:
+                    first_layer_read[saved.storage_key] = saved
 
         selected_tensor_ids = {
             context.tensor_root(saved.tensor_id, saved.storage_key) for saved, _lifetime in chosen_by_storage.values()
@@ -181,7 +187,11 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
             consumer_event = event_by_seq.get(saved.unpack_seq)
             saved_scope = activation_layer_scope(saved.module_path)
             if saved_scope:
-                occurrence = (saved_scope, saved.pack_seq)
+                # Shared K/V may be saved again by later layers. The last
+                # release determines lifetime, the first B read determines
+                # which forward invocation must supply the transfer pair.
+                first = first_layer_read.get(saved.storage_key, saved)
+                occurrence = (activation_layer_scope(first.module_path), first.pack_seq)
             elif saved.module_path:
                 # An explicit head/norm/root save is outside decoder layers;
                 # a stale backward path must not turn it into a layer save.

@@ -90,6 +90,7 @@ def apply_activation_transfer_budget(memory: MemoryPlan, plans: list[ActivationT
     result = replace(
         memory,
         activation_buffer_lifetimes=additions,
+        activation_transfer_bytes={p.transfer_layer: sum(size for _, size in p.storage_bytes) for p in plans},
         timeline_events=timeline,
         notes=[
             *memory.notes,

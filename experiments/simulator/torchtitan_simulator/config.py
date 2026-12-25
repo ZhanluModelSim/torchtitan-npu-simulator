@@ -551,15 +551,23 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "omni100t",
         "motvla",
         "etd100t",
+        "a8",
     }:
         raise ValueError(
             "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
             "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3, sys2mot, "
-            "glm5_next, glm5_2, omni100t, motvla and etd100t"
+            "glm5_next, glm5_2, omni100t, motvla, etd100t and a8"
         )
     if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
     adaptations = []
+    if trainer.model_spec.name == "a8":
+        if simulation.enable_quantized_training:
+            if simulation.quantization_recipe != "all_mxfp8":
+                raise ValueError("A8 supports only the all_mxfp8 training recipe")
+            model.mxfp8 = True
+        if simulation.world_size > 1 and simulation.expert_parallel_degree <= 1:
+            raise ValueError("Distributed A8 capture requires EP > 1")
     if trainer.model_spec.name == "glm5_2":
         adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")
         adaptations.append("GLM-5.2 projects indexer weights in FP32 and casts them to the native indexer input dtype")
@@ -747,6 +755,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "omni100t": [],
                 "motvla": [],
                 "etd100t": [],
+                "a8": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
@@ -775,7 +784,9 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
         assert quantization is not None
-        if trainer.model_spec.name in {"omni100t", "etd100t"}:
+        if trainer.model_spec.name == "a8":
+            adaptations.append("A8 TorchAO-NPU MXFP8 grouped experts and aligned TP projections")
+        elif trainer.model_spec.name in {"omni100t", "etd100t"}:
             # These A8 models use hand-built module trees rather than
             # TorchTitan Config nodes.  Their production MXFP8 path is applied
             # directly to the built Meta model in runner._simulate, where the

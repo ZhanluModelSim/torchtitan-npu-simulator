@@ -29,16 +29,16 @@ def install_vocab_routing(scope):
     """Meta cannot read peer counts. Rotate the remainder to balance request and reply totals."""
     from torchtitan_npu.models.omni100t import vocabulary
     from torchtitan_simulator.capture.collective_facts import uniform_split_rows
-    from torchtitan_simulator.capture.comm_events import collective_dependencies, explicit_gradient_reduction
+    from torchtitan_simulator.capture.comm_events import collective_dependencies, explicit_weight_collective
     from torchtitan_simulator.compat.system3_engram import _exchange_engram_rows
 
     route_ids = vocabulary._route_ids
     exchange = vocabulary._exchange
 
-    def gradient_reduction(fn):
-        def wrapped(grad, mesh):
-            with explicit_gradient_reduction():
-                return fn(grad, mesh)
+    def weight_collective(fn, dimension):
+        def wrapped(tensor, mesh):
+            with explicit_weight_collective(dimension):
+                return fn(tensor, mesh)
 
         return wrapped
 
@@ -75,8 +75,12 @@ def install_vocab_routing(scope):
             ids = balanced_exchange(requests, mesh, sends, receives)
         return ids, sends, receives, order
 
-    for name in ("_reduce_weight_grad", "_reduce_replica_grad"):
-        scope.replace(vocabulary, name, gradient_reduction(getattr(vocabulary, name)))
+    for name, dimension in (
+        ("_gather_weight_band", "fsdp"),
+        ("_reduce_weight_grad", "fsdp"),
+        ("_reduce_replica_grad", "dp_replicate"),
+    ):
+        scope.replace(vocabulary, name, weight_collective(getattr(vocabulary, name), dimension))
     scope.replace(vocabulary, "_exchange", balanced_exchange)
     scope.replace(vocabulary, "_route_ids", balanced_route)
 

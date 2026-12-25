@@ -113,6 +113,21 @@ class RuntimeSession:
             from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
 
             self.capabilities["etd_engram_sparse_table"] = install_system3_engram_meta_support(self.patches)
+        if prepared.trainer.model_spec.name == "a8":
+            from torchtitan_simulator.compat.cp_exchange import observe_a8_cp_exchange
+            from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+            observe_a8_cp_exchange(self.patches)
+            self.capabilities["a8_engram_host_table"] = install_system3_engram_meta_support(self.patches)
+            if prepared.trainer.model_spec.flavor.startswith("20t_etd"):
+                from torchtitan_simulator.compat.system3_fusions import install_system3_virtual_fusions
+
+                install_system3_virtual_fusions(self.patches)
+                self.capabilities["a8_etd_fusions"] = "System3 ISA, GDN2, mHC and Engram"
+            else:
+                from torchtitan_simulator.compat.a8_model_a import install_model_a_fusions
+
+                self.capabilities.update(install_model_a_fusions(self.patches))
         if prepared.trainer.model_spec.name == "omni100t" and prepared.trainer.activation_checkpoint is not None:
             from torchtitan.distributed import activation_checkpoint
 

@@ -6,6 +6,8 @@
 
 | 能力 | 当前范围和边界 | 实现／验证入口 |
 | --- | --- | --- |
+| A8 100T Model A | Tiny 和 140 层文本训练。KDA 与稀疏 DSA、可训练索引器及 KL、全宽 MoE、四处共用的 Engram。支持单 rank 与 FSDP＋EP 的 Meta 捕获、重计算及双卸载，支持按头 TP、Ulysses CP、平台 PP4 联合回放与 MXFP8 矩阵乘，无 MTP | [A8 说明](a8.md)、[捕获回归](../tests/test_a8_capture.py) |
+| A8 20T ETD | Tiny 和 100 个物理层的文本训练。复用 ISA、GDN2、mHC 和跨层 KV，Think 共享权重执行两轮，逐层掩码保留一半 token 的更新。并行与卸载范围同 Model A，未接入多模态编码器 | [A8 说明](a8.md)、[CPU 回归](../../../tests/unit_tests/models/a8/test_training.py) |
 | DeepSeek-V3.2 | 两层 smoke 和 61 层全量主干，原生 TND 稀疏注意力与索引器辅助损失，FP32 参数、默认 BF16 计算、AdamW。全量主干已验证 FSDP8＋EP8。CP 使用连续切分和文档 KV 前缀。支持可选 `all_mxfp8` 计算 | [接入说明](deepseek-v3-2.md)、[全量回归](../tests/test_dsv32_delivery.py)、[MXFP8](dsa-mxfp8.md) |
 | GLM-5.2 | 7 层 smoke 和 78 层全量主干，原生 TND 稀疏注意力与跨层索引共享，FP32 参数、默认 BF16 主干计算、AdamW。CP 使用连续切分和文档 KV 前缀。每个 Full 层采用一次 DeepSeek-V3.2 式索引器辅助损失。可选单层 MTP 使用独立 Full 索引与交叉熵。要求 PP 为 1，支持可选 `all_mxfp8` 计算 | [接入说明](glm-5.2.md)、[捕获回归](../tests/test_glm5_2_capture.py)、[MXFP8](dsa-mxfp8.md) |
 | DeepSeek-V4 | smoke、flash、pro、pro_20t 结构 preset；原生 attention/compressor/indexer loss/mHC/MoE/shared expert；MTP 0/1 有回归；CP=2 的 doc_chunk、EP/TP 组合和重算已验证，保留新版原生 CP 执行及全组交换事实，观察器辅助计算不进入设备图 | `config.py`、`presets.py`；[test_dsv4_capture.py](../tests/test_dsv4_capture.py)、[CP 事实测试](../tests/capture/test_cp_exchange_facts.py) |
