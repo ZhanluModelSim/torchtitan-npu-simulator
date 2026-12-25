@@ -71,7 +71,7 @@ def _apply_rotary_emb_math(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Te
     return out.type_as(x)
 
 
-def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
+def apply_rotary_emb(x: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
     """Reference ``apply_rotary_emb``; ``unsqueeze(1)`` fixes its broadcast bug.
 
     The reference multiplies by ``freqs_cis.unsqueeze(2)`` while ``freqs_cis``
@@ -81,6 +81,7 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     autocast state, so Meta capture skips that context (behavior-identical:
     there is nothing to disable) while real devices keep it.
     """
+    freqs_cis = rotary_emb[0]
     if x.device.type == "meta":
         return _apply_rotary_emb_math(x, freqs_cis)
     with torch.amp.autocast(x.device.type, enabled=False):
@@ -250,14 +251,20 @@ class BSAAttention(Module):
         num_blk = max(1, (seq_len + self.block_size - 1) // self.block_size)
         return min(num_blk, self.bsa_topk_blocks)
 
-    def _apply_qk_rope(self, x: torch.Tensor, rotary_emb: torch.Tensor, *, is_q: bool) -> torch.Tensor:
+    def _apply_qk_rope(
+        self,
+        x: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        is_q: bool,
+    ) -> torch.Tensor:
         norm = self.norm_q if is_q else self.norm_k
         return apply_rotary_emb(norm(x), rotary_emb)
 
     def forward(
         self,
         x_BSD: torch.Tensor,
-        rotary_emb: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         _, S, _ = x_BSD.shape
         q = self.to_q(x_BSD).unflatten(2, (self.n_heads, self.head_dim))
@@ -442,7 +449,11 @@ class TransformerBlock(Module):
         else:
             self.feed_forward = config.feed_forward.build()  # pyrefly: ignore [missing-attribute]
 
-    def forward(self, x_BLD: torch.Tensor, rotary_emb: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x_BLD: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
         h = x_BLD + self.attention(self.attention_norm(x_BLD), rotary_emb)
         h_normed = self.ffn_norm(h)
         if self.moe_enabled:
@@ -575,7 +586,11 @@ class MultiHeadMoEModel(Decoder):
         else:
             t = torch.arange(seq_len, dtype=torch.float32, device=device)
         freqs = torch.outer(t, freqs)
-        return torch.polar(torch.ones_like(freqs), freqs)
+        freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
+        # Keep real cos/sin tables alongside the complex reference form: the
+        # fused NPU RoPE kernel consumes real tables directly instead of
+        # re-deriving them through view_as_real at every Q/K application.
+        return freqs_cis, torch.cos(freqs), torch.sin(freqs)
 
     def forward(
         self,
