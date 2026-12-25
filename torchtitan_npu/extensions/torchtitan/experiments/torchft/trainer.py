@@ -410,6 +410,10 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
         return grad_norm
 
     def _train_step(self, data_iterator: Iterator):
+        with self._document_flops_window():
+            return self._run_ft_train_step(data_iterator)
+
+    def _run_ft_train_step(self, data_iterator: Iterator):
         """Finish cross-replica metrics collectives before authorizing an update."""
         engine = self.engine
         parallelism_context = engine.parallelism_context
@@ -428,6 +432,7 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
             microbatches = []
             for _ in range(self.num_pp_microbatches):
                 microbatch = next(data_iterator)
+                self._accumulate_flops(microbatch)
                 if local_loss_tokens is None:
                     local_loss_tokens = torch.zeros_like(microbatch.loss_token_counts)
                     local_routing_tokens = torch.zeros_like(microbatch.routing_token_counts)
@@ -482,6 +487,10 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
             global_avg_loss = global_max_loss = accumulated_loss.item()
             global_ntokens_seen = engine.ntokens_seen
 
+        if self._attention_flops is not None:
+            self.metrics_processor.num_flops_per_token = self._document_flops_per_token(
+                extra_pg=engine.ft_manager.loss_sync_pg
+            )
         grad_norm = self._step_optimizer_and_scheduler()
 
         self.metrics_processor.log(

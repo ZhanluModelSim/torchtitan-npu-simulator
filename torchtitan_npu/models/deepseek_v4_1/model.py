@@ -43,6 +43,7 @@ description.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
@@ -74,6 +75,8 @@ from .indexer import IndexerMode
 from .mhc import HcPost, HcPre
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torchtitan.models.common import Embedding
     from torchtitan.models.common.moe import MoE
 
@@ -393,6 +396,58 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
             if len(self.compress_ratios) != self.n_layers or len(self.layers) != self.n_layers:
                 raise ValueError(f"layers and compress_ratios must match n_layers ({self.n_layers})")
 
+        def build_attention_flops_estimator(self) -> Callable[[torch.Tensor], int]:
+            """Group attention and indexer costs by compression ratio and visible-key cap."""
+
+            flops_per_pair: Counter[tuple[int, int | None]] = Counter()
+            sparse_flops_per_pair = 0
+            scores_need_grad = False
+            # Attribute each Reuse layer's sparse attention and score-gradient
+            # demand to the preceding Full or Reindex layer that selected its KV.
+            for layer in reversed(self.layers):
+                attention = layer.attention
+                inner = attention.inner_attention
+                attention_flops_per_pair = 12 * attention.n_heads * attention.head_dim
+                flops_per_pair[1, inner.window_size] += attention_flops_per_pair
+                ratio = attention.compress_ratio
+                if ratio == 0:
+                    continue
+
+                sparse_flops_per_pair += attention_flops_per_pair
+                scores_need_grad |= inner.aux_loss is not None
+                indexer = attention.indexer
+                if indexer.mode is IndexerMode.REUSE:
+                    continue
+
+                # Count the configured logical candidate pool, including for
+                # backends that score a wider prefix before applying the mask.
+                inner_indexer = indexer.inner_indexer
+                candidate_limit = None
+                topk = indexer.index_topk
+                if indexer.mode is IndexerMode.REINDEX and inner_indexer.candidate_topk_blocks > 0:
+                    candidate_limit = inner_indexer.candidate_topk_blocks * inner_indexer.candidate_block_size
+                    topk = min(topk, candidate_limit)
+
+                flops_per_pair[ratio, topk] += sparse_flops_per_pair
+                index_dim = indexer.num_index_heads * indexer.index_head_dim
+                flops_per_pair[ratio, candidate_limit] += 2 * index_dim
+                if scores_need_grad:
+                    flops_per_pair[ratio, topk] += 4 * index_dim
+                sparse_flops_per_pair = 0
+                scores_need_grad = False
+
+            def estimate(positions: torch.Tensor) -> int:
+                num_keys = positions + 1
+                flops = 0
+                for (ratio, limit), cost in flops_per_pair.items():
+                    visible = num_keys if ratio == 1 else num_keys // ratio
+                    if limit is not None:
+                        visible = visible.clamp(max=limit)
+                    flops += cost * int(visible.sum())
+                return flops
+
+            return estimate
+
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             """Estimate V4.1 model FLOPs per token using TorchTitan's MFU convention.
 
@@ -400,12 +455,9 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
             dense ``6P`` term. Hierarchical Reindex is charged for logical candidate
             work rather than eager-reference overcompute.
             """
-            from typing import cast
-
             from torchtitan.models.common.flops import get_nparams_and_active_nparams
 
             deepseek_v4_1_model = cast("DeepSeekV41Model", model)
-            first_attention = self.layers[0].attention
             excluded = []
             for layer in deepseek_v4_1_model.layers.values():
                 engram = cast("DeepSeekV41TransformerBlock", layer).engram
@@ -415,42 +467,8 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
             nparams, active_nparams = get_nparams_and_active_nparams(
                 deepseek_v4_1_model, modules_excluded_from_active_params=excluded
             )
-            num_flops_per_token = 6 * active_nparams
-
-            for layer in self.layers:
-                attention = layer.attention
-                num_flops_per_token += (
-                    6
-                    * attention.n_heads
-                    * (2 * attention.head_dim)
-                    * min(seq_len, attention.inner_attention.window_size)
-                )
-
-                if attention.compress_ratio > 0:
-                    compressed_seq_len = seq_len // attention.compress_ratio
-                    num_flops_per_token += (
-                        6
-                        * attention.n_heads
-                        * (2 * attention.head_dim)
-                        * min(attention.indexer.index_topk, compressed_seq_len)
-                    )
-
-                    indexer = attention.indexer
-                    if indexer.mode is not IndexerMode.REUSE:
-                        indexer_seq_len = compressed_seq_len
-                        # The pool's geometry lives on the inner_indexer -- the one node that
-                        # builds or searches it -- so the estimate is read off the same
-                        # config the layers read it from and cannot drift from it.  The
-                        # positivity test is the kernels' own, matching the module's
-                        # ``InnerIndexer.has_candidate_pool``.
-                        inner_indexer = indexer.inner_indexer
-                        if indexer.mode is IndexerMode.REINDEX and inner_indexer.candidate_topk_blocks > 0:
-                            # MFU counts the model's bounded candidate search, not
-                            # wider eager-reference scoring that is masked afterwards.
-                            candidate_seq_len = inner_indexer.candidate_topk_blocks * inner_indexer.candidate_block_size
-                            indexer_seq_len = min(indexer_seq_len, candidate_seq_len)
-
-                        num_flops_per_token += 6 * indexer.num_index_heads * indexer.index_head_dim * indexer_seq_len
+            attention_flops = self.build_attention_flops_estimator()
+            num_flops_per_token = 6 * active_nparams + attention_flops(torch.arange(seq_len, device="cpu")) // seq_len
             return nparams, num_flops_per_token
 
     def __init__(self, config: Config):

@@ -5,8 +5,11 @@
 
 import sys
 import types
+from typing import Any
 
 import pytest
+import torch
+from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
 from torchtitan_npu.extensions.torchtitan import trainer as trainer_module
 
@@ -94,3 +97,79 @@ def test_training_engine_bridges_compile_model_before_super_init(monkeypatch):
 
     with pytest.raises(ValueError, match="local_compile_regions"):
         _make_engine(CompileConfig(components=["loss"]), _ModelCfg())._initialize_model(hf_assets_path="")
+
+
+def test_document_flops_follow_metrics_window_and_sum_over_dp(monkeypatch):
+    # Use a large per-pair cost so the logged DP sum exceeds int64.
+    cost = 10**18
+
+    def attention_flops(positions):
+        return int((positions + 1).sum()) * cost
+
+    dp_mesh = object()
+    parallel = types.SimpleNamespace(dp_enabled=True, get_mesh={"dp": dp_mesh}.__getitem__)
+    metrics = types.SimpleNamespace(
+        step_last_log=3,
+        should_log=lambda step: step == 6,
+        num_flops_per_token=1,
+        ntokens_since_last_log=0,
+        data_loading_times=[],
+    )
+    trainer: Any = object.__new__(trainer_module.TrainerEx)
+    trainer.gradient_accumulation_steps = trainer.num_pp_microbatches = 1
+    trainer.metrics_processor = metrics
+    trainer.engine = types.SimpleNamespace(num_completed_steps=3, parallelism_context=parallel, device="cpu")
+    trainer._attention_flops = attention_flops
+    trainer._parameter_flops_per_token = 100
+    reductions = []
+
+    def reduce(totals, mesh, extra_pg):
+        assert mesh is dp_mesh and extra_pg is None
+        # The other seven ranks each saw 12 slots but just one non-padding token.
+        high, low = divmod(7 * (cost + 100), 1 << 32)
+        reductions.append(totals)
+        return totals + torch.tensor([high, low, 7 * 12], dtype=torch.int64)
+
+    monkeypatch.setattr(trainer_module, "dist_sum_tensor", reduce)
+
+    def consume(positions, padding, *, fail=False):
+        tokens = torch.tensor(positions)
+        mask = torch.tensor(padding, dtype=torch.bool)
+        microbatch = TokenizedTrainingMicrobatch(
+            input=tokens,
+            labels=torch.full_like(tokens, -100),
+            positions=tokens,
+            padding_mask=mask,
+            routing_token_counts=(~mask).sum().reshape(1),
+            loss_token_counts=torch.tensor(0),
+        )
+        with trainer._document_flops_window():
+            if metrics.step_last_log == trainer.engine.num_completed_steps:
+                metrics.ntokens_since_last_log = 0
+                metrics.data_loading_times.clear()
+            metrics.ntokens_since_last_log += tokens.numel()
+            metrics.data_loading_times.append(0.1)
+            assert list(trainer.step_batches([microbatch])) == [microbatch]
+            if fail:
+                raise RuntimeError("transient")
+        trainer.engine.num_completed_steps += 1
+
+    consume([0, 1, 2, 3, 4, 5], [False] * 6)
+    # Validation closes the window. Step 5 has two real tokens in each document.
+    metrics.step_last_log = 4
+    consume([0, 1, 2, 0, 1, 2], [False, False, True, False, False, True])
+    assert not reductions
+
+    # A failed mid-window step must restore step 5's counts and the prior rate.
+    with pytest.raises(RuntimeError, match="transient"):
+        consume([0, 1, 2, 3, 4, 5], [False] * 6, fail=True)
+    assert metrics.num_flops_per_token == 1
+    assert metrics.ntokens_since_last_log == 6
+    assert len(metrics.data_loading_times) == 1
+
+    consume([0, 1, 2, 3, 4, 5], [False] * 6)
+    expected_flops = (6 + 21 + 7) * cost + (4 + 6 + 7) * 100
+    assert len(reductions) == 2
+    assert reductions[0].tolist() == reductions[1].tolist()
+    assert expected_flops > torch.iinfo(torch.int64).max
+    assert metrics.num_flops_per_token == expected_flops // (8 * 12)

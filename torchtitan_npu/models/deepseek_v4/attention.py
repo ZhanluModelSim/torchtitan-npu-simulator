@@ -101,6 +101,24 @@ class Attention(v4_attention.DeepSeekV4Attention):
     class Config(v4_attention.DeepSeekV4Attention.Config):
         q_b_norm: RMSNorm.Config
 
+        def flops(self, positions: torch.Tensor) -> int:
+            num_keys = positions + 1
+            pairs = int(num_keys.clamp(max=self.inner_attention.window_size).sum())
+            indexer_flops = 0
+            if self.compress_ratio > 1:
+                compressed_keys = num_keys // self.compress_ratio
+                if self.indexer is not None:
+                    index_dim = self.indexer.num_index_heads * self.indexer.index_head_dim
+                    # Score all causal candidates, then backpropagate only through the selected scores.
+                    indexer_flops = 2 * index_dim * int(compressed_keys.sum())
+                    selected = int(compressed_keys.clamp(max=self.inner_attention.index_topk).sum())
+                    if self.inner_attention.aux_loss is not None:
+                        indexer_flops += 4 * index_dim * selected
+                    pairs += selected
+                else:
+                    pairs += int(compressed_keys.sum())
+            return 12 * self.n_heads * self.head_dim * pairs + indexer_flops
+
     def __init__(self, config: Config):
         super().__init__(config)
         backend = config.inner_attention

@@ -214,6 +214,7 @@ ft.process_group = Mock()
 mesh = Mock()
 mesh.size.return_value, mesh.get_local_rank.return_value = 4, 1
 engine = Mock(
+    num_flops_per_token=90_923_588_844,
     ft_manager=ft,
     model_parts=[],
     device=torch.device('cpu'),
@@ -283,8 +284,10 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    import pytest
     import torch
 
+    from torchtitan_npu.extensions.torchtitan import trainer as trainer_module
     from torchtitan_npu.extensions.torchtitan.experiments.torchft import trainer as module
 
     parallel = SimpleNamespace(
@@ -322,7 +325,8 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
     trainer.engine = engine
     trainer.recovery = Mock()
     trainer.last_words = None
-    trainer.metrics_processor = Mock(should_log=Mock(return_value=False))
+    metrics = Mock(should_log=Mock(return_value=False))
+    trainer.metrics_processor = metrics
     trainer.gradient_accumulation_steps = 2
     trainer.num_pp_microbatches = 1
 
@@ -335,20 +339,68 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
     assert routing_tokens == [7, 5]
     engine.optim_step.assert_called_once_with()
     trainer.recovery.mark_step_finished.assert_called_once_with()
-    trainer.metrics_processor.log.assert_not_called()
+    metrics.log.assert_not_called()
 
     parallel.dp_enabled = parallel.dp_cp_enabled = True
     engine.ft_manager.loss_sync_pg.size.return_value = 2
-    trainer.metrics_processor.should_log.return_value = True
-    trainer.metrics_processor.step_last_log = 0
+    metrics.should_log.return_value = True
+    metrics.step_last_log = 0
     monkeypatch.setattr(module.dist_utils, "dist_sum_tensor", lambda value, _: value * 2)
     monkeypatch.setattr(module.dist_utils, "dist_sum", lambda value, *_: value.item() * 4)
     monkeypatch.setattr(module.dist_utils, "dist_max", lambda value, *_: value.item())
     monkeypatch.setattr(module, "collect_aux_loss_metrics", lambda _: {"aux_loss": 0.25})
-    engine.optim_step.side_effect = lambda: trainer.metrics_processor.log.assert_not_called() or torch.tensor(1.0)
-    trainer._train_step(iter(microbatches))
+
+    trainer._attention_flops = lambda positions: int((positions + 1).sum())
+    trainer._parameter_flops_per_token = 100
+    metrics.data_loading_times = []
+    metrics.ntokens_since_last_log = 0
+    metrics.num_flops_per_token = 1
+    dp_mesh = object()
+    parallel.get_mesh = lambda _: dp_mesh
+    reduced = []
+
+    def reduce_flops(totals, mesh, extra_pg):
+        assert (mesh, extra_pg) == (dp_mesh, engine.ft_manager.loss_sync_pg)
+        assert totals.tolist() == [0, 716, 8]  # Seven real tokens; documents of lengths 4 and 3.
+        reduced.append(True)
+        return totals + torch.tensor([0, 203, 8])  # A second replica with two real tokens.
+
+    monkeypatch.setattr(trainer_module, "dist_sum_tensor", reduce_flops)
+
+    def batches():
+        for i, batch in enumerate(microbatches):
+            inputs = {"positions": torch.arange(4), "padding_mask": torch.tensor([False, False, False, bool(i)])}
+            batch.as_input_dict = lambda inputs=inputs: inputs
+            metrics.ntokens_since_last_log += 4
+            metrics.data_loading_times.append(0.1)
+            yield batch
+
+    def commit():
+        assert reduced == [True]  # The replica collective must precede commit.
+        metrics.log.assert_not_called()
+        return torch.tensor(1.0)
+
+    engine.optim_step.side_effect = commit
+    trainer._train_step(batches())
+    assert metrics.num_flops_per_token == (716 + 203) // 16
     assert observed[1][1:] == ([10, 6], [14, 10])
-    trainer.metrics_processor.reset.assert_called_once()
-    log_args = trainer.metrics_processor.log.call_args
+    metrics.reset.assert_called_once()
+    log_args = metrics.log.call_args
     assert log_args.args[1:3] == (1.0, 1.0)
     assert log_args.kwargs["extra_metrics"]["aux_loss"] == 0.25
+
+    # An interrupted attempt in the next window must not charge the retry.
+    engine.num_completed_steps = 1
+    metrics.step_last_log = 1
+
+    def reset_metrics():
+        metrics.ntokens_since_last_log = 0
+        metrics.data_loading_times.clear()
+
+    metrics.reset.side_effect = reset_metrics
+    engine.forward_backward = Mock(side_effect=RuntimeError("interrupted"))
+    with pytest.raises(RuntimeError, match="interrupted"):
+        trainer._train_step(batches())
+    assert trainer._local_num_flops_since_last_log == 0
+    assert metrics.ntokens_since_last_log == 0
+    assert metrics.data_loading_times == []

@@ -38,8 +38,42 @@ def test_flash_mtp_4k_model_flops():
 
     assert model_config.get_nparams_and_flops(model, seq_len=4096) == (
         290_942_278_866,
-        92_762_352_876,
+        90_923_588_844,
     )
+
+
+def test_flash_packed_attention_flops_reset_at_document_boundaries():
+    from torchtitan_npu.models.deepseek_v4 import build_model_config
+
+    config = build_model_config("deepseek_v4_flash", parallelism=ParallelismConfig())
+    window = hca = selected = candidates = 0
+    for position in range(1, 2049):
+        window += min(position, 128)
+        hca += position // 128
+        selected += min(position // 4, 512)
+        candidates += position // 4
+    per_document = 12 * 64 * 512 * (43 * window + 20 * hca + 21 * selected) + 21 * 64 * 128 * (
+        2 * candidates + 4 * selected
+    )
+    estimate = config.build_attention_flops_estimator()
+    assert estimate(torch.arange(2048).repeat(2)) == 2 * per_document
+    assert estimate(torch.arange(4096)) > 2 * per_document
+
+
+def test_csa_indexer_backward_counts_only_selected_scores():
+    from torchtitan_npu.models.deepseek_v4 import build_model_config
+
+    config = build_model_config("deepseek_v4_flash", parallelism=ParallelismConfig())
+    attention = next(layer.attention for layer in config.layers if layer.attention.compress_ratio == 4)
+    positions = torch.cat((torch.arange(2304), torch.arange(1280)))
+    # Independent sums of floor((p+1)/4), min(floor((p+1)/4), 512) and min(p+1, 128).
+    candidates, selected, window = 867_456, 859_328, 442_496
+    attention_cost = 12 * 64 * 512 * (window + selected)
+    scoring_cost = 2 * 64 * 128 * candidates
+
+    assert attention.flops(positions) == attention_cost + scoring_cost + 4 * 64 * 128 * selected
+    attention.inner_attention.aux_loss = None
+    assert attention.flops(positions) == attention_cost + scoring_cost
 
 
 def test_debugmodel_uses_cann_profiler_extension():

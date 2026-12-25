@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.parallelism_context import ParallelismContext
 
-    from .compressor import Indexer
+    from .attention import Attention
 
 
 def _require_attention_metadata(metadata: AttentionMetadataMap, layer: Any) -> Any:
@@ -179,28 +180,31 @@ class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
         block_compile: ModelCompileConfig | None = None
         """Compile decoder blocks after activation remat and before FSDP."""
 
+        def build_attention_flops_estimator(self) -> Callable[[torch.Tensor], int]:
+            # Depth-specific initialization differs even when attention geometry is identical.
+            counts = {}
+            for layer in (*self.layers, *(self.mtp_layers or ())):
+                attention = cast("Attention.Config", layer.attention)
+                inner = attention.inner_attention
+                indexer = attention.indexer
+                geometry = (
+                    attention.n_heads,
+                    attention.head_dim,
+                    attention.compress_ratio,
+                    inner.window_size,
+                    (indexer.num_index_heads, indexer.index_head_dim, inner.index_topk, inner.aux_loss is not None)
+                    if indexer is not None
+                    else None,
+                )
+                _, count = counts.get(geometry, (attention, 0))
+                counts[geometry] = (attention, count + 1)
+            return lambda positions: sum(count * attention.flops(positions) for attention, count in counts.values())
+
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             deepseek_v4_model = cast("DeepSeekV4Model", model)
             nparams, active_nparams = get_nparams_and_active_nparams(deepseek_v4_model)
-            num_flops_per_token = 6 * active_nparams
-
-            for layers in (self.layers, self.mtp_layers or ()):
-                for layer in layers:
-                    attention = layer.attention
-                    inner_attention = attention.inner_attention
-                    num_flops_per_token += (
-                        6 * attention.n_heads * (2 * attention.head_dim) * min(seq_len, inner_attention.window_size)
-                    )
-
-                    if attention.compress_ratio > 1:
-                        compressed_seq_len = seq_len // attention.compress_ratio
-                        if attention.compress_ratio == 4:
-                            indexer = cast("Indexer.Config", attention.indexer)
-                            num_flops_per_token += (
-                                6 * indexer.num_index_heads * indexer.index_head_dim * compressed_seq_len
-                            )
-                            compressed_seq_len = min(compressed_seq_len, inner_attention.index_topk)
-                        num_flops_per_token += 6 * attention.n_heads * (2 * attention.head_dim) * compressed_seq_len
+            attention_flops = self.build_attention_flops_estimator()
+            num_flops_per_token = 6 * active_nparams + attention_flops(torch.arange(seq_len, device="cpu")) // seq_len
 
             model_mtp_layers = deepseek_v4_model.mtp_layers
             if model_mtp_layers is not None:

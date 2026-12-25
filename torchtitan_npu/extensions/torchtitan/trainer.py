@@ -7,17 +7,19 @@
 # this import before the remaining extension dependencies.
 # ruff: noqa: I001
 import logging
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
-
 from typing import TYPE_CHECKING, Annotated, ClassVar, cast
 
+import torch
 import tyro
 from torchtitan.components.optim import DistMuon
 from torchtitan.components.checkpointer.base import BaseCheckpointManager
 from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig as _BaseParallelismConfig
+from torchtitan.distributed.utils import dist_sum_tensor
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import TrainingEngine
 
@@ -44,6 +46,8 @@ from .tools.profiler import CANNProfiler
 
 
 if TYPE_CHECKING:
+    from torchtitan.components.data.types import TrainingMicrobatch
+
     from torchtitan_npu.extensions.cpu_offload.activation_offload import ActivationOffloadManager
 
 
@@ -140,6 +144,10 @@ class TrainerEx(Trainer):
     """Base trainer for NPU-specific training features."""
 
     engine_cls = TrainingEngineEx
+
+    _attention_flops: Callable[[torch.Tensor], int] | None = None
+    _parameter_flops_per_token: int = 0
+    _local_num_flops_since_last_log: int = 0
 
     @dataclass(kw_only=True, slots=True)
     class Config(Trainer.Config):
@@ -338,6 +346,13 @@ class TrainerEx(Trainer):
             self._carve_grad_slots(pool)
         else:
             self._initialize_trainer(config)
+        build_estimator = getattr(getattr(config, "model", None), "build_attention_flops_estimator", None)
+        if build_estimator is not None:
+            self._attention_flops = build_estimator()
+            seq_len = config.training.max_context_length
+            # TorchTitan 0.4 exposes a single rate for a full-length document.
+            static_attention_rate = self._attention_flops(torch.arange(seq_len, device="cpu")) // seq_len
+            self._parameter_flops_per_token = self.engine.num_flops_per_token - static_attention_rate
         engine = cast("TrainingEngineEx", self.engine)
         engine.activation_offload = self.activation_offload
         engine._sdc = config.sdc.build(
@@ -384,15 +399,77 @@ class TrainerEx(Trainer):
         """Build the trainer while allowing experiments to own data partitioning."""
         super().__init__(config)
 
+    @contextmanager
+    def _document_flops_window(self) -> Iterator[None]:
+        if self._attention_flops is None:
+            yield
+            return
+        metrics = self.metrics_processor
+        # The 0.4 trainer resets throughput before fetching the first batch
+        # after initialization, logging or validation.
+        new_window = metrics.step_last_log in (None, self.engine.num_completed_steps)
+        if new_window:
+            self._local_num_flops_since_last_log = 0
+        previous_flops = self._local_num_flops_since_last_log
+        previous_rate = metrics.num_flops_per_token
+        previous_tokens = 0 if new_window else metrics.ntokens_since_last_log
+        previous_loads = 0 if new_window else len(metrics.data_loading_times)
+        try:
+            yield
+        except Exception:
+            self._local_num_flops_since_last_log = previous_flops
+            metrics.num_flops_per_token = previous_rate
+            metrics.ntokens_since_last_log = previous_tokens
+            del metrics.data_loading_times[previous_loads:]
+            raise
+
     def train_step(self, data_iterator):
-        if self.anticipatory_schedule is not None:
-            with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
-                return super().train_step(self.step_batches(batches))
-        return super().train_step(self.step_batches(data_iterator))
+        with self._document_flops_window():
+            if self.anticipatory_schedule is not None:
+                with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
+                    return super().train_step(self.step_batches(batches))
+            return super().train_step(self.step_batches(data_iterator))
 
     def step_batches(self, batches):
         """Adapt this step's batches after any anticipatory scheduling."""
-        return batches
+        if self._attention_flops is None:
+            return batches
+        return self._count_document_flops(batches)
+
+    def _count_document_flops(self, batches):
+        metrics = self.metrics_processor
+        should_log = metrics.should_log(self.engine.num_completed_steps + 1)
+        num_batches = self.gradient_accumulation_steps * self.num_pp_microbatches
+        for index, microbatch in enumerate(batches, start=1):
+            self._accumulate_flops(microbatch)
+            if should_log and index == num_batches:
+                metrics.num_flops_per_token = self._document_flops_per_token()
+            yield microbatch
+
+    def _accumulate_flops(self, microbatch: "TrainingMicrobatch") -> None:
+        if self._attention_flops is None:
+            return
+        inputs = microbatch.as_input_dict()
+        padding_mask = inputs.get("padding_mask")
+        positions = inputs["positions"] if padding_mask is None else inputs["positions"][~padding_mask]
+        parameter_flops = self._parameter_flops_per_token * positions.numel()
+        self._local_num_flops_since_last_log += parameter_flops + self._attention_flops(positions)
+
+    def _document_flops_per_token(self, *, extra_pg=None) -> int:
+        engine = self.engine
+        context = engine.parallelism_context
+        mesh = context.get_mesh("dp") if context.dp_enabled else None
+        flops = self._local_num_flops_since_last_log
+        throughput_tokens = self.metrics_processor.ntokens_since_last_log
+        if mesh is not None or extra_pg is not None:
+            # A long-context log window can exceed int64 before the DP sum.
+            radix = 1 << 32
+            high, low = divmod(flops, radix)
+            totals = torch.tensor([high, low, throughput_tokens], dtype=torch.int64, device=engine.device)
+            high, low, throughput_tokens = dist_sum_tensor(totals, mesh, extra_pg).tolist()
+            flops = high * radix + low
+        # The 0.4 metrics processor multiplies this rate by TPS, which includes padding.
+        return flops // throughput_tokens
 
     def microbatch_generator(self, data_iterable):
         if self.anticipatory_schedule is not None:
