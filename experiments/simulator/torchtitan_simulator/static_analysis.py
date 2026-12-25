@@ -3,211 +3,29 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Shape-only DeepSeek V4 training arithmetic, independent of graph capture and torch."""
+"""Estimate training arithmetic and major tensor memory directly from native configurations."""
 
 from __future__ import annotations
 
-import json
 from collections import Counter
-from dataclasses import dataclass, fields
-from importlib.util import find_spec
-from pathlib import Path
-from typing import TYPE_CHECKING
+from dataclasses import fields, replace
+from math import gcd
+from typing import TYPE_CHECKING, Literal
 
 from torchtitan_simulator.config import SimulationConfig
-from torchtitan_simulator.model_overrides import ModelOverrides, MoEOverrides, resolve_geometry_overrides
+from torchtitan_simulator.model_overrides import ModelOverrides, MoEOverrides
+from torchtitan_simulator.static_features.extractor import from_meta
+from torchtitan_simulator.static_features.geometry import from_config
+from torchtitan_simulator.static_features.parallel import stage_config
+from torchtitan_simulator.static_features.report import distributed
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-
-@dataclass(frozen=True)
-class _Geometry:
-    dim: int
-    n_layers: int
-    vocab_size: int
-    n_heads: int
-    head_dim: int
-    rope_head_dim: int
-    q_lora_rank: int
-    o_lora_rank: int
-    n_groups: int
-    compress_ratios: list[int]
-    window_size: int
-    index_n_heads: int
-    index_head_dim: int
-    index_topk: int
-    moe_inter_dim: int
-    num_experts: int
-    num_shared_experts: int
-    top_k: int
-    n_hash_layers: int
-    hc_mult: int
+    from torchtitan_simulator.static_features.structure import ModelStructure
 
 
-def _geometry(name: str, overrides: ModelOverrides | None) -> _Geometry:
-    # Importing torchtitan_npu enables its torch/NPU patches. Locate the installed
-    # native resource without importing the package or constructing the trainer.
-    spec = find_spec("torchtitan_npu")
-    if spec is None or spec.origin is None:
-        raise ValueError("Install torchtitan-npu for the native DeepSeek V4 preset geometry")
-    path = Path(spec.origin).parent / "models/deepseek_v4/geometry.json"
-    if not path.is_file():
-        raise ValueError("Install a matching torchtitan-npu version containing models/deepseek_v4/geometry.json")
-    catalog = json.loads(path.read_text())
-    if name not in catalog:
-        raise ValueError(f"Static training analysis supports {', '.join(catalog)}; requested {name!r}")
-    values = catalog[name]
-    if overrides is not None:
-        values = resolve_geometry_overrides(values, overrides)
-    return _Geometry(**{f.name: values[f.name] for f in fields(_Geometry)})
-
-
-def _compressed_pairs(length: int, ratio: int, top_k: int | None = None) -> int:
-    """Sum min(floor(t/ratio), top_k) over query positions t=1..length."""
-    prefix = min(length, top_k * ratio) if top_k is not None else length
-    blocks, tail = divmod(prefix, ratio)
-    return ratio * blocks * (blocks - 1) // 2 + blocks * (tail + 1) + (length - prefix) * (top_k or 0)
-
-
-@dataclass(frozen=True)
-class _Layer:
-    params: int
-    expert_params: int
-    forward: dict[str, int]
-    boundary_bytes: int
-    intermediate_bytes: int
-    workspace_bytes: int
-
-
-def _layer(g: _Geometry, ratio: int, batch: int, seq: int, element_bytes: int) -> _Layer:
-    tokens = batch * seq
-    hd = g.head_dim
-    hd_all = g.n_heads * hd
-    width = min(seq, g.window_size)
-    window = width * (width + 1) // 2 + (seq - width) * width
-    pooled = _compressed_pairs(seq, ratio, g.index_topk if ratio == 4 else None) if ratio > 1 else 0
-    candidates = _compressed_pairs(seq, 4) if ratio == 4 else 0
-    qkv_weights = g.dim * g.q_lora_rank + g.q_lora_rank * hd_all + g.dim * hd
-    output_weights = hd_all * g.o_lora_rank + g.n_groups * g.o_lora_rank * g.dim
-    # CSA has overlapping input windows for both compressors, doubling the projection width.
-    compressed_width = (2 * hd if ratio == 4 else hd) if ratio > 1 else 0
-    index_width = 2 * g.index_head_dim if ratio == 4 else 0
-    compressor = 2 * g.dim * (compressed_width + index_width)
-    indexer = (g.q_lora_rank * g.index_n_heads * g.index_head_dim + g.dim * g.index_n_heads) if ratio == 4 else 0
-    router = g.dim * g.num_experts
-    expert = 3 * g.dim * g.moe_inter_dim
-    hc_mix = (2 + g.hc_mult) * g.hc_mult
-    hc_projection = 2 * hc_mix * g.hc_mult * g.dim
-    forward = {
-        "attention_projections": 2 * tokens * (qkv_weights + output_weights),
-        "attention_qk_pv": 4 * batch * g.n_heads * hd * (window + pooled),
-        "compressor_and_index_projections": 2 * tokens * (compressor + indexer),
-        "indexer_scores": 2 * batch * g.index_n_heads * g.index_head_dim * candidates,
-        "moe": 2 * tokens * (router + expert * (g.top_k + g.num_shared_experts)),
-        "mhc_projections": 2 * tokens * hc_projection,
-    }
-    compressed_norms = (hd if ratio > 1 else 0) + (g.index_head_dim if ratio == 4 else 0)
-    other_params = (
-        2 * g.dim
-        + g.q_lora_rank
-        + hd
-        + g.n_heads
-        + compressed_norms
-        + ratio * (compressed_width + index_width)
-        + 2 * (hc_mix + 3)
-    )
-    expert_params = expert * g.num_experts
-    params = (
-        qkv_weights
-        + output_weights
-        + compressor
-        + indexer
-        + router
-        + hc_projection
-        + other_params
-        + expert_params
-        + expert * g.num_shared_experts
-    )
-    # Only live major tensors: fused attention keeps row LSE, Q, shared KV and O.
-    # Fused SwiGLU retains gate/up and the routed expert input under uniform load.
-    boundary = tokens * g.hc_mult * g.dim * element_bytes
-    attn = tokens * (g.q_lora_rank + 2 * hd_all + hd) * element_bytes + tokens * g.n_heads * 4
-    if ratio > 1:
-        attn += batch * (seq // ratio) * hd * element_bytes
-    if ratio == 4:
-        attn += tokens * (g.index_n_heads * g.index_head_dim * element_bytes + min(seq // ratio, g.index_topk) * 4)
-    ffn = tokens * element_bytes * (g.top_k * g.dim + (g.top_k + g.num_shared_experts) * 2 * g.moe_inter_dim)
-    return _Layer(params, expert_params, forward, boundary, attn + ffn, max(attn, ffn))
-
-
-def _memory(
-    layers: list[_Layer],
-    g: _Geometry,
-    s: SimulationConfig,
-    tokens: int,
-    ga: int,
-    shard: int,
-    param_bytes: int,
-    activation_bytes: int,
-    checkpointed: bool,
-) -> dict[str, int]:
-    # DP-shard x EP is an overlaid mesh. Expert weights are split over EP first,
-    # then over the remaining FSDP dimension. DP replicas do not shard storage.
-    ep = s.expert_parallel_degree
-    head = g.dim * g.vocab_size
-    hc_head = g.hc_mult**2 * g.dim + g.hc_mult + 1
-    head_params = head + g.dim + hc_head
-    params = head + head_params + sum(layer.params for layer in layers)
-    local_params = (params + shard - 1) // shard
-    weights = local_params * param_bytes
-    adam_moments = local_params * 8
-    # Native hash router has an int64 [vocab, top_k] lookup buffer.
-    buffers = min(g.n_layers, g.n_hash_layers) * g.vocab_size * g.top_k * 8
-    base = weights + adam_moments + buffers
-    gradients = local_params * 4
-    prior_grad = gradients if ga > 1 else 0
-
-    def gathered(layer: _Layer) -> int:
-        dense = layer.params - layer.expert_params if shard > 1 else 0
-        expert = layer.expert_params // ep if shard > ep else 0
-        return (dense + expert) * activation_bytes
-
-    saved = 0
-    forward = base + prior_grad + (head * activation_bytes if shard > 1 else 0)
-    for layer in layers:
-        forward = max(
-            forward, base + prior_grad + saved + layer.boundary_bytes + gathered(layer) + layer.workspace_bytes
-        )
-        saved += layer.boundary_bytes + (0 if checkpointed else layer.intermediate_bytes)
-    # Native ChunkedLossWrapper defaults to 8 token chunks. Each chunk's
-    # float logits can be released before the next chunk.
-    logits = ((tokens + 7) // 8) * g.vocab_size * 4
-    head_gather = head * activation_bytes if shard > 1 else 0
-    forward = max(forward, base + prior_grad + saved + head_gather + logits)
-    grad_params = head_params
-    backward = base + saved + max(prior_grad, (grad_params + shard - 1) // shard * 4) + head_gather + logits
-    for layer in reversed(layers):
-        grad_params += layer.params
-        live_grads = max(prior_grad, (grad_params + shard - 1) // shard * 4)
-        backward = max(backward, base + live_grads + saved + gathered(layer) + layer.workspace_bytes)
-        saved -= layer.boundary_bytes + (0 if checkpointed else layer.intermediate_bytes)
-    optimizer = base + gradients
-    return {
-        "parameters_global": params,
-        "resident_parameter_bytes": weights,
-        "adam_moments_bytes": adam_moments,
-        "gradient_bytes_when_full": gradients,
-        "router_table_bytes": buffers,
-        "forward_peak_bytes": forward,
-        "backward_peak_bytes": backward,
-        "optimizer_peak_bytes": optimizer,
-        "peak_bytes_per_rank": max(forward, backward, optimizer),
-    }
-
-
-def analyze(config: Mapping[str, object]) -> dict[str, object]:
-    """Estimate useful training matrix FLOPs and per-rank logical HBM from native settings."""
+def _parse(config: Mapping[str, object]) -> SimulationConfig:
     # The supported subset is explicit: fields affecting retention, sharding, or
     # the operator implementation must never silently use baseline assumptions.
     defaults = SimulationConfig()
@@ -218,6 +36,9 @@ def analyze(config: Mapping[str, object]) -> dict[str, object]:
         "data_parallel_replicate_degree",
         "data_parallel_shard_degree",
         "expert_parallel_degree",
+        "tensor_parallel_degree",
+        "context_parallel_degree",
+        "pipeline_parallel_degree",
         "local_batch_size",
         "global_batch_size",
         "seq_len",
@@ -234,75 +55,127 @@ def analyze(config: Mapping[str, object]) -> dict[str, object]:
     known = {f.name for f in fields(defaults)}
     for key, value in config.items():
         if key not in known or (key not in allowed and value != getattr(defaults, key)):
-            raise ValueError(f"Unsupported setting for static DeepSeek V4 training: {key}={value!r}")
+            raise ValueError(f"Unsupported setting for static training: {key}={value!r}")
     options = dict(config)
+    if not isinstance(options.get("config", defaults.config), str):
+        raise ValueError("config must be a preset name")
     changes = options.get("model_overrides")
     if changes is not None:
         if not isinstance(changes, dict) or not isinstance(changes.get("moe_args", {}), dict):
             raise ValueError("model_overrides and its moe_args must be tables")
+        ratios = changes.get("compress_ratios")
+        if ratios is not None and (
+            not isinstance(ratios, (list, tuple)) or any(type(ratio) is not int for ratio in ratios)
+        ):
+            raise ValueError("model_overrides.compress_ratios must be an integer array")
         nested = dict(changes)
         try:
             options["model_overrides"] = ModelOverrides(moe_args=MoEOverrides(**nested.pop("moe_args", {})), **nested)
         except TypeError as exc:
             raise ValueError(f"Invalid model_overrides: {exc}") from exc
     s = SimulationConfig(**options)  # type: ignore[arg-type]
-    s.validate()
     if s.optimizer_name not in (None, "AdamW"):
-        raise ValueError("Static DeepSeek V4 training supports AdamW")
+        raise ValueError("Static training supports AdamW")
     if s.training_dtype not in (None, "float32"):
         raise ValueError("Static training accounts for FP32 persistent parameters and gradients")
-    g = _geometry(s.config, s.model_overrides)
-    if g.num_experts % s.expert_parallel_degree:
-        raise ValueError("Routed experts must divide evenly across the expert parallel ranks")
-    batch = s.local_batch_size or 1
-    dp = s.world_size  # TP, PP and CP are 1 in the supported training layout.
-    shard = dp // s.data_parallel_replicate_degree
-    global_batch = s.global_batch_size or batch * dp
-    if global_batch % (batch * dp):
-        raise ValueError("global_batch_size must be a multiple of local_batch_size * data_parallel_degree")
-    ga = global_batch // (batch * dp)
-    tokens = s.seq_len * batch
-    element_bytes = 4 if s.mixed_precision_param == "float32" else 2
-    unique = {r: _layer(g, r, batch, s.seq_len, element_bytes) for r in set(g.compress_ratios)}
-    layers = [unique[r] for r in g.compress_ratios]
-    parts: Counter[str] = Counter()
-    for layer in layers:
-        parts.update(layer.forward)
-    block_flops = parts.total()
-    parts["lm_head_and_hc_head"] = 2 * tokens * (g.dim * g.vocab_size + g.hc_mult**2 * g.dim)
-    fwd = parts.total()
-    replay_min = block_flops if s.activation_checkpoint_mode == "full" else 0
-    replay_max = 0 if s.activation_checkpoint_mode == "none" else block_flops
-    mem_max = _memory(layers, g, s, tokens, ga, shard, 4, element_bytes, s.activation_checkpoint_mode == "full")
-    mem_min = _memory(layers, g, s, tokens, ga, shard, 4, element_bytes, s.activation_checkpoint_mode != "none")
+    return s
+
+
+Source = Literal["auto", "config", "meta"]
+
+
+def _structure(s: SimulationConfig, source: Source) -> ModelStructure:
+    s = stage_config(s)
+    if source == "auto":
+        source = "meta" if s.config.startswith("deepseek_v4_1_") or s.config == "deepseek_v4_pro_20t" else "config"
+    if source == "config":
+        g = from_config(s.config, s.model_overrides, ep=s.expert_parallel_degree)
+        if g.dsa:
+            return replace(g, loss_chunks=gcd(g.loss_chunks, s.seq_len // s.context_parallel_degree))
+        return g
+    if source == "meta":
+        return from_meta(s)
+    raise ValueError("source must be auto, config or meta")
+
+
+def describe(config: Mapping[str, object], *, source: Source = "auto") -> ModelStructure:
+    """Return the tensor-free structure for inspecting layer ownership and projection sizes."""
+    return _structure(_parse(config), source)
+
+
+def analyze(
+    config: Mapping[str, object], *, source: Source = "auto", engram_unique_fraction: float = 1.0
+) -> dict[str, object]:
+    """Analyze one training step using native declarations or a constructor-only Meta traversal."""
+    s = _parse(config)
+    if type(engram_unique_fraction) not in (float, int) or not 0 < engram_unique_fraction <= 1:
+        raise ValueError("engram_unique_fraction must be in (0, 1]")
+    g = _structure(s, source)
+    report = distributed(s, g, engram_unique_fraction)
+    features: Counter[str] = Counter()
+    for block in g.layers:
+        features[block.attention.kind] += 1
+        features["moe" if block.experts else "dense_ffn"] += 1
+    specs = [block.attention for block in g.layers]
+    features["indexer"] = sum(a.owns_index for a in specs)
+    ratios = {} if g.dsa else dict(sorted(Counter(a.ratio for a in specs).items()))
+    chunks_note = f"{g.loss_chunks or 1} loss chunks"
+    if not g.dsa:
+        features["mhc"] = sum(bool(block.matrices.mhc) for block in g.layers)
+        features["hash_routing"] = sum(bool(block.hash_table_bytes) for block in g.layers)
+    if g.dsa or g.hierarchical:
+        features["index_reuse"] = sum(a.mode == "reuse" for a in specs)
+    if g.hierarchical:
+        features["kv_sources"] = sum(a.kv_source == i for i, a in enumerate(specs))
+        features["kv_reuse"] = sum(a.kv_source is not None for a in specs) - features["kv_sources"]
+        features["index_full"] = sum(a.mode == "full" for a in specs)
+        features["index_reindex"] = sum(a.mode == "reindex" for a in specs)
+        features["engram"] = sum(bool(block.host_params) for block in g.layers)
+        backward_note = (
+            "Backward approximates twice forward except for detached index projections (dW only) "
+            "and selected Q/K gradients. Host Engram weights and SparseAdam moments are separate from device peaks. "
+            "Excludes sparse host gradients. AscInnerIndexer scores all visible candidates. "
+            "Recipe-limited candidate counts and scores are diagnostic only."
+        )
+    elif g.dsa:
+        backward_note = (
+            "Backward approximates two matrix products per forward product except for the detached indexer. "
+            "It counts index projection weight gradients and selected-slot KL teacher/student scores and Q/K gradients."
+        )
+    else:
+        backward_note = (
+            "V4 indexer projections (including the index compressor) only compute weight gradients. "
+            "Q/K gradients use selected positions only."
+        )
     return {
         "scene": "training",
         "model": s.config,
-        "q_shape_bshd_per_rank": [batch, s.seq_len, g.n_heads, g.head_dim],
-        "shared_kv_shape_bshd_per_rank": [batch, s.seq_len, 1, g.head_dim],
-        "layer_counts_by_compression_ratio": dict(sorted(Counter(g.compress_ratios).items())),
-        "global_batch_size": global_batch,
-        "gradient_accumulation": ga,
-        "compute": {
-            "unit": "FLOPs",
-            "forward_components_per_rank_microbatch": dict(parts),
-            "forward_per_rank_microbatch": fwd,
-            "backward_per_rank_microbatch_estimate": 2 * fwd,
-            "recompute_per_rank_microbatch_range": [replay_min, replay_max],
-            "step_global_range": [(3 * fwd + value) * ga * dp for value in (replay_min, replay_max)],
-        },
-        "memory": {
-            **mem_max,
-            "peak_bytes_per_rank_range": [mem_min["peak_bytes_per_rank"], mem_max["peak_bytes_per_rank"]],
-        },
+        "layer_counts_by_compression_ratio": ratios,
+        "layers_by_feature": dict(features),
+        **report,
         "assumptions": [
+            "Per-rank fields select logical_rank. Global FLOPs include replicated arithmetic. "
+            "Rank groups assume balanced routing and contiguous CP slabs.",
+            "PP is analytical only: contiguous balanced layers, embedding first, loss last. "
+            "No native PP execution or replay is implied.",
+            "Communication counts logical off-rank sends, excluding self. Ring collectives, balanced EP, "
+            "gradient sync per backward or once per PP schedule, and gathers per native reshard policy. "
+            "Excludes protocol metadata, minor reductions and host-device transfers. "
+            "Engram uses an estimated unique fraction for host rows and sparse gradient synchronization.",
+            "Memory access counts weight passes, retained activation reads/writes, gradient writes and AdamW state IO. "
+            "Excludes cache effects, communication and intermediate kernel IO.",
             "One causal document per sequence. Useful MAC=2 FLOPs. MoE routing is balanced across ranks.",
-            "Backward matrix FLOPs approximated as twice forward. Excludes softmax/norm/RoPE/Sinkhorn, "
+            f"{backward_note} Excludes softmax/norm/RoPE/Sinkhorn, "
             "elementwise, optimizer, communication and fused-kernel internal recompute.",
+            "execution_matrix_step adds one QK reconstruction per attention backward and fixed Hadamard rotations "
+            "including replay. Selected Q/K gradients are already counted in useful work. "
+            "vector_operations separately estimates residual/attention RMSNorm, main attention softmax, "
+            "main Q/K and output RoPE, and SwiGLU. Special functions count as one scalar operation.",
             "Selective checkpointing range spans retaining layer intermediates through whole-block replay; "
             "reported peak uses the higher storage scenario.",
             "Per-rank major-tensor estimate with FP32 parameters/gradients/AdamW moments, fused sparse attention, "
-            "one gathered unit, 8 token chunks for loss and one active microbatch. Excludes allocator reserve, "
-            "kernel-specific scratch, communication staging, cast temporaries and prefetch overlap.",
+            f"gathered units per reshard policy, {chunks_note} and non-interleaved 1F1B. "
+            "One-unit prefetch, padded FSDP storage, backward workspaces and reduction/cast buffers are estimates. "
+            "Excludes allocator reserve, opaque kernel scratch and extra asynchronous overlap.",
         ],
     }

@@ -144,6 +144,25 @@ def _opm_features(
     )
 
 
+def _host_transfer_estimate(
+    raw: str,
+    inputs: list[TensorMeta],
+    outputs: list[TensorMeta],
+) -> CostEstimate | None:
+    """Record directional device-visible transfer bytes without inventing link time."""
+    normalized = raw.removesuffix(".default")
+    if normalized.endswith("_h2d"):
+        tensors = inputs[:1]
+    elif normalized.endswith("_d2h"):
+        tensors = outputs[:1]
+    else:
+        return None
+    traffic = _traffic(tensors)
+    if not traffic:
+        return None
+    return CostEstimate(traffic_bytes=traffic)
+
+
 def _routed_cost(
     canonical: str,
     raw: str,
@@ -462,6 +481,9 @@ def compute_cost(
     attributes (schema scalars of virtual fusions).
     """
     estimate: CostEstimate | None = None
+    transfer = _host_transfer_estimate(raw_op_type or "", inputs, outputs)
+    if transfer is not None:
+        return transfer
     handler = _HANDLERS.get(op_type)
     if handler is not None:
         try:

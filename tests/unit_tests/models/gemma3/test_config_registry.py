@@ -18,6 +18,7 @@ from torchtitan.distributed import ParallelDims
 from torchtitan.hf_datasets.text_datasets import ChatDataLoader
 from torchtitan.protocols.module import Module
 from torchtitan.trainer import Trainer
+pytest.importorskip("transformers")
 from transformers import Gemma3TextConfig as HFTextConfig
 
 from torchtitan_npu.models.gemma3 import (

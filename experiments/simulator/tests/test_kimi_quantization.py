@@ -6,6 +6,7 @@
 """Native MXFP8 Kimi expert capture keeps SiTU and all gradient paths."""
 
 import pytest
+
 from torchtitan_simulator.config import SimulationConfig
 from torchtitan_simulator.runner import simulate
 from torchtitan_simulator.validation import validate_workload

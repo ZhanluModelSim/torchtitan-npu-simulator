@@ -36,7 +36,7 @@ from torchtitan_npu.patches.torchtitan.models.common.aux_loss import (
 )
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
-from .geometry import DsaBuildOptions, DsaGeometry
+from .geometry import DsaBuildOptions, DsaGeometry, dsa_preset
 from .model import Attention, DeepSeekV32Model, Indexer, SparseInnerAttention
 from .parallelize import parallelize_deepseek_v3_2
 from .state_dict_adapter import DeepSeekV32StateDictAdapter
@@ -245,38 +245,14 @@ def _671b(
     non_blocking_capacity_factor: float | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV32Model.Config:
-    # https://huggingface.co/deepseek-ai/DeepSeek-V3.2/raw/main/config.json
-    geometry = DsaGeometry(
-        dim=7168,
-        n_layers=61,
-        vocab_size=129280,
-        n_heads=128,
-        n_dense_layers=3,
-        inter_dim=18432,
-        moe_inter_dim=2048,
-        q_lora_rank=1536,
-        kv_lora_rank=512,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        index_n_heads=64,
-        index_head_dim=128,
-        index_topk=2048,
-        num_experts=256,
-        num_shared_experts=1,
-        top_k=8,
-        route_norm=True,
-        route_scale=2.5,
+    geometry, options = dsa_preset(
+        "deepseek_v3_2_671b",
+        moe_comm_backend=moe_comm_backend,
+        non_blocking_capacity_factor=non_blocking_capacity_factor,
     )
     return _build_model_from_geometry(
         geometry,
-        options=DsaBuildOptions(
-            moe_comm_backend=moe_comm_backend,
-            non_blocking_capacity_factor=non_blocking_capacity_factor,
-            router_num_expert_groups=8,
-            router_num_limited_groups=4,
-            rms_norm_eps=1e-6,
-        ),
+        options=options,
         rope=_yarn_rope(geometry, max_seq_len=163840),
         num_mtp_layers=num_mtp_layers,
     )
@@ -287,35 +263,14 @@ def _smoke(
     non_blocking_capacity_factor: float | None = None,
     num_mtp_layers: int = 0,
 ) -> DeepSeekV32Model.Config:
-    geometry = DsaGeometry(
-        dim=64,
-        n_layers=2,
-        vocab_size=2048,
-        n_heads=4,
-        n_dense_layers=1,
-        inter_dim=128,
-        moe_inter_dim=32,
-        q_lora_rank=32,
-        kv_lora_rank=16,
-        qk_nope_head_dim=16,
-        qk_rope_head_dim=8,
-        v_head_dim=16,
-        index_n_heads=4,
-        index_head_dim=16,
-        index_topk=16,
-        num_experts=8,
-        num_shared_experts=1,
-        top_k=2,
-        route_norm=True,
-        route_scale=2.5,
+    geometry, options = dsa_preset(
+        "deepseek_v3_2_smoke",
+        moe_comm_backend=moe_comm_backend,
+        non_blocking_capacity_factor=non_blocking_capacity_factor,
     )
     return _build_model_from_geometry(
         geometry,
-        options=DsaBuildOptions(
-            moe_comm_backend=moe_comm_backend,
-            non_blocking_capacity_factor=non_blocking_capacity_factor,
-            rms_norm_eps=1e-6,
-        ),
+        options=options,
         rope=ComplexRoPE.Config(dim=geometry.qk_rope_head_dim, max_seq_len=64, theta=10000.0),
         num_mtp_layers=num_mtp_layers,
     )

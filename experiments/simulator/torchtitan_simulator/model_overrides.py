@@ -212,6 +212,8 @@ def describe_geometry(trainer, *, num_mtp_modules: int) -> _Geometry:
     model = trainer.model_spec.model
     if type(model) is not DeepSeekV4Model.Config:
         raise ValueError("Geometry overrides require an unconverted native DeepSeekV4Model.Config")
+    if model.window_size is None:
+        raise ValueError("Native V4 geometry requires a sliding window size")
     layer = model.layers[0]
     attention = layer.attention
     compressed = next((item.attention for item in model.layers if item.attention.compress_ratio > 1), None)
@@ -291,15 +293,19 @@ def resolve_geometry_overrides(base: dict, overrides: ModelOverrides) -> dict:
     return values
 
 
+def dsa_geometry_changes(overrides: ModelOverrides, defaults: dict, *, model_name: str) -> dict:
+    """Normalize native and static DSA overrides against the same supported fields."""
+    changes, moe_changes = _supported_changes(overrides, _model_override_defaults(defaults), model_name=model_name)
+    return {**changes, **moe_changes}
+
+
 def apply_model_overrides(trainer, overrides: ModelOverrides, *, num_mtp_modules: int):
     model_spec = trainer.model_spec
     if model_spec.name in _DSA_FAMILIES:
         from torchtitan_npu.models.deepseek_v3_2.mtp import DsaMTPLoss
 
-        defaults = describe_model_override_defaults(trainer, num_mtp_modules=num_mtp_modules)
-        assert defaults is not None, "Registered DSA preset must provide native geometry"
-        changes, moe_changes = _supported_changes(overrides, defaults, model_name=model_spec.name)
-        rebuilt = model_spec.model.rebuild_geometry(**changes, **moe_changes)
+        changes = dsa_geometry_changes(overrides, asdict(model_spec.model.geometry), model_name=model_spec.name)
+        rebuilt = model_spec.model.rebuild_geometry(**changes)
         trainer.model_spec = replace(model_spec, model=rebuilt)
         loss = trainer.loss if isinstance(trainer.loss, DsaMTPLoss.Config) else trainer.loss.loss_fn
         loss.global_vocab_size = rebuilt.vocab_size

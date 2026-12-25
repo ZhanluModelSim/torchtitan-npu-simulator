@@ -772,6 +772,29 @@ def _deepseek_v4_pro(
     )
 
 
+def _deepseek_v4_pro_16l4e(
+    moe_comm_backend: str = "standard",
+    non_blocking_capacity_factor: float | None = None,
+    *,
+    num_mtp_layers: int = 0,
+) -> DeepSeekV4Model.Config:
+    return _make_v4_config(
+        **_preset_geometry("deepseek_v4_pro_16layers_4experts"),
+        norm_eps=1e-6,
+        route_norm=True,
+        route_scale=1.5,
+        load_balance_coeff=1e-3,
+        sinkhorn_iters=20,
+        hc_eps=1e-6,
+        max_seq_len=4096 * 4,
+        compress_rope_theta=40000.0,
+        original_seq_len=65536,
+        moe_comm_backend=moe_comm_backend,
+        non_blocking_capacity_factor=non_blocking_capacity_factor,
+        num_mtp_layers=num_mtp_layers,
+    )
+
+
 deepseek_v4_configs = {
     "debugmodel": _debugmodel,
     "deepseek_v4_flash": _deepseek_v4_flash,
@@ -780,6 +803,7 @@ deepseek_v4_configs = {
         num_experts=16,
     ),
     "deepseek_v4_pro": _deepseek_v4_pro,
+    "deepseek_v4_pro_16layers_4experts": _deepseek_v4_pro_16l4e,
     "deepseek_v4_pro_61layers_32experts": partial(
         _deepseek_v4_pro,
         num_experts=32,
