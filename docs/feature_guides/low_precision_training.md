@@ -26,13 +26,14 @@ Block FP8 的二维 block 路径中，两组 scale 分别覆盖最后一维和�
 
 `--extension.quantization.recipe` 决定匹配模块的量化方式：
 
-| recipe | attention linear 和 shared expert | routed grouped experts |
+| recipe | attention linear、shared expert（含 MTP 层）和 MTP 的 `e_proj` / `h_proj` | routed grouped experts |
 | --- | --- | --- |
 | `all_mxfp8` | MXFP8 | MXFP8 |
+| `all_hif8` | HiF8 | HiF8 |
 | `mix` | MXFP8 | Block FP8 |
 | `all_block_fp8` | Block FP8 | Block FP8 |
 
-recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。
+recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（`mtp_layers.N`）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 `e_proj` / `h_proj` 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。
 
 `W4A8_MXFP` 和 `W8A8_MXFP8` 仅用于 Qwen3.5 dense 模型。两者匹配 full-attention、DeltaNet 和 dense FFN 投影，但保留 DeltaNet 门控投影 `in_proj_a`、`in_proj_b` 为 BF16，以避免窄 FSDP shard 进入 Block FP8 预量化路径；不支持 Qwen3.5 MoE 模型，也不量化 routed/shared experts、router、视觉编码器、embedding、LM head、norm 或 conv。两者的激活均使用 MXFP8，`W8A8_MXFP8` 权重直接使用 Block FP8，等价于 `all_block_fp8` 的 dense 权重量化方式；`W4A8_MXFP` 权重先经过 MXFP4 fake quant，再反量化到 Block FP8 参与计算。`W4A8_MXFP` 不需要同时设置 `--extension.quantization.enable-mxfp4-qat`；`--extension.quantization.dst-type-max` 仅影响 `W4A8_MXFP` 的 MXFP4 量化目标域最大值。
 
@@ -265,7 +266,7 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 --extension.quantization.enable-fsdp-prequantize
 ```
 
-哪些权重保留预量化由 `--extension.quantization.fsdp-prequantize-fqns` 白名单控制：未设置时使用 recipe 默认白名单（全部 Block FP8 投影），显式空表与开关同开在配置校验时报 `ValueError`。白名单命中后，退出路径分为两类，行为刻意不同：
+哪些权重保留预量化由 `--extension.quantization.fsdp-prequantize-fqns` 白名单控制：未设置时使用 recipe 默认白名单（全部 Block FP8 投影，含 MTP 的 `e_proj` / `h_proj`），显式空表与开关同开在配置校验时报 `ValueError`。白名单命中后，退出路径分为两类，行为刻意不同：
 
 - **结构性 no-op（回退，不报错）**：本地存储未分配（反向重建阶段）时回退为高精度通信加运行时量化，这是并行拓扑决定的正常路径，不是错误。mesh size 1（如 EP 占满全部卡、EFSDP=1 的 MoE）时走另一条路径：不发生 all-gather，pre-all-gather 返回空 payload，post-all-gather 直接按 `fsdp_prequantize_dtype` 量化本地整权重——白名单命中不会报错，配置仍被真实执行，但没有通信收益，只会以提前量化抬高峰值显存。
 - **对齐失败（报错，不回退）**：`fsdp_prequantize_dtype=fp8` 时，本地分片的**倒数两维**都须为 `block_size×2`（默认 32×2=64）的倍数；`mxfp4` 只检查**末维**是否为其 `block_size×2` 的倍数。不满足时抛 `RuntimeError` 立即终止，报错信息只包含本地分片形状与 `fsdp_prequantize_dtype`，不给出全局形状、mesh size，也不附带修复建议，需自行对照下面的判定式定位 FQN。按专家轴分片（Shard(0)）的 3D 专家权重末两维保持完整，只要这两维本身满足对齐即可通过（dim0 不均分时自动 pad 到最大分片、通信后 trim 还原）。静默回退会让训练行为偏离配置，因此对齐失败是硬错误。
@@ -323,7 +324,7 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 | `dst-type-max` | `0.0` | 用于 MXFP4 量化的目标类型最大值，可取值 0.0, 6.0-12.0 |
 | `enable-fsdp-prequantize` | `False` | 启用 FSDP 参数 all-gather 前预量化 |
 | `fsdp-prequantize-dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT。DeepSeek `all_block_fp8` 与 Qwen3.5 `W4A8_MXFP`/`W8A8_MXFP8`/`W4A8_W8A8_MIX` 中的 dense 权重仍使用 FP8 通信；Qwen3.5 dense recipe 选择 `mxfp4` 时直接报错，启用范围由白名单决定 |
-| `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（全部 Block FP8 投影），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
+| `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（全部 Block FP8 投影，含 MTP 的 `e_proj` / `h_proj`），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
 | `w4a8-fqns` | `None` | 仅 `W4A8_W8A8_MIX` 使用的 W4A8 配置树 FQN 后缀，未设置时使用 dense FFN 默认集合，空字符串表示不选择 W4A8 权重 |
 | `w8a8-fqns` | `None` | 仅 `W4A8_W8A8_MIX` 使用的 W8A8 配置树 FQN 后缀，未设置时使用 attention 与 DeltaNet 默认集合，空字符串表示不选择 W8A8 权重 |
 | `hif8-scale-interval` | `1` | HiF8 延迟张量缩放（DTS）窗口长度，单位为 optimizer step。`1` 为现算现用的 current scaling；大于 `1` 则每窗口刷新一次标度，并跨 rank MAX-all-reduce。仅 `all_hif8` recipe 可用；`deepseek_v4_flash_8p_cpt_4k_a5_hif8_dts.sh` 默认传 `20` |

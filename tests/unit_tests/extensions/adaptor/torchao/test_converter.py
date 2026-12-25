@@ -1240,6 +1240,33 @@ def test_apply_quantization_converter_groups_converter_logs_across_layers(conver
     assert any("model_spec.model.layers.0.attention.wq_a " in msg for msg in debug_converter)
 
 
+@pytest.mark.parametrize("recipe", ["all_mxfp8", "all_hif8", "mix", "all_block_fp8"])
+def test_v4_mtp_projections_join_the_dense_quantization_scope(converter_module, recipe):
+    """``e_proj``/``h_proj`` are MTP-specific: only ``_MTP_PROJECTIONS`` brings them under the dense filter.
+
+    The MTP block's attention and shared experts are already covered by the backbone suffixes;
+    the two projections must end up with the same quantized wrapper and swap config as them.
+    """
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.deepseek_v4 import model_registry
+
+    converted = converter_module.apply_quantization_converter(
+        model_registry("debugmodel", num_mtp_layers=1),
+        QuantizationExtensionConfig(enable_quantized_training=True, recipe=recipe),
+        model_compile_enabled=False,
+    )
+    nodes = {fqn: node for fqn, node, _, _ in converted.model.traverse(converter_module.Linear.Config)}
+
+    backbone = nodes["layers.0.attention.wq_a"]
+    assert getattr(backbone, "_torchao_npu_config", None) is not None, recipe
+    for fqn in ("mtp_layers.0.e_proj", "mtp_layers.0.h_proj"):
+        assert fqn in nodes, f"{recipe}: {fqn} missing from the debugmodel"
+        assert type(nodes[fqn]) is type(backbone), f"{recipe}: {fqn} was not replaced by the quantized wrapper"
+        assert type(nodes[fqn]._torchao_npu_config.weight_config) is type(backbone._torchao_npu_config.weight_config), (
+            f"{recipe}: {fqn} does not share the dense scope's weight quantization"
+        )
+
+
 def test_selective_ac_save_op_hooks_deduplicate_repeated_logs(converter_module, monkeypatch, caplog):
     from torchtitan.distributed import activation_checkpoint as ac
 

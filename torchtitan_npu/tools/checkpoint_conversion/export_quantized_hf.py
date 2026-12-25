@@ -58,7 +58,8 @@ logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 # Logical-side weight filters (``to_hf`` output names; see
-# ``DeepSeekV4StateDictAdapter.from_hf_map``).
+# ``DeepSeekV4StateDictAdapter.from_hf_map``).  Suffix matches reach the MTP
+# depth too: ``to_hf`` names it ``mtp.N.*`` around the same block projections.
 _DENSE_WEIGHT_SUFFIXES = (
     ".attn.wq_a.weight",
     ".attn.wq_b.weight",
@@ -69,6 +70,9 @@ _DENSE_WEIGHT_SUFFIXES = (
     ".ffn.shared_experts.w1.weight",
     ".ffn.shared_experts.w2.weight",
     ".ffn.shared_experts.w3.weight",
+    # MTP-only projections (the training-side ``_MTP_PROJECTIONS``).
+    ".e_proj.weight",
+    ".h_proj.weight",
     # DeepSeek-V4.1 only (the training-side ``_DENSE`` also carries
     # ``.engram.gate.wkv``); DeepSeek-V4 and V3.2 have no Engram tensors, so the
     # suffix matches nothing there.
@@ -89,7 +93,9 @@ _QWEN35_DENSE_WEIGHT_SUFFIXES = (
     ".mlp.down_proj.weight",
 )
 _QWEN35_HF_PREFIXES = ("model.language_model.",)
-_ENGRAM_WEIGHT_SUFFIXES = (".engram.wkv.weight",)
+# Weights whose ``to_hf`` name already is their in-memory name: the Engram gate and MTP's
+# own projections, which sit at the top level like every HF format spells ``mtp.N``.
+_SELF_NAMED_WEIGHT_SUFFIXES = (".engram.wkv.weight", ".e_proj.weight", ".h_proj.weight")
 _ROUTED_WEIGHT_PATTERN = r".*\.ffn\.experts\.\d+\.w[123]\.weight"
 
 # The converter's own recipe list also carries all_hif8, which this tool cannot export.
@@ -285,7 +291,11 @@ def quantize_state_dict(hf_state_dict, plan, *, device: str):
     return out, quantized
 
 
-# Dense renames logical ``layers.N.*`` -> HF ``model.layers.N.*``; inverse of ``_HF_TO_LOGICAL`` (``ao_hf_storage.py``).
+# Dense renames, logical -> in-memory names; inverse of ``_HF_TO_LOGICAL`` (``ao_hf_storage.py``).
+# The backbone goes under ``model.`` (``layers.N.*`` -> ``model.layers.N.*``).  The MTP depth sits
+# beside ``model.*`` without the prefix, the way the BF16 export and the official release spell it,
+# so ``mtp.N.*`` keeps its depth and only takes the same suffix.  MTP's own ``e_proj`` / ``h_proj``
+# and the Engram weights already carry their in-memory name (``_SELF_NAMED_WEIGHT_SUFFIXES``).
 # Routed experts merge separately (``_to_in_memory_layout``).
 _LOGICAL_TO_HF = (
     (r"^(layers\.\d+)\.attn\.wq_a\.weight$", r"model.\1.self_attn.q_a_proj.weight"),
@@ -293,15 +303,27 @@ _LOGICAL_TO_HF = (
     (r"^(layers\.\d+)\.attn\.wkv\.weight$", r"model.\1.self_attn.kv_proj.weight"),
     (r"^(layers\.\d+)\.attn\.wo_a\.weight$", r"model.\1.self_attn.o_a_proj.weight"),
     (r"^(layers\.\d+)\.attn\.wo_b\.weight$", r"model.\1.self_attn.o_b_proj.weight"),
-    (
-        r"^(layers\.\d+)\.attn\.indexer\.wq_b\.weight$",
-        r"model.\1.self_attn.compressor.indexer.q_b_proj.weight",
-    ),
+    (r"^(layers\.\d+)\.attn\.indexer\.wq_b\.weight$", r"model.\1.self_attn.compressor.indexer.q_b_proj.weight"),
     (r"^(layers\.\d+)\.ffn\.shared_experts\.w1\.weight$", r"model.\1.mlp.shared_experts.gate_proj.weight"),
     (r"^(layers\.\d+)\.ffn\.shared_experts\.w2\.weight$", r"model.\1.mlp.shared_experts.down_proj.weight"),
     (r"^(layers\.\d+)\.ffn\.shared_experts\.w3\.weight$", r"model.\1.mlp.shared_experts.up_proj.weight"),
+    (r"^(mtp\.\d+)\.attn\.wq_a\.weight$", r"\1.self_attn.q_a_proj.weight"),
+    (r"^(mtp\.\d+)\.attn\.wq_b\.weight$", r"\1.self_attn.q_b_proj.weight"),
+    (r"^(mtp\.\d+)\.attn\.wkv\.weight$", r"\1.self_attn.kv_proj.weight"),
+    (r"^(mtp\.\d+)\.attn\.wo_a\.weight$", r"\1.self_attn.o_a_proj.weight"),
+    (r"^(mtp\.\d+)\.attn\.wo_b\.weight$", r"\1.self_attn.o_b_proj.weight"),
+    (r"^(mtp\.\d+)\.attn\.indexer\.wq_b\.weight$", r"\1.self_attn.compressor.indexer.q_b_proj.weight"),
+    (r"^(mtp\.\d+)\.ffn\.shared_experts\.w1\.weight$", r"\1.mlp.shared_experts.gate_proj.weight"),
+    (r"^(mtp\.\d+)\.ffn\.shared_experts\.w2\.weight$", r"\1.mlp.shared_experts.down_proj.weight"),
+    (r"^(mtp\.\d+)\.ffn\.shared_experts\.w3\.weight$", r"\1.mlp.shared_experts.up_proj.weight"),
 )
-_EXPERT_FQN_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.w([123])\.weight$")
+# Group 1 is the depth (``layers.N`` or ``mtp.N``); a merged key is ``_in_memory_depth(depth)`` + suffix.
+_EXPERT_FQN_RE = re.compile(r"^((?:layers|mtp)\.\d+)\.ffn\.experts\.(\d+)\.w([123])\.weight$")
+
+
+def _in_memory_depth(depth: str) -> str:
+    """A ``layers.N`` / ``mtp.N`` depth as the in-memory names spell it: only the backbone takes ``model.``."""
+    return f"model.{depth}" if depth.startswith("layers.") else depth
 
 
 def _check_expert_attrs_match(reference, candidate) -> None:
@@ -374,7 +396,7 @@ def _merge_routed_experts(hf_state_dict, quantized):
             _check_expert_attrs_match(first, tensor)
 
         if w == "2":
-            key = f"model.layers.{layer}.mlp.experts.down_proj"
+            key = f"{_in_memory_depth(layer)}.mlp.experts.down_proj"
             qdata, scale = _stack_expert_axes(per_expert)
         else:  # w == "1"
             partner = experts.get((layer, "3"))
@@ -382,7 +404,7 @@ def _merge_routed_experts(hf_state_dict, quantized):
                 raise ValueError(f"layer {layer}: cannot merge w1 without a matching w3 for every expert")
             for e in per_expert:
                 _check_expert_attrs_match(first, partner[e])
-            key = f"model.layers.{layer}.mlp.experts.gate_up_proj"
+            key = f"{_in_memory_depth(layer)}.mlp.experts.gate_up_proj"
             qdata, scale = _stack_expert_axes(per_expert, partner)
 
         # Stacking adds a leading expert dim, so re-base quant/pack onto the
@@ -407,10 +429,12 @@ def _to_in_memory_layout(hf_state_dict, quantized_fqns):
     DeepSeek routed experts are merged into the 3D ``experts.gate_up_proj``
     (``w1`` | ``w3``) and ``experts.down_proj``; Qwen3.5's adapter has already
     emitted that HF layout, so its non-quantized experts pass through unchanged.
-    Dense weights are renamed to their in-memory FQNs (the quantized loader
-    rebuilds each param from the metadata under the checkpoint's original key,
-    so these must be the final names). Weights already under their in-memory name
-    — Qwen3.5's adapter output and ``_ENGRAM_WEIGHT_SUFFIXES`` — keep it.
+    Dense weights are renamed to their in-memory FQNs: the
+    backbone under ``model.layers.N.*``, the MTP depth at the top level (``mtp.N.*``)
+    like the BF16 export. The quantized loader rebuilds each param from the metadata
+    under the checkpoint's original key, so these must be the final names. Weights
+    already under their in-memory name — Qwen3.5's adapter output and
+    ``_SELF_NAMED_WEIGHT_SUFFIXES`` — keep it.
     Returns ``(state_dict, final fqn -> applied ParamSwapConfig)``.
     """
     out = {k: v for k, v in hf_state_dict.items() if k not in quantized_fqns}
@@ -426,7 +450,7 @@ def _to_in_memory_layout(hf_state_dict, quantized_fqns):
                 new_quantized[new_key] = swap_config
                 break
         else:
-            passthrough = fqn.endswith(_ENGRAM_WEIGHT_SUFFIXES) or (
+            passthrough = fqn.endswith(_SELF_NAMED_WEIGHT_SUFFIXES) or (
                 fqn.startswith(_QWEN35_HF_PREFIXES) and fqn.endswith(_QWEN35_DENSE_WEIGHT_SUFFIXES)
             )
             if passthrough:
@@ -941,16 +965,26 @@ def _discard_failed_export(output_dir: Path, shard_names: list[str]) -> None:
     )
 
 
-def _build_model_and_adapter(model_name: str, model_flavor: str, hf_assets_path: Path):
-    """Build the model (for state-dict shapes only) with its HF adapter and model config."""
+def _build_model_and_adapter(model_name: str, model_flavor: str, hf_assets_path: Path, num_mtp_layers: int = 0):
+    """Build the model (for state-dict shapes only) with its HF adapter and model config.
+
+    Only DeepSeek-V4 owns MTP depths, and only a model built with the
+    checkpoint's ``--num_mtp_layers`` exports them.
+    """
     from torchtitan.components.checkpoint import ModelWrapper
 
     # ``--model_name`` may be a dotted module path (e.g.
     # torchtitan_npu.models.deepseek_v4) or the short ``llama3`` form used
     # upstream.
     module_name = model_name if "." in model_name else f"torchtitan.models.{model_name}"
+    if num_mtp_layers and module_name != "torchtitan_npu.models.deepseek_v4":
+        raise ValueError(f"--num_mtp_layers {num_mtp_layers}: {module_name} has no MTP depths to export")
     model_module = importlib.import_module(module_name)
-    model_spec = model_module.model_registry(model_flavor)
+    # Only the V4 registry takes ``num_mtp_layers``; V4.1 has no MTP depths.
+    if module_name == "torchtitan_npu.models.deepseek_v4":
+        model_spec = model_module.model_registry(model_flavor, num_mtp_layers=num_mtp_layers)
+    else:
+        model_spec = model_module.model_registry(model_flavor)
     model_config = model_spec.model
     with torch.device("cpu"):
         raw_model = model_config.build()
@@ -998,16 +1032,6 @@ def _reject_recipe_flags_when_replaying(
         "pass --plan_source recipe to rebuild the whole plan from the recipe and re-quantize from the master "
         "weights."
     )
-
-
-def _reject_quantized_mtp_layers(plan: dict[str, Any]) -> None:
-    """Known limitation: the HF in-memory layout (``_LOGICAL_TO_HF`` / ``_EXPERT_FQN_RE``) spells out the
-    main ``layers.N.*`` stack only, so quantized ``mtp.*`` weights have no name to export to."""
-    if mtp := sorted(fqn for fqn in plan if fqn.startswith("mtp.")):
-        raise ValueError(
-            f"the plan quantizes {len(mtp)} MTP-layer weight(s) (e.g. {mtp[0]!r}), but the HF in-memory "
-            "layout defines no names for MTP weights; this export cannot produce that checkpoint."
-        )
 
 
 def _resolve_plan(
@@ -1058,7 +1082,6 @@ def _resolve_plan(
             hf_state_dict, recipe=recipe, enable_mxfp4_qat=enable_mxfp4_qat, dst_type_max=dst_type_max
         )
         desc = f"recipe={recipe} (auto fallback: plain checkpoint)"
-    _reject_quantized_mtp_layers(plan)
     return plan, desc
 
 
@@ -1105,7 +1128,9 @@ def export_quantized_hf(args: argparse.Namespace) -> None:
     if args.recipe is not None:
         _validate_recipe_model(args.recipe, model_name)
 
-    model, sd_adapter, model_config = _build_model_and_adapter(model_name, model_flavor, hf_assets_path)
+    model, sd_adapter, model_config = _build_model_and_adapter(
+        model_name, model_flavor, hf_assets_path, num_mtp_layers=args.num_mtp_layers
+    )
     state_dict = _load_dcp_state_dict(model, input_dir, master_dtype, read_threads)
     logger.info("Loaded DCP checkpoint %s (%d tensors)", input_dir, len(state_dict))
 
@@ -1186,6 +1211,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Model module: short name ('llama3') or dotted path ('torchtitan_npu.models.deepseek_v4').",
     )
     parser.add_argument("--model_flavor", type=str, default="8B")
+    parser.add_argument(
+        "--num_mtp_layers",
+        type=int,
+        default=0,
+        help="MTP depths in the checkpoint (DeepSeek-V4 only); exported only when the model owns them.",
+    )
     parser.add_argument(
         "--plan_source",
         choices=("auto", "dcp", "recipe"),

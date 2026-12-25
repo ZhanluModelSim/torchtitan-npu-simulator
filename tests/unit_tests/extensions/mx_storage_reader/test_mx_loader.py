@@ -151,27 +151,37 @@ def _sample(pattern: str) -> str:
     return pattern.strip("^$").replace(r"\d+", "7").replace("\\", "").replace("(", "").replace(")", "")
 
 
+def _samples(pattern: str) -> list[str]:
+    """``_sample`` for each side of an ``(?:layers|mtp)`` depth group; a single sample without one."""
+    parts = re.split(r"\((?:\?:)?([a-z]+)\|([a-z]+)\)", pattern, maxsplit=1)
+    return [_sample(parts[0])] if len(parts) == 1 else [_sample(parts[0] + side + parts[3]) for side in parts[1:3]]
+
+
 def test_export_reader_rename_tables_are_inverses(ao_module, export_module):
     """The hand-written export/reader rename tables must stay exact inverses; drift strands weights silently."""
     assert len(export_module._LOGICAL_TO_HF) == len(ao_module._HF_TO_LOGICAL)
+    suffixes = set()
     for pattern, replacement in export_module._LOGICAL_TO_HF:
-        logical = _sample(pattern)
-        hf = re.sub(pattern, replacement, logical, count=1)
-        assert hf != logical, f"{pattern!r} does not rename its sample"
-        back = [p.sub(t, hf) for p, t in ao_module._HF_TO_LOGICAL if p.match(hf)]
-        assert back == [logical], f"{hf!r} maps back through {len(back)} reader rules, expected exactly {logical!r}"
+        for logical in _samples(pattern):
+            suffixes.add(logical.removeprefix("layers.7").removeprefix("mtp.7"))
+            hf = re.sub(pattern, replacement, logical, count=1)
+            assert hf != logical, f"{pattern!r} does not rename its sample"
+            back = [p.sub(t, hf) for p, t in ao_module._HF_TO_LOGICAL if p.match(hf)]
+            assert back == [logical], f"{hf!r} maps back through {len(back)} reader rules, expected exactly {logical!r}"
     for pattern, replacement in ao_module._HF_TO_LOGICAL:
-        hf = _sample(pattern.pattern)
-        logical = pattern.sub(replacement, hf)
-        assert logical != hf, f"{pattern.pattern!r} does not rename its sample"
-        back = [re.sub(p, t, logical, count=1) for p, t in export_module._LOGICAL_TO_HF if re.match(p, logical)]
-        assert back == [hf]
+        for hf in _samples(pattern.pattern):
+            logical = pattern.sub(replacement, hf)
+            assert logical != hf, f"{pattern.pattern!r} does not rename its sample"
+            back = [re.sub(p, t, logical, count=1) for p, t in export_module._LOGICAL_TO_HF if re.match(p, logical)]
+            assert back == [hf]
     # The dense-quant recipe filter names the logical side of the table plus the
-    # Engram weights that need no rename; a dense suffix that is neither would be
-    # quantized and then rejected by ``_to_in_memory_layout``, and a rename row
-    # missing from the filter would export unquantized in recipe mode.
-    suffixes = {_sample(p).removeprefix("layers.7") for p, _ in export_module._LOGICAL_TO_HF}
-    assert suffixes | set(export_module._ENGRAM_WEIGHT_SUFFIXES) == set(export_module._DENSE_WEIGHT_SUFFIXES)
+    # weights that need no rename (the Engram gate, MTP's own projections); a dense
+    # suffix that is neither would be quantized and then rejected by
+    # ``_to_in_memory_layout``, and a rename row missing from the filter would
+    # export unquantized in recipe mode.
+    assert (
+        suffixes | set(export_module._SELF_NAMED_WEIGHT_SUFFIXES) == set(export_module._DENSE_WEIGHT_SUFFIXES)
+    )
 
 
 _AO_FQN = "model.layers.0.self_attn.q_a_proj.weight"

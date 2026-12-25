@@ -54,9 +54,10 @@ def _collect_flags(model_config) -> dict[str, bool]:
     return flags
 
 
-def test_default_whitelist_keeps_prequantize_on_all_dense_projections():
-    """fsdp_prequantize_fqns=None resolves to the recipe default whitelist."""
-    spec = model_registry("debugmodel", num_mtp_layers=0)
+@pytest.mark.parametrize("num_mtp_layers", [0, 1])
+def test_default_whitelist_keeps_prequantize_on_all_dense_projections(num_mtp_layers):
+    """fsdp_prequantize_fqns=None resolves to the recipe default whitelist, the MTP projections included."""
+    spec = model_registry("debugmodel", num_mtp_layers=num_mtp_layers)
     quantization = _quantization_config(enable_fsdp_prequantize=True)
 
     converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
@@ -64,6 +65,8 @@ def test_default_whitelist_keeps_prequantize_on_all_dense_projections():
     flags = _collect_flags(converted.model)
     assert flags, "debugmodel must expose quantized Linear nodes"
     assert all(flags.values()), f"default whitelist must enable every dense weight: {flags}"
+    projections = sorted(fqn for fqn in flags if fqn.endswith((".e_proj", ".h_proj")))
+    assert projections == (["mtp_layers.0.e_proj", "mtp_layers.0.h_proj"] if num_mtp_layers else [])
 
 
 def test_user_whitelist_disables_non_whitelisted_weights():
@@ -115,16 +118,18 @@ def test_master_switch_off_leaves_policy_inert():
     assert flags and not any(flags.values()), "disabled master switch must keep every weight off pre-quantize"
 
 
-def test_default_whitelist_covers_every_quantized_projection():
+@pytest.mark.parametrize("num_mtp_layers", [0, 1])
+def test_default_whitelist_covers_every_quantized_projection(num_mtp_layers):
     """The default whitelist must stay in sync with the recipe's quantized set.
 
     Every quantized Linear the converter produces on the real debugmodel tree
     matches a default entry, so a renamed or removed projection surfaces here
     (or as a zero-match error) instead of silently dropping pre-quantize
-    coverage. Matching the config tree — not a literal copy of the constant —
+    coverage. With MTP layers the tree also carries ``mtp_layers.N.*``.
+    Matching the config tree — not a literal copy of the constant —
     is what keeps the whitelist and the recipe in sync.
     """
-    spec = model_registry("debugmodel", num_mtp_layers=0)
+    spec = model_registry("debugmodel", num_mtp_layers=num_mtp_layers)
     quantization = _quantization_config(enable_fsdp_prequantize=True)
     converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
 
