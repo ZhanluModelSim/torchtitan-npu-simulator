@@ -414,6 +414,11 @@ PRESET_FACTORIES = {
     "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
     "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
     "block_diffusion_hybrid_10t_batched": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched",
+    "motvla_tiny": "torchtitan_npu.models.motvla.training.motvla_tiny",
+    "motvla_tiny_grouped": "torchtitan_npu.models.motvla.training.motvla_tiny_grouped",
+    "motvla_student30b": "torchtitan_npu.models.motvla.training.motvla_student30b",
+    "motvla_student300b": "torchtitan_npu.models.motvla.training.motvla_student300b",
+    "motvla_student300b_grouped": "torchtitan_npu.models.motvla.training.motvla_student300b_grouped",
     "kimi_k3_smoketest": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_debugmodel",
     "kimi_k3_full": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_full",
     "kimi_k3_16layer_reduced": "torchtitan_npu.models.kimi_k3.config_registry.kimi_k3_16layer_reduced",
@@ -539,11 +544,12 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "glm5_next",
         "glm5_2",
         "omni100t",
+        "motvla",
     }:
         raise ValueError(
             "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
             "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3, sys2mot, "
-            "glm5_next, glm5_2 and omni100t"
+            "glm5_next, glm5_2, omni100t and motvla"
         )
     if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
@@ -733,11 +739,14 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "block_diffusion": [],
                 "glm5_2": [*_COMMON_OVERRIDES, _GLM52_SPARSE_OVERRIDE],
                 "omni100t": [],
+                "motvla": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
         else simulation.override_imports
     )
+    if trainer.model_spec.name == "motvla" and (simulation.enable_quantized_training or trainer.override.imports):
+        raise ValueError("MotVLA capture does not support quantization or operator overrides")
     if trainer.model_spec.name == "deepseek_v4_1" and target in PRESET_FACTORIES.values():
         ep = simulation.expert_parallel_degree
         num_experts = model.layers[0].moe.num_experts

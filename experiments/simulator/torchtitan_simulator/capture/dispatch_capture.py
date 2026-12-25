@@ -580,6 +580,13 @@ class OpDispatchCapture(TorchDispatchMode):
             offsets = _balanced_group_offsets_from_proof(self._events, args, result)
             if offsets is not None:
                 attrs["group_offsets"] = offsets
+        if str(func) == "aten._grouped_mm.default":
+            from torchtitan_simulator.capture.grouped_matmul import grouped_matmul_attributes
+
+            # Meta tensors carry no data: the MotVLA compat seam retains the
+            # EP-balanced expert sizes on the offsets tensor and the dispatch
+            # promotes them to a node attr the cost model can consume.
+            attrs.update(grouped_matmul_attributes(args, kwargs))
         geometry = _attention_geometry.get()
         if geometry is not None and str(func) == geometry[0]:
             attrs["attention_geometry"] = tuple(sorted(geometry[1].items()))

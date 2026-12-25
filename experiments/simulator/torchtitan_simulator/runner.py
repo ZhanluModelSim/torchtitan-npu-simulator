@@ -326,19 +326,21 @@ def _simulate(simulation, timings: HostTimings):
             from torchtitan_simulator.compat.routing import install_head_parallel_facts
 
             runtime.capabilities.update(install_head_parallel_facts(runtime.patches, model))
-            loss_fn = config.loss.build(compile_config=config.compile)
-            from torchtitan.components.loss import ChunkedLossWrapper
+            prepare_model_inputs = getattr(model, "prepare_simulation_inputs", None)
+            if prepare_model_inputs is None:
+                loss_fn = config.loss.build(compile_config=config.compile)
+                from torchtitan.components.loss import ChunkedLossWrapper
 
-            chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
-            # Upstream chunked wrappers and our model-family losses (e.g.
-            # sys2mot, whose forward drops "hidden" unless _skip_lm_head) both
-            # require the wired head; other upstream losses must stay unwired.
-            if chunked_head or hasattr(loss_fn, "set_lm_head"):
-                loss_fn.set_lm_head(model.lm_head)
-                model._skip_lm_head = True
-            if teacher is not None:
-                loss_fn.set_teacher(teacher)
-                model._distill_capture = True
+                chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
+                # Upstream chunked wrappers and our model-family losses (e.g.
+                # sys2mot, whose forward drops "hidden" unless _skip_lm_head) both
+                # require the wired head; other upstream losses must stay unwired.
+                if chunked_head or hasattr(loss_fn, "set_lm_head"):
+                    loss_fn.set_lm_head(model.lm_head)
+                    model._skip_lm_head = True
+                if teacher is not None:
+                    loss_fn.set_teacher(teacher)
+                    model._distill_capture = True
             from torchtitan_npu.extensions.torchtitan.distributed.flex_shard.planning import collect_planning_timings
 
             with collect_planning_timings() as planning_timings:
@@ -363,6 +365,7 @@ def _simulate(simulation, timings: HostTimings):
             source = torch.arange(batch_size * (seq_len + 1)).reshape(batch_size, seq_len + 1)
             source %= config.model_spec.model.vocab_size
             tokens, labels = source[:, :-1].contiguous(), source[:, 1:].contiguous()
+
             closed_document = config.model_spec.name == "omni100t" and config.loss.closed_document
             if closed_document:
                 from torchtitan_simulator.compat.omni100t import document_labels
@@ -420,13 +423,65 @@ def _simulate(simulation, timings: HostTimings):
             # step registers these as initial-memory inputs, and a stride-0
             # view's underlying storage would misreport the loaded input bytes.
             teacher_loss_inputs: dict[str, torch.Tensor] = {}
-            if getattr(config.loss, "distill_offline", False):
-                teacher_loss_inputs["teacher_logits"] = torch.zeros(
-                    (batch_size, seq_len, config.model_spec.model.vocab_size), dtype=torch.float32, device="meta"
+            if prepare_model_inputs is not None:
+                inputs, labels, valid_tokens = prepare_model_inputs(tokens, labels)
+            else:
+                closed_document = config.model_spec.name == "omni100t" and config.loss.closed_document
+                if closed_document:
+                    from torchtitan_simulator.compat.omni100t import document_labels
+
+                    labels = document_labels(tokens)
+                valid_tokens = int((labels != -100).sum().item())
+                positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
+                cp_mesh = dims.get_optional_mesh("cp")
+                host_splits = []
+                if cp_mesh is not None:
+                    from torch.distributed.device_mesh import DeviceMesh
+
+                    if config.model_spec.name == "deepseek_v4":
+                        from torchtitan_simulator.compat.cp_exchange import observe_deepseek_v4_cp_exchange
+
+                        host_splits = observe_deepseek_v4_cp_exchange(runtime.patches)
+
+                    # Plan construction is pure host math. Retain the same group,
+                    # coordinates and native CP planner while keeping its scalar
+                    # geometry readable before transferring metadata to Meta.
+                    cp_mesh = DeviceMesh.from_group(
+                        cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                    )
+                tokens, labels, kwargs = model.build_attention_masks(
+                    tokens,
+                    labels,
+                    {"positions": positions},
+                    cp_mesh=cp_mesh,
+                    load_balancer_type=config.parallelism.context_parallel_load_balancer,
                 )
-                teacher_loss_inputs["teacher_hidden"] = torch.zeros(
-                    (batch_size, seq_len, config.model_spec.model.dim), dtype=torch.float32, device="meta"
+                tokens, labels, kwargs = model.build_attention_masks(
+                    tokens,
+                    labels,
+                    {"positions": positions},
+                    cp_mesh=cp_mesh,
+                    load_balancer_type=config.parallelism.context_parallel_load_balancer,
                 )
+                inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs, host_splits=host_splits)}
+                labels = labels.to("meta")
+                # Offline distillation consumes the teacher's precomputed outputs as
+                # explicit loss inputs. The runner supplies deterministic stand-ins
+                # shaped to the student side; building them HERE keeps the
+                # synthesis outside the captured graph, so the step matches a real
+                # offline training step (KD/hidden math on loaded tensors only).
+                # Full contiguous Meta storages -- NOT stride-0 expand views: the
+                # step registers these as initial-memory inputs, and a stride-0
+                # view's underlying storage would misreport the loaded input bytes.
+                if getattr(config.loss, "distill_offline", False):
+                    teacher_loss_inputs["teacher_logits"] = torch.zeros(
+                        (batch_size, seq_len, config.model_spec.model.vocab_size),
+                        dtype=torch.float32,
+                        device="meta",
+                    )
+                    teacher_loss_inputs["teacher_hidden"] = torch.zeros(
+                        (batch_size, seq_len, config.model_spec.model.dim), dtype=torch.float32, device="meta"
+                    )
             declare_inactive = getattr(model, "inactive_gradient_parameters", None)
             inactive_parameters = declare_inactive(seq_len) if declare_inactive is not None else ()
             gradient_manifest = {}
@@ -453,13 +508,19 @@ def _simulate(simulation, timings: HostTimings):
                             )
                         else:
                             predictions = model(**input_dict)
-                        loss, _ = loss_fn(
-                            predictions,
-                            labels,
-                            global_valid_tokens,
-                            positions=input_dict["positions"],
-                            **teacher_loss_inputs,
-                        )
+                        if prepare_model_inputs is None:
+                            loss, _ = loss_fn(
+                                predictions,
+                                labels,
+                                global_valid_tokens,
+                                positions=input_dict["positions"],
+                                **teacher_loss_inputs,
+                            )
+                        else:
+                            # MotVLA-style models return the loss from their own
+                            # forward; prepare_simulation_inputs replaced the
+                            # synthetic batch above.
+                            loss = predictions
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
                 manifest, exemptions = _gradient_manifest(model, inactive_parameters=expected_inactive)
@@ -677,14 +738,18 @@ def _simulate(simulation, timings: HostTimings):
             annotations["simulation_assumptions"] = prepared.adaptations
             annotations["input_source"] = (
                 "synthetic closed text document, T-1 next-token targets with ignored terminal label"
-                if closed_document
+                if prepare_model_inputs is None and closed_document
                 else "synthetic single-document positions and valid next-token labels"
+                if prepare_model_inputs is None
+                else model.simulation_input_description()
             )
             annotations["loss_execution"] = (
                 "F owns native model/loss forward including interleaved chunked-head backward; "
                 "B owns decoder backward. Per-op phase and execution_kind retain actual autograd execution."
-                if chunked_head
+                if prepare_model_inputs is None and chunked_head
                 else "F owns native model, head and loss forward; B owns their full autograd backward."
+                if prepare_model_inputs is None
+                else "F owns model forward and its native composite loss; B owns the corresponding backward."
             )
     from torchtitan_simulator.validation import validate_workload
 
