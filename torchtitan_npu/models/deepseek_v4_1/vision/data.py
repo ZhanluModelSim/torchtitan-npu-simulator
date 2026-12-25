@@ -5,30 +5,39 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""DeepSeek-V4.1-Flash multimodal sample preprocessing.
+"""DeepSeek-V4.1-Flash multimodal sample preprocessing and dataloader config.
 
-This module keeps the DeepSeek-specific tokenizer and sample processor out of
-the generic TorchTitan data pipeline. It produces sample dicts and provides a
-packing config that preserves their per-document padding masks; collation and
-model integration are separate steps.
+This module keeps the DeepSeek-specific tokenizer, sample processor, packing
+config and CPT dataloader builder out of the generic TorchTitan data pipeline.
+It supports both CC12M WebDataset ``jpg``/``txt`` pairs (``cc12m`` /
+``cc12m-test``) and OBELICS interleaved ``texts``/``images`` documents
+(``obelics``), preserving per-document alignment padding masks across packing.
 """
 
 import logging
 import math
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
+from glob import escape
+from pathlib import Path
 from typing import Any, cast
 
+import grain.python as grain
 import torch
 import torchvision.transforms.v2.functional as TVF
 from PIL import Image
-from torchtitan.components.data.dataset import SampleProcessor
+from torchtitan.components.data import GrainDataLoader, HuggingFaceStreamingSource, IndexedJsonlSource
+from torchtitan.components.data.dataset import GrainDataset, SampleProcessor, SingleDatasetConfig
+from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 from torchtitan.components.data.multimodal.mm_datasets import (
+    MM_DATASETS,
     MMSamplePackingConfig,
     _filter_overlong_sample,
     _tokenize_mm_text,
 )
 from torchtitan.components.data.multimodal.utils.image import _decode_image
-from torchtitan.components.data.types import DatasetBuildContext
+from torchtitan.components.data.sources import RandomAccessDataSource, StreamingDataSource
+from torchtitan.components.data.types import DatasetBuildContext, DatasetIterationPolicy
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import MultiModalTokenizer
 
@@ -221,8 +230,59 @@ def _resize_and_pad_deepseek(
     return image_CHW
 
 
+def _normalize_image_input(image: Any) -> str | bytes | Image.Image | None:
+    """Normalize Hugging Face image structs and byte views for ``_decode_image``."""
+    if isinstance(image, dict):
+        image = image["bytes"] if image.get("bytes") is not None else image.get("path")
+        if image is None:
+            return None
+    if isinstance(image, (bytearray, memoryview)):
+        return bytes(image)
+    return image
+
+
+def _extract_texts_and_images(sample: dict[str, Any]) -> tuple[list[str | None], list[Any]]:
+    """Extract aligned ``(texts, images)`` lists from OBELICS or CC12M rows."""
+    if "texts" in sample:
+        texts, images = sample["texts"], sample.get("images")
+        if not isinstance(texts, list) or not isinstance(images, list) or len(texts) != len(images):
+            raise ValueError("OBELICS samples require equal-length texts and images lists")
+        return texts, images
+    text = sample.get("txt", "") or ""
+    image = sample.get("jpg")
+    if image is None:
+        return [text], [None]
+    return [None, text], [image, None]
+
+
+def _text_token_count_lower_bound(
+    texts: list[str | None],
+    images: list[Any],
+    tokenizer: DeepSeekMultiModalTokenizer,
+) -> int:
+    """Count tokens across contiguous non-image text runs without decoding images."""
+    runs: list[str] = []
+    pending: list[str] = []
+    for text, image in zip(texts, images, strict=True):
+        if image is not None:
+            if pending:
+                runs.append("".join(pending))
+                pending.clear()
+        elif isinstance(text, str):
+            pending.append(text)
+    if pending:
+        runs.append("".join(pending))
+    if not runs:
+        return 0
+    if images[0] is None:
+        runs[0] = runs[0].lstrip()
+    if images[-1] is None:
+        runs[-1] = runs[-1].rstrip()
+    return sum(len(tokenizer.encode(run, add_bos=False, add_eos=False)) for run in runs if run)
+
+
 def _process_image_deepseek(
-    image: str | bytes | Image.Image,
+    image: Any,
     *,
     patch_size: int = 14,
     downsample_ratio: int = 3,
@@ -235,7 +295,10 @@ def _process_image_deepseek(
     collator so this layer matches the existing sample-processor boundary.
     """
     try:
-        image_CHW = _decode_image(image)
+        normalized = _normalize_image_input(image)
+        if normalized is None:
+            return None
+        image_CHW = _decode_image(normalized)
         height, width = image_CHW.shape[-2:]
         best_h, best_w, n_llm_h, n_llm_w = _plan_image_grid(
             height,
@@ -300,13 +363,14 @@ def _insert_vision_placeholders_deepseek(
 
 def _process_mm_sample_deepseek(
     texts: list[str | None],
-    images: list[str | bytes | Image.Image | None],
+    images: list[Any],
     tokenizer: DeepSeekMultiModalTokenizer,
     *,
     patch_size: int = 14,
     downsample_ratio: int = 3,
     max_n_token: int = 1024,
     min_pixels: int = 544 * 544,
+    max_context_length: int | None = None,
 ) -> dict[str, Any] | None:
     """Produce one DeepSeek-V4.1-Flash multimodal sample.
 
@@ -319,10 +383,31 @@ def _process_mm_sample_deepseek(
         return None
     if any(text is None and image is None for text, image in zip(texts, images, strict=True)):
         return None
+    for text, image in zip(texts, images, strict=True):
+        if image is None and text is not None and not isinstance(text, str):
+            raise ValueError("multimodal sample texts must be str or None")
     texts = list(texts)
+
+    has_images = any(image is not None for image in images)
+    if not has_images and not any(isinstance(text, str) and text.strip() for text in texts):
+        return None
+
+    # Skip image decoding/resizing when text tokens alone already exceed the context budget.
+    if max_context_length is not None and has_images:
+        text_utf8_bytes = sum(
+            len(text.encode("utf-8"))
+            for text, image in zip(texts, images, strict=True)
+            if image is None and isinstance(text, str)
+        )
+        if (
+            text_utf8_bytes > max_context_length
+            and _text_token_count_lower_bound(texts, images, tokenizer) > max_context_length
+        ):
+            return None
 
     processed_images: list[torch.Tensor] = []
     image_grids: list[tuple[int, int]] = []
+    total_image_tokens = 0
     for idx, image in enumerate(images):
         if image is None:
             continue
@@ -337,6 +422,9 @@ def _process_mm_sample_deepseek(
             logger.warning("Cannot process all images for sample. Dropping")
             return None
         pixels, n_llm_h, n_llm_w = processed
+        total_image_tokens += _num_image_tokens(n_llm_h, n_llm_w)
+        if max_context_length is not None and total_image_tokens > max_context_length:
+            return None
         processed_images.append(pixels)
         image_grids.append((n_llm_h, n_llm_w))
         texts[idx] = None
@@ -395,9 +483,11 @@ class DeepSeekMMSamplePackingConfig(MMSamplePackingConfig):
 
 
 class DeepSeekVisionProcessor(SampleProcessor):
-    """cc12m-test sample processor that only exposes DeepSeek vision knobs.
+    """Multimodal CPT sample processor exposing DeepSeek vision geometry knobs.
 
-    Unlike the generic ``VisionProcessor.Config``, this config does not carry
+    Supports both CC12M WebDataset ``jpg``/``txt`` pairs and OBELICS
+    interleaved ``texts``/``images`` documents. Unlike the generic
+    ``VisionProcessor.Config``, this config does not carry
     image_mean/image_std/resize_fn/max_pixels/max_patches options that the
     DeepSeek grid planner does not use. Resize geometry is planned by
     ``_process_image_deepseek`` from ``patch_size``, ``downsample_ratio``,
@@ -420,15 +510,7 @@ class DeepSeekVisionProcessor(SampleProcessor):
 
     def __call__(self, sample: dict[str, Any], rng: Any) -> dict[str, Any] | None:
         del rng
-        text = sample.get("txt", "") or ""
-        image = sample.get("jpg")
-        if image is None:
-            texts: list[str | None] = [text]
-            images: list[str | bytes | Image.Image | None] = [None]
-        else:
-            texts = [None, text]
-            images = [image, None]
-
+        texts, images = _extract_texts_and_images(sample)
         processed = _process_mm_sample_deepseek(
             texts=texts,
             images=images,
@@ -437,6 +519,7 @@ class DeepSeekVisionProcessor(SampleProcessor):
             downsample_ratio=self._config.downsample_ratio,
             max_n_token=self._config.max_n_token,
             min_pixels=self._config.min_pixels,
+            max_context_length=self._max_context_length,
         )
         processed = _align_mm_sample(
             processed,
@@ -447,3 +530,180 @@ class DeepSeekVisionProcessor(SampleProcessor):
             processed,
             max_context_length=self._max_context_length,
         )
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _MultimodalStreamConfig(SingleDatasetConfig):
+    """Fail fast on empty shards before enabling native repeat."""
+
+    def _build_from_source(
+        self,
+        source: RandomAccessDataSource | StreamingDataSource,
+        *,
+        context: DatasetBuildContext,
+        dataset_iteration_policy: DatasetIterationPolicy,
+    ) -> GrainDataset:
+        if isinstance(source, RandomAccessDataSource):
+            return self._build_map_dataset(
+                grain.MapDataset.source(source),
+                context=context,
+                dataset_iteration_policy=dataset_iteration_policy,
+            )
+        return self._build_iter_dataset(
+            source.build_iter_dataset(dataset_iteration_policy=dataset_iteration_policy),
+            context=context,
+            dataset_iteration_policy=dataset_iteration_policy,
+        )
+
+    def build(
+        self,
+        *,
+        context: DatasetBuildContext,
+        dataset_iteration_policy: DatasetIterationPolicy,
+    ) -> GrainDataset:
+        source = self.source.build()
+        if not isinstance(source, (RandomAccessDataSource, StreamingDataSource)):
+            raise TypeError("source must build a RandomAccessDataSource or StreamingDataSource")
+
+        if dataset_iteration_policy.repeat:
+            # Reuse the built source to check a finite pass without double load_dataset().
+            # For streaming sources, DP sharding happens before shuffling so disabling
+            # shuffle checks the exact rank shard without filling the shuffle buffer.
+            # For random-access sources with shuffle=True, upstream shuffles globally
+            # with seed+epoch before slicing, so any non-empty global dataset will feed
+            # every rank across epochs; only shuffle=False has a fixed per-rank slice.
+            if isinstance(source, RandomAccessDataSource) and dataset_iteration_policy.shuffle:
+                finite_policy = replace(
+                    dataset_iteration_policy,
+                    repeat=False,
+                    shuffle=False,
+                    dp_rank=0,
+                    dp_world_size=1,
+                )
+            else:
+                finite_policy = replace(dataset_iteration_policy, repeat=False, shuffle=False)
+            probe = self._build_from_source(source, context=context, dataset_iteration_policy=finite_policy)
+            with closing(iter(probe)) as iterator:
+                if next(iterator, None) is None:
+                    raise ValueError(
+                        "Multimodal CPT data shard "
+                        f"{dataset_iteration_policy.dp_rank}/{dataset_iteration_policy.dp_world_size} "
+                        "has no valid samples"
+                    )
+
+        return self._build_from_source(source, context=context, dataset_iteration_policy=dataset_iteration_policy)
+
+
+_HF_METADATA_JSON_FILES = frozenset({"config.json", "dataset_dict.json", "dataset_info.json", "state.json"})
+
+
+def _resolve_obelics_source(
+    base_source: HuggingFaceStreamingSource.Config,
+    dataset_path: str,
+) -> HuggingFaceStreamingSource.Config | IndexedJsonlSource.Config:
+    """Resolve local OBELICS paths without routing JSON inputs to PyArrow JSON.
+
+    PyArrow 25.0.1 shifts leading nulls in string arrays when reading JSON
+    files, which corrupts OBELICS ``images`` lists whose first element is
+    ``null``. Local ``.jsonl`` files and directories use TorchTitan's
+    ``IndexedJsonlSource``, ``.parquet`` uses HuggingFace streaming Parquet,
+    and local ``.json`` inputs are rejected explicitly.
+    """
+    path = Path(dataset_path)
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        raise ValueError(
+            "Local OBELICS .json files are unsupported because PyArrow JSON shifts leading nulls "
+            "in string arrays; convert to .jsonl or .parquet."
+        )
+    if suffix == ".jsonl":
+        return IndexedJsonlSource.Config(patterns=(escape(str(path.resolve())),))
+    if suffix == ".parquet":
+        return HuggingFaceStreamingSource.Config(
+            path="parquet",
+            split="train",
+            load_dataset_kwargs={"data_files": {"train": escape(str(path.resolve()))}},
+        )
+    if path.is_dir():
+        parquet_files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() == ".parquet")
+        jsonl_files = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() == ".jsonl")
+        json_files = sorted(
+            p
+            for p in path.rglob("*")
+            if p.is_file() and p.suffix.lower() == ".json" and p.name not in _HF_METADATA_JSON_FILES
+        )
+        if json_files:
+            raise ValueError(
+                "Local OBELICS directories containing .json files are unsupported because PyArrow JSON "
+                "shifts leading nulls in string arrays; convert to .jsonl or .parquet."
+            )
+        if jsonl_files and parquet_files:
+            raise ValueError("Local OBELICS directories cannot mix .jsonl and .parquet files")
+        if jsonl_files:
+            return IndexedJsonlSource.Config(patterns=tuple(escape(str(p.resolve())) for p in jsonl_files))
+    return replace(base_source, path=dataset_path)
+
+
+def vision_dataloader_config(
+    *,
+    dataset: str = "cc12m-test",
+    dataset_path: str | None = None,
+    num_packing_bins: int = 0,
+    per_doc_alignment: int = 1,
+    seed: int = 42,
+    shuffle: bool = True,
+    repeat: bool = True,
+    streaming_shuffle_buffer_size: int = 128,
+) -> GrainDataLoader.Config:
+    """Compose the DeepSeek-V4.1 multimodal CPT loader over TorchTitan's stack.
+
+    Supported datasets and local formats:
+    - ``cc12m`` / ``cc12m-test``: WebDataset ``jpg``/``txt`` caption pairs.
+    - ``obelics``: interleaved ``texts``/``images`` documents (0, 1, or N images
+      per document) from the upstream hub, local ``.parquet`` files/directories,
+      or local ``.jsonl`` files/directories. Local ``.json`` files/directories
+      are rejected because PyArrow JSON corrupts leading nulls in ``images``.
+
+    Set ``num_packing_bins > 0`` to enable FirstFit online packing while
+    preserving ``per_doc_alignment`` padding masks.
+    """
+    if dataset not in ("cc12m", "cc12m-test", "obelics"):
+        raise ValueError("V4.1 multimodal CPT requires cc12m, cc12m-test, or obelics")
+    if num_packing_bins < 0:
+        raise ValueError("num_packing_bins must be nonnegative (zero disables packing)")
+
+    base = MM_DATASETS[dataset]
+    source = base.source
+    if dataset_path is not None:
+        assert isinstance(source, HuggingFaceStreamingSource.Config)
+        if dataset == "obelics":
+            source = _resolve_obelics_source(source, dataset_path)
+        else:
+            source = replace(source, path=str(dataset_path))
+
+    processor = DeepSeekVisionProcessor.Config(per_doc_alignment=per_doc_alignment)
+    samples = _MultimodalStreamConfig(
+        source=source,
+        pre_filters=base.pre_filters,
+        processor=processor,
+        post_filters=base.post_filters,
+    )
+    dataset_config = (
+        DeepSeekMMSamplePackingConfig(dataset=samples, num_packing_bins=num_packing_bins)
+        if num_packing_bins
+        else samples
+    )
+    return GrainDataLoader.Config(
+        dataset=dataset_config,
+        collator=MultiModalCollator.Config(
+            build_mrope_positions=False,
+            patch_size=processor.patch_size,
+            temporal_patch_size=1,
+            spatial_merge_size=1,
+            patch_order="raster",
+        ),
+        seed=seed,
+        shuffle=shuffle,
+        repeat=repeat,
+        streaming_shuffle_buffer_size=streaming_shuffle_buffer_size,
+    )

@@ -6,7 +6,6 @@
 """DeepSeek-V4.1 training recipes and shared configuration helpers."""
 
 import os
-from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -230,49 +229,21 @@ def _vision_dataloader_config(
     shuffle: bool = True,
     repeat: bool = True,
 ):
-    """The image-conditioned caption loader, for a multimodal model only.
+    """The multimodal CPT loader, for a multimodal model only.
 
     Imported here rather than at module scope: the multimodal dataset stack pulls in the
     image-preprocessing dependencies, and a text-only run must not need them.
     """
-    if dataset not in ("cc12m", "cc12m-test"):
-        raise ValueError("V4.1 caption data requires cc12m or cc12m-test jpg/txt samples")
-    if num_packing_bins < 0:
-        raise ValueError("num_packing_bins must be nonnegative (zero disables packing)")
+    from torchtitan_npu.models.deepseek_v4_1.vision.data import vision_dataloader_config
 
-    from torchtitan.components.data import HuggingFaceStreamingSource
-    from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
-    from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS
-
-    from torchtitan_npu.models.deepseek_v4_1.vision.data import (
-        DeepSeekMMSamplePackingConfig,
-        DeepSeekVisionProcessor,
-    )
-
-    processor = DeepSeekVisionProcessor.Config(per_doc_alignment=per_doc_alignment)
-    samples = replace(MM_DATASETS[dataset], processor=processor)
-    if dataset_path is not None:
-        source = samples.source
-        assert isinstance(source, HuggingFaceStreamingSource.Config)
-        samples = replace(samples, source=replace(source, path=str(dataset_path)))
-    dataset_config = (
-        DeepSeekMMSamplePackingConfig(dataset=samples, num_packing_bins=num_packing_bins)
-        if num_packing_bins
-        else samples
-    )
-    return GrainDataLoader.Config(
-        dataset=dataset_config,
-        collator=MultiModalCollator.Config(
-            build_mrope_positions=False,
-            patch_size=processor.patch_size,
-            temporal_patch_size=1,
-            spatial_merge_size=1,
-            patch_order="raster",
-        ),
+    return vision_dataloader_config(
+        dataset=dataset,
+        dataset_path=dataset_path,
+        num_packing_bins=num_packing_bins,
+        per_doc_alignment=per_doc_alignment,
         seed=seed,
         shuffle=shuffle,
         repeat=repeat,
-        streaming_shuffle_buffer_size=128,
     )
 
 
