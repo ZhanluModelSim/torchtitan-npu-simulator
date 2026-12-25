@@ -137,3 +137,13 @@ def test_rejects_activation_order_change(tmp_path):
         "expected ['.torchtitan.first', '.torchtitan.second'], "
         "got ['.torchtitan.second', '.torchtitan.first']"
     ]
+
+
+def test_rejects_override_to_extension_import_under_nested_package_dir(tmp_path):
+    checkout = tmp_path / "torchtitan_npu" / "checkout"
+    _write(checkout, "torchtitan_npu/override/example.py", "from torchtitan_npu.extensions import example\n")
+    baseline = _write_baseline(checkout)
+
+    assert check(checkout, baseline) == [
+        "new forbidden import: torchtitan_npu/override/example.py -> torchtitan_npu.extensions"
+    ]

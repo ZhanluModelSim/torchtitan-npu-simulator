@@ -27,7 +27,7 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 | `models/` | 尚未上游化的模型定义、配置、并行化与 checkpoint 适配 | 现有跨层依赖为迁移债务，不以本文宣称已清零 |
 | `extensions/` | 本仓永久额外扩展、组件集成与图编译注册 | 可以依赖 `patches/` 提供的定义；不得新增对 `models/`、`override/` 或 `ops/` 的依赖 |
 | `extensions/adaptor/` | 可选外部 distribution 的适配器 | 使用公开配置、模型、算子或 extension API；对 patch 私有符号的现有使用为迁移债务 |
-| `override/` | `override.imports` 显式启用的 NPU/CANN 组件替换 | 可使用 `ops/`；现有对 `extensions/` 的依赖为迁移债务 |
+| `override/` | `override.imports` 显式启用的 NPU/CANN 组件替换 | 可使用 `ops/`；不得新增对 `extensions/` 的依赖（现有边为已登记迁移债务） |
 | `ops/` | 设备后端 kernel、最小启动封装与 `torch.library` 注册 | 仅保留实现算子所需的后端代码；不得新增对 `models/`、`extensions/` 或 `override/` 的依赖 |
 | `tools/` | 随 package 分发的 checkpoint 转换与导出工具 | 依赖公开模型与 integration API，不承载训练期自动注入 |
 

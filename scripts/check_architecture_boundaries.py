@@ -19,6 +19,7 @@ LAYER_NAMES = frozenset({"extensions", "models", "ops", "override", "patches"})
 FORBIDDEN_TARGETS = {
     "extensions": frozenset({"models", "ops", "override"}),
     "ops": frozenset({"extensions", "models", "override"}),
+    "override": frozenset({"extensions"}),
     "patches": frozenset({"extensions", "override"}),
 }
 
@@ -35,9 +36,15 @@ class ImportEdge:
         return self.target_module.split(".", 2)[1]
 
 
-def _layer_for_path(path: Path) -> str | None:
-    try:
+def _layer_for_path(path: Path, root: Path | None = None) -> str | None:
+    if root is not None:
+        try:
+            parts = path.relative_to(root).parts
+        except ValueError:
+            parts = path.parts
+    else:
         parts = path.parts
+    try:
         start = parts.index(PACKAGE_ROOT)
     except ValueError:
         return None
@@ -106,7 +113,7 @@ def collect_edges(root: Path) -> set[ImportEdge]:
     edges: set[ImportEdge] = set()
     package = root / PACKAGE_ROOT
     for path in package.rglob("*.py"):
-        source_layer = _layer_for_path(path)
+        source_layer = _layer_for_path(path, root)
         if source_layer is None:
             continue
         relative = path.relative_to(root).as_posix()

@@ -18,7 +18,7 @@ Tracking: PR #688
 - `patches/` 与 `models/` 是上游待合入层。新增代码不得建立对 `extensions/`、`override/` 或 `ops/` 的反向依赖；现有跨层边按迁移债务逐项收敛。
 - `extensions/` 是本仓永久扩展层，可以依赖 `patches/` 提供的符号，不得新增对 `models/`、`override/` 或 `ops/` 的依赖。
 - patch 先替换 `torchtitan`，extension 随后可以通过 `torchtitan_npu.patches.*` 复用 patch 提供的定义，也可以从正常的 `torchtitan.*`、`torch.*` 或 `torch_npu.*` 导入路径使用替换结果。依赖方向保持单向：patch 不得新增对 extension 的依赖。
-- `override/` 经 `override.imports` 显式替换 NPU/CANN 组件；`ops/` 只承载 kernel 与 `torch.library` 注册，仅允许依赖后端实现与 `patches/`，不得直接依赖 `models/`、`extensions/` 或 `override/`（当前由 `scripts/check_architecture_boundaries.py` 守住）。
+- `override/` 经 `override.imports` 显式替换 NPU/CANN 组件，不得新增对 `extensions/` 的直接依赖（既有 9 条历史边已在 `.ci/architecture_import_baseline.json` 中登记并由 `scripts/check_architecture_boundaries.py` 守住）；`ops/` 只承载 kernel 与 `torch.library` 注册，仅允许依赖后端实现与 `patches/`，不得直接依赖 `models/`、`extensions/` 或 `override/`（当前由 `scripts/check_architecture_boundaries.py` 守住）。
 - 自动注入的目标顺序是 `patches → extensions`；selected override 随后在组件构建前生效。`models` 与 `ops` 按需导入。
 - patches 是可早期激活的上游替身层；影响 dataclass schema 或默认工厂的 patch 早于依赖该符号的模块。`patches/torchtitan/__init__.py` 的显式导入列表定义当前激活顺序；该顺序由检查保护，不以「trainer 最后导入」这类与当前实现不符的绝对规则表达。extensions 在 patches 完成激活后加载，可以复用 patch 定义，并通过配置外包装、运行期 seam、单目标 hook 或公开注册 API 生效。
 - `config/` 作为公开配置 schema 与转换基础层保留，但其包导入不得隐式安装 patch。
@@ -61,6 +61,7 @@ TorchFT engine 绑定由 opt-in 包入口独占，保持根包自动导入链不
 | `extensions/torchtitan/trainer.py`、checkpoint extension | `extensions/components/` | 在 loader 和组件注册表稳定后改为按需接线 |
 | TorchAO adaptor 与 TorchFT extension | `models/`、`override/`、`ops/` 或 patch 私有符号 | 用公开 adaptor/extension 接口分阶段替换 |
 | `patches/torchtitan/models/qwen3_5/vision_encoder.py` | `extensions/torchtitan/eager_flex.py` | 将 eager 兼容逻辑移到单向可激活层，消除 patch 反向依赖 |
+| `override/common/{optimizer,token_dispatcher}.py`、`override/deepseek_v4/compressor/__init__.py` | `extensions/`（9 条基线边） | 经公开配置/接口或 owner 归位逐步消除，当前由 `check_architecture_boundaries.py` 阻止新增 |
 
 `patches/torchtitan/` 的新增文件使用 `Upstream-PR:` 头部。现有文件含历史 `Pending upstream PR`/`Upstream PR` 标记和基线中已登记的缺失项；当前门禁只禁止新增元数据债务，统一整理另行完成。
 
