@@ -52,6 +52,7 @@ that checkout's local `outputs/` directory.
        --debug.deterministic \
        --training.mixed_precision_param float32
    ```
+
    The capture step is `profile_freq`. With `profile_freq=2` and
    `training.steps=2`, step 1 warms up and step 2 is the snapshot. Capture
    adds ~10–40% memory only on the capture step (stats are computed inline
