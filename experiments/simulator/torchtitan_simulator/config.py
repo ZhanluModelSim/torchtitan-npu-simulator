@@ -176,8 +176,10 @@ class SimulationConfig:
             raise ValueError("PP is deferred; pipeline_parallel_degree must be 1")
         if self.world_size < 1 or self.seq_len < 1 or self.num_mtp_modules < 0:
             raise ValueError("world_size/seq_len must be positive; num_mtp_modules must be nonnegative")
-        if self.enable_fsdp_allgather_fp8 or self.enable_ep_dispatch_fp8:
-            raise ValueError("FP8 communication modeling is deferred; disable FP8 all-gather and EP dispatch")
+        if self.enable_ep_dispatch_fp8:
+            raise ValueError("FP8 communication modeling is deferred for EP dispatch")
+        if self.enable_fsdp_allgather_fp8 and not self.enable_quantized_training:
+            raise ValueError("enable_fsdp_allgather_fp8 requires enable_quantized_training=True (FP8 training)")
         if self.target_npu_device_type not in TARGET_NPU_DEVICE_TYPES:
             raise ValueError("target_npu_device_type must be 'non_a5' or 'a5'")
         unknown = set(self.output_formats) - {"mem"}

@@ -28,13 +28,17 @@ def test_cli_builds_native_dsv4_with_eager_meta_parameters(mtp, capsys):
     [
         ({"pipeline_parallel_degree": 2}, "PP is deferred"),
         ({"enable_ep_dispatch_fp8": True}, "FP8 communication"),
-        ({"enable_fsdp_allgather_fp8": True}, "FP8 communication"),
+        ({"enable_fsdp_allgather_fp8": True}, "enable_quantized_training"),
     ],
     ids=["pp", "fp8-dispatch", "fp8-ag"],
 )
 def test_deferred_options_fail_before_model_construction(kwargs, message):
     with pytest.raises(ValueError, match=message):
         SimulationConfig(**kwargs).validate()
+
+
+def test_fp8_fsdp_comm_allowed_with_quantized_training():
+    SimulationConfig(enable_quantized_training=True, enable_fsdp_allgather_fp8=True).validate()
 
 
 def test_plain_imports_leave_native_training_bindings_unchanged():
