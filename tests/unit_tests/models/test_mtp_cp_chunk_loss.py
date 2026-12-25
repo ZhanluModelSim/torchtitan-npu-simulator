@@ -71,7 +71,7 @@ def test_dsv3_mtp_uses_community_implementation():
     assert _community_mtp.MTPLoss.__call__.__module__ == "torchtitan.models.deepseek_v3.mtp"
 
 
-def test_dsv32_mtp_keeps_community_cp_restriction():
+def test_dsv32_mtp_supports_contiguous_cp():
     config = deepseek_v3_2_debugmodel()
     config.model_spec = deepseek_v3_2_model_registry(
         "debugmodel",
@@ -84,10 +84,11 @@ def test_dsv32_mtp_keeps_community_cp_restriction():
     config.parallelism = dataclasses.replace(
         config.parallelism,
         context_parallel_degree=2,
+        spmd_backend="spmd_types",
+        context_parallel_load_balancer=None,
     )
 
-    with pytest.raises(NotImplementedError, match="context parallelism"):
-        config.model_spec.model.update_from_config(config=config)
+    config.model_spec.model.update_from_config(config=config)
 
 
 def test_dsv4_mtp_accepts_cp_configuration():
