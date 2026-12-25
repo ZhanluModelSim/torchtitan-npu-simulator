@@ -63,3 +63,10 @@ flowchart TD
 ```text
 使用 train-operator-replacement，检查xx模型中哪些计算可以用已有融合算子替换。
 ```
+
+## 实践案例
+
+| 案例 | 说明 |
+| --- | --- |
+| [Qwen3.5 训练性能调优](best_practice/qwen3.5/README.md) | 昇腾 A5 单机 8 卡裁剪 MoE 模型与完整 27B 模型的算子优化、图编译、显存/重算及 MXFP8 实测记录 |
+| [Qwen4-35B-A3B 训练性能调优](best_practice/qwen4/README.md) | 昇腾 A5 单机 8 卡（3.44 倍提速、逐位一致）与双机 16 卡强/弱扩展及 BlockFP8 预量化实测记录 |
