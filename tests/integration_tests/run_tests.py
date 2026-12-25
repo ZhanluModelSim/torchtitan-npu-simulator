@@ -26,7 +26,11 @@ from pathlib import Path
 # torchtitan-npu override: the runner consumes the case definition at runtime.
 from tests.integration_tests import OverrideDefinitions  # noqa: TC001
 from tests.integration_tests.a5 import apply_cold_start_timeout, build_a5_test_list
-from tests.integration_tests.deepseek_cp import build_deepseek_cp_test_list, build_deepseek_graph_cp_test_list
+from tests.integration_tests.deepseek_cp import (
+    build_deepseek_cp_overlap_test_list,
+    build_deepseek_cp_test_list,
+    build_deepseek_graph_cp_test_list,
+)
 from tests.integration_tests.deepseek_v4 import (
     build_deepseek_v4_checkpoint_resume_test_list,
     build_deepseek_v4_hmc_megamoe_test_list,
@@ -49,6 +53,7 @@ from tests.integration_tests.ema import assert_ema_checkpoint_written, build_ema
 from tests.integration_tests.loss_compare import (
     assert_losses_equal,
     compare_checkpoint_metrics,
+    compare_phase_alignment,
     extract_losses_from_tensorboard,
     log_print,
     read_losses_from_file,
@@ -100,6 +105,7 @@ _TEST_SUITES_FUNCTION = {
     "torchft_last_words": build_last_words_test_list,
     "models": build_models_test_list,
     "deepseek_cp": build_deepseek_cp_test_list,
+    "deepseek_cp_overlap": build_deepseek_cp_overlap_test_list,
     "deepseek_v4": build_deepseek_v4_test_list,
     "deepseek_v4_hmc_megamoe": build_deepseek_v4_hmc_megamoe_test_list,
     "deepseek_v4_1": build_deepseek_v4_1_test_list,
@@ -472,6 +478,11 @@ def run_single_test(
     if test_flavor.check_resume and (test_flavor.expected_steps is None or len(test_flavor.override_args) != 2):
         raise ValueError(f"Resume comparison requires two phases with expected steps for {test_name}")
 
+    if test_flavor.check_phase_alignment and (
+        test_flavor.expected_steps is None or len(test_flavor.override_args) != 2
+    ):
+        raise ValueError(f"Phase alignment requires two phases with expected steps for {test_name}")
+
     # When running in parallel, pin each test to a disjoint subset of physical
     # NPUs. torchtitan-npu override: ASCEND_RT_VISIBLE_DEVICES is the Ascend
     # equivalent of upstream's CUDA_/HIP_VISIBLE_DEVICES pinning, applied
@@ -558,6 +569,9 @@ def run_single_test(
     if test_flavor.check_resume:
         assert test_flavor.expected_steps is not None
         compare_checkpoint_metrics(case_dir / "test_run", test_flavor.expected_steps)
+    if test_flavor.check_phase_alignment:
+        assert test_flavor.expected_steps is not None
+        compare_phase_alignment(case_dir / "test_run", test_flavor.expected_steps)
 
 
 def _record_case_timing(test_name: str, ngpu: int, start: float, elapsed: float) -> None:

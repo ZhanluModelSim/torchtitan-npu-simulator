@@ -131,6 +131,8 @@ flowchart TD
 CPU offload 和 SAR 之前，将需要重算的前向写入转换为显式数据依赖，供 SAR 回放。
 该补丁已在 A3（CANN w0902，反向使用临时 shim）的 2p/8p 配置上验证精度对齐。
 
+所有使用 `mutation-functionalization` 的流水线都会在重新追踪后恢复元组中各输出原有的 `MUST_SAVE` 标记，与是否开启 CP 调度无关。例如，V4.1 跨层使用的 `pre_mix` 输出若丢失标记，反向可能重复计算其上游子图，增加峰值显存。恢复标记会保留指定输出到反向使用时，其他输出仍遵循原有重计算策略。
+
 启用 `torchtitan_npu.override.deepseek_v4.common.rope_partial` 后，partial RoPE 通过
 `torchtitan_npu::ascendc_partial_rotary_mul` 返回独立的旋转结果。`full` 策略将该函数式节点
 标记为 `MUST_RECOMPUTE`，SAR 在反向时重放它。

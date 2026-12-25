@@ -37,7 +37,8 @@ logger = logging.getLogger(__name__)
 
 
 def _apply_auto_overlap_runtime_context_patch(config) -> None:
-    if not auto_overlap.is_npu_auto_overlap_pipeline(config.compile.pass_pipeline):
+    pipeline = auto_overlap.resolve_cp_overlap_pipeline(config.compile)
+    if not auto_overlap.is_npu_auto_overlap_pipeline(pipeline):
         return
     from .whole_graph_benchmark import make_calibration_runner
 
@@ -51,6 +52,12 @@ class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
     """Keep GraphTrainingEngine ownership when adding NPU trainer features."""
 
     def __init__(self, config: "GraphTrainerEx.Config", *args: Any, **kwargs: Any) -> None:
+        if config.compile is not None:
+            pipeline = auto_overlap.resolve_cp_overlap_pipeline(config.compile)
+            if pipeline != config.compile.pass_pipeline:
+                config = copy.copy(config)
+                config.compile = copy.copy(config.compile)
+                config.compile.pass_pipeline = pipeline
         apply_graph_sdc_compile_config(config)
         super().__init__(cast("GraphTrainer.Config", config), *args, **kwargs)
 

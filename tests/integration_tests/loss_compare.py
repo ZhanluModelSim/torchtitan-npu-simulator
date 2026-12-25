@@ -81,6 +81,26 @@ def compare_checkpoint_metrics(job_dump_folder: str | Path, expected_steps: Sequ
             log_print(f"[RESUME_MATCH] {tag} step={step} uninterrupted={baseline[step]!r} resumed={value!r}")
 
 
+def compare_phase_alignment(job_dump_folder: str | Path, expected_steps: Sequence[Sequence[int]]) -> None:
+    """Compare the same loss and grad-norm steps with the numerical alignment tolerances."""
+    if tuple(expected_steps[0]) != tuple(expected_steps[1]) or not expected_steps[0]:
+        raise ValueError("Phase alignment requires identical nonempty step sequences")
+    steps = expected_steps[0]
+    for tag in (TB_LOSS_TAG, "grad_norm"):
+        baseline = extract_scalar_from_tensorboard(job_dump_folder, "tb_phase_0", tag)
+        candidate = extract_scalar_from_tensorboard(job_dump_folder, "tb_phase_1", tag)
+        if set(baseline) != set(steps) or set(candidate) != set(steps):
+            raise ValueError(f"{tag}: expected steps {list(steps)}, got {sorted(baseline)} and {sorted(candidate)}")
+        errors = [abs(candidate[step] - baseline[step]) for step in steps]
+        mean_abs = sum(errors) / len(steps)
+        relative_errors = [error / max(abs(baseline[step]), 1e-6) for step, error in zip(steps, errors, strict=True)]
+        mean_rel = sum(relative_errors) / len(steps)
+        max_rel = max(relative_errors)
+        log_print(f"[PHASE_ALIGNMENT] {tag} mean_ae={mean_abs:.8g} mean_re={mean_rel:.8g} max_re={max_rel:.8g}")
+        if mean_abs > 0.02 or max_rel > 0.005:
+            raise AssertionError(f"{tag} failed phase alignment: mean_ae={mean_abs:.8g}, max_re={max_rel:.8g}")
+
+
 def read_losses_from_file(loss_file: str | Path) -> dict[int, float]:
     """Copied from Torchtitan's loss comparison runner."""
 

@@ -71,3 +71,30 @@ python -m tests.integration_tests.run_tests ./test_reports/dsv41-graph-cp \
   --test_suite deepseek_v4_1_graph_cp \
   --test_name dsv41_graph_cp2_engram_ga2 --ngpu 4 --no-parallel
 ```
+
+## GraphTrainer CP Overlap
+
+DeepSeek V4 和 V4.1 的逐文档 CP 文本配方可为滑窗 halo 和压缩器布局的 all-to-all、前向 key all-gather 及反向 key 梯度 reduce-scatter 调度重叠。需要 `CP > 1`、`PP = 1`、逐文档 CP 对应的融合 override。CP 调度使用区域编译（`inductor_compilation="regional"`），在区域编译完成后重排外层 FX 图中可见的通信和计算。加载预编译产物的路径暂不支持 CP Overlap。
+
+V4.1 的前向 query、布局交换及主 key all-gather 重叠依赖具体的共享压缩和投影窗口。V4 的 indexer 使用独立压缩器并先于主压缩器执行，当前主要覆盖 halo、重计算和反向通信窗口。各子 pass 会报告命中数量，未找到可调度窗口时会给出原因。
+
+CP overlap 默认关闭。EP 和 CP 的调度开关可以分别设置，也可以同时开启。以下示例在已有的逐文档 CP 配方中只开启 CP 调度，专家并行度不变。
+
+```python
+config.compile.enable_passes = True
+config.compile.ep_overlap.enabled = False
+config.compile.cp_overlap.enabled = True
+```
+
+如需同时开启，在已配置好 [EP overlap](graph_trainer_ep_overlap.md) 的配方中保留 `config.compile.ep_overlap.enabled = True`，仅设置 `config.compile.cp_overlap.enabled = True`。无需在 `pass_pipeline` 中拼接 CP 后缀。
+
+- 使用 `npu_auto_overlap` 或 `mutation-functionalization+npu_auto_overlap` 时，EP 开关决定是否使用 NPU 自动调度。关闭 EP、开启 CP 时只保留基础流水线并调度 CP。
+- 使用 `default` 或 `mutation-functionalization` 时，EP 开关控制上游固定调度。
+- 兼容已有的 `cp_overlap` 和 `mutation-functionalization+cp_overlap` 流水线名称。显式指定这两种名称会启用 CP 调度，按开关切换时请使用上述基础配方。
+
+四卡专项套件 `deepseek_cp_overlap` 用同一 DeepSeek-V4 调试配方运行 CP2/EP2/FSDP2。两组均关闭 EP overlap 并启用全量重计算，仅切换 CP 调度。关闭组和开启组各执行三步，对比 TensorBoard 中的 `loss` 和 `grad_norm`，并检查开启组确实重排了 halo 和 key 梯度通信。对照采用[数值对齐指南](../developer_guides/numerical_alignment.md)中的平均绝对误差和最大相对误差阈值。
+
+```bash
+python -m tests.integration_tests.run_tests ./test_reports/dsv4-graph-cp-overlap \
+  --test_suite deepseek_cp_overlap --ngpu 4 --no-parallel
+```

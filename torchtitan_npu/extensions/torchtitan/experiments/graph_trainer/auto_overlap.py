@@ -36,6 +36,10 @@ _AUTO_OVERLAP_PIPELINES = {
     "default": AUTO_OVERLAP_PIPELINE,
     MUTATION_FUNCTIONALIZATION_PIPELINE: (MUTATION_FUNCTIONALIZATION_AUTO_OVERLAP_PIPELINE),
 }
+_CP_OVERLAP_PIPELINES = {
+    "cp_overlap": "default",
+    "mutation-functionalization+cp_overlap": MUTATION_FUNCTIONALIZATION_PIPELINE,
+}
 _EP_OVERLAP_SCHEDULE_PASS = "ep_overlap_schedule_pass"
 _EAGER_CHUNK_METADATA_PASS = "populate_eager_chunk_metadata_pass"
 _WHOLE_GRAPH_CALIBRATION_ROUNDS = 2
@@ -275,6 +279,14 @@ def _construct_npu_auto_overlap_pipeline(
     run_graph=None,
 ) -> list[Callable]:
     """Build ``base_pipeline`` with EP validation and NPU scheduling."""
+    passes = _base_passes(base_pipeline, traced_result, config, parallelism_context)
+    passes = _configure_npu_auto_overlap_passes(passes, config, run_graph=run_graph)
+    if _cp_overlap_enabled(config.compile):
+        return _insert_cp_overlap_pass(passes, config)
+    return passes
+
+
+def _base_passes(base_pipeline, traced_result, config, parallelism_context) -> list[Callable]:
     if base_pipeline == "default":
         from torchtitan.experiments.graph_trainer.passes import (
             construct_default_graph_passes,
@@ -286,12 +298,7 @@ def _construct_npu_auto_overlap_pipeline(
         if pipeline_fn is None:
             raise ValueError(f"Base pass pipeline {base_pipeline!r} is not registered")
 
-    passes = pipeline_fn(
-        traced_result,
-        config,
-        parallelism_context=parallelism_context,
-    )
-    return _configure_npu_auto_overlap_passes(passes, config, run_graph=run_graph)
+    return pipeline_fn(traced_result, config, parallelism_context=parallelism_context)
 
 
 @register_pass_pipeline(AUTO_OVERLAP_PIPELINE)
@@ -333,3 +340,64 @@ def construct_mutation_functionalization_npu_auto_overlap_passes(
         parallelism_context=parallelism_context,
         run_graph=run_graph,
     )
+
+
+def _cp_overlap_enabled(compile_config) -> bool:
+    return getattr(getattr(compile_config, "cp_overlap", None), "enabled", False)
+
+
+def _validate_cp_overlap(compile_config) -> None:
+    if not compile_config.enable_passes:
+        raise ValueError("CP overlap requires compile.enable_passes=True")
+    if compile_config.precompile_artifact_dir:
+        raise ValueError("CP overlap does not support precompiled artifacts")
+    if "npu_cp_overlap_pass" in getattr(compile_config, "disable_passes", ()):
+        raise ValueError("CP overlap requires npu_cp_overlap_pass")
+
+
+def resolve_cp_overlap_pipeline(compile_config) -> str:
+    """Keep the selected EP scheduler and enable CP independently."""
+    name = compile_config.pass_pipeline
+    if not _cp_overlap_enabled(compile_config) and name not in _CP_OVERLAP_PIPELINES:
+        return name
+    _validate_cp_overlap(compile_config)
+    if is_npu_auto_overlap_pipeline(name) and compile_config.ep_overlap.enabled:
+        return name
+    for cp_pipeline, base in _CP_OVERLAP_PIPELINES.items():
+        if name in (cp_pipeline, base, _AUTO_OVERLAP_PIPELINES[base]):
+            return cp_pipeline
+    raise ValueError(f"CP overlap does not support pass pipeline {name!r}")
+
+
+def _construct_cp_overlap_pipeline(
+    base_pipeline: str,
+    traced_result,
+    config,
+    *,
+    parallelism_context=None,
+) -> list[Callable]:
+    passes = _base_passes(base_pipeline, traced_result, config, parallelism_context)
+    return _insert_cp_overlap_pass(passes, config)
+
+
+def _insert_cp_overlap_pass(passes: list[Callable], config) -> list[Callable]:
+    """Schedule CP on executable FX after regional lowering, independent of EP scheduling."""
+    _validate_cp_overlap(config.compile)
+    if getattr(config.parallelism, "context_parallel_degree", 1) <= 1:
+        raise ValueError("CP overlap requires context_parallel_degree > 1")
+    if getattr(config.parallelism, "pipeline_parallel_degree", 1) != 1:
+        raise ValueError("CP overlap currently requires pipeline_parallel_degree=1")
+    if not getattr(config.model, "_supports_document_cp_overlap", False):
+        raise ValueError("CP overlap requires a DeepSeek V4 or V4.1 document-CP GraphTrainer text model")
+    from .cp_overlap import npu_cp_overlap_pass
+
+    names = [_pass_name(fn) for fn in passes]
+    regional = "regional_inductor_pass"
+    if names.count(regional) != 1 or regional in getattr(config.compile, "disable_passes", ()):
+        raise ValueError("CP overlap requires regional_inductor_pass exactly once")
+    index = names.index(regional) + 1
+    return [*passes[:index], npu_cp_overlap_pass, *passes[index:]]
+
+
+for _pipeline_name, _base_pipeline in _CP_OVERLAP_PIPELINES.items():
+    register_pass_pipeline(_pipeline_name)(functools.partial(_construct_cp_overlap_pipeline, _base_pipeline))

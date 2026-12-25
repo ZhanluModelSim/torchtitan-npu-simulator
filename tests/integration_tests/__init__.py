@@ -35,6 +35,7 @@ class OverrideDefinitions:
     train_script: str = "scripts/run_train.sh"
     expected_steps: Sequence[Sequence[int]] | None = None
     check_resume: bool = False
+    check_phase_alignment: bool = False
     verify_ema_checkpoint: bool = False
     check_resume_state: bool = False
     required_env: tuple[str, ...] = ()

@@ -11,6 +11,7 @@ them instead of dropping them. Delete this module and the ``pass_pipeline``
 settings once the pinned TorchTitan ships an equivalent pass.
 """
 
+import operator
 from typing import Any
 
 import torch
@@ -22,6 +23,7 @@ from torch._subclasses import FakeTensorMode
 from torch._subclasses.functional_tensor import FunctionalTensorMode, dispatch_functionalize
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.traceback import preserve_node_meta
+from torch.utils.checkpoint import CheckpointPolicy
 from torchtitan.experiments.graph_trainer.common_utils import _is_backward_node
 from torchtitan.experiments.graph_trainer.passes import (
     _get_pass_name,
@@ -32,6 +34,35 @@ from torchtitan.experiments.graph_trainer.registry import register_pass_pipeline
 __all__ = ["PASS_PIPELINE_NAME", "functionalize_recompute_mutations_pass"]
 
 PASS_PIPELINE_NAME = "mutation-functionalization"
+
+
+def _restore_saved_outputs(original: fx.Graph, traced: fx.Graph) -> None:
+    """Keep per-output save decisions when make_fx recreates tuple unpacking.
+
+    During retracing, getitems inherit the producer's metadata. A single
+    output (e.g. V4.1's cross-layer pre_mix) may have been marked MUST_SAVE
+    even though the producer and its other outputs are recomputable.
+    """
+    saved = set()
+    for node in original.nodes:
+        if node.target != operator.getitem or node.meta.get("recompute") != CheckpointPolicy.MUST_SAVE:
+            continue
+        producer, index = node.args
+        if isinstance(producer, fx.Node) and isinstance(index, int):
+            saved.add((producer.name, producer.target, index))
+
+    if not saved:
+        return
+    for node in traced.nodes:
+        if node.target != operator.getitem:
+            continue
+        producer, index = node.args
+        if not isinstance(producer, fx.Node) or not isinstance(index, int):
+            continue
+        for source in producer.meta.get("from_node", ()):
+            if source.graph_id == id(original) and (source.name, producer.target, index) in saved:
+                node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+                break
 
 
 def functionalize_recompute_mutations_pass(
@@ -74,6 +105,7 @@ def functionalize_recompute_mutations_pass(
                 propagate_input_mutations=True,  # pyrefly: ignore [unexpected-keyword]
             ),
         )(*fake_inputs)
+    _restore_saved_outputs(gm.graph, functional_gm.graph)
     functional_gm.meta.update(gm.meta)
     return functional_gm
 

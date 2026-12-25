@@ -34,11 +34,18 @@ _GRAPH_PASS_REGISTRY: dict[str, Callable] = {}
 
 
 @dataclass(kw_only=True, slots=True)
+class CpOverlapConfig:
+    enabled: bool = False
+    """Schedule document-CP communication on the executable FX graph."""
+
+
+@dataclass(kw_only=True, slots=True)
 class GraphTrainerCompileConfig(torchtitan.experiments.graph_trainer.configs.GraphTrainerCompileConfig):
     """Rename the TorchTitan 0.4.0 pass selection field to match upstream."""
 
     passes: list[str] = field(init=False, repr=False, compare=False)
 
+    cp_overlap: CpOverlapConfig = field(default_factory=CpOverlapConfig)
     extra_passes: list[str] = field(default_factory=list)
     """Names of graph passes to run in order before splitting or Inductor compilation."""
 

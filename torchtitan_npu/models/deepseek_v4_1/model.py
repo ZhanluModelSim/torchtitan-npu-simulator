@@ -817,6 +817,7 @@ class GraphTrainerDeepSeekV41Model(_GraphTrainerDeepSeekV41Model, DeepSeekV41Mod
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV41Model.Config):
         _supports_disable_expert_replication: ClassVar[bool] = False
+        _supports_document_cp_overlap: ClassVar[bool] = True
 
 
 class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, DeepSeekV41MultimodalModel):

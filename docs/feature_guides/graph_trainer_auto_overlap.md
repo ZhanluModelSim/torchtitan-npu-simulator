@@ -31,6 +31,8 @@ NPU Auto Overlap
 3. 在结构校验后运行 `npu_moe_auto_overlap_pass`。这两个 pass 占用原固定调度的位置，均在 chunk metadata 生成之后。
 4. 保持其他 pass 的内容和相对顺序不变。
 
+逐文档 CP 调度由 `config.compile.cp_overlap.enabled` 独立控制。使用 NPU Auto Overlap 的配方可以直接打开该开关，无需修改 `pass_pipeline`。EP 自动调度在区域编译前运行。无论是否开启 EP，CP 调度均在 `regional_inductor_pass` 后重排外层 FX 图中的通信和计算。启用条件和验证命令见 [GraphTrainer CP Overlap](context_parallel.md#graphtrainer-cp-overlap)。
+
 如果必要的 EP pass 缺失、目标 pass 重复，或者当前正在加载预编译产物，则不改写 pipeline。
 
 ### 1.2 pass 流程

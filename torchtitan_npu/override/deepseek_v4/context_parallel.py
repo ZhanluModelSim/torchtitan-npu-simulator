@@ -13,6 +13,7 @@ import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 from torch.distributed._functional_collectives import all_to_all_single
+from torch.fx.traceback import annotate
 from torch.overrides import TorchFunctionMode
 from torchtitan.config.transform import ModelConfigTransform, convert_config_type, transform_model_config_
 from torchtitan.distributed.context_parallel import cp_all_gather_tensors, get_cp_input_seq_len, shard_tensors
@@ -163,9 +164,11 @@ class CPAttention(CPInnerAttention):
         aux_loss_denominator=None,
         padding_mask_T=None,
     ):
-        keys = gather(cmp_k, self.reduce_dtype)
+        with annotate({"cp_collective_role": "main_key"}):
+            keys = gather(cmp_k, self.reduce_dtype)
         route = attention_metadata.window
-        received = exchange(swa_k.index_select(0, route.send_index), route.send_split, route.recv_split)
+        with annotate({"cp_collective_role": "halo"}):
+            received = exchange(swa_k.index_select(0, route.send_index), route.send_split, route.recv_split)
         available = torch.cat((swa_k, received))
 
         def attend(part, window_index, entry):
@@ -218,7 +221,8 @@ class CPIndexer(Module):
         self.inner.return_scores = enabled
 
     def forward(self, idx_q, idx_k, idx_w, attention_metadata: DocumentCPMetadata, **kwargs):
-        keys = gather(idx_k, self.reduce_dtype)
+        with annotate({"cp_collective_role": "indexer_key"}):
+            keys = gather(idx_k, self.reduce_dtype)
 
         def select(part, entry):
             return self.inner(
@@ -249,7 +253,8 @@ def compressor_input_layout(x, metadata: DocumentCPMetadata, *, overlap: bool = 
     """
     flat = metadata.flat
     send = x if flat.send_index is None else x.index_select(0, flat.send_index)
-    slab = exchange(send, flat.send_split, flat.recv_split).index_select(0, flat.recv_index)
+    with annotate({"cp_collective_role": "layout"}):
+        slab = exchange(send, flat.send_split, flat.recv_split).index_select(0, flat.recv_index)
     positions = metadata.position_k
     trim = 0
     if overlap:
@@ -257,7 +262,8 @@ def compressor_input_layout(x, metadata: DocumentCPMetadata, *, overlap: bool = 
         rank, size, ratio = group.rank(), group.size(), metadata.entries[0].ratio
         send_split = [ratio if peer == rank + 1 else 0 for peer in range(size)]
         recv_split = [ratio if peer == rank - 1 else 0 for peer in range(size)]
-        carry = exchange(slab[-ratio:][: sum(send_split)], send_split, recv_split)
+        with annotate({"cp_collective_role": "carry"}):
+            carry = exchange(slab[-ratio:][: sum(send_split)], send_split, recv_split)
         slab = torch.cat((carry, slab))
         positions = torch.cat((positions.new_zeros(carry.size(0)), positions))
         trim = carry.size(0) // ratio

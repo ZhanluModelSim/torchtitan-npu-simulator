@@ -361,6 +361,7 @@ class GraphTrainerDeepSeekV4Model(DeepSeekV4Model):
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV4Model.Config):
         _supports_disable_expert_replication: ClassVar[bool] = False
+        _supports_document_cp_overlap: ClassVar[bool] = True
 
     def _get_attention_metadata(
         self,
