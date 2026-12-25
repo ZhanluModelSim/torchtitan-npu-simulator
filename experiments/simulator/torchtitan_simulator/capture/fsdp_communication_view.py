@@ -34,12 +34,17 @@ _FSDP_SCOPES = {
 }
 
 
+def _touches_fp8(node: OpNode) -> bool:
+    return any("float8" in str(getattr(t, "dtype", "")) for t in (*node.inputs, *node.outputs))
+
+
 def is_fsdp_bookkeeping(node: OpNode) -> bool:
     """Use observer-owned execution scopes, never a model's wrapper-class FQN."""
     return (
         bool(_FSDP_SCOPES.intersection(node.annotations.get("framework_scopes", ())))
         and communication_primitive(node.annotations.get("raw_op_type", "")) is None
         and node.op_type != "stream_wait"
+        and not _touches_fp8(node)
     )
 
 
