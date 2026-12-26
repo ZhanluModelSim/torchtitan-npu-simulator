@@ -21,8 +21,8 @@
 
 | 脚本 | 硬件 / 默认规模 | 模型与数据 | 序列 / Batch | 并行配置 | 默认精度、编译与关键特性 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| [`debug/deepseek_v4_1_flash_8p_cpt_4k_a3.sh`](debug/deepseek_v4_1_flash_8p_cpt_4k_a3.sh) | A3, 1×8P | `40layers_16experts_multimodal`, `cc12m-test` | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | BF16, Inductor, FullAC, `swap_optimizer`, A3 融合栈 | 单机 8P 4K A3 公共基线 |
-| [`debug/deepseek_v4_1_flash_8p_cpt_4k_a5.sh`](debug/deepseek_v4_1_flash_8p_cpt_4k_a5.sh) | A5, 1×8P | `40layers_24experts_multimodal_deepep`, `cc12m-test` | 4K, MBS=2 / GBS=64 | DP8 / EP8 / CP1 | `all_block_fp8` + FSDP 预量化(7 项) + MXFP8 MoonEP (`asc_moonep`), Inductor, SelectiveAC (`save_moe_gmm_w1_w3`) + NovaSwap 激活卸载, KGA, `swap_optimizer(2×512 MiB)`, A5 融合栈（自然路由） | 单机 8P 4K A5 正常训练入口（不开启负载均衡） |
+| [`debug/deepseek_v4_1_flash_8p_cpt_4k_a3.sh`](debug/deepseek_v4_1_flash_8p_cpt_4k_a3.sh) | A3, 1×8P | `40layers_16experts_multimodal`, `cc12m-test` | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | BF16, Inductor, FullAC, `1M` 行 128P 等效 Host Engram, `swap_optimizer`, A3 融合栈 | 单机 8P 4K A3 公共基线 |
+| [`debug/deepseek_v4_1_flash_8p_cpt_4k_a5.sh`](debug/deepseek_v4_1_flash_8p_cpt_4k_a5.sh) | A5, 1×8P | `40layers_24experts_multimodal_deepep`, `cc12m-test` | 4K, MBS=2 / GBS=64 | DP8 / EP8 / CP1 | `all_block_fp8` + FSDP 预量化(7 项) + MXFP8 MoonEP (`asc_moonep`), Inductor, `1M` 行 128P 等效 Host Engram, SelectiveAC (`wo_b,wq_a,wkv,shared_experts.w1/w3`) + NovaSwap 激活卸载 (`cache=52 GiB`), KGA, `swap_optimizer(2×512 MiB)`, A5 融合栈（自然路由，单卡 Host ≤ 80 GiB） | 单机 8P 4K A5 正常训练入口（不开启负载均衡） |
 | [`debug/deepseek_v4_1_flash_8p_cpt_4k_a5_perf.sh`](debug/deepseek_v4_1_flash_8p_cpt_4k_a5_perf.sh) | A5, 1×8P | `40layers_24experts_multimodal_deepep`, `cc12m-test` | 4K, MBS=2 / GBS=64 | DP8 / EP8 / CP1 | 复用 `8p_cpt_4k_a5.sh`，开启负载均衡、`engram.host_offload`、MXFP8 DeepEP 通信、纯 HBM SelectiveAC 与 `swap_optimizer` | 单机 8P 4K A5 性能调优入口 |
 | [`debug/deepseek_v4_1_flash_8p_cpt_64k_a5_perf.sh`](debug/deepseek_v4_1_flash_8p_cpt_64k_a5_perf.sh) | A5, 1×8P | `40layers_24experts_text_deepep`, `c4_test` | 64K, MBS=1 / GBS=8 | DP1 / EP8 / CP8 (`doc_chunk`) | BF16, Inductor, 负载均衡, SelectiveAC (`update_save_ops`) + NovaSwap 激活卸载, `swap_optimizer`, `asc_hc_premix`, `engram.host_offload` | `cpt_1m_a5.sh` 单机 1/16 等效性能入口（同为 8192 tokens/card） |
 | [`debug/deepseek_v4_1_flash_8p_qat_4k_a5.sh`](debug/deepseek_v4_1_flash_8p_qat_4k_a5.sh) | A5, 1×8P | 同 `8p_cpt_4k_a5` | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | 复用 `8p_cpt_4k_a5.sh`，追加 MXFP4 QAT、QLI (`mxfp4`) 与量化 sparse attention | 单机 8P 4K A5 QAT 入口 |
@@ -30,7 +30,7 @@
 | [`debug/deepseek_v4_1_flash_8p_sft_4k_a5.sh`](debug/deepseek_v4_1_flash_8p_sft_4k_a5.sh) | A5, 1×8P | 同 `8p_cpt_4k_a5` + SFT loader | 4K, MBS=1 / GBS=64 | DP8 / EP8 / CP1 | 复用 `8p_cpt_4k_a5.sh` + `vision_language_dataloader.sft` | 单机 8P 4K A5 图文 SFT |
 | [`debug/deepseek_v4_1_stripped_1p_a5.sh`](debug/deepseek_v4_1_stripped_1p_a5.sh) | A5, 1×1P | `deepseek_v4_1_stripped` (3 层 / 4 专家), `c4_test` | 2K, MBS=1 / GBS=1 | DP1 / EP1 / CP1 | Eager, 量化 sparse attention + QLI (`mxfp4`)，依赖 `cann_ops_transformer` 的量化算子 | 单卡最小冒烟入口 |
 
-> 说明：多模态脚本（A3/A5）均依赖与 PyTorch 匹配的 `torchvision`；单机脚本默认通过 `TORCHTITAN_ENGRAM_TABLE_ROWS=100000` 缩放 Host Engram 表以适配单机内存。
+> 说明：多模态脚本（A3/A5）均依赖与 PyTorch 匹配的 `torchvision`；4K 单机公共入口（`8p_cpt_4k_a3.sh` 及复用该入口的 A3/A5 `cpt` / `_perf` / `qat` / `sft` 与 `USE_GOLDEN=1`）默认通过 `TORCHTITAN_ENGRAM_TABLE_ROWS=1000000` 与 128P 16M 全量表保持单卡 1:1 等效，其余单机脚本默认 `100000`（均可通过同名环境变量覆盖）。
 
 ## 如何运行
 

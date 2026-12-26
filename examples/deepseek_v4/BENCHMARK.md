@@ -14,7 +14,7 @@
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
 | `debug/deepseek_v4_flash_8p_cpt_4k_a3.sh` | A3 1×8P | 自然路由 | *TBD* | *TBD* | *TBD* | *TBD* | — | — |
 | `debug/deepseek_v4_flash_8p_cpt_4k_a5.sh` | A5 1×8P | 自然路由 | *TBD* | *TBD* | *TBD* | *TBD* | — | — |
-| `debug/deepseek_v4_flash_8p_cpt_4k_a5_perf.sh` | A5 1×8P | 负载均衡 | **10.996** *(峰值 `10.879`)* | **2,980** *(峰值 `3,012`)* | **56.92%** *(峰值 `57.38%`)* | **81.67 GiB** (89.02%) | CANN 9.3.0 (`20261209`) / torch_npu 2.14.0 / PR #1592 | 2026-12-18 |
+| `debug/deepseek_v4_flash_8p_cpt_4k_a5_perf.sh` | A5 1×8P | 负载均衡 | **10.996** | **2,980** | **56.92%** | **81.67 GiB** (89.02%) | CANN 9.3.0 (`20261209`) / torch_npu 2.14.0 / PR #1592 | 2026-12-18 |
 | `debug/deepseek_v4_flash_8p_qat_4k_a5.sh` | A5 1×8P | 自然路由 | *TBD* | *TBD* | *TBD* | *TBD* | — | — |
 | `deepseek_v4_flash_cpt_4k_a5.sh` | A5 16×8P (128P) | 自然路由 | *TBD* | *TBD* | *TBD* | *TBD* | — | — |
 | `deepseek_v4_flash_cpt_1024k_a5.sh` | A5 16×8P (128P) | 自然路由 | *TBD* | *TBD* | *TBD* | *TBD* | — | — |

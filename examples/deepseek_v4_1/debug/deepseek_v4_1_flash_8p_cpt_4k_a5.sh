@@ -5,8 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 
 # A5 wrapper around the common DeepSeek-V4.1 Flash CPT launcher (natural MoE
-# routing, 24 experts, Block-FP8 + MXFP8 MoonEP, MBS=2, SelectiveAC with
-# NovaSwap activation offload, keep-unsharded-across-GA FSDP, and DistMuon swap).
+# routing, 24 experts, 1M/head Host Engram matching 128P 16M 1:1 per card,
+# Block-FP8 + MXFP8 MoonEP, MBS=2, SelectiveAC with NovaSwap activation offload,
+# keep-unsharded-across-GA FSDP, and DistMuon swap; <= 80 GiB/card host RAM).
 # Append CLI arguments to override the defaults below:
 #   ./examples/deepseek_v4_1/debug/deepseek_v4_1_flash_8p_cpt_4k_a5.sh --training.steps 20
 
@@ -18,7 +19,8 @@ export HCCL_ALGO="${HCCL_ALGO:-"allgather:sole{level0=meshconcur}"}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # A5 dispatches MoE through DeepEP/MoonEP by default; USE_GOLDEN=1 keeps the
-# reference recipe on the standard dispatcher.
+# reference recipe on the standard dispatcher (both inherit the 1M/head Host
+# Engram default from deepseek_v4_1_flash_8p_cpt_4k_a3.sh).
 if [[ "${USE_GOLDEN:-0}" == "1" ]]; then
     export CONFIG="${CONFIG:-deepseek_v4_1_flash_40layers_24experts_multimodal}"
     QUANTIZATION_ARGS=(
@@ -64,12 +66,15 @@ SAC_SAVE_OP_EDITS=(
     +torch.ops.cann_ops_transformer.lightning_indexer.default
 )
 SAC_SAVE_MM_FQNS=(
+    attention.wo_b
     attention.wq_a
     attention.wkv
+    moe.shared_experts.w1
+    moe.shared_experts.w3
 )
 SAC_EDITS_JOINED="$(IFS=,; printf %s "${SAC_SAVE_OP_EDITS[*]}")"
 SAC_MM_FQNS_JOINED="$(IFS=,; printf %s "${SAC_SAVE_MM_FQNS[*]}")"
-SAC_DEFAULT_OVERRIDE="torchtitan_npu.override.common.activation_checkpoint.update_save_ops={\"edits\":\"${SAC_EDITS_JOINED}\",\"save_mm_shapes_by_fqns\":\"${SAC_MM_FQNS_JOINED}\",\"save_moe_gmm_w1_w3\":true}"
+SAC_DEFAULT_OVERRIDE="torchtitan_npu.override.common.activation_checkpoint.update_save_ops={\"edits\":\"${SAC_EDITS_JOINED}\",\"save_mm_shapes_by_fqns\":\"${SAC_MM_FQNS_JOINED}\"}"
 
 # A5 fused ops with MoonEP for natural-routing hot-expert balancing.
 # USE_TILELANG=1 swaps mHC pre/post to the TileLang overrides.
@@ -116,7 +121,7 @@ TRAINING_ARGS=(
     --training.activation-offload-skip-last-layers 2
     --training.activation-offload-min-bytes 209715200
     --training.activation-offload-prefetch-depth 2
-    --training.novaswap-pinned-cache-gb 80
+    --training.novaswap-pinned-cache-gb 52
 )
 
 # Tyro treats activation-checkpoint:<mode> (AC_MODE) as a subcommand: it must
