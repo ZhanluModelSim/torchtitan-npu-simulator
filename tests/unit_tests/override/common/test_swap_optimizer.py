@@ -1929,3 +1929,167 @@ def test_hostsparse_schema_keeps_sparse_lifecycle_under_npu_state(monkeypatch) -
     cpu_state = swap_optimizer(derived)
     assert isinstance(cpu_state, CpuOffloadHostSparseOptimizersContainer.Config)
     assert not isinstance(cpu_state, CpuOffloadHostSparseNpuStateOptimizersContainer.Config)
+
+
+@pytest.mark.parametrize("override_name", ["virtual", "swap_optimizer"])
+def test_host_sparse_step_survives_base_container_step_patching(override_name):
+    """Fresh-process regression: building the dense swap base first must not shadow HostSparse.step."""
+    import os
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[4]
+    code = f"""
+from dataclasses import dataclass
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from tests.unit_tests.conftest import install as install_cann_stub
+
+install_cann_stub()
+
+from torchtitan.components.optimizer import OptimizersContainer, ParamGroupConfig
+from torchtitan.config import Configurable, OverrideConfig, apply_overrides
+
+from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
+from torchtitan_npu.override.common import optimizer as opt_mod
+
+
+class _Root(Configurable):
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        optimizer: OptimizersContainer.Config
+
+
+opt_mod._make_swap = torch.empty_like
+fake_swap_api = SimpleNamespace(
+    register_tensor=lambda *_a, **_k: None,
+    execute=lambda *_a, **_k: None,
+    wait_for_device_release=lambda _n: None,
+    restore=lambda _n: None,
+    wait_device_if_needed=lambda _n: None,
+    offload=lambda _n: None,
+)
+opt_mod.swap_api = fake_swap_api
+opt_mod.OptimizerStateSwapContainer._swap_adamw.__globals__["swap_api"] = fake_swap_api
+opt_mod._NovaSwapAdamW._submit.__globals__["swap_api"] = fake_swap_api
+
+override_name = {override_name!r}
+base_cls = (
+    opt_mod.VirtualOptimizersContainer
+    if override_name == "virtual"
+    else opt_mod.OptimizerStateSwapContainer
+)
+
+# 1. Construct the dense-only base container first in a clean process so PyTorch's
+#    real ``Optimizer._patch_step_function`` mutates ``base_cls.__dict__["step"]``.
+base_model = torch.nn.Module()
+base_model.register_parameter("w", torch.nn.Parameter(torch.ones(4)))
+base_cls.Config(
+    implementation="for-loop",
+    param_groups=[ParamGroupConfig(pattern=".*", optimizer_name="AdamW", optimizer_kwargs={{"lr": 0.01}})],
+).build(model_parts=[base_model])
+assert "step" in base_cls.__dict__
+
+# 2. Construct the HostSparse combined container and verify both dense & sparse updates.
+model = torch.nn.Module()
+model.register_parameter("dense", torch.nn.Parameter(torch.ones(4)))
+table = HostEngramTable.Config(
+    vocab_size=16,
+    layer_id=0,
+    ngram_orders=(2,),
+    num_heads=1,
+    head_vocab_sizes=(11,),
+    embedding_dim=4,
+    num_embeddings=12,
+    require_token_id_map=False,
+    pin_memory=False,
+).build()
+with torch.no_grad():
+    table.weight.copy_(torch.arange(48, dtype=torch.float32).reshape(12, 4) / 16)
+model.add_module("table", table)
+
+root = _Root.Config(
+    optimizer=HostSparseOptimizersContainer.Config(
+        implementation="for-loop",
+        param_groups=[
+            ParamGroupConfig(pattern=r"table\\.weight$", optimizer_name="SparseAdam", optimizer_kwargs={{"lr": 0.05}}),
+            ParamGroupConfig(pattern=r".*", optimizer_name="AdamW", optimizer_kwargs={{"lr": 0.01}}),
+        ],
+    )
+)
+apply_overrides(OverrideConfig(imports=[f"torchtitan_npu.override.common.optimizer.{{override_name}}"]), root)
+optimizer = root.optimizer.build(model_parts=[model])
+
+ref_dense = torch.nn.Parameter(model.dense.detach().clone())
+ref_table = torch.nn.Embedding.from_pretrained(table.weight.detach().clone(), freeze=False, sparse=True)
+ref_dense_opt = torch.optim.AdamW([ref_dense], lr=0.01, foreach=False, fused=False)
+ref_sparse_opt = torch.optim.SparseAdam(ref_table.parameters(), lr=0.05)
+
+# 3. Also verify post-import ``patch.object(HostSparseOptimizersContainer, "step", ...)`` intercepts step
+#    and that a registered step post-hook fires only once even if bare HostSparse was instantiated too.
+bare_hs_model = torch.nn.Module()
+bare_hs_model.register_parameter("w", torch.nn.Parameter(torch.ones(4)))
+HostSparseOptimizersContainer.Config(
+    implementation="for-loop",
+    param_groups=[ParamGroupConfig(pattern=".*", optimizer_name="AdamW", optimizer_kwargs={{"lr": 0.01}})],
+).build(model_parts=[bare_hs_model])
+assert getattr(HostSparseOptimizersContainer.step, "hooked", False)
+
+post_hook_calls = []
+optimizer.register_step_post_hook(lambda *_a, **_k: post_hook_calls.append(1))
+
+intercepted = []
+orig_hs_step = getattr(HostSparseOptimizersContainer.step, "__wrapped__", HostSparseOptimizersContainer.step)
+
+
+def _tracked_step(self, closure=None):
+    intercepted.append(type(self).__name__)
+    return orig_hs_step(self, closure)
+
+
+ids = torch.tensor([0, 7, 7, 11])
+with patch.object(HostSparseOptimizersContainer, "step", _tracked_step):
+    optimizer.zero_grad()
+    (table._distributed_lookup(ids).sum() + model.dense.sum()).backward()
+    optimizer.step()
+
+(ref_table(ids).sum() + ref_dense.sum()).backward()
+ref_dense_opt.step()
+ref_sparse_opt.step()
+
+assert len(intercepted) == 1, intercepted
+assert len(post_hook_calls) == 1, post_hook_calls
+torch.testing.assert_close(model.dense, ref_dense, rtol=0, atol=0)
+torch.testing.assert_close(table.weight, ref_table.weight, rtol=0, atol=0)
+assert table.pending_sparse_grad() is None
+
+# Unpatched step must also fire post-hook only once while HostSparseOptimizersContainer.step is hooked.
+optimizer.zero_grad()
+(table._distributed_lookup(ids).sum() + model.dense.sum()).backward()
+optimizer.step()
+assert len(post_hook_calls) == 2, post_hook_calls
+assert table.pending_sparse_grad() is None
+"""
+    env = os.environ.copy()
+    pythonpath_entries = [str(repo_root)]
+    torchtitan_dir = os.environ.get("TORCHTITAN_DIR", os.path.expanduser("~/workspace/torchtitan"))
+    if os.path.isdir(torchtitan_dir):
+        pythonpath_entries.append(torchtitan_dir)
+    if env.get("PYTHONPATH"):
+        pythonpath_entries.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env["ASCEND_RT_VISIBLE_DEVICES"] = ""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

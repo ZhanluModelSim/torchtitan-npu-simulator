@@ -474,12 +474,32 @@ class VirtualOptimizersContainer(OptimizersContainer):
                 opt.state[param][key] = destination
 
 
+def _delegate_host_sparse_step(
+    container: HostSparseOptimizersContainer,
+    closure: Callable[[], float] | None = None,
+) -> float | None:
+    """Invoke ``HostSparseOptimizersContainer.step`` dynamically without double-wrapping hooks."""
+    step_fn: Any = HostSparseOptimizersContainer.step
+    if getattr(step_fn, "hooked", False):
+        step_fn = getattr(step_fn, "__wrapped__", step_fn)
+    if closure is None:
+        return step_fn(container)
+    return step_fn(container, closure)
+
+
 class VirtualHostSparseOptimizersContainer(VirtualOptimizersContainer, HostSparseOptimizersContainer):
     """Swap dense Adam states while retaining Host sparse-table lifecycle hooks."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(HostSparseOptimizersContainer.Config, VirtualOptimizersContainer.Config):
         pass
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
+        # Delegate dynamically so ``Optimizer._patch_step_function`` writing
+        # ``VirtualOptimizersContainer.step`` cannot shadow HostSparse's step,
+        # while ``patch.object(HostSparseOptimizersContainer, "step", ...)``
+        # still takes effect regardless of import order.
+        return _delegate_host_sparse_step(self, closure)
 
 
 @override(
@@ -1429,8 +1449,11 @@ def _swapped_state_tensors(
                 yield parameter, fqn, state_name, tensor
 
 
-# Both branches inherit the same OptimizersContainer.step overloads; Python's
-# MRO selects HostSparse's implementation before their common base.
+# Both branches inherit the same OptimizersContainer.step overloads; define a
+# dynamic delegating ``step`` so PyTorch's ``Optimizer._patch_step_function``
+# mutating ``OptimizerStateSwapContainer.step`` on first instantiation cannot
+# shadow the HostSparse step lifecycle, and runtime patches on
+# ``HostSparseOptimizersContainer.step`` still apply regardless of import order.
 class HostSparseOptimizerStateSwapContainer(  # pyrefly: ignore [inconsistent-inheritance]
     OptimizerStateSwapContainer, HostSparseOptimizersContainer
 ):
@@ -1447,6 +1470,9 @@ class HostSparseOptimizerStateSwapContainer(  # pyrefly: ignore [inconsistent-in
     class Config(HostSparseOptimizersContainer.Config):  # pyrefly: ignore [bad-override]
         muon_swap_resident_groups: int | None = None
         muon_swap_group_max_bytes: int | None = None
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
+        return _delegate_host_sparse_step(self, closure)
 
 
 @override(
