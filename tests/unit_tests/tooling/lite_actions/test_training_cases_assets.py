@@ -119,7 +119,7 @@ def test_recipes_prefer_model_specific_env_over_fallback(tmp_path, monkeypatch):
     """Recipe factories prefer model-specific env vars, fall back cleanly, and restore os.environ."""
     pytest.importorskip("torchtitan")
     pytest.importorskip("torchtitan_npu")
-    recipes = pytest.importorskip("tests.integration_tests.training_cases.recipes")
+    from tests.integration_tests.training_cases import recipes
 
     src_tok = REPO_ROOT / "tests/assets/deepseek_v3"
     dsv4_dir = tmp_path / "dsv4"

@@ -26,7 +26,6 @@ from tests.integration_tests.training_cases.common import (
 )
 from torchtitan_npu.config import CompileConfig, ModelCompileConfig
 from torchtitan_npu.models.common.alignment import compression_alignment
-from torchtitan_npu.models.deepseek_v4_1.vision.dataloader import caption_dataloader_config
 from torchtitan_npu_recipes.tests.models.deepseek_v4 import (
     deepseek_v4_flash_43layers_16experts_eager_bf16,
     deepseek_v4_flash_43layers_16experts_eager_fp8,
@@ -79,10 +78,12 @@ def _compile(config):
 
 
 def _multimodal_dataset(config):
-    """Point the caption loader at the site-provided corpus."""
+    """Point the multimodal CPT loader at the site-provided corpus."""
+    from torchtitan_npu.models.deepseek_v4_1.vision.data import vision_dataloader_config
+
     path = os.environ.get("DATASET_PATH") or DEFAULT_CC12M
     alignment = compression_alignment(config.model.compress_ratios)
-    config.dataloader = caption_dataloader_config(
+    config.dataloader = vision_dataloader_config(
         dataset="cc12m-test",
         dataset_path=path,
         per_doc_alignment=alignment,

@@ -249,6 +249,7 @@ COMMENT_OR_PR_GITCODE_EVENTS = frozenset(
 MAX_INSPECTED_ARTIFACT_BYTES = 262144
 MAX_INSPECTED_CASES = 64
 INSPECTED_ARTIFACT_FILENAME = "inspected-cases.json"
+HEARTBEAT_INTERVAL_SECONDS = 180
 TARGET_TEST_ID = re.compile(r"id[0-9]{1,20}(?:a[1-9][0-9]{0,5})?\Z")
 TRUSTED_WORKER_NAME = re.compile(r"(?:blue|yellow)(?:-id[0-9]{1,20}(?:a[1-9][0-9]{0,5})?)?\Z")
 SOURCE_INSPECT_ENV_ALLOWLIST = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"})
@@ -1132,6 +1133,60 @@ def _case_passed(result: dict | None) -> bool:
     )
 
 
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, round(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total // 3600}h{(total % 3600) // 60:02d}m{total % 60:02d}s"
+
+
+def _print_result_summary(
+    *,
+    suite: str,
+    cases: dict,
+    results: dict,
+    offline: dict,
+    elapsed_seconds: float,
+    timed_out: bool = False,
+) -> tuple[int, int]:
+    elapsed = _format_elapsed(elapsed_seconds)
+    passed = 0
+    failed = 0
+    offline_count = 0
+    unresolved = 0
+    print(f"=== Lite Actions Result Summary (suite={suite}, elapsed={elapsed}) ===", flush=True)
+    for case_id in cases:
+        result = results.get(case_id)
+        if _case_passed(result):
+            passed += 1
+            print(f"  [PASS] {case_id} (rc=0)", flush=True)
+        elif case_id in offline:
+            offline_count += 1
+            print(f"  [OFFLINE] {case_id} (worker={offline[case_id]})", flush=True)
+        elif result is not None:
+            failed += 1
+            print(
+                f"  [FAIL] {case_id} (status={result.get('status')}, rc={result.get('exit_code')})",
+                flush=True,
+            )
+        else:
+            unresolved += 1
+            label = "TIMEOUT" if timed_out else "PENDING"
+            print(f"  [{label}] {case_id}", flush=True)
+    unresolved_part = ""
+    if unresolved:
+        unresolved_key = "timeout" if timed_out else "pending"
+        unresolved_part = f" {unresolved_key}={unresolved}"
+    print(
+        f"SUMMARY: total={len(cases)} pass={passed} fail={failed} "
+        f"worker_offline={offline_count}{unresolved_part} elapsed={elapsed}",
+        flush=True,
+    )
+    return passed, failed
+
+
 def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
     repo, run_id, attempt, sha, metadata = gitcode_run_context()
     request_attempt = os.environ.get("CI_REQUEST_ATTEMPT")
@@ -1147,18 +1202,28 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
         cases = gitcode_cases(selected_suite)
     ack_timeout = int(os.environ.get("CI_ACK_TIMEOUT_SECONDS", "180"))
     start = time.monotonic()
+    last_log = start
     ack_deadline = start + ack_timeout
     default_wait = 16800 if any(case.ci_kind == "train" for case, _ in cases.values()) else 10800
     deadline = start + int(os.environ.get("CI_WAIT_TIMEOUT_SECONDS") or default_wait)
     displayed = set()
+    announced_ack = set()
     acked = set()
     offline = {}
+    latest_results = {}
+
+    print(
+        f"Waiting for Lite Actions (suite={selected_suite}, total={len(cases)}): {', '.join(cases)}",
+        flush=True,
+    )
 
     while time.monotonic() < deadline:
+        emitted = False
         try:
             comments = read_comments(repo, sha)
         except (OSError, json.JSONDecodeError, CommentReadError) as exc:
             print(f"GitCode read retry: {type(exc).__name__}", flush=True)
+            emitted = True
         else:
             try:
                 results = catalog_results(
@@ -1167,19 +1232,37 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
             except ValueError as exc:
                 print(f"Smoke result error: {exc}", flush=True)
                 return 1
+            latest_results = results
             acked.update(
                 acked_cases(comments, cases, author=author, run_id=run_id, attempt=attempt, dispatch_id=dispatch_id)
             )
             acked.update(results)
+            for case_id in cases:
+                if case_id in acked and case_id not in announced_ack and case_id not in results:
+                    worker = cases[case_id][1]["worker"]
+                    announced_ack.add(case_id)
+                    print(
+                        f"ACK {case_id} (worker={worker}) [acked {len(acked)}/{len(cases)}]",
+                        flush=True,
+                    )
+                    emitted = True
             for case_id, result in results.items():
                 offline.pop(case_id, None)
                 if case_id not in displayed:
-                    print(f"CASE {case_id}: {result['status']} rc={result.get('exit_code')}", flush=True)
+                    announced_ack.add(case_id)
+                    displayed.add(case_id)
+                    elapsed = _format_elapsed(time.monotonic() - start)
+                    print(
+                        f"CASE {case_id}: {result['status']} rc={result.get('exit_code')} "
+                        f"[done {len(displayed)}/{len(cases)}, elapsed {elapsed}]",
+                        flush=True,
+                    )
                     if is_blue_worker(cases[case_id][1]):
                         for line in result["last_20_lines"]:
-                            print(sanitize_public_line(line), flush=True)
-                    displayed.add(case_id)
-            if time.monotonic() >= ack_deadline:
+                            print(f"  | {sanitize_public_line(line)}", flush=True)
+                    emitted = True
+            now = time.monotonic()
+            if now >= ack_deadline:
                 for case_id in cases:
                     if case_id not in results and case_id not in acked and case_id not in offline:
                         worker = cases[case_id][1]["worker"]
@@ -1189,17 +1272,44 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
                             f"FAIL worker offline (no Lite-CI-PROGRESS ACK within {ack_timeout}s)",
                             flush=True,
                         )
+                        emitted = True
             if len(results) + len(offline) == len(cases):
-                passed = sum(1 for result in results.values() if _case_passed(result))
-                failed = len(results) - passed
-                print(
-                    f"SUMMARY: total={len(cases)} pass={passed} fail={failed} worker_offline={len(offline)}",
-                    flush=True,
+                passed, _ = _print_result_summary(
+                    suite=selected_suite,
+                    cases=cases,
+                    results=results,
+                    offline=offline,
+                    elapsed_seconds=now - start,
                 )
                 return 0 if passed == len(cases) and not offline else 1
-        print("Waiting for Lite Actions results.", flush=True)
+            if emitted:
+                last_log = now
+            elif now - last_log >= HEARTBEAT_INTERVAL_SECONDS:
+                passed_so_far = sum(1 for result in results.values() if _case_passed(result))
+                failed_so_far = len(results) - passed_so_far
+                running = sum(1 for case_id in cases if case_id in acked and case_id not in results)
+                pending_ack = sum(
+                    1 for case_id in cases if case_id not in acked and case_id not in results and case_id not in offline
+                )
+                print(
+                    f"HEARTBEAT elapsed={_format_elapsed(now - start)}: "
+                    f"done={len(results)}/{len(cases)} (pass={passed_so_far} fail={failed_so_far} "
+                    f"offline={len(offline)}) running={running} pending_ack={pending_ack}",
+                    flush=True,
+                )
+                last_log = now
+        if emitted:
+            last_log = time.monotonic()
         time.sleep(10)
     print("Timed out waiting for Lite Actions results", flush=True)
+    _print_result_summary(
+        suite=selected_suite,
+        cases=cases,
+        results=latest_results,
+        offline=offline,
+        elapsed_seconds=time.monotonic() - start,
+        timed_out=True,
+    )
     return 1
 
 
