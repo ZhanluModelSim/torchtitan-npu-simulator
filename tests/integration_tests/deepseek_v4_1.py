@@ -82,7 +82,7 @@ def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
     )
     # Optional-dependency smoke for the real NPU backward path through
     # TilelangV41HcPre: skipped only when tile_kernels is not installed, so a
-    # runtime with the package gates the raw split/apply backward kernels.
+    # runtime with the package gates the raw split/Sinkhorn/apply kernels.
     tilelang_hc_pre = OverrideDefinitions(
         test_name="dsv41_tilelang_hc_pre_ep2_fsdp2",
         test_descr="DeepSeek-V4.1 TileLang mHC pre override forward/backward on NPU",

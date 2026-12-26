@@ -7,10 +7,11 @@
 
 V4.1 keeps a cross-layer pre-mix graph, so ``TilelangV41HcPre`` adapts the
 model-side ``forward(x, pre_mix) -> (y, pre, post, comb)`` contract to the
-TileKernels split/apply primitives (the freshly computed ``pre`` is returned
-for the next sub-layer and the branches collapse with the incoming
-``pre_mix``).  ``TilelangV41HcPost`` adapts ``forward(y, residual, post, comb)``
-to the external TileKernels ``mhc_post`` operator.
+TileKernels split/Sinkhorn/apply primitives (the freshly computed ``pre`` is
+returned for the next sub-layer and the branches collapse with the incoming
+``pre_mix``).  ``TilelangV41HcPost`` adapts
+``forward(y, residual, post, comb)`` to the external TileKernels ``mhc_post``
+operator.
 """
 
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from torchtitan_npu.ops.tilelang import tilelang_mhc_post, tilelang_mhc_pre_v41
 
 
 class TilelangV41HcPre(HcPre):
-    """V4.1 HcPre backed by TileKernels Split/Apply and torch_npu Sinkhorn."""
+    """V4.1 HcPre backed by the TileKernels split/Sinkhorn/apply kernels."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(HcPre.Config):
@@ -161,7 +162,7 @@ class TilelangV41HcPost(HcPost):
 @override(
     target=HcPre.Config,
     exact=True,
-    description="V4.1 single-pass mHC pre backed by TileKernels Split/Apply and torch_npu Sinkhorn",
+    description="V4.1 single-pass mHC pre backed by TileKernels split/Sinkhorn/apply",
 )
 def tilelang_hc_pre(cfg: HcPre.Config) -> TilelangV41HcPre.Config:
     return derive(cfg, TilelangV41HcPre.Config)

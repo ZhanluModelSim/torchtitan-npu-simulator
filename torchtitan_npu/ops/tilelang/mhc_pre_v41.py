@@ -12,10 +12,11 @@ next sub-layer.  The V4.0 op collapses with the freshly computed ``pre``
 instead, so this module adds a V4.1 variant with a backward that additionally
 propagates gradients to ``pre_mix``.
 
-The split/apply adapters live here as well (``_load_split_v41`` /
-``_load_apply_v41``): they call the kernel-level entry points
-``tile_kernels.mhc.pre_split_mixes_kernel`` / ``pre_apply_mix_kernel`` directly,
-so V4.0's ``mhc_pre.py`` keeps its own adapters untouched.
+The split/apply/Sinkhorn adapters live here as well (``_load_split_v41`` /
+``_load_apply_v41`` / ``_load_sinkhorn_v41`` / ``_load_sinkhorn_bwd_v41``): they
+call the kernel-level entry points ``tile_kernels.mhc.pre_split_mixes_kernel`` /
+``pre_apply_mix_kernel`` / ``sinkhorn_kernel`` directly, so V4.0's
+``mhc_pre.py`` keeps its own adapters untouched.
 """
 
 import importlib
@@ -24,7 +25,6 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-import torch_npu
 
 # The mHC4 split kernel walks the token dimension in fixed 64-token blocks.
 _SPLIT_TOKEN_BLOCK = 64
@@ -220,6 +220,80 @@ def _load_apply_bwd_v41():
     return apply_bwd
 
 
+@lru_cache(maxsize=1)
+def _load_sinkhorn_v41():
+    """V4.1-only adapter over the TileKernels Sinkhorn forward kernel.
+
+    ``mhc_sinkhorn_fwd(comb_res_mix[T, hc, hc], comb_res_mix_out, repeat, eps)``
+    normalises every ``hc x hc`` transport matrix; the kernel takes 3-D fp32
+    tensors and an out-param, so this closure flattens the batch/sequence dims,
+    allocates the output and restores the model shape.
+    """
+
+    mhc_sinkhorn_fwd = _load_tile_kernels_symbol("tile_kernels.mhc.sinkhorn_kernel", "mhc_sinkhorn_fwd")
+
+    def sinkhorn(comb: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
+        if comb.ndim < 2 or comb.shape[-2:] != (4, 4):
+            raise RuntimeError(
+                "tile_kernels only ships the mhc_mult=4 sinkhorn kernel with trailing shape (4, 4), "
+                f"got shape={tuple(comb.shape)}"
+            )
+        if repeat <= 0:
+            raise ValueError(f"sinkhorn_iters must be positive, got {repeat}")
+        batch_shape = tuple(comb.shape[:-2])
+        tokens = comb.numel() // (4 * 4)
+        # Clone so the kernel input never aliases the pre-Sinkhorn logits saved
+        # for backward, even if an upstream kernel later writes its input in place.
+        source = comb.reshape(tokens, 4, 4).float().contiguous().clone()
+        # The kernel writes every token in full, matching upstream's empty_like allocation.
+        out = torch.empty((tokens, 4, 4), dtype=torch.float32, device=comb.device)
+        # Keyword arguments throughout: an upstream reorder/rename then fails loudly
+        # instead of silently swapping the adjacent repeat/eps scalars.
+        mhc_sinkhorn_fwd(comb_res_mix=source, comb_res_mix_out=out, repeat=int(repeat), eps=float(eps))
+        return out.reshape(*batch_shape, 4, 4)
+
+    return sinkhorn
+
+
+@lru_cache(maxsize=1)
+def _load_sinkhorn_bwd_v41():
+    """V4.1-only adapter over the TileKernels Sinkhorn backward kernel.
+
+    ``mhc_sinkhorn_bwd(grad_output, x, grad_input, repeat, eps)`` takes the
+    *pre*-Sinkhorn logits as ``x`` (it re-runs the normalisation itself, exactly
+    like the upstream test that feeds the same tensor to both directions) and
+    writes the gradient w.r.t. those logits into the ``grad_input`` out-param.
+    """
+
+    mhc_sinkhorn_bwd = _load_tile_kernels_symbol("tile_kernels.mhc.sinkhorn_kernel", "mhc_sinkhorn_bwd")
+
+    def sinkhorn_bwd(grad_out: torch.Tensor, x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
+        if x.ndim < 2 or x.shape[-2:] != (4, 4):
+            raise RuntimeError(
+                "tile_kernels only ships the mhc_mult=4 sinkhorn kernel with trailing shape (4, 4), "
+                f"got shape={tuple(x.shape)}"
+            )
+        if grad_out.shape != x.shape:
+            raise ValueError(
+                f"mhc_sinkhorn_bwd expects grad_output and x to have the same shape, "
+                f"got {tuple(grad_out.shape)} and {tuple(x.shape)}"
+            )
+        if repeat <= 0:
+            raise ValueError(f"sinkhorn_iters must be positive, got {repeat}")
+        batch_shape = tuple(x.shape[:-2])
+        tokens = x.numel() // (4 * 4)
+        grad2d = grad_out.reshape(tokens, 4, 4).float().contiguous()
+        x2d = x.reshape(tokens, 4, 4).float().contiguous()
+        # The kernel writes every token in full, matching upstream's empty_like allocation.
+        grad_input = torch.empty((tokens, 4, 4), dtype=torch.float32, device=x.device)
+        # Keyword arguments throughout: an upstream reorder/rename then fails loudly
+        # instead of silently swapping the adjacent repeat/eps scalars.
+        mhc_sinkhorn_bwd(grad_output=grad2d, x=x2d, grad_input=grad_input, repeat=int(repeat), eps=float(eps))
+        return grad_input.reshape(*batch_shape, 4, 4)
+
+    return sinkhorn_bwd
+
+
 @torch.library.custom_op(
     "torchtitan_npu::tilelang_mhc_pre_v41_fwd",
     mutates_args=(),
@@ -246,9 +320,8 @@ def tilelang_mhc_pre_v41_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    """Run TileKernels split/apply plus the native Sinkhorn runtime path.
+    """Run TileKernels split/Sinkhorn/apply for the V4.1 mHC pre path.
 
     ``pre_mix`` collapses the branches (TileKernels apply); the freshly
     computed ``pre`` is returned so the next sub-layer can consume it.
@@ -262,25 +335,23 @@ def tilelang_mhc_pre_v41_fwd_op(
 
     split = _load_split_v41()
     pre, post, comb = split(mixes, hc_scale.float(), hc_base.float(), hc_mult, 2.0, eps)
-    comb, sinkhorn_norm, sinkhorn_sum = torch_npu.npu_mhc_sinkhorn(
-        comb,
-        eps=eps,
-        num_iters=sinkhorn_iters,
-        out_flag=1,
-    )
+    # ``mhc_sinkhorn_bwd`` re-runs the normalisation from the *pre*-Sinkhorn
+    # logits, so keep them for the backward and only publish the normalised
+    # comb to the model.
+    sinkhorn_in = comb
+    comb = _load_sinkhorn_v41()(sinkhorn_in, sinkhorn_iters, eps)
     layer_input = _load_apply_v41()(x, pre_mix.unsqueeze(-1))
     return (
         layer_input,
         pre.squeeze(-1).clone(),
         post.squeeze(-1).clone(),
         comb,
+        sinkhorn_in,
         x_float,
         rsqrt,
         mixes,
         pre,
         post,
-        sinkhorn_norm,
-        sinkhorn_sum,
     )
 
 
@@ -298,29 +369,17 @@ def _tilelang_mhc_pre_v41_fwd_fake(
 ) -> tuple[torch.Tensor, ...]:
     B, S, N, D = x.shape
     total_mix = 2 * hc_mult + hc_mult * hc_mult
-    token_count = B * S
-    sinkhorn_norm = torch.empty(
-        (token_count * sinkhorn_iters * 4 * hc_mult * hc_mult,),
-        dtype=torch.float32,
-        device=x.device,
-    )
-    sinkhorn_sum = torch.empty(
-        (token_count * sinkhorn_iters * hc_mult * hc_mult,),
-        dtype=torch.float32,
-        device=x.device,
-    )
     return (
         torch.empty((B, S, D), dtype=x.dtype, device=x.device),
         torch.empty((B, S, N), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N), dtype=torch.float32, device=x.device),
+        torch.empty((B, S, N, N), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N, N), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N * D), dtype=torch.float32, device=x.device),
         torch.empty((B, S, 1), dtype=torch.float32, device=x.device),
         torch.empty((B, S, total_mix), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N, 1), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N, 1), dtype=torch.float32, device=x.device),
-        sinkhorn_norm,
-        sinkhorn_sum,
     )
 
 
@@ -339,13 +398,13 @@ def tilelang_mhc_pre_v41_bwd_op(
     mixes: torch.Tensor,
     pre: torch.Tensor,
     post: torch.Tensor,
-    sinkhorn_norm: torch.Tensor,
-    sinkhorn_sum: torch.Tensor,
+    sinkhorn_in: torch.Tensor,
     hc_fn: torch.Tensor,
     hc_scale: torch.Tensor,
     hc_base: torch.Tensor,
     pre_mix: torch.Tensor,
     eps: float,
+    sinkhorn_iters: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compile-safe backward for the V4.1 TileKernels HcPre composition.
 
@@ -367,11 +426,7 @@ def tilelang_mhc_pre_v41_bwd_op(
             dtype=pre.dtype,
             device=pre.device,
         )
-    grad_comb_before_sinkhorn = torch.ops.npu.npu_mhc_sinkhorn_backward(
-        grad_comb,
-        sinkhorn_norm,
-        sinkhorn_sum,
-    )
+    grad_comb_before_sinkhorn = _load_sinkhorn_bwd_v41()(grad_comb, sinkhorn_in, sinkhorn_iters, eps)
     grad_mixes, grad_scale, grad_base = _load_split_bwd_v41()(
         grad_pre,
         grad_post,
@@ -405,13 +460,13 @@ def _tilelang_mhc_pre_v41_bwd_fake(
     mixes: torch.Tensor,
     pre: torch.Tensor,
     post: torch.Tensor,
-    sinkhorn_norm: torch.Tensor,
-    sinkhorn_sum: torch.Tensor,
+    sinkhorn_in: torch.Tensor,
     hc_fn: torch.Tensor,
     hc_scale: torch.Tensor,
     hc_base: torch.Tensor,
     pre_mix: torch.Tensor,
     eps: float,
+    sinkhorn_iters: int,
 ) -> tuple[torch.Tensor, ...]:
     B, S, nD = x_float.shape
     N = pre.shape[-2]
@@ -425,25 +480,23 @@ def _tilelang_mhc_pre_v41_bwd_fake(
 
 
 def _tilelang_mhc_pre_v41_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, ...]) -> None:
-    x, pre_mix, hc_fn, hc_scale, hc_base, _hc_mult, _sinkhorn_iters, eps, _norm_eps = inputs
+    x, pre_mix, hc_fn, hc_scale, hc_base, _hc_mult, sinkhorn_iters, eps, _norm_eps = inputs
     (
         _layer_input,
         _pre3d,
         _post3d,
         _comb,
+        sinkhorn_in,
         x_float,
         rsqrt,
         mixes,
         pre,
         post,
-        sinkhorn_norm,
-        sinkhorn_sum,
     ) = output
-    ctx.save_for_backward(
-        x_float, rsqrt, mixes, pre, post, sinkhorn_norm, sinkhorn_sum, hc_fn, hc_scale, hc_base, pre_mix
-    )
+    ctx.save_for_backward(x_float, rsqrt, mixes, pre, post, sinkhorn_in, hc_fn, hc_scale, hc_base, pre_mix)
     ctx.input_dtype = x.dtype
     ctx.eps = eps
+    ctx.sinkhorn_iters = sinkhorn_iters
 
 
 def _tilelang_mhc_pre_v41_backward(
@@ -460,8 +513,7 @@ def _tilelang_mhc_pre_v41_backward(
         mixes,
         pre,
         post,
-        sinkhorn_norm,
-        sinkhorn_sum,
+        sinkhorn_in,
         hc_fn,
         hc_scale,
         hc_base,
@@ -495,13 +547,13 @@ def _tilelang_mhc_pre_v41_backward(
         mixes,
         pre,
         post,
-        sinkhorn_norm,
-        sinkhorn_sum,
+        sinkhorn_in,
         hc_fn,
         hc_scale,
         hc_base,
         pre_mix,
         ctx.eps,
+        ctx.sinkhorn_iters,
     )
     return (
         grad_x.to(ctx.input_dtype),
