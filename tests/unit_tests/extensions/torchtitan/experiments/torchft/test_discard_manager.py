@@ -55,7 +55,6 @@ def test_initial_barrier_runs_only_once_across_local_quorum_reset(monkeypatch):
     assert manager._healing_snapshot is None
     assert not manager._snapshot_ready.is_set()
     assert not hasattr(manager, "recovery_state")
-    manager._quorum_id = 7
     manager._quorum_id = -1  # Only this rank invalidated its HCCL communicator.
     ManagerEx._begin_step(manager)
     assert events == ["replica barrier", "quorum", "quorum"]
