@@ -116,12 +116,6 @@ class CommGroupResolver:
         raw = event.raw_group_name
         role = event.callsite_dimension
         key = self._by_name.get(raw)
-        # Fake DTensor can lower to WORLD while the active context supplies TP.
-        # FSDP and loss can instead share the same actual process group.
-        if role in ("tp", "cp") and raw in ("default", "0"):
-            key = role
-        elif key is None and raw in ("0", "default") and "world" in self._rows:
-            key = "world"
         if key is not None:
             if key in self._rows and np.array_equal(self._rows[key], observed):
                 return key
@@ -139,6 +133,10 @@ class CommGroupResolver:
         if role and len({id(self._rows[name]) for name in candidates}) == 1:
             # Aliases share a view only after full-matrix equality at construction.
             return role if role in candidates else candidates[0]
+        # Several axes can reuse WORLD. Its name alone proves neither the
+        # parallel role nor membership, but a complete ordered row proves the layout.
+        if raw in ("0", "default") and "world" in self._rows and np.array_equal(self._rows["world"], observed):
+            return "world"
         # Preserve the historical display label without inferring concurrency.
         labels = {_semantic_dimension(name) for name in candidates}
         if len(labels) == 1:

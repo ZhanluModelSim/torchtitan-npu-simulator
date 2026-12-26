@@ -76,6 +76,8 @@ FSDP wrapper 可能延迟安装或刷新。正式观察器在结构预热后安�
 
 [关联逻辑](../torchtitan_simulator/capture/comm_group_resolver.py) 保留框架原始组名、调用点角色和语义维度，按 logical rank 所在行核对组宽和成员顺序。`capture_process_rank` 记录工作进程。组缺失、歧义或顺序冲突时，保留原始观测，`group_key` 为空，下游不得推断全域。捕获日志按原始组名、调用角色和失败原因去重，记录逻辑 Rank 和首次触发的 OP。独立 P2P 不复制为集合通信。
 
+预热和正式捕获都按原生 ProcessGroup 读取成员与组宽。启用 TP 时，覆盖全部 Rank 的 EP 仍可使用 WORLD。关联时优先使用已登记的原生组名，再用明确的调用点角色与有序成员匹配布局。原始组名为 `0` 或 `default` 且仍未定位时，只有完整有序成员与 WORLD 一致才可复用 `world` 矩阵。多个维度共用 WORLD 且缺少角色证据时保留原始组名，平台按未知维度统计。见 [TP 子组和全域 EP 捕获](../tests/capture/test_collective_groups.py)。
+
 节点 `comm_ranks` 使用有序嵌套序列。原生 ProcessGroup 在一次捕获内复用不可变成员行。旧事件与通信事实中的列表供只读消费，可能共享对象。需要修改时先复制。回归见 [矩阵与顺序](../tests/capture/test_rank_table.py) 和 [真实 FSDP 角色](../tests/test_fsdp_group_capture.py)。
 
 ### 通信语义事实 v2

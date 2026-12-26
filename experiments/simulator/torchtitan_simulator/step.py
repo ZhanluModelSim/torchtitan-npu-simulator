@@ -206,9 +206,6 @@ def run_simulation_step(
 
     from contextlib import nullcontext
 
-    from torchtitan_simulator.capture.comm_events import (
-        default_collective_context,
-    )
     from torchtitan_simulator.capture.optimizer import (
         collect_optimizer_state_refs_and_layers,
         optimizer_state_values,
@@ -223,8 +220,6 @@ def run_simulation_step(
     optimizer_state_layers = None
     optimizer_host_state_tensors = None
     optimizer_workspace_tensors = None
-    get_optional_mesh = getattr(parallel_dims, "get_optional_mesh", None)
-    tp_mesh = get_optional_mesh("tp") if callable(get_optional_mesh) else None
     saved_tensor_context = AutogradSavedTensorCapture() if enable_memory_tracking else nullcontext()
     with (
         observe_collectives(
@@ -268,14 +263,11 @@ def run_simulation_step(
             boundary.mark("forward")
             if not parallel_dims.pp_enabled:
                 _pp_context.update(mb_idx=mb_idx, comp_type="F", phase="forward")
-            with (
-                default_collective_context("tp", tp_mesh.get_group()) if tp_mesh is not None else nullcontext(),
-            ):
-                forward_backward_step(
-                    input_dict=batch_inputs,
-                    labels=batch_labels,
-                    global_valid_tokens=global_valid_tokens,
-                )
+            forward_backward_step(
+                input_dict=batch_inputs,
+                labels=batch_labels,
+                global_valid_tokens=global_valid_tokens,
+            )
         t2 = time.perf_counter()
         timings["forward_backward"] = t2 - t1
         capture.finalize_autograd_saved_tensors()

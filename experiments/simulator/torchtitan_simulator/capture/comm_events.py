@@ -48,32 +48,6 @@ def collective_dependencies(*tensors):
         _collective_dependencies.reset(token)
 
 
-_default_collective_context: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
-    "simulator_default_collective_context",
-    default=None,
-)
-
-
-def _uses_default_group(group, group_name) -> bool:
-    world = dist.group.WORLD
-    if isinstance(group, str) and world is not None and group == str(world.group_name):
-        return True
-    return group is None or group is world or str(group) == "default" or str(group_name) == "default"
-
-
-@contextmanager
-def default_collective_context(
-    dimension: str,
-    group: object,
-) -> Iterator[None]:
-    """Retain the logical group when fake DTensor lowers it to WORLD/None."""
-    token = _default_collective_context.set((dimension, group))
-    try:
-        yield
-    finally:
-        _default_collective_context.reset(token)
-
-
 @dataclass
 class CommEvent:
     event_id: str
@@ -185,13 +159,11 @@ class CommEventRecorder:
         can set ``op_id`` after optionally registering a synthetic L0 op."""
         dtype_str = dtype_to_str(tensor.dtype)
         world_size = _resolve_world_size(group)
-        raw_group_name = _group_name(group, use_context=False)
-        effective_name = _group_name(group)
+        raw_group_name = _group_name(group)
         event = CommEvent(
             event_id=f"comm_{next(_event_counter)}",
             comm_primitive=comm_primitive,
-            group_name=effective_name,
-            callsite_dimension=effective_name if effective_name != raw_group_name else "",
+            group_name=raw_group_name,
             world_size=world_size,
             tensor_shape=tuple(int(d) for d in tensor.shape),
             dtype=dtype_str,
@@ -319,10 +291,6 @@ def _resolve_world_size(group: Any) -> int:
     group-name string. Returns 1 if unresolvable (e.g. None or
     dist not initialized)."""
     group = _canonical_collective_group(group)
-    active_context = _default_collective_context.get()
-    group_name = getattr(group, "group_name", None)
-    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
-        return _resolve_world_size(active_context[1])
     if group is None:
         return dist.get_world_size() if dist.is_initialized() else 1
     # ProcessGroup
@@ -350,14 +318,10 @@ def _resolve_world_size(group: Any) -> int:
     return 1
 
 
-def _group_name(group: object, *, use_context: bool = True) -> str:
+def _group_name(group: object) -> str:
     """Extract a group-name string from any group type for RankTable
     dimension attribution. Falls back to "default" when unresolvable."""
     group = _canonical_collective_group(group)
-    active_context = _default_collective_context.get() if use_context else None
-    raw_group_name = getattr(group, "group_name", None)
-    if active_context is not None and group is not active_context[1] and _uses_default_group(group, raw_group_name):
-        return active_context[0]
     if group is None:
         return "default"
     # ProcessGroup
@@ -382,10 +346,6 @@ def _group_name(group: object, *, use_context: bool = True) -> str:
 def _resolve_comm_ranks(group: Any) -> Sequence[Sequence[int]]:
     """Return ordered observations, or an empty sequence when unavailable."""
     group = _canonical_collective_group(group)
-    active_context = _default_collective_context.get()
-    group_name = getattr(group, "group_name", None)
-    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
-        return _resolve_comm_ranks(active_context[1])
     if group is None:
         ws = dist.get_world_size() if dist.is_initialized() else 1
         return [list(range(ws))] if ws > 0 else []

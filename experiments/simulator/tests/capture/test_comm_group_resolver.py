@@ -4,8 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import numpy as np
-import torch
-from torchtitan_simulator.capture.comm_events import CommEvent, CommEventRecorder, default_collective_context
+from torchtitan_simulator.capture.comm_events import CommEvent
 from torchtitan_simulator.capture.comm_group_resolver import (
     CommGroupResolver,
     resolve_comm_event_groups,
@@ -186,31 +185,32 @@ def test_order_and_membership_conflicts_are_diagnostic(caplog):
     assert "missing or ambiguous observed group" in caplog.text
 
 
-def test_world_requires_ordered_members_and_p2p_has_no_layout(caplog):
-    table = _rank_table()
-    table.groups["world"] = np.arange(8).reshape(1, 8)
-    resolver = CommGroupResolver(table, capture_rank=0)
-    event = _event("0", [list(range(8))])
-    resolver.resolve(event)
-    assert event.group_key == "world"
-    event = _event("0", [[0, 1]])
-    resolver.resolve(event)
-    assert event.group_key is None
+def test_default_group_requires_an_ordered_layout_and_does_not_invent_a_role():
+    world = np.arange(4).reshape(1, 4)
+    table = RankTable(world_size=4, groups={"world": world, "ep": world, "tp": world.reshape(2, 2)})
+    resolver = CommGroupResolver(table, capture_rank=3)
+    for raw in ("0", "default"):
+        event = _event(raw, [[0, 1, 2, 3]])
+        resolver.resolve(event)
+        assert event.group_key == "world"
+        assert event.raw_group_name == event.comm_dim == raw
+        event = _event(raw, [[2, 3]])
+        resolver.resolve(event)
+        assert event.group_key is None
+        event.callsite_dimension = "tp"
+        resolver.resolve(event)
+        assert event.group_key == "tp"
+        event.comm_ranks = [[3, 2]]
+        resolver.resolve(event)
+        assert event.group_key is None
+
+
+def test_p2p_has_no_layout(caplog):
     event = _event("pg_tp_0", [[0, 1]])
-    caplog.clear()
     event.comm_primitive = "p2p_send"
-    resolver.resolve(event)
+    CommGroupResolver(_rank_table(), capture_rank=0).resolve(event)
     assert event.group_key is None
     assert not caplog.records
-
-
-def test_default_context_retains_original_identity():
-    recorder = CommEventRecorder()
-    with default_collective_context("tp", [0, 1]):
-        event = recorder.record("allreduce", None, torch.empty(1), comm_ranks=[[0, 1]])
-    resolve_comm_event_groups([event], _rank_table(), capture_rank=0)
-    assert event.raw_group_name == "default"
-    assert event.comm_dim == event.group_key == "tp"
 
 
 def test_repeated_native_observation_does_not_mask_changed_width_or_order(caplog):
