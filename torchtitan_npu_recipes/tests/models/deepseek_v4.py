@@ -254,6 +254,9 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8(
         fqns=[".attention.kv_norm", ".attention.compressor.norm", ".attention.compressor_128.norm"],
         block_size=64,
     )
+    # Prefer the meshconcur algorithm for allgather.
+    if not os.environ.get("HCCL_ALGO"):
+        os.environ["HCCL_ALGO"] = "allgather:sole{level0=meshconcur}"
     return config
 
 

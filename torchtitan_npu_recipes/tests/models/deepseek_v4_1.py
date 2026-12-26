@@ -643,6 +643,9 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.C
     quantization.recipe = "all_block_fp8"
     quantization.enable_fsdp_prequantize = True
     quantization.fsdp_prequantize_fqns = list(_A5_PREQUANTIZE_FQNS)
+    # Prefer the meshconcur algorithm for allgather.
+    if not os.environ.get("HCCL_ALGO"):
+        os.environ["HCCL_ALGO"] = "allgather:sole{level0=meshconcur}"
     return config
 
 
