@@ -8,13 +8,41 @@
 import logging
 import re
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
+import torch
 
 from torchtitan_npu.extensions.adaptor.torchao.logging_utils import (
     GroupedConverterLogger,
+    bind_prequantize_diagnostics,
     compact_fqns,
 )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_prequantize_diagnostics_share_per_run_warning_keys(rank):
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+    for layer in model.layers:
+        layer.attention = torch.nn.Module()
+        layer.attention.wkv = torch.nn.Linear(2, 2)
+        layer.attention.wkv.weight.weight_config = SimpleNamespace(fsdp_prequantize=True)
+    mesh = SimpleNamespace(get_local_rank=lambda: rank)
+    dims = SimpleNamespace(get_optional_mesh=lambda axis: mesh if axis == "batch" else None)
+    bind_prequantize_diagnostics([model], dims)
+    first, second = (layer.attention.wkv for layer in model.layers)
+    name, seen = first._fsdp_prequantize_diagnostics
+    assert name == "layers.*.attention.wkv"
+    assert second._fsdp_prequantize_diagnostics[0] == name
+    assert second._fsdp_prequantize_diagnostics[1] is seen
+    if rank == 0:
+        assert seen == set()
+        seen.add("previous run")
+        bind_prequantize_diagnostics([model], dims)
+        assert first._fsdp_prequantize_diagnostics[1] == set()
+    else:
+        assert seen is None
 
 
 def _expand_brace_segment(segment: str) -> list[str]:

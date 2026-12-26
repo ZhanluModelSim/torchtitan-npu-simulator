@@ -7,8 +7,8 @@
 
 Owns the shared recipe contract types (``RecipeContext`` / ``ParamSwapSpec`` /
 ``FilterSpec``), the dynamic quantized-module class factory, and the converter
-classes (``NpuQuantizeConverter`` / ``KVNormFakeQuantConverter`` /
-``_check_prequantize_policy``) so callers and the family config modules import
+classes (``NpuQuantizeConverter`` / ``NpuAllToAllQuantizeConverter``)
+so callers and the family config modules import
 everything from here.  ``configs`` is imported lazily in the methods below to
 avoid an import cycle (configs -> deepseek/components -> recipes).
 """
@@ -163,13 +163,8 @@ def _resolve_prequantize_whitelist(
     """
     if not enabled:
         return None, None
-    if user_fqns is not None:
-        logger.info("fsdp_prequantize whitelist = user (%d patterns)", len(user_fqns))
+    if user_fqns:
         return tuple(user_fqns), None
-    logger.info(
-        "fsdp_prequantize whitelist = recipe default (%s)",
-        {scope: list(fqns) for scope, fqns in prequantize_default_fqns.items()},
-    )
     return None, dict(prequantize_default_fqns)
 
 
@@ -199,9 +194,8 @@ class NpuQuantizeConverter(QuantizationConverter):
         """Whitelist of FQN suffix patterns that keep ``fsdp_prequantize=True``.
         Matched nodes keep the flag, unmatched nodes get an explicit per-node
         ``fsdp_prequantize=False``. ``None`` disables the policy (the base
-        config's flag applies to every node). Shard-alignment violations are
-        caught at runtime by the fail-fast guard in
-        :class:`BlockMXTrainingWeightWrapperTensor`.
+        config's flag applies to every node). Shard alignment is checked by
+        :class:`BlockMXTrainingWeightWrapperTensor` at runtime.
         """
 
         def __post_init__(self) -> None:

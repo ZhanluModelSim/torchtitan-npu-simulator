@@ -3,10 +3,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 torch_npu = pytest.importorskip("torch_npu")
 pytest.importorskip("torchao_npu")
@@ -145,3 +147,61 @@ def test_nonempty_singleton_payload_returns_managed_storage_and_reuses_out(prequ
             _comparable(getattr(out._data, name)),
             _comparable(getattr(reference, name)),
         )
+
+
+def _assert_uneven_fsdp_fallback(rank, init_method):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+    from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
+    from torchao_npu.quantized_tensors.base_quantized_tensor import BaseQuantizedTensor
+    from torchao_npu.wrapper_tensors.block_mx_wrapper_tensor import BlockMXTrainingWeightWrapperTensor
+
+    import torchtitan_npu  # noqa: F401  # Install the FSDP uneven-shard patch in each spawned worker.
+
+    class WeightProbe(torch.nn.Module):
+        def __init__(self, master, prequantize):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                BlockMXTrainingWeightWrapperTensor(
+                    master.clone(),
+                    weight_config=BlockMXQuantizeConfig(fsdp_prequantize=prequantize),
+                    activation_config=MXQuantizeConfig(),
+                )
+            )
+
+        def forward(self):
+            # Inspect the unsharded operand before matmul can quantize it again.
+            assert isinstance(self.weight, BlockMXTrainingWeightWrapperTensor)
+            assert not isinstance(self.weight._data, BaseQuantizedTensor)
+            return self.weight._data.clone()
+
+    torch_npu.npu.set_device(rank)
+    dist.init_process_group("hccl", init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=120))
+    try:
+        mesh = init_device_mesh("npu", (2,))
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+        master = (torch.arange(127 * 128, dtype=torch.float32).reshape(127, 128) % 251).to("npu")
+        with torch.no_grad():
+            for prequantize in (False, True):
+                probe = WeightProbe(master, prequantize)
+                fully_shard(probe, mesh=mesh, mp_policy=policy, reshard_after_forward=True)
+                local = probe.weight.to_local()
+                assert local.shape == (64 - rank, 128)
+                assert local.weight_config.fsdp_prequantize is prequantize
+
+                for offset in (0, 1):
+                    if offset:
+                        local._data.add_(offset)
+                    gathered = probe()
+
+                    assert gathered.dtype is torch.bfloat16
+                    assert torch.equal(gathered, (master + offset).bfloat16())
+                    assert probe.weight.to_local().shape == local.shape
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch_npu.npu.device_count() < 2, reason="requires two Ascend NPUs and HCCL")
+def test_fsdp_uneven_fp8_fallback_keeps_both_ranks_in_high_precision(tmp_path):
+    """Only rank 0 has 64 aligned rows; both ranks must gather BF16 and trim the padded row on every unshard."""
+    torch.multiprocessing.spawn(_assert_uneven_fsdp_fallback, args=((tmp_path / "store").as_uri(),), nprocs=2)

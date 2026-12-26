@@ -17,10 +17,10 @@ import torchtitan_npu.config as npu_config
 import torchtitan_npu.extensions.torchtitan.trainer as trainer_module
 from torchtitan_npu.config import (
     ExtensionConfig,
-    ParallelismExtensionConfig,
     MuonOptimizerProfile,
     OptimizerConfig,
     ParallelismConfig,
+    ParallelismExtensionConfig,
     QuantizationExtensionConfig,
     TrainingExtensionConfig,
 )
@@ -284,13 +284,19 @@ def test_config_manager_parses_qwen35_dense_recipe(monkeypatch, tmp_path, recipe
 def test_config_manager_parses_mixed_precision_fqns(tmp_path):
     config = ConfigManager().parse_args(
         [
-            "--module", "torchtitan_npu.models.qwen3_5",
-            "--config", "qwen35_debugmodel",
-            "--hf-assets-path", str(tmp_path),
+            "--module",
+            "torchtitan_npu.models.qwen3_5",
+            "--config",
+            "qwen35_debugmodel",
+            "--hf-assets-path",
+            str(tmp_path),
             "--extension.quantization.enable-quantized-training",
-            "--extension.quantization.recipe", "W4A8_W8A8_MIX",
-            "--extension.quantization.w4a8-fqns", "",
-            "--extension.quantization.w8a8-fqns", "attention.wq, delta_net.in_proj_q",
+            "--extension.quantization.recipe",
+            "W4A8_W8A8_MIX",
+            "--extension.quantization.w4a8-fqns",
+            "",
+            "--extension.quantization.w8a8-fqns",
+            "attention.wq, delta_net.in_proj_q",
         ]
     )
 
@@ -301,7 +307,15 @@ def test_config_manager_parses_mixed_precision_fqns(tmp_path):
     assert quantization.w8a8_fqns == ["attention.wq", "delta_net.in_proj_q"]
 
 
-def test_config_manager_splits_comma_joined_fsdp_prequantize_fqns(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(".attention.wq_b,.attention.wo_a", [".attention.wq_b", ".attention.wo_a"], id="comma-list"),
+        pytest.param("", None, id="empty-default"),
+        pytest.param(" .attention.wq_b ,, .attention.wq_b", [".attention.wq_b"], id="strip-and-deduplicate"),
+    ],
+)
+def test_config_manager_normalizes_fsdp_prequantize_fqns(monkeypatch, tmp_path, value, expected):
     """The A5 launch scripts pass the whitelist as one comma-joined argument."""
     module_name = "_torchtitan_npu_prequantize_fqns_config_registry"
 
@@ -318,11 +332,12 @@ def test_config_manager_splits_comma_joined_fsdp_prequantize_fqns(monkeypatch, t
             "test_config",
             "--extension.quantization.enable-fsdp-prequantize",
             "--extension.quantization.fsdp-prequantize-fqns",
-            ".attention.wq_b,.attention.wo_a",
+            value,
         ]
     )
 
-    assert config.extension.quantization.fsdp_prequantize_fqns == [".attention.wq_b", ".attention.wo_a"]
+    config.extension.quantization.validate()
+    assert config.extension.quantization.fsdp_prequantize_fqns == expected
 
 
 def test_config_manager_rejects_space_separated_fsdp_prequantize_fqns(monkeypatch, tmp_path):

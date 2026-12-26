@@ -185,12 +185,10 @@ class QuantizationExtensionConfig:
     """
     fsdp_prequantize_fqns: list[str] | None = None
     """FQN suffix patterns that ENABLE FSDP pre-quantize, only meaningful with
-    ``enable_fsdp_prequantize=True``. ``None`` (unset) falls back to the recipe
-    default whitelist; only whitelisted weights are enabled, non-whitelisted
-    weights are explicitly disabled. A whitelisted weight whose shard breaks
-    the pre-quantize alignment contract fails fast at runtime with a fix hint.
-    An explicitly empty list with the master switch on is a contradictory
-    configuration and raises ``ValueError``.
+    ``enable_fsdp_prequantize=True``. Unset or empty selects the recipe defaults.
+    A nonempty list only narrows the eligible quantized weights. Unmatched
+    patterns are logged and skipped, even when none of the patterns match.
+    Misaligned shards fall back to high-precision communication at runtime.
     """
     w4a8_fqns: list[str] | None = None
     """Config-tree FQN suffix patterns quantized as W4A8 by
@@ -248,11 +246,11 @@ class QuantizationExtensionConfig:
             raise ValueError("fsdp_prequantize_dtype must be fp8 or mxfp4")
         if self.li_quantization not in (None, "mxfp4", "mxfp8", "fp8", "hif8"):
             raise ValueError("li_quantization must be None or one of: mxfp4, mxfp8, fp8, hif8")
-        if self.enable_fsdp_prequantize and self.fsdp_prequantize_fqns is not None and not self.fsdp_prequantize_fqns:
-            raise ValueError(
-                "fsdp_prequantize_fqns is explicitly empty while enable_fsdp_prequantize is enabled; "
-                "unset it to use the recipe default whitelist, or list the FQN patterns to enable."
-            )
+        if self.enable_fsdp_prequantize and self.fsdp_prequantize_fqns is not None:
+            # Normalize only the request, never the filtered result: an all-miss
+            # user list must not expand back to the recipe defaults.
+            patterns = (pattern.strip() for pattern in self.fsdp_prequantize_fqns)
+            self.fsdp_prequantize_fqns = list(dict.fromkeys(pattern for pattern in patterns if pattern)) or None
         if self.hif8_scale_interval < 1:
             raise ValueError(f"hif8_scale_interval must be >= 1 (1 = current scaling), got {self.hif8_scale_interval}")
         if self.hif8_amax_history_len < 1:

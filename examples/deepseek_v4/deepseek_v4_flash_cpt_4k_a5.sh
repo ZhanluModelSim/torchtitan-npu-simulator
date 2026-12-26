@@ -43,18 +43,10 @@ export NODE_IPS NGPU
 # A5 defaults to block-FP8 quantized training. A trailing
 # --extension.quantization.no-enable-quantized-training selects BF16 instead.
 #
-# The runtime guard requires each pre-quantized weight's dp-sharded dim0 to
-# stay 64-aligned, and the base script runs DP_SHARD=128 (dim0 must be a
-# multiple of 64*128=8192). For the default deepseek_v4_flash config that
-# breaks the evenly-sharded dense projections -- wq_a (1024 -> 8 rows/rank),
-# wkv (512 -> 4), wo_b (4096 -> 32) and shared_experts w1/w3 (2048 -> 16) and
-# w2 (4096 -> 32) -- which fail fast at startup with a fix hint instead of
-# silently falling back to BF16 communication. fsdp-prequantize-fqns below
-# therefore narrows the whitelist to the projections that stay aligned: the
-# per-head/per-group BlockShard projections (wq_b, wo_a, indexer.wq_b) and
-# the expert-axis-sharded routed experts. At lower DP_SHARD degrees (e.g. 8,
-# where every default entry is aligned) drop that line to restore the recipe
-# default whitelist (all Block FP8 projections).
+# At DP_SHARD=128, evenly sharded dense weights need a multiple of 8192 rows
+# for 64-row FP8 alignment. Exclude wq_a, wkv, wo_b and shared experts here
+# to avoid alignment warnings and high-precision all-gather fallback.
+# Omit the whitelist to try all eligible recipe weights instead.
 QUANTIZATION_ARGS=(
     --extension.quantization.enable-quantized-training
     --extension.quantization.recipe all_block_fp8

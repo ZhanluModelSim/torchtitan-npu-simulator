@@ -227,38 +227,9 @@ V4.1 的 indexer 训练目标通过 sparse attention 反向提供 teacher（教�
 
 `--extension.quantization.enable-fsdp-prequantize` 将 Block FP8 权重的量化提前到 FSDP all-gather 之前：各 rank 先量化本地权重分片，再传输 FP8 权重与 scale，前向和反向在同一次 unshard 周期内复用量化结果。相较于先聚合高精度权重、再在各 rank 上量化完整权重，该方式减少了参数通信量和重复量化计算，主要用于 attention 等 dense 权重的 FP8 训练优化。
 
-### 工作原理
+### 启用与选择模块
 
-FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通过 all-gather 恢复，反向结束后通过 reduce-scatter 规约并重新分片。预量化只改变参数 all-gather 的 payload，不改变梯度 reduce-scatter 使用的 `reduce_dtype`：
-
-```text
-本地权重 shard
-    │
-    ├─ fsdp_pre_all_gather()
-    │   ├─ 白名单命中且对齐满足：Block MX 量化 → B_q（FP8）+ B_s1/B_s2（scale）
-    │   │     → cast 到 param_dtype，返回 3 个组件（mxfp4 为 data + scale 共 2 个）
-    │   ├─ 结构性 no-op（不在白名单 / 本地存储未分配）：
-    │   │     走父类路径，cast 到 param_dtype 后返回 1 个高精度分片，不报错
-    │   ├─ mesh size 1（无 FSDP 分片，如 EFSDP=1 的 MoE）：返回空 payload，
-    │   │     不发生通信，post-all-gather 从本地整权重重建（白名单命中时在此量化）
-    │   └─ 白名单命中但对齐失败（fp8：倒数两维任一非 block_size×2 倍数；
-    │                         mxfp4：末维非 block_size×2 倍数）：
-    │                         抛 RuntimeError 立即终止，不静默回退
-    │
-    ├─ FSDP all-gather 上一步返回的各组件（组件个数决定通信形态）
-    │
-    └─ fsdp_post_all_gather()
-        按组件个数重建：3 个 → BlockMXTensor；2 个 → MXTensor（matmul 时转 Block MX）；
-        1 个 → 高精度 wrapper（空 payload 时从本地整权重量化）
-        → 逻辑参数接口保持 BF16，前向/反向复用预量化 payload
-        → 梯度按 reduce_dtype reduce-scatter
-```
-
-`fsdp_pre_all_gather()` 只处理当前 rank 持有的本地分片；量化结果由 FP8 权重 `B_q` 和两个方向的 scale `B_s1`、`B_s2` 组成，FSDP 对三类数据分别执行 all-gather。通信完成后，`fsdp_post_all_gather()` 首次创建 wrapper，后续更新已分配的 wrapper。wrapper 对 PyTorch、FSDP 和 autograd 暴露 shape 不变的逻辑参数，量化 MatMul 则直接读取内部的 `B_q + scale`，避免在同一次 unshard 周期的每个 MatMul 前重复量化权重。
-
-这里的逻辑 dtype 与物理 payload 是两个概念：逻辑参数仍用于梯度路由和 FSDP 状态管理，实际通信和量化计算使用 FP8 权重及 scale。量化 wrapper 的自定义反向将梯度转换回逻辑权重，再交给 FSDP 按 `reduce_dtype` 做 reduce-scatter；优化器参数和 checkpoint 不会因此永久变成 FP8。
-
-该选项默认关闭，需要同时启用低精度训练。它作用于 DeepSeek `mix` 中的 routed expert、DeepSeek `all_block_fp8` 中匹配的 Block FP8 模块，以及 Qwen3.5 `W4A8_MXFP`/`W8A8_MXFP8`/`W4A8_W8A8_MIX` 中的 dense 模块；Qwen3.5 DeltaNet 门控投影不在默认预量化白名单中。`all_mxfp8`/`all_hif8` 没有任何预量化 scope，与该开关同开属于矛盾配置，转换阶段直接抛出 `ValueError`（提示改用具有 Block FP8 权重 scope 的 recipe 或关闭开关），不会被静默忽略：
+预量化默认关闭，需要同时启用低精度训练。以下参数使用 `all_block_fp8` 的默认白名单，无需预先计算每个模块的分片大小：
 
 ```bash
 --extension.quantization.enable-quantized-training \
@@ -266,16 +237,39 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 --extension.quantization.enable-fsdp-prequantize
 ```
 
-哪些权重保留预量化由 `--extension.quantization.fsdp-prequantize-fqns` 白名单控制：未设置时使用 recipe 默认白名单（全部 Block FP8 投影，含 MTP 的 `e_proj` / `h_proj`），显式空表与开关同开在配置校验时报 `ValueError`。白名单命中后，退出路径分为两类，行为刻意不同：
+默认范围只包含当前 recipe 已选中且支持预量化的权重。DeepSeek `all_block_fp8` 包含 dense 投影和 routed experts，启用 MTP 时也包含 `e_proj` 和 `h_proj`；`mix` 仅包含 routed experts。Qwen3.5 `W4A8_MXFP`、`W8A8_MXFP8` 和 `W4A8_W8A8_MIX` 使用各自选中的 dense 投影，混合 recipe 跟随实际的 W4A8 和 W8A8 列表。`all_mxfp8` 和 `all_hif8` 没有支持预量化的权重，开启开关时记录 WARNING（`no_eligible_scope`）并跳过预量化。
 
-- **结构性 no-op（回退，不报错）**：本地存储未分配（反向重建阶段）时回退为高精度通信加运行时量化，这是并行拓扑决定的正常路径，不是错误。mesh size 1（如 EP 占满全部卡、EFSDP=1 的 MoE）时走另一条路径：不发生 all-gather，pre-all-gather 返回空 payload，post-all-gather 直接按 `fsdp_prequantize_dtype` 量化本地整权重——白名单命中不会报错，配置仍被真实执行，但没有通信收益，只会以提前量化抬高峰值显存。
-- **对齐失败（报错，不回退）**：`fsdp_prequantize_dtype=fp8` 时，本地分片的**倒数两维**都须为 `block_size×2`（默认 32×2=64）的倍数；`mxfp4` 只检查**末维**是否为其 `block_size×2` 的倍数。不满足时抛 `RuntimeError` 立即终止，报错信息只包含本地分片形状与 `fsdp_prequantize_dtype`，不给出全局形状、mesh size，也不附带修复建议，需自行对照下面的判定式定位 FQN。按专家轴分片（Shard(0)）的 3D 专家权重末两维保持完整，只要这两维本身满足对齐即可通过（dim0 不均分时自动 pad 到最大分片、通信后 trim 还原）。静默回退会让训练行为偏离配置，因此对齐失败是硬错误。
+用 `--extension.quantization.fsdp-prequantize-fqns` 缩小范围。匹配对象是配置树中的模块路径，不带 `.weight`。多个后缀用英文逗号连接成一个参数值，例如 `--extension.quantization.fsdp-prequantize-fqns .attention.wq_b,.attention.wo_a`。
+
+- **未设置或输入为空**（Python `None`、`[]` 或 CLI 空字符串）：使用模型和 recipe 的默认白名单。默认名单中未命中的可选模块按 INFO 记录。要关闭预量化，使用 `--extension.quantization.no-enable-fsdp-prequantize`。
+- **输入非空**：替换默认白名单，不扩大计算量化范围。即使部分条目已生效，仍对每个跳过的用户条目发出 WARNING，说明模块不存在、未被当前 recipe 量化或权重不支持预量化。
+- **有可预量化范围但没有模式命中**：额外记录 WARNING（`no_eligible_match`），不对任何权重预量化，也不重新启用默认范围。原有计算量化保持不变。
+
+无论使用默认名单还是用户名单，筛选后的白名单和命中节点数均以 INFO 输出。
+
+### 工作原理
+
+白名单决定哪些权重尝试预量化，实际通信还取决于 FSDP 分片。对于分片组大小大于 1 的权重，`fsdp_pre_all_gather()` 准备本地通信数据，`fsdp_post_all_gather()` 重建完整权重：
+
+| 情况 | all-gather 传输内容 | 重建与计算 |
+| --- | --- | --- |
+| 命中且满足 FP8 对齐，二维权重沿行切分时还须均分 | FP8 数据和两个方向的 scale | 重建 `BlockMXTensor`，计算时复用 |
+| 命中且满足 MXFP4 对齐 | MXFP4 数据和 scale | 重建 `MXTensor`，矩阵乘前转换为 Block FP8 |
+| 未选中、对齐失败或二维 FP8 权重沿行不均分 | 按 `param_dtype` 转换的高精度权重分片 | 保留高精度权重，计算时按原 recipe 量化 |
+
+`fp8` 要求本地分片的末两维均为 `2 × block_size`（默认 64）的倍数；`mxfp4` 只要求末维为 MXFP4 配置中 `2 × block_size` 的倍数。三维专家权重按专家轴 `Shard(0)` 切分时，末两维保持完整，专家数不均分时先补齐、通信后裁剪。
+
+**分片不对齐时，该权重回退到高精度通信，其他权重不受影响。** WARNING 提示回退模块和原因；同一训练实例内，同类模块在相同条件下的告警去重，不保证跨流水线并行（PP）阶段全局只打印一次。回退不改变梯度 reduce-scatter 的 `reduce_dtype`、优化器主权重或 checkpoint 格式，也不忽略非法量化配置、算子或通信错误。
+
+**二维 FP8 权重沿 dim 0 不均分时，即使每片都对齐，整个分片组也对该权重使用高精度通信。** `scale2` 的首维按行块计数，不能按权重行数统一补齐和裁剪。例如 `[16320, 128]` 切成 128 片时，前 127 片各 128 行，尾片 64 行。默认块大小下，聚合完整权重后再量化，`scale2` 的首维应为 255。
+
+上述回退不扩展专家分片布局的支持范围。使用 `Shard(1)` 的专家权重不能依赖该机制保证安全回退。
+
+分片组大小为 1（如 `EFSDP=1`）时不执行 all-gather。常规 pre hook 返回空载荷，post hook 从本地完整权重重建，命中白名单时仍会提前量化。这种情况没有通信收益，可能增加峰值显存。
 
 判定式：dense 权重按 `Shard(0)` 均分，`dim0` 被切分度整除、`dim1`（`in_features`）不被切，因此 fp8 预量化要求 `dim0 % (64 × dp_shard × cp) == 0` 且 `dim1 % 64 == 0`。启用 CP 时 FSDP 把 `dp_shard` 与 `cp` 折叠为同一根切分轴，每卡行数是 `dim0 / (dp_shard × cp)` 而非 `dim0 / dp_shard`；如 1M 入口为 CP=128、DP_SHARD=1，有效切分度仍是 128。`dim1` 通常天然满足，能否入选实际由 `dim0` 决定。
 
-典型示例：默认白名单包含 `.attention.wkv`（dim0=512）。`dp_shard=8` 时每卡分片 64 行，满足对齐、正常预量化；`dp_shard=16` 时每卡 32 行，启动即报错，需把 `.attention.wkv` 从 `fsdp-prequantize-fqns` 中排除（列出默认白名单的其余模式）。更高并行度会成批触发：`dp_shard=128` 要求 dim0 为 8192 的倍数，均分切分的 `wq_a`/`wkv`/`wo_b`/shared experts（dim0 为 512–5120）全部违规，只有 dim0 足够大的 `wq_b`（32768）、`wo_a`（`BatchedLinear` 把 group 维摊进 dim0，8×1024=8192）与按专家轴切分、末两维保持完整的 routed experts 仍可预量化。但 routed experts 是否真有通信收益取决于 efsdp 尺寸（`efsdp = dp_shard × cp × tp / ep`）：efsdp=1 时不发生 all-gather，命中白名单只是提前量化。
-
-`indexer.wq_b` 不属于按 group 维摊平的豁免：它是普通 `Linear`，dim0 = `index_n_heads × index_head_dim`，同样按 `Shard(0)` 均分，能否入选只看该乘积。V4 flash 为 64×128=8192，`dp_shard=128` 下每卡 64 行、可以预量化；V4.1 flash 为 32×128=4096，每卡只剩 32 行、不满足对齐，同一切分度下必须从白名单排除。按并行度挑选白名单时应逐个代入上面的判定式，不要按投影名称套用结论。
+例如 `.attention.wkv` 有 512 行且末维满足对齐时，均分为 8 份后每卡 64 行，可使用 FP8 通信；均分为 16 份后每卡 32 行，自动回退，无需手工排除。相同投影在不同模型上也可能走不同路径：`indexer.wq_b` 均分为 128 份时，DeepSeek-V4 Flash 的 8192 行分为每卡 64 行，而 DeepSeek-V4.1 Flash 的 4096 行分为每卡 32 行，后者会回退。
 
 ### MoE 专家低精度通信
 
@@ -324,7 +318,7 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 | `dst-type-max` | `0.0` | 用于 MXFP4 量化的目标类型最大值，可取值 0.0, 6.0-12.0 |
 | `enable-fsdp-prequantize` | `False` | 启用 FSDP 参数 all-gather 前预量化 |
 | `fsdp-prequantize-dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT。DeepSeek `all_block_fp8` 与 Qwen3.5 `W4A8_MXFP`/`W8A8_MXFP8`/`W4A8_W8A8_MIX` 中的 dense 权重仍使用 FP8 通信；Qwen3.5 dense recipe 选择 `mxfp4` 时直接报错，启用范围由白名单决定 |
-| `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（全部 Block FP8 投影，含 MTP 的 `e_proj` / `h_proj`），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
+| `fsdp-prequantize-fqns` | `None` | 模块 FQN 后缀白名单。未设置或输入为空时使用默认范围；非空列表只保留有效匹配，全部无效时不预量化。详见[启用与选择模块](#启用与选择模块) |
 | `w4a8-fqns` | `None` | 仅 `W4A8_W8A8_MIX` 使用的 W4A8 配置树 FQN 后缀，未设置时使用 dense FFN 默认集合，空字符串表示不选择 W4A8 权重 |
 | `w8a8-fqns` | `None` | 仅 `W4A8_W8A8_MIX` 使用的 W8A8 配置树 FQN 后缀，未设置时使用 attention 与 DeltaNet 默认集合，空字符串表示不选择 W8A8 权重 |
 | `hif8-scale-interval` | `1` | HiF8 延迟张量缩放（DTS）窗口长度，单位为 optimizer step。`1` 为现算现用的 current scaling；大于 `1` 则每窗口刷新一次标度，并跨 rank MAX-all-reduce。仅 `all_hif8` recipe 可用；`deepseek_v4_flash_8p_cpt_4k_a5_hif8_dts.sh` 默认传 `20` |
@@ -335,7 +329,7 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 
 布尔开关可通过对应的 `no-` 形式显式关闭，例如 `--extension.quantization.no-enable-mxfp4-qat`、`--extension.quantization.no-enable-fsdp-prequantize`。使用 `--extension.quantization.no-enable-quantized-training` 可关闭量化训练总开关。
 
-启动日志中的 `Applied TorchAO-NPU quantization summary: {...}` 表示 recipe 已应用（其中 `recipe` 字段为实际 recipe）；同时检查 `mxfp4_qat`、`li_quantization`、`sparse_attention_quantization` 和 `enable_fsdp_prequantize` 是否符合预期。预量化白名单的生效来源由 `fsdp_prequantize whitelist = recipe default ...`（默认白名单）或 `fsdp_prequantize whitelist = user ...`（用户白名单）日志行确认。该日志用于确认配置应用情况，不能替代训练精度和性能验证。
+启动日志中的 `Applied TorchAO-NPU quantization summary: {...}` 表示 recipe 已应用（其中 `recipe` 字段为实际 recipe）；同时检查 `mxfp4_qat`、`li_quantization`、`sparse_attention_quantization` 和 `enable_fsdp_prequantize` 是否符合预期。INFO 中的白名单只表示配置阶段选中的范围，不证明已经执行低精度通信。结合实际分片组大小和运行时 WARNING 检查回退情况；日志不能替代训练精度和性能验证。
 
 需要采集性能信息时，可增加 `--profiler.enable-profiling`。示例脚本中的 `USE_GOLDEN=1` 用于选择参考 recipe（模型目录默认 attention，attn-gym 的 `gather_attn`），默认使用 Ascend 融合路径；该变量不控制低精度训练总开关。
 

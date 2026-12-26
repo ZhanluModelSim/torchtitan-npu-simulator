@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import logging
+from threading import Lock
 from typing import Any, cast
 
 import torch
@@ -30,6 +32,66 @@ from torchao_npu.wrapper_tensors.base_wrapper_tensor import (
     BaseTrainingWeightWrapperTensor,
     _pad_uneven_shard_dim0,
 )
+
+_logger = logging.getLogger(__name__)
+_warning_lock = Lock()
+
+
+def _prequantize_fallback(
+    shape: torch.Size, outer_size: torch.Size, world_size: int, config: BlockMXQuantizeConfig
+) -> tuple[tuple[int, ...], str] | None:
+    """Return the diagnostic shape and reason for high-precision all-gather.
+
+    Only dim 0 can be uneven. For FP8 matrices, decide from the common
+    outer shape; MXFP4 and 3D expert shards check only unsplit or evenly
+    split dimensions.
+    """
+    if config.fsdp_prequantize_dtype == "mxfp4":
+        assert config.mxfp4_fake_quantize_config is not None
+        alignment = 2 * config.mxfp4_fake_quantize_config.block_size
+        if shape[-1] % alignment == 0:
+            return None
+        return tuple(shape), f"last dimension must be divisible by {alignment}"
+    elif config.fsdp_prequantize_dtype == "fp8":
+        if len(shape) == 2 and outer_size[0] % world_size and shape[1] == outer_size[1]:
+            # scale2 counts packed row blocks, not weight rows. Padding all
+            # components to the same row count corrupts even aligned chunks.
+            return tuple(outer_size), "uneven dim-0 sharding of a 2D FP8 weight cannot preserve scale2 layout"
+        alignment = 2 * config.block_size
+        if shape[-2] % alignment == 0 and shape[-1] % alignment == 0:
+            return None
+        return tuple(shape), f"last two dimensions must be divisible by {alignment}"
+    else:
+        raise ValueError(f"Unsupported fsdp_prequantize_dtype value '{config.fsdp_prequantize_dtype}'")
+
+
+def _warn_fallback_once(module, mesh, dtype, shape, reason):
+    # Trainer supplies a shared, run-local registry and names from the built
+    # model. Standalone torchao users still get per-module deduplication.
+    context = getattr(module, "_fsdp_prequantize_diagnostics", None)
+    if context is None:
+        if isinstance(mesh, DeviceMesh) and mesh.get_local_rank() != 0:
+            return
+        name = type(module).__qualname__ if module is not None else "<unknown>"
+        seen = vars(module).setdefault("_fsdp_prequantize_warned", set()) if module is not None else set()
+    else:
+        name, seen = context
+        if seen is None:
+            return
+    key = (name, dtype, shape, mesh.size(), reason)
+    with _warning_lock:
+        if key in seen:
+            return
+        seen.add(key)
+    _logger.warning(
+        "[FSDP Prequantize] module=%s dtype=%s shard_mesh_size=%d shape=%s: "
+        "%s; using high-precision all-gather, compute quantization unchanged",
+        name,
+        dtype,
+        mesh.size(),
+        shape,
+        reason,
+    )
 
 
 def _managed_inner_tensors(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -235,24 +297,17 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         On a multi-rank mesh without the flag, the high precision shard is
         all-gathered.
 
-        Raises:
-            RuntimeError: If ``fsdp_prequantize`` is set on a multi-rank mesh but
-                the local shard shape would make the quantization pad zeros, which
-                would land in the middle of the gathered tensors.
-            ValueError: If ``fsdp_prequantize_dtype`` is unsupported on a
-                multi-rank mesh.
+        If quantization would insert padding between shards, the entire
+        shard group gathers high precision and quantizes at compute time.
         """
-        if self.weight_config.fsdp_prequantize is True and mesh.size() > 1:
-            shard_shape_error = (
-                "Cannot quantize sharded weight before FSDP: local shard shape "
-                f"{tuple(self._data.shape)}, fsdp_prequantize_dtype={self.weight_config.fsdp_prequantize_dtype}."
-            )
+        fallback = None
+        if self.weight_config.fsdp_prequantize and mesh.size() > 1:
+            fallback = _prequantize_fallback(self._data.shape, outer_size, mesh.size(), self.weight_config)
+            if fallback is not None:
+                _warn_fallback_once(module, mesh, self.weight_config.fsdp_prequantize_dtype, *fallback)
 
+        if self.weight_config.fsdp_prequantize and mesh.size() > 1 and fallback is None:
             if self.weight_config.fsdp_prequantize_dtype == "fp8":
-                quant_block_size = self.weight_config.block_size * 2
-                if self._data.shape[-2] % quant_block_size != 0 or self._data.shape[-1] % quant_block_size != 0:
-                    raise RuntimeError(shard_shape_error)
-
                 quantized = BlockMXTensor.from_hp(
                     self._data,
                     quant_config=self.weight_config,
@@ -260,23 +315,14 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     act_quant_config=self.activation_config,
                 )
 
-            elif self.weight_config.fsdp_prequantize_dtype == "mxfp4":
+            else:
                 assert self.weight_config.mxfp4_fake_quantize_config is not None, "mxfp4_fake_quantize_config is None"
-
-                quant_block_size = self.weight_config.mxfp4_fake_quantize_config.block_size * 2
-                if self._data.shape[-1] % quant_block_size != 0:
-                    raise RuntimeError(shard_shape_error)
 
                 quantized = MXTensor.from_hp(
                     self._data,
                     quant_config=self.weight_config.mxfp4_fake_quantize_config,
                     axis=-1,
                     act_quant_config=self.activation_config,
-                )
-
-            else:
-                raise ValueError(
-                    f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
                 )
 
             quantized = quantized.to(mp_policy.param_dtype)
@@ -307,6 +353,10 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         # stash the logical (EP-local) dim-0 so post can trim to it.
         if outer_size[0] % mesh.size() != 0:
             all_gather_metadata = {"_uneven_logical_dim0": outer_size[0]}
+        if fallback is not None:
+            # Offload may run post on a different wrapper. Never change the
+            # shared recipe config or infer fallback from payload arity.
+            all_gather_metadata = {**dict(all_gather_metadata), "_fsdp_prequantize_fallback": True}
         return all_gather_inputs, all_gather_metadata
 
     def fsdp_singleton_payload_is_empty(self, mesh: DeviceMesh) -> bool:
@@ -371,6 +421,8 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     f"local_tensor={type(self).__name__}, but got {type(out)}"
                 )
 
+        fallback = isinstance(metadata, dict) and metadata.get("_fsdp_prequantize_fallback", False)
+        prequantize = self.weight_config.fsdp_prequantize and not fallback
         singleton_payload = False
         reused_out_data = False
         inner_tensor: torch.Tensor | None = None
@@ -389,7 +441,7 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                 singleton_payload = True
                 if (
                     out_local is not None
-                    and self.weight_config.fsdp_prequantize is not True
+                    and not prequantize
                     and _copy_tensor_data_in_place_(out_local._data, self._data)
                 ):
                     inner_tensor = out_local._data
@@ -401,10 +453,10 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     f"When only one tensor is gathered, it is expected to be in high precision "
                     f"{_SUPPORTED_HP_DTYPES}, got a {data.dtype} tensor."
                 )
-            needs_managed_storage = singleton_payload or self.weight_config.fsdp_prequantize is True
+            needs_managed_storage = singleton_payload or prequantize
 
             if inner_tensor is None:
-                if self.weight_config.fsdp_prequantize is not True:
+                if not prequantize:
                     # Trim to the stashed EP-local dim-0; ``out.size(0)`` is the
                     # global count when ``out`` is an outer DTensor, which underflows.
                     logical_dim0 = metadata.get("_uneven_logical_dim0") if isinstance(metadata, dict) else None

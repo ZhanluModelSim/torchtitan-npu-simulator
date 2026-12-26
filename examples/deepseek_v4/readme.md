@@ -189,8 +189,10 @@ bash examples/deepseek_v4/deepseek_v4_pro_cpt_4k_a5.sh --training.steps 5
 
 Pro FSDP512 下显式开启 FSDP 预量化，但白名单仅含 `.attention.wq_b`：其本地
 权重为 `[128,1536]`，满足 64 对齐；`wo_a` 与 `indexer.wq_b` 分别仅 32/16 行，
-必须排除。384 专家在 FSDP512/EP128 下采用 `Shard(1)`，不在当前预量化支持范围内，
-因此 routed experts 也被排除。另显式配置 LI FP8、KV norm MXFP8（block size 64）；
+若加入白名单会因不对齐而回退到高精度通信。
+
+384 专家在 FSDP512/EP128 下采用 `Shard(1)`，不在当前专家预量化支持范围内，
+因此该入口未将 routed experts 加入白名单。另显式配置 LI FP8、KV norm MXFP8（block size 64）；
 这些量化配置仅用于非 golden 路径。
 
 ### A5 64K
@@ -242,7 +244,10 @@ CP=128 \
 --extension.quantization.recipe all_block_fp8
 ```
 
-例如 A5 64K、1M 和 Pro 32P 命令均默认使用该量化配置。其中 Flash CPT 的 A5 入口（多机 4K 及其派生 64K/1M、8P debug）在此基础上还默认启用 FSDP 权重预量化（`--extension.quantization.enable-fsdp-prequantize`）。多机 4K 入口默认 DP_SHARD=128，64K/1M 通过 CP/DP 覆盖得到的有效 FSDP 切分度同为 128；该切分度下均分切分的投影（wq_a、wkv、wo_b、shared experts）无法满足预量化的 64 对齐约束、启动即报错，因此 4K 入口将 `fsdp-prequantize-fqns` 收窄为任何切分度下都保持对齐的投影（wq_b、wo_a、indexer.wq_b、routed experts）。8P debug 入口在 DP_SHARD=8 下使用显式白名单：列入全部 dense 投影（含 wkv，8 卡切分后仍为 64 行），并排除 routed experts —— EP=8 时其 FSDP mesh（`efsdp = dp_shard * cp * tp / ep`）为 1，不发生 all-gather，预量化只会提前生成一份量化权重，增高峰值显存占用。对齐约束及“结构性 no-op 回退 / 对齐失败报错”的区别详见 `docs/feature_guides/low_precision_training.md`。
+例如 A5 64K、1M 和 Pro 32P 命令均默认使用该量化配置。Flash CPT 的 A5 入口还默认启用 [FSDP 权重预量化](../../docs/feature_guides/low_precision_training.md#fsdp-权重预量化)，并通过 `fsdp-prequantize-fqns` 限定范围：
+
+- 多机 4K 及其派生的 64K、1M 入口有效 FSDP 切分度均为 128。白名单包含 `wq_b`、`wo_a`、`indexer.wq_b` 和 routed experts。`wq_a`、`wkv`、`wo_b` 和 shared experts 的分片不满足 64 对齐要求，即使选中也会回退到高精度通信。
+- 8P debug 入口在 `DP_SHARD=8` 时选择 dense 投影，包括切分后仍有 64 行的 `wkv`。`EP=8` 时 routed experts 的 `EFSDP=1`，提前量化没有通信收益，因此该入口不选择 routed experts。
 
 需要保留 BF16 训练方案时，在命令末尾追加以下选项，覆盖脚本默认值：
 

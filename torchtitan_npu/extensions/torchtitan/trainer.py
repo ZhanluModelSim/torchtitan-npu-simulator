@@ -262,6 +262,10 @@ class TrainerEx(Trainer):
             self._carve_grad_slots(pool)
         else:
             super().__init__(config)
+        if quantization_config.enable_quantized_training and quantization_config.enable_fsdp_prequantize:
+            from torchtitan_npu.extensions.adaptor.torchao.logging_utils import bind_prequantize_diagnostics
+
+            bind_prequantize_diagnostics(self.model_parts, self.parallel_dims)
         self._window_attention_flops = 0
         self._window_flops_tokens = 0
         self._flops_window_started_at: float | None = None

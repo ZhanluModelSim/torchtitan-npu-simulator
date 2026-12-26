@@ -4,6 +4,8 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import logging
+
 import pytest
 import torch
 from _support.testing_utils import _SizeOnlyMesh
@@ -34,26 +36,90 @@ def test_block_mx_handler_wraps_parameter_and_preserves_requires_grad():
 
 
 @pytest.mark.parametrize(
-    "shape",
-    [(32, 128), (64, 32), (64, 96)],
-    ids=["short_rows", "short_cols", "cols_not_block_aligned"],
+    "rows, cols, dtype",
+    [(64, 128, "fp8"), (128, 32, "fp8"), (128, 96, "fp8"), (127, 128, "fp8"), (128, 96, "mxfp4")],
+    ids=["short_rows", "short_cols", "cols_not_block_aligned", "aligned_first_rank_short_last_rank", "mxfp4_cols"],
 )
-def test_fp8_prequantize_rejects_misaligned_shards(shape):
-    """A shard whose trailing dims are not 64-aligned would be padded mid-gather."""
+def test_prequantize_misaligned_shards_gather_high_precision_on_both_ranks(rows, cols, dtype):
+    """Simulate Shard(0) copy-out: even the 64-row rank must fall back if its peer has 63 rows."""
+    full = torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) / 37
+    qat = MXQuantizeConfig(elem_dtype=torch.float4_e2m1fn_x2) if dtype == "mxfp4" else None
+    config = BlockMXQuantizeConfig(fsdp_prequantize=True, fsdp_prequantize_dtype=dtype, mxfp4_fake_quantize_config=qat)
+    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    wrappers = [
+        BlockMXTrainingWeightWrapperTensor(shard, weight_config=config, activation_config=MXQuantizeConfig())
+        for shard in full.chunk(2)
+    ]
+
+    results = [
+        wrapper.fsdp_pre_all_gather(_SizeOnlyMesh(2), full.shape, full.stride(), nn.Module(), policy)
+        for wrapper in wrappers
+    ]
+
+    for (payload, _), shard in zip(results, full.chunk(2), strict=True):
+        (data,) = payload
+        assert data.dtype is torch.bfloat16
+        assert data.shape == ((rows + 1) // 2, cols)
+        shard_rows = len(shard)
+        assert torch.equal(data[:shard_rows], shard.bfloat16())
+        if shard_rows < len(data):
+            assert torch.count_nonzero(data[shard_rows:]) == 0
+
+    gathered = torch.cat([payload[0] for payload, _ in results])
+    for wrapper, (_, metadata) in zip(wrappers, results, strict=True):
+        output, inner = wrapper.fsdp_post_all_gather((gathered,), metadata, torch.bfloat16)
+        assert type(output._data) is torch.Tensor
+        assert output._data.dtype is torch.bfloat16
+        assert torch.equal(output._data, full.bfloat16())
+        assert output.weight_config.mxfp4_fake_quantize_config == qat
+        assert len(inner) == 1 and inner[0] is gathered
+        updated = -gathered
+        assert wrapper.fsdp_post_all_gather((updated,), metadata, torch.bfloat16, out=output) is None
+        assert torch.equal(output._data, -full.bfloat16())
+    assert config.fsdp_prequantize is True
+
+
+def test_uneven_fp8_matrix_falls_back_even_when_all_chunks_are_aligned(caplog):
+    full = torch.randn(16320, 128, dtype=torch.bfloat16)
+    chunks = full.chunk(128)
+    assert [len(chunk) for chunk in chunks] == [128] * 127 + [64]
+    config = BlockMXQuantizeConfig(fsdp_prequantize=True)
+    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    module = nn.Module()
+    payloads = []
+    for chunk in chunks:
+        wrapper = BlockMXTrainingWeightWrapperTensor(chunk, weight_config=config, activation_config=MXQuantizeConfig())
+        (data,), metadata = wrapper.fsdp_pre_all_gather(_SizeOnlyMesh(128), full.shape, full.stride(), module, policy)
+        assert data.dtype == torch.bfloat16 and data.shape == (128, 128)
+        assert metadata["_fsdp_prequantize_fallback"] is True
+        assert metadata["_uneven_logical_dim0"] == 16320
+        payloads.append(data)
+
+    output, _ = wrapper.fsdp_post_all_gather((torch.cat(payloads),), metadata, torch.bfloat16)
+    assert torch.equal(output._data, full)
+    warnings = [r.getMessage() for r in caplog.records if r.name == BlockMXTrainingWeightWrapperTensor.__module__]
+    assert len(warnings) == 1 and "uneven dim-0" in warnings[0] and "scale2" in warnings[0]
+
+
+def test_fp8_prequantize_fallback_warns_once_per_module(caplog):
+    module = nn.Module()
+    full = torch.ones(64, 256)
     wrapper = BlockMXTrainingWeightWrapperTensor(
-        torch.randn(shape),
+        full[:32],
         weight_config=BlockMXQuantizeConfig(fsdp_prequantize=True),
         activation_config=MXQuantizeConfig(),
     )
+    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    logger_name = BlockMXTrainingWeightWrapperTensor.__module__
 
-    with pytest.raises(RuntimeError, match="Cannot quantize sharded weight before FSDP"):
-        wrapper.fsdp_pre_all_gather(
-            _SizeOnlyMesh(2),
-            wrapper.shape,
-            wrapper.stride(),
-            None,
-            MixedPrecisionPolicy(param_dtype=torch.bfloat16),
-        )
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        for _ in range(3):
+            wrapper.fsdp_pre_all_gather(_SizeOnlyMesh(2), full.shape, full.stride(), module, policy)
+
+    (warning,) = [record for record in caplog.records if record.name == logger_name]
+    assert warning.levelno == logging.WARNING
+    assert "fp8" in warning.getMessage().lower()
+    assert "64" in warning.getMessage()
 
 
 def test_prequantize_size_one_mesh_returns_an_empty_payload():
@@ -210,7 +276,7 @@ def test_prequantize_disabled_falls_back_to_hp_payload():
 
     payload, metadata = wrapper.fsdp_pre_all_gather(
         _SizeOnlyMesh(2),
-        wrapper.shape,
+        torch.Size((64, 32)),
         wrapper.stride(),
         None,
         MixedPrecisionPolicy(param_dtype=torch.bfloat16),

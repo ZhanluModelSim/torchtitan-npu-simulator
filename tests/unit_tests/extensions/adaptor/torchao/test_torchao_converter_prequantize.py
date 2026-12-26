@@ -3,14 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""CPU UT for the FSDP pre-quantize whitelist policy in the TorchAO-NPU converter.
-
-Covers the explicitness contract from the pre-quantize design: the whitelist
-(default or user-provided) decides per-node which weights keep
-``fsdp_prequantize=True``, and a whitelist pattern matching nothing fails fast
-instead of being silently ignored. Shard-alignment validation is a runtime
-concern (the wrapper tensor's fail-fast guard), not a config-stage one.
-"""
+"""CPU tests for recipe-scoped FSDP prequantization and whitelist diagnostics."""
 
 import logging
 import re
@@ -54,19 +47,27 @@ def _collect_flags(model_config) -> dict[str, bool]:
     return flags
 
 
+@pytest.mark.parametrize("fqns", [None, [], [""]], ids=["unset", "empty-list", "empty-cli"])
 @pytest.mark.parametrize("num_mtp_layers", [0, 1])
-def test_default_whitelist_keeps_prequantize_on_all_dense_projections(num_mtp_layers):
-    """fsdp_prequantize_fqns=None resolves to the recipe default whitelist, the MTP projections included."""
+def test_default_whitelist_keeps_prequantize_on_all_dense_projections(fqns, num_mtp_layers, caplog):
+    """Unset and empty lists select every eligible projection, including MTP when present."""
     spec = model_registry("debugmodel", num_mtp_layers=num_mtp_layers)
-    quantization = _quantization_config(enable_fsdp_prequantize=True)
+    quantization = _quantization_config(enable_fsdp_prequantize=True, fsdp_prequantize_fqns=fqns)
 
-    converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    with caplog.at_level(logging.INFO):
+        converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
 
     flags = _collect_flags(converted.model)
     assert flags, "debugmodel must expose quantized Linear nodes"
     assert all(flags.values()), f"default whitelist must enable every dense weight: {flags}"
     projections = sorted(fqn for fqn in flags if fqn.endswith((".e_proj", ".h_proj")))
     assert projections == (["mtp_layers.0.e_proj", "mtp_layers.0.h_proj"] if num_mtp_layers else [])
+    summary = next(line for line in caplog.messages if "source=default" in line)
+    assert ".attention.wq_a" in summary
+    for pattern in (".e_proj", ".h_proj"):
+        assert (pattern in summary) == bool(num_mtp_layers)
+        skipped = [r.levelno for r in caplog.records if f"skipped={pattern} reason=not_found" in r.getMessage()]
+        assert skipped == ([] if num_mtp_layers else [logging.INFO])
 
 
 def test_user_whitelist_disables_non_whitelisted_weights():
@@ -86,25 +87,70 @@ def test_user_whitelist_disables_non_whitelisted_weights():
     assert wkv and not any(wkv), "non-whitelisted wkv must be explicitly disabled"
 
 
-def test_whitelist_pattern_matching_nothing_raises():
-    """A typo'd pattern is a silent no-op and must fail fast."""
+def test_whitelist_filters_unknown_and_unquantized_patterns_across_scopes(caplog):
     spec = model_registry("debugmodel", num_mtp_layers=0)
     quantization = _quantization_config(
         enable_fsdp_prequantize=True,
-        fsdp_prequantize_fqns=[".attention.wq_a", ".attention.wk_b"],  # wk_b does not exist
+        fsdp_prequantize_fqns=[
+            "layers.0.attention.wq_a",
+            ".attention.wk_b",
+            ".moe.routed_experts.inner_experts",
+            "lm_head",
+        ],
     )
 
-    with pytest.raises(ValueError, match="matched no quantized weight"):
-        apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    with caplog.at_level(logging.INFO):
+        converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+
+    assert [name for name, flag in _collect_flags(converted.model).items() if flag] == ["layers.0.attention.wq_a"]
+    experts = list(converted.model.traverse(NpuQuantizedAscGroupedExpertsModule.Config))
+    assert experts and all(node._torchao_npu_config.weight_config.fsdp_prequantize for _, node, _, _ in experts)
+    assert not hasattr(converted.model.lm_head, "_torchao_npu_config")
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "[FSDP Prequantize] skipped=.attention.wk_b reason=not_found" in warnings
+    assert "[FSDP Prequantize] skipped=lm_head reason=not_quantized" in warnings
+    summary = next(r for r in caplog.records if "[FSDP Prequantize] source=user" in r.getMessage())
+    assert summary.levelno == logging.INFO
+    assert "configured=['layers.0.attention.wq_a', '.moe.routed_experts.inner_experts']" in summary.getMessage()
 
 
-def test_explicit_empty_whitelist_with_master_switch_raises():
-    """An explicitly empty whitelist contradicts enable_fsdp_prequantize=True."""
+def test_all_misses_do_not_restore_recipe_defaults(caplog):
     spec = model_registry("debugmodel", num_mtp_layers=0)
-    quantization = _quantization_config(enable_fsdp_prequantize=True, fsdp_prequantize_fqns=[])
+    quantization = _quantization_config(enable_fsdp_prequantize=True, fsdp_prequantize_fqns=[".invalid"])
 
-    with pytest.raises(ValueError, match="explicitly empty"):
-        apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    with caplog.at_level(logging.INFO):
+        converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+
+    flags = _collect_flags(converted.model)
+    assert flags and not any(flags.values())
+    assert any(r.levelno == logging.WARNING and "no_eligible_match" in r.getMessage() for r in caplog.records)
+    assert any(r.levelno == logging.INFO and "configured=[] enabled_nodes=0" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("recipe", ["mix", "all_mxfp8"])
+def test_plain_mx_weights_cannot_be_promoted_by_whitelist(recipe, caplog):
+    spec = model_registry("debugmodel", num_mtp_layers=0)
+    quantization = QuantizationExtensionConfig(
+        enable_quantized_training=True,
+        recipe=recipe,
+        enable_fsdp_prequantize=True,
+        fsdp_prequantize_fqns=[".attention.wq_a", ".moe.routed_experts.inner_experts"],
+    )
+
+    with caplog.at_level(logging.INFO):
+        converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+
+    dense = converted.model.layers[0].attention.wq_a._torchao_npu_config.weight_config
+    assert not hasattr(dense, "fsdp_prequantize")
+    assert any(
+        r.levelno == logging.WARNING and "skipped=.attention.wq_a reason=unsupported_weight_config" in r.getMessage()
+        for r in caplog.records
+    )
+    if recipe == "mix":
+        assert "configured=['.moe.routed_experts.inner_experts']" in caplog.text
+    else:
+        assert any(r.levelno == logging.WARNING and "no_eligible_scope" in r.getMessage() for r in caplog.records)
+        assert "configured=[] enabled_nodes=0" in caplog.text
 
 
 def test_master_switch_off_leaves_policy_inert():

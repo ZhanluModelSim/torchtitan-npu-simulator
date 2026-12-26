@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Grouped logging helpers for TorchAO-NPU config converters."""
+"""Grouped logging helpers for TorchAO-NPU conversion and FSDP fallback."""
 
 from __future__ import annotations
 
@@ -19,6 +19,23 @@ if TYPE_CHECKING:
 def _is_canonical_index(segment: str) -> bool:
     """Return True for canonical non-negative integer segments without leading zeros."""
     return segment.isascii() and segment.isdigit() and (segment == "0" or not segment.startswith("0"))
+
+
+def bind_prequantize_diagnostics(model_parts, parallel_dims) -> None:
+    """Name actual parameter owners after parallelization, not transient offload copies."""
+    # One reporter per pipeline stage. The batch axis includes both DP axes.
+    meshes = (parallel_dims.get_optional_mesh(axis) for axis in ("batch", "cp", "tp"))
+    report = all(mesh is None or mesh.get_local_rank() == 0 for mesh in meshes)
+    seen = set() if report else None
+    for model in model_parts:
+        for fqn, module in model.named_modules():
+            for param in module.parameters(recurse=False):
+                local = getattr(param, "_local_tensor", param)
+                if getattr(getattr(local, "weight_config", None), "fsdp_prequantize", False):
+                    parts = [p for p in fqn.split(".") if p not in ("_checkpoint_wrapped_module", "_orig_mod")]
+                    name = ".".join("*" if _is_canonical_index(p) else p for p in parts)
+                    module._fsdp_prequantize_diagnostics = (name or type(module).__qualname__, seen)
+                    break
 
 
 def _format_run(start: int, end: int) -> str:

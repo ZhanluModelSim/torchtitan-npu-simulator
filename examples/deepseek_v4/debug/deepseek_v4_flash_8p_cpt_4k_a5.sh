@@ -42,8 +42,8 @@ AC_MODE="${AC_MODE:-selective}"
 
 # Default to block-FP8 quantized training (append
 # --extension.quantization.no-enable-quantized-training for BF16).
-# fsdp-prequantize requires 64-aligned DP shards and FSDP mesh > 1
-# (excludes routed experts at DP_SHARD=EP=8; drop .attention.wkv at DP_SHARD=16).
+# Exclude routed experts: DP_SHARD=EP=8 leaves no expert all-gather to reduce.
+# At DP_SHARD=16, wkv falls back to high-precision communication (32 rows per shard).
 PREQUANTIZE_FQNS=(
     .attention.wq_a
     .attention.wq_b

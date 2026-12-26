@@ -98,8 +98,9 @@ if [[ -z "${CLI_OVERRIDES:-}" ]]; then
     export CLI_OVERRIDES
 fi
 
-# Block-FP8 with FSDP weight pre-quantize (64-aligned dense shards at DP_SHARD=8)
-# and MXFP8 all-to-all token/replica transport.
+# Block-FP8 FSDP prequantization selects 64-aligned dense shards at DP_SHARD=8
+# (routed experts excluded at EFSDP=1). MXFP8 all-to-all handles token/replica transport.
+# After changing CONFIG or DP_SHARD, check for high-precision all-gather fallback warnings.
 QUANTIZATION_ARGS=(
     --extension.quantization.enable-quantized-training
     --extension.quantization.recipe all_block_fp8
