@@ -12,6 +12,9 @@
 
 set -euo pipefail
 
+# Prefer the meshconcur algorithm for allgather.
+export HCCL_ALGO="${HCCL_ALGO:-"allgather:sole{level0=meshconcur}"}"
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # A5 dispatches MoE through DeepEP/MoonEP by default; USE_GOLDEN=1 keeps the
