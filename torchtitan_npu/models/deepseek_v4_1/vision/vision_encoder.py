@@ -13,17 +13,13 @@ patches. The aligner applies the 3x3 pixel-unshuffle and a two-layer MLP.
 
 from dataclasses import dataclass, field
 
-import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 from torchtitan.models.base.module import Module, ModuleDict, ModuleList
 from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import GELU, RMSNorm
 from torchtitan.models.common.rope import CosSinRoPE
-from torchtitan.models.common.vision_encoder import (
-    VisionTransformerBlock,
-    create_block_diagonal_mask,
-)
+from torchtitan.models.common.vision_encoder import VisionTransformerBlock
 
 # Qwen3.5 already implements the vision frequency table and the 2D grid
 # cache. With spatial_merge_size=1 this is exactly DeepSeek's row-major
@@ -106,23 +102,11 @@ class DeepSeekVisionEncoder(Module):
         x_TD = self.patch_embed(pixel_values.to(dtype=self.patch_embed.weight.dtype))
         rope_cache = self.compute_rotation_cache(grids)
         segment_lengths = grid_thw[:, 1] * grid_thw[:, 2]
-        first_block = next(iter(self.layers.values()), None)
-        inner_attention = first_block.attn.flex_attention if first_block is not None else None
-        prepare_metadata = getattr(inner_attention, "prepare_vision_attention_metadata", None)
-        if prepare_metadata is not None:
-            attention_mask = prepare_metadata(
-                segment_lengths,
-                total_tokens=total_tokens,
-                device=x_TD.device,
-                max_seqlen=max(h * w for _, h, w in grids),
-            )
-        else:
-            with spmd.no_typecheck():
-                attention_mask = create_block_diagonal_mask(
-                    segment_lengths,
-                    total_tokens,
-                    x_TD.device,
-                )
+        inner_attention_config = self.config.block.attn.inner_attention
+        attention_mask = inner_attention_config.build_vision_attention_metadata(  # pyrefly: ignore [missing-attribute]
+            segment_lengths,
+            max_segment_length=max(h * w for _, h, w in grids),
+        )
         for layer in self.layers.values():
             x_TD = layer(
                 x_TD,

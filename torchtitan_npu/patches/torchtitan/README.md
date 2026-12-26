@@ -17,6 +17,7 @@
 - https://github.com/pytorch/torchtitan/pull/6315
 - https://github.com/pytorch/torchtitan/pull/6412
 - https://github.com/pytorch/pytorch/pull/201621
+- https://github.com/pytorch/torchtitan/pull/6992
 -->
 
 # TorchTitan 临时补丁
@@ -69,6 +70,7 @@ grep -L -E "(Upstream-PR:|Pending upstream PR:|Upstream PR:) https://github.com/
 | [#5774](https://github.com/pytorch/torchtitan/pull/5774) | 回移模块级精度保留声明与 `mixed_precision_policy` 构造，对应 `models/base/module.py` 和 `distributed/fsdp.py` |
 | [#5789](https://github.com/pytorch/torchtitan/pull/5789) | 在 `apply_fsdp_to_multimodal_encoder` 中透传 `linear_param_shard_placements`，避免堆叠 `Linear` 在多卡 FSDP 下按 dim 0 切分崩溃，对应 `distributed/fsdp.py` |
 | [#6412](https://github.com/pytorch/torchtitan/pull/6412) | 支持 `SDCReplayer` 对稀疏梯度与 buffer 先 `coalesce()` 再合并哈希 `indices` 与 `values`，对应 `observability/sdc_replayer.py` |
+| [#6992](https://github.com/pytorch/torchtitan/pull/6992) | vision attention metadata builder hook：`InnerAttention.Config.build_vision_attention_metadata` 及 `FlexInnerAttention.Config` 实现（0.4.0 适配），对应 `models/common/attention.py`；依赖包含该功能后移除 |
 
 当前依赖固定为 `requirements.txt` 中的 commit。已由该基线提供的 AuxLoss、EMA、DistMuon NPU storage 检查和 EP ready-node 去重不再保留本地 backport；随上游 EP chunk pass 删除的旧 chunk 补丁一并退役。
 

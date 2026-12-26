@@ -47,6 +47,7 @@
       ".components.metrics",
       ".components.optimizer",
       ".observability",
+      ".models.common.attention",
       ".models.common.moe",
       ".models.common.rope",
       ".models.common.token_dispatcher",
