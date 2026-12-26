@@ -103,7 +103,8 @@ def clip_grad_norm_with_host_sparse_tables(
     dense_coef = torch.clamp(max_norm / (dense_norm_f32 + 1e-6), max=1.0)
     total_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
 
-    correction = float(total_coef / dense_coef)
+    # When dense_coef is 0, the upstream clipper already zeroed dense grads; use 0.0 to avoid 0/0 NaN.
+    correction = 0.0 if float(dense_coef) == 0.0 else float(total_coef / dense_coef)
     if correction != 1.0:
         if scale_dense_gradients is not None:
             scale_dense_gradients(parameters, correction)
@@ -137,6 +138,8 @@ def _materialize_missing_adam_state(optimizer: torch.optim.Optimizer) -> None:
         )
 
     for group in optimizer.param_groups:
+        if not group["params"]:
+            continue
         state_device = None
         if group.get("capturable") or group.get("fused"):
             state_device = group["params"][0].device

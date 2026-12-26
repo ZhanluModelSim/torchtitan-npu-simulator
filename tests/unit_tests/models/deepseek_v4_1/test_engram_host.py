@@ -255,3 +255,131 @@ def test_lora_host_table_accepts_folded_parent_keywords_without_frozen_autograd(
     expected = table.weight[table.hash(tokens, positions)].flatten(1)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert not output.requires_grad
+
+
+@pytest.mark.parametrize(
+    ("max_norm", "grad_scale"),
+    [(0.0, 1.0), (1e-42, 1e6)],
+    ids=["max_norm_zero", "dense_coef_underflow"],
+)
+def test_host_sparse_clip_zero_dense_coef_zeros_grads_without_nan(max_norm, grad_scale):
+    table = HostEngramTable(_host_table_config())
+    values = torch.zeros(1, _DIM)
+    values[0, 0] = 4.0 * grad_scale
+    table.accumulate_sparse_gradient(torch.tensor([0]), values)
+    model = torch.nn.Module()
+    model.add_module("table", table)
+    dense = torch.nn.Parameter(torch.zeros(1))
+    model.register_parameter("dense", dense)
+    dense.grad = torch.tensor([3.0 * grad_scale])
+
+    optim = OptimConfig(
+        optimizer=host_mod.HostSparseOptimizersContainer.Config(
+            optimizers=[
+                host_mod.SparseAdam.Config(pattern=r"table\.weight$", lr=0.05),
+                AdamW.Config(pattern=r".*", lr=0.1, fused=False),
+            ]
+        ),
+        lr_scheduler=LRSchedulersContainer.Config(warmup_steps=0),
+        max_norm=max_norm,
+    ).build(
+        model_parts=[model],
+        parallelism_context=_parallelism_context(),
+        training_steps=2,
+        pp_has_last_stage=True,
+    )
+    assert isinstance(optim, GradientClippingOptim)
+
+    # Independent expected values from PyTorch's dense clipper on combined parameters.
+    ref_dense = torch.nn.Parameter(torch.zeros(1))
+    ref_dense.grad = torch.tensor([3.0 * grad_scale])
+    ref_sparse = torch.nn.Parameter(torch.zeros_like(values))
+    ref_sparse.grad = values.clone()
+    expected_norm = torch.nn.utils.clip_grad_norm_([ref_dense, ref_sparse], max_norm, foreach=True)
+
+    norm = optim.gradient_clipper.clip_grad_norm_(
+        optim.parameters, max_norm, parallelism_context=_parallelism_context()
+    )
+
+    assert torch.isfinite(norm)
+    torch.testing.assert_close(norm, expected_norm)
+    assert torch.isfinite(dense.grad).all()
+    torch.testing.assert_close(dense.grad, ref_dense.grad, rtol=0, atol=0)
+    pending = table.pending_sparse_grad()
+    assert pending is not None
+    assert torch.isfinite(pending.values()).all()
+    torch.testing.assert_close(pending.values(), ref_sparse.grad, rtol=0, atol=0)
+
+
+def test_host_sparse_clip_positive_max_norm_preserves_correction(monkeypatch):
+    table = HostEngramTable(_host_table_config())
+    values = torch.zeros(1, _DIM)
+    values[0, 0] = 4.0
+    table.accumulate_sparse_gradient(torch.tensor([0]), values)
+    model = torch.nn.Module()
+    model.add_module("table", table)
+    dense = torch.nn.Parameter(torch.zeros(1))
+    model.register_parameter("dense", dense)
+    dense.grad = torch.tensor([3.0])
+
+    max_norm = 1.0
+    optim = OptimConfig(
+        optimizer=host_mod.HostSparseOptimizersContainer.Config(
+            optimizers=[
+                host_mod.SparseAdam.Config(pattern=r"table\.weight$", lr=0.05),
+                AdamW.Config(pattern=r".*", lr=0.1, fused=False),
+            ]
+        ),
+        lr_scheduler=LRSchedulersContainer.Config(warmup_steps=0),
+        max_norm=max_norm,
+    ).build(
+        model_parts=[model],
+        parallelism_context=_parallelism_context(),
+        training_steps=2,
+        pp_has_last_stage=True,
+    )
+    assert isinstance(optim, GradientClippingOptim)
+    assert isinstance(optim.optimizers, host_mod.HostSparseOptimizersContainer)
+
+    recorded_corrections: list[float] = []
+    original_scale = optim.optimizers._scale_dense_gradients
+
+    def record_scale(parameters, correction: float) -> None:
+        recorded_corrections.append(correction)
+        original_scale(parameters, correction)
+
+    monkeypatch.setattr(optim.optimizers, "_scale_dense_gradients", record_scale)
+
+    norm = optim.gradient_clipper.clip_grad_norm_(
+        optim.parameters, max_norm, parallelism_context=_parallelism_context()
+    )
+
+    # Original formula before the zero-guard: float(total_coef / dense_coef).
+    dense_norm_ref = torch.tensor(3.0, dtype=torch.float32)
+    total_norm_ref = torch.tensor(5.0, dtype=torch.float32)
+    dense_coef_ref = torch.clamp(max_norm / (dense_norm_ref + 1e-6), max=1.0)
+    total_coef_ref = torch.clamp(max_norm / (total_norm_ref + 1e-6), max=1.0)
+    expected_correction = float(total_coef_ref / dense_coef_ref)
+
+    assert recorded_corrections == [expected_correction]
+    assert norm.item() == pytest.approx(5.0)
+    assert dense.grad.item() == pytest.approx(0.6, rel=1e-5)
+    pending = table.pending_sparse_grad()
+    assert pending is not None
+    assert pending.values()[0, 0].item() == pytest.approx(0.8, rel=1e-5)
+
+
+def test_materialize_missing_adam_state_skips_empty_param_group():
+    p = torch.nn.Parameter(torch.ones(2, 3))
+    optimizer = torch.optim.AdamW([p])
+    optimizer.param_groups = [{"params": [], "fused": True, "capturable": True}, {"params": [p]}]
+
+    host_mod._materialize_missing_adam_state(optimizer)
+
+    state = optimizer.state[p]
+    assert set(state) == {"step", "exp_avg", "exp_avg_sq"}
+    assert state["step"].shape == ()
+    assert state["step"].dtype == torch.float32
+    assert state["step"].item() == 0.0
+    torch.testing.assert_close(state["exp_avg"], torch.zeros_like(p), rtol=0, atol=0)
+    torch.testing.assert_close(state["exp_avg_sq"], torch.zeros_like(p), rtol=0, atol=0)

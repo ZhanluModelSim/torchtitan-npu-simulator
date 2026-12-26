@@ -416,9 +416,9 @@ def test_offload_clip_preserves_scaling_policy_across_steps(dtype, preserve_dtyp
     parameter = torch.nn.Parameter(torch.zeros_like(gradient))
     coefficient = torch.tensor(0.1234567, dtype=torch.float32)
     channel = product_optimizer.clip_state.GradientClipChannel(preserve_coefficient_dtype=preserve_dtype)
-    # Exercise correction, identity correction and no sparse gradient on the
-    # same channel: clearing a step must not change its coefficient precision.
-    for correction in (0.8765432, 1.0, None):
+    # Exercise correction, zero correction, identity correction and no sparse gradient on
+    # the same channel: clearing a step must not change its coefficient precision.
+    for correction in (0.8765432, 0.0, 1.0, None):
         expected = gradient.clone()
         torch._foreach_mul_([expected], coefficient if preserve_dtype else coefficient.to(dtype))
         if correction is not None:
