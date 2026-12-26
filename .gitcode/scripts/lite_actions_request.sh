@@ -67,9 +67,6 @@ case "$action" in
         fi
         printf '%s\n' "$outputs" >> "$ATOMGIT_OUTPUT"
         ;;
-    notify-start)
-        run_trusted_python notify-gitcode-start
-        ;;
     inspect-source)
         source_dir="$(cd "$3" && pwd -P)"
         : "${CI_SOURCE_SHA:?CI_SOURCE_SHA must be set}"

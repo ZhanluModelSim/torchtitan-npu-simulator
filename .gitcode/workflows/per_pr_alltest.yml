@@ -64,6 +64,9 @@ stages:
               CI_EVENT_COMMENT: ${{ atomgit.event.comment.body }}
               CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
             run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" resolve "${{ steps.trusted.outputs.path }}"
+          - name: Associate PR comment run
+            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' && steps.target.outputs.pr_number != '' }}
+            uses: associate-pr-comment
           - name: Checkout PR source
             identifier: source
             if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
@@ -89,7 +92,9 @@ stages:
 
   # Stage 2 runs in a fresh VM that never checks out or executes PR code; it
   # independently re-verifies authorization, validates the inspected JSON data,
-  # publishes the dispatch plan, and posts PR status comments with secrets.
+  # publishes the dispatch plan, and waits for trusted Lite Actions results.
+  # Run status is surfaced in the PR checks panel via ``associate-pr-comment``
+  # and detailed logs are viewed directly in Actions, requiring zero secrets.
   stage2:
     name: Alltest
     pre:
@@ -101,7 +106,7 @@ stages:
         runs-on: [ubuntu-latest, x64, small]
         timeout-minutes: 300
         env:
-          CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
+          CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS || 'depeng1994,weixin_69877254,hitwdy,Messi8' }}
         steps:
           - name: Set up Python
             uses: setup-python
@@ -150,21 +155,10 @@ stages:
               name: lite-ci-request-${{ steps.request.outputs.attempt }}
               path: ${{ steps.request.outputs.path }}
               if-no-files-found: error
-          - name: Notify PR started
-            if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
-            env:
-              CI_GITCODE_TOKEN: ${{ atomgit.token }}
-              CI_COMMENT_TOKEN: ${{ secrets.LITE_CI_COMMENT_TOKEN }}
-              CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
-              CI_SOURCE_SHA: ${{ steps.target.outputs.sha }}
-              CI_SUITE: ${{ steps.suite.outputs.suite }}
-            run: bash "${{ steps.trusted.outputs.path }}/.gitcode/scripts/lite_actions_request.sh" notify-start "${{ steps.trusted.outputs.path }}"
           - name: Wait for Lite Actions
             if: ${{ steps.target.outputs.authorized == 'true' && steps.suite.outputs.enabled == 'true' }}
             env:
               CI_GITCODE_TOKEN: ${{ atomgit.token }}
-              CI_COMMENT_TOKEN: ${{ secrets.LITE_CI_COMMENT_TOKEN }}
-              CI_PR_NUMBER: ${{ steps.target.outputs.pr_number }}
               CI_REQUEST_ATTEMPT: ${{ steps.request.outputs.attempt }}
               CI_REQUEST_PATH: ${{ steps.request.outputs.path }}
               CI_SOURCE_SHA: ${{ steps.target.outputs.sha }}

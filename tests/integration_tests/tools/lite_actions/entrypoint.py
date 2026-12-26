@@ -252,9 +252,6 @@ INSPECTED_ARTIFACT_FILENAME = "inspected-cases.json"
 TARGET_TEST_ID = re.compile(r"id[0-9]{1,20}(?:a[1-9][0-9]{0,5})?\Z")
 TRUSTED_WORKER_NAME = re.compile(r"(?:blue|yellow)(?:-id[0-9]{1,20}(?:a[1-9][0-9]{0,5})?)?\Z")
 SOURCE_INSPECT_ENV_ALLOWLIST = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"})
-GITCODE_WEB_BASE = "https://gitcode.com"
-GITCODE_API_V5 = "https://api.gitcode.com/api/v5"
-MAX_PR_COMMENT_CHARS = 15000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _RUN_REPO_PATH_RE = re.compile(r"/var/lib/lite-actions/runs/[^/\s'\"`]+/node\d+/repo/")
 _RUN_NODE_PATH_RE = re.compile(r"/var/lib/lite-actions/runs/[^/\s'\"`]+/node\d+/")
@@ -262,11 +259,6 @@ _SHARE_USER_PATH_RE = re.compile(r"/mnt/share/(?:users|lite-actions/results)/[^/
 _EMP_ID_PATH_RE = re.compile(r"(?<=/)[a-zA-Z]\d{8}(?=/|\b)")
 _PRIVATE_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|7\.\d{1,3}|123\.60)\.\d{1,3}\.\d{1,3}(?::\d{1,5})?\b"
-)
-_EXC_LINE_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Fault)|CI_FAILURE)\b(?::|\s)")
-_WRAPPER_EXC_RE = re.compile(r"\b(?:ChildFailedError|CalledProcessError|CI_FAILURE)\b")
-_DECORATION_LINE_RE = re.compile(
-    r"^(?:[-=~^_*]{3,}|Traceback \(most recent call last\):|Root Cause.*|File \".*\"|from user code:.*|\[?\d+\]?:?)$"
 )
 
 
@@ -1120,7 +1112,7 @@ def is_blue_worker(site: dict) -> bool:
 
 
 def sanitize_public_line(line: str) -> str:
-    """Defense-in-depth redaction for public PR comments (paths, IDs, internal IPs)."""
+    """Defense-in-depth redaction for public CI log output (paths, IDs, internal IPs)."""
     text = _ANSI_RE.sub("", line).replace("\r", "")
     text = _RUN_REPO_PATH_RE.sub("<repo>/", text)
     text = _RUN_NODE_PATH_RE.sub("<run>/", text)
@@ -1128,103 +1120,6 @@ def sanitize_public_line(line: str) -> str:
     text = _EMP_ID_PATH_RE.sub("[REDACTED_USER]", text)
     text = _PRIVATE_IP_RE.sub("[REDACTED_IP]", text)
     return text
-
-
-def gitcode_run_url(repo: str, run_id: str) -> str:
-    return f"{GITCODE_WEB_BASE}/{repo}/actions/runs/{run_id}"
-
-
-def _resolve_pr_number() -> str | None:
-    raw = os.environ.get("CI_PR_NUMBER", "").strip()
-    if not raw:
-        return None
-    if not re.fullmatch(r"[1-9][0-9]{0,9}", raw):
-        print(f"Warning: ignoring invalid CI_PR_NUMBER {raw!r}", flush=True)
-        return None
-    return raw
-
-
-def _comment_token() -> str:
-    return os.environ.get("CI_COMMENT_TOKEN", "").strip() or os.environ.get("CI_GITCODE_TOKEN", "").strip()
-
-
-def post_pr_comment(repo: str, pr_number: str | None, body: str, *, token: str | None = None) -> bool:
-    """Best-effort PR comment post; never raises or alters CI exit status."""
-    if not pr_number:
-        return False
-    auth = (token if token is not None else _comment_token()).strip()
-    if not auth:
-        print("Skipping PR comment: neither CI_COMMENT_TOKEN nor CI_GITCODE_TOKEN is set.", flush=True)
-        return False
-    url = f"{GITCODE_API_V5}/repos/{repo}/pulls/{pr_number}/comments"
-    payload = json.dumps({"body": body}, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=payload,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "lite-actions-gitcode-reporter",
-            "PRIVATE-TOKEN": auth,
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=25) as response:
-            response.read()
-        return True
-    except urllib.error.HTTPError as exc:
-        print(f"Warning: failed to post PR #{pr_number} comment: HTTP {exc.code}", flush=True)
-        return False
-    except OSError as exc:
-        print(f"Warning: failed to post PR #{pr_number} comment: {type(exc).__name__}", flush=True)
-        return False
-
-
-def format_start_comment(*, repo: str, run_id: str, suite: str, sha: str) -> str:
-    run_url = gitcode_run_url(repo, run_id)
-    return "\n".join(
-        [
-            f"<!-- lite-ci:start run_id={run_id} suite={suite} sha={sha} -->",
-            f"| 🚀 lite-ci {suite} 流水线已启动 |",
-            "| --- |",
-            f"| 📋 执行详情: [点击查看流水线]({run_url}) · Commit: `{sha[:8]}` |",
-        ]
-    )
-
-
-def notify_gitcode_start(suite: str | None = None) -> int:
-    pr_number = _resolve_pr_number()
-    if not pr_number:
-        print("No PR number in environment; skipping start PR comment.", flush=True)
-        return 0
-    repo = os.environ.get("ATOMGIT_REPOSITORY", "").strip()
-    run_id = os.environ.get("ATOMGIT_RUN_ID", "").strip()
-    sha = (os.environ.get("CI_SOURCE_SHA") or os.environ.get("ATOMGIT_SHA") or "").strip()
-    if (
-        not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id)
-        or not re.fullmatch(r"[0-9a-f]{40}", sha)
-    ):
-        print("Warning: invalid GitCode run identity; skipping start PR comment.", flush=True)
-        return 0
-    selected_suite = gitcode_selector(suite)
-    body = format_start_comment(repo=repo, run_id=run_id, suite=selected_suite, sha=sha)
-    post_pr_comment(repo, pr_number, body)
-    return 0
-
-
-def _format_duration(seconds: float) -> str:
-    total = max(0, round(seconds))
-    if total < 60:
-        return f"{total}s"
-    if total < 3600:
-        return f"{total // 60}m {total % 60:02d}s"
-    return f"{total // 3600}h {(total % 3600) // 60:02d}m {total % 60:02d}s"
-
-
-def _escape_table_cell(text: str) -> str:
-    return " ".join(text.split()).replace("|", "\\|").replace("`", "'")
 
 
 def _case_passed(result: dict | None) -> bool:
@@ -1235,164 +1130,6 @@ def _case_passed(result: dict | None) -> bool:
         and result["exit_code"] == 0
         and result.get("cleanup_verified") is True
     )
-
-
-def _summarize_blue_failure(
-    result: dict | None,
-    sanitized_lines: list[str],
-    *,
-    offline: bool,
-    timed_out: bool,
-) -> str:
-    if offline:
-        return "Worker 离线（未在超时时间内收到 ACK）"
-    if timed_out:
-        return "等待结果超时"
-    if result is None:
-        return "未收到执行结果"
-    non_empty = [line.strip() for line in sanitized_lines if line.strip()]
-    if non_empty:
-        exc_matches = [line for line in non_empty if _EXC_LINE_RE.search(line)]
-        preferred = [line for line in exc_matches if not _WRAPPER_EXC_RE.search(line)]
-        chosen = (preferred or exc_matches)[-1] if exc_matches else None
-        if chosen is None:
-            for line in reversed(non_empty):
-                if not _DECORATION_LINE_RE.match(line):
-                    chosen = line
-                    break
-        chosen = chosen or non_empty[-1]
-        cleaned = _escape_table_cell(chosen)
-        if len(cleaned) > 120:
-            cleaned = cleaned[:117] + "..."
-        return f"`{cleaned}`"
-    status = str(result.get("status") or "UNKNOWN")
-    rc = result.get("exit_code")
-    if status == "PASS" and result.get("cleanup_verified") is not True:
-        return "清理校验未通过 (cleanup_verified=False)"
-    if status == "TIMED_OUT":
-        return "执行超时（未返回日志片段）"
-    if status == "RESOURCE_TIMEOUT":
-        return "等待 NPU 资源超时"
-    if status == "INFRA_ERROR":
-        return f"环境异常 (rc={rc}，未返回日志片段)"
-    return f"执行失败 (status={status}, rc={rc}，未返回报错片段)"
-
-
-def format_result_comment(
-    *,
-    repo: str,
-    run_id: str,
-    suite: str,
-    sha: str,
-    cases: dict,
-    results: dict,
-    offline: dict,
-    elapsed_seconds: float,
-    timed_out: bool = False,
-    error_message: str | None = None,
-) -> str:
-    rows = []
-    failure_blocks = []
-    passed = 0
-    all_blue = bool(cases) and all(is_blue_worker(site) for _, site in cases.values())
-
-    for case_id, (case, site) in cases.items():
-        case_name = case.test_name
-        blue = is_blue_worker(site)
-        result = results.get(case_id)
-        is_offline = case_id in offline
-        if _case_passed(result):
-            passed += 1
-            rows.append(f"| `{case_name}` | ✅ PASS | - |")
-            continue
-
-        if is_offline:
-            status_cell = "❌ OFFLINE"
-            status_label = "OFFLINE"
-        elif result is None and timed_out:
-            status_cell = "⏱️ TIMEOUT"
-            status_label = "TIMEOUT"
-        elif result is None:
-            status_cell = "❌ ERROR"
-            status_label = "ERROR"
-        else:
-            raw_status = str(result.get("status") or "FAIL")
-            if raw_status in ("TIMED_OUT", "RESOURCE_TIMEOUT"):
-                status_cell = f"⏱️ {raw_status}"
-                status_label = raw_status
-            elif raw_status == "PASS":
-                status_cell = "❌ FAIL"
-                status_label = "FAIL"
-            else:
-                status_cell = f"❌ {raw_status}"
-                status_label = raw_status
-
-        if not blue:
-            # Yellow (or unknown) zone: strictly report pass/fail only, never emit log text.
-            rows.append(f"| `{case_name}` | {status_cell} | 黄区用例仅反馈执行状态 |")
-            continue
-
-        raw_lines = (result or {}).get("last_20_lines") or []
-        sanitized = [sanitize_public_line(line) for line in raw_lines]
-        while sanitized and not sanitized[0].strip():
-            sanitized.pop(0)
-        while sanitized and not sanitized[-1].strip():
-            sanitized.pop()
-        reason_cell = _summarize_blue_failure(
-            result,
-            sanitized,
-            offline=is_offline,
-            timed_out=(result is None and timed_out),
-        )
-        rows.append(f"| `{case_name}` | {status_cell} | {reason_cell} |")
-        if sanitized:
-            rc = (result or {}).get("exit_code")
-            excerpt = "\n".join(sanitized).replace("```", "` ` `")
-            rc_part = f", rc={rc}" if rc is not None else ""
-            summary_tag = f"🔍 报错片段：<code>{case_name}</code>（<code>{status_label}</code>{rc_part}）"
-            failure_blocks.append(
-                "\n".join(
-                    [
-                        "<details>",
-                        f"<summary>{summary_tag}</summary>",
-                        "",
-                        "```text",
-                        excerpt,
-                        "```",
-                        "",
-                        "</details>",
-                    ]
-                )
-            )
-
-    total = len(cases)
-    all_passed = passed == total and not offline and not timed_out and not error_message
-    icon = "✅" if all_passed else "❌"
-    run_url = gitcode_run_url(repo, run_id)
-    marker = (
-        f"<!-- lite-ci:result run_id={run_id} suite={suite} sha={sha} "
-        f"passed={passed} total={total} status={'PASS' if all_passed else 'FAIL'} -->"
-    )
-    lines = [
-        marker,
-        f"### {icon} lite-ci {suite} 执行结果（{passed}/{total} 通过）",
-        f"> 📋 执行详情: [点击查看流水线]({run_url}) · Commit: `{sha[:8]}` · 耗时: {_format_duration(elapsed_seconds)}",
-    ]
-    if error_message:
-        note = sanitize_public_line(error_message) if all_blue else "结果校验异常，请查看流水线日志"
-        lines.append(f"> ⚠️ {note}")
-    lines.extend(["", "| Case | 状态 | 失败原因 |", "| --- | --- | --- |", *rows])
-
-    body = "\n".join(lines)
-    if failure_blocks:
-        for block in failure_blocks:
-            candidate = body + "\n\n" + block
-            if len(candidate) <= MAX_PR_COMMENT_CHARS:
-                body = candidate
-            else:
-                body += "\n\n> ⚠️ 报错片段过长，已省略剩余用例，请查看流水线日志。"
-                break
-    return body
 
 
 def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
@@ -1408,7 +1145,6 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
         cases = load_gitcode_request_cases(request_path, repo=repo, run_id=run_id, attempt=attempt, sha=sha)
     else:
         cases = gitcode_cases(selected_suite)
-    pr_number = _resolve_pr_number()
     ack_timeout = int(os.environ.get("CI_ACK_TIMEOUT_SECONDS", "180"))
     start = time.monotonic()
     ack_deadline = start + ack_timeout
@@ -1417,22 +1153,6 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
     displayed = set()
     acked = set()
     offline = {}
-    latest_results = {}
-
-    def _report(*, results_map: dict, timed_out: bool = False, error_message: str | None = None) -> None:
-        report = format_result_comment(
-            repo=repo,
-            run_id=run_id,
-            suite=selected_suite,
-            sha=sha,
-            cases=cases,
-            results=results_map,
-            offline=offline,
-            elapsed_seconds=time.monotonic() - start,
-            timed_out=timed_out,
-            error_message=error_message,
-        )
-        post_pr_comment(repo, pr_number, report)
 
     while time.monotonic() < deadline:
         try:
@@ -1446,9 +1166,7 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
                 )
             except ValueError as exc:
                 print(f"Smoke result error: {exc}", flush=True)
-                _report(results_map=latest_results, error_message=str(exc))
                 return 1
-            latest_results = results
             acked.update(
                 acked_cases(comments, cases, author=author, run_id=run_id, attempt=attempt, dispatch_id=dispatch_id)
             )
@@ -1478,12 +1196,10 @@ def wait_catalog(suite: str | None = None, *, request_path: Path | None = None):
                     f"SUMMARY: total={len(cases)} pass={passed} fail={failed} worker_offline={len(offline)}",
                     flush=True,
                 )
-                _report(results_map=results)
                 return 0 if passed == len(cases) and not offline else 1
         print("Waiting for Lite Actions results.", flush=True)
         time.sleep(10)
     print("Timed out waiting for Lite Actions results", flush=True)
-    _report(results_map=latest_results, timed_out=True)
     return 1
 
 
@@ -1507,7 +1223,6 @@ def main():
             "inspect-gitcode-source",
             "resolve-gitcode-target",
             "resolve-gitcode-suite",
-            "notify-gitcode-start",
         ),
     )
     sel = p.add_mutually_exclusive_group()
@@ -1561,17 +1276,6 @@ def main():
         print(f"suite={suite}", flush=True)
         print(f"enabled={'true' if enabled else 'false'}", flush=True)
         return 0
-    if a.phase == "notify-gitcode-start":
-        if (
-            a.test_id is not None
-            or a.output_dir is not None
-            or a.output is not None
-            or a.source_dir is not None
-            or a.request is not None
-            or a.from_inspected_artifact
-        ):
-            p.error("notify-gitcode-start accepts only optional --suite")
-        return notify_gitcode_start(suite=a.suite)
     if a.phase == "inspect-gitcode-source":
         if (
             a.output is None

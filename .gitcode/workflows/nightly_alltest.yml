@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 300
     env:
       CI_SUITE: ${{ inputs.suite || 'nightly' }}
-      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
+      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS || 'depeng1994,weixin_69877254,hitwdy,Messi8' }}
       CI_SOURCE_SHA: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
     steps:
       - name: Checkout

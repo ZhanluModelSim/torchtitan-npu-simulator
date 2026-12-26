@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 180
     env:
       CI_SMOKE_PROFILE: ${{ inputs.profile }}
-      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS }}
+      CI_RESULT_AUTHORS: ${{ vars.LITE_CI_RESULT_AUTHORS || 'depeng1994,weixin_69877254,hitwdy,Messi8' }}
       CI_TARGET_TEST_ID: ${{ inputs.target_test_id }}
       CI_SOURCE_SHA: ${{ atomgit.event.pull_request.head.sha || atomgit.sha }}
     steps:
