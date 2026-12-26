@@ -6,16 +6,21 @@
 
 ## DeepSeek-V4-Flash 单卡训练
 
-单卡训练默认使用仓内的 `tests/assets/c4_test/data.json`。运行前，在[配置函数 `deepseek_v4_flash_1p_2k`](../../torchtitan_npu_recipes/tests/models/deepseek_v4.py) 中，将 `hf_assets_path` 设为实际的 DeepSeek-V4-Flash tokenizer 目录。首次短测可将 `steps` 从默认的 100 调为 2。
+单卡配方随机初始化 DeepSeek-V4 调试模型，不加载官方权重。首次短测使用仓内的 `tests/assets/c4_test/data.json` 和测试词表，无需额外下载。
 
-从仓库根目录打印配置，确认 `hf_assets_path` 指向已准备好的 tokenizer，`training.max_context_length` 为 2048，`training.steps` 与预期一致，再启动训练。
+在[配置函数 `deepseek_v4_flash_1p_2k`](../../torchtitan_npu_recipes/tests/models/deepseek_v4.py) 的参数列表中修改两个默认值。
+
+- 将 `hf_assets_path` 设为 `"tests/assets/deepseek_v3"`，使用[仓内测试词表](../../tests/assets/deepseek_v3)。
+- 将 `steps` 从 `100` 改为 `2`。
+
+测试词表仅用于调试。若使用其他配方加载 DeepSeek-V4-Flash 官方权重，需在[官方模型仓库](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/tree/60d8d70770c6776ff598c94bb586a859a38244f1)选择与权重相同的版本，下载 `tokenizer.json` 和 `tokenizer_config.json`。
+
+先确认 `tests/assets/deepseek_v3` 下有 `tokenizer.json` 和 `tokenizer_config.json`。在仓库根目录运行以下命令，检查打印的 `hf_assets_path` 指向该目录、`training.max_context_length` 为 `2048`、`training.steps` 为 `2`。确认后保留三个环境变量，去掉 `--print-config` 再运行一次以启动训练。
 
 ```bash
-(
-  export MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4
-  export CONFIG=deepseek_v4_flash_1p_2k NGPU=1
-  bash scripts/run_train.sh --print-config && bash scripts/run_train.sh
-)
+MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 \
+CONFIG=deepseek_v4_flash_1p_2k NGPU=1 \
+  bash scripts/run_train.sh --print-config
 ```
 
 ### 验证训练结果
@@ -26,7 +31,13 @@
 
 ## Qwen 27B 文本 SFT
 
-以 Qwen3.5-27B 为例，使用 8 张 Atlas A3 物理卡，每卡提供 2 个逻辑 NPU。启动脚本默认设置 `NGPU=16`，每个逻辑 NPU 对应一个训练进程。按[Qwen 训练环境说明](../../torchtitan_npu/models/qwen3_5/README.md#1-安装训练环境)准备依赖和编译器。将 `/models/Qwen3.5-27B` 替换为包含官方权重、tokenizer 和 chat template 的本地 HF 目录。以下命令使用[仓内对话样本](../../tests/assets/qwen3_5/alpaca.jsonl)，输出目录请选择本次短测的新目录。
+以 Qwen3.5-27B 为例，使用 8 张 Atlas A3 物理卡，每卡提供 2 个逻辑 NPU。启动脚本默认设置 `NGPU=16`，每个逻辑 NPU 对应一个训练进程。
+
+先按[安装指南](installation.md)完成基础安装，再按 [Qwen README 的安装说明](../../torchtitan_npu/models/qwen3_5/README.md#1-安装训练环境)补装依赖并配置编译器。装好 Qwen 依赖后，请勿在同一环境中重复安装仓库默认的 [requirements.txt](../../requirements.txt)。其中固定的 `tokenizers` 与部分版本的 `transformers` 对 `huggingface-hub` 的版本要求互不兼容。
+
+本例无需安装 Flash Linear Attention（FLA）。若使用 FLA 配方，其要求的 `triton-ascend` 版本与仓库默认版本冲突，请按 Qwen README 在独立环境中安装。
+
+将 `/models/Qwen3.5-27B` 替换为包含官方权重、tokenizer 和 chat template 的本地 HF 目录。以下命令使用[仓内对话样本](../../tests/assets/qwen3_5/alpaca.jsonl)，输出目录请选择本次短测的新目录。
 
 ```bash
 bash examples/qwen3_5/run_qwen_sft.sh \

@@ -428,6 +428,8 @@ def _check_phase_results(
     case_dir: Path,
     idx: int,
     golden_losses: dict[int, float] | None,
+    *,
+    skip_golden_check: bool = False,
 ) -> None:
     """Validate one phase's TensorBoard trajectory (steps and golden losses)."""
 
@@ -443,6 +445,14 @@ def _check_phase_results(
             )
     if test_flavor.check_loss:
         assert golden_losses is not None
+        if skip_golden_check:
+            # The golden file also defines the required steps for single-phase recipes.
+            if not test_losses or test_losses.keys() != golden_losses.keys():
+                raise RuntimeError(
+                    f"{test_name} phase {idx}: expected steps {sorted(golden_losses)}, got {sorted(test_losses)}"
+                )
+            log_print(f"{test_name}: checked {len(test_losses)} steps, skipped golden loss comparison")
+            return
         # torchtitan-npu override: on mismatch, print losses in the
         # reference-file format to simplify deliberate regeneration.
         try:
@@ -461,6 +471,7 @@ def run_single_test(
     config: str | None = None,
     *,
     golden_file: str | Path | None = None,
+    skip_golden_check: bool = False,
     # ``gpu_ids`` is set only in parallel mode; sequential runs leave the
     # child process to use all visible NPUs.
     gpu_ids: list[int] | None = None,
@@ -562,7 +573,9 @@ def run_single_test(
         if test_flavor.verify_ema_checkpoint:
             assert_ema_checkpoint_written(case_dir / "test_run")
 
-        _check_phase_results(test_flavor, test_name, case_dir, idx, golden_losses)
+        _check_phase_results(
+            test_flavor, test_name, case_dir, idx, golden_losses, skip_golden_check=skip_golden_check
+        )
 
     # Resume cases compare the second phase's losses and grad norms against
     # the uninterrupted first phase (dynamic baseline, no golden file).
@@ -671,6 +684,7 @@ def run_tests(
 ):
     """Run integration cases using Torchtitan's flow plus golden checks."""
 
+    skip_golden_check = getattr(args, "skip_golden_check", False)
     runnable, skipped_ngpu = _filter_tests(args, test_list)
     for test_flavor in skipped_ngpu:
         log_print(
@@ -743,6 +757,7 @@ def run_tests(
                     module,
                     config,
                     golden_file=_golden_file_for(test_flavor),
+                    skip_golden_check=skip_golden_check,
                     gpu_ids=gpus,
                 )
             finally:
@@ -771,6 +786,7 @@ def run_tests(
                     module,
                     config,
                     golden_file=_golden_file_for(test_flavor),
+                    skip_golden_check=skip_golden_check,
                 )
             except Exception as exc:
                 log_print(str(exc))
@@ -814,6 +830,11 @@ def main() -> None:
         "This is passed as CONFIG env var to run_train.sh.",
     )
     parser.add_argument("--test_name", default="all")
+    parser.add_argument(
+        "--skip-golden-check",
+        action="store_true",
+        help="Run golden cases without comparing loss values. Still check steps, finite losses and resume metrics.",
+    )
     parser.add_argument("--ngpu", type=int, default=8)
     parser.add_argument("--exclude", default=None)
     parser.add_argument("--pr-filelist", type=parse_filelist, help="Select cases for a PR change list.")

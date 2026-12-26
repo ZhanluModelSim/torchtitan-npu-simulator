@@ -115,13 +115,18 @@ python -m pytest -v -rs --tb=short \
 
 ## NPU 训练集成测试
 
-沿用上节的 CANN 环境，运行集成测试。每次运行使用新的空输出目录。runner 会创建不存在的目录，并拒绝非空目录。
+沿用上节的 CANN 环境，先[核对 CI 的 A3 集成测试镜像](../../.ci/README.md)，优先使用与 CI 一致的设备型号和软件版本。以下命令使用 4 张 NPU 运行 `models` 套件，默认执行完整的 golden 基线比对。每次运行使用新的空输出目录。runner 会创建不存在的目录，并拒绝非空目录。
 
 ```bash
-python -m tests.integration_tests.run_tests ./test_reports/local-integration
+python -m tests.integration_tests.run_tests ./test_reports/local-integration \
+  --test_suite models --ngpu 4
 ```
 
 通过 `python -m tests.integration_tests.run_tests --help` 查看用例选择和卡数等参数。用例的设备要求和所需资产见[集成测试指南](../../tests/integration_tests/README.md)。
+
+Python 入口默认包含 [CI 脚本](../../.ci/integration_test.sh)排除的两个 Qwen 用例。若本地 Triton-Ascend launcher 无法以 C++20 编译 PyTorch 头文件，可追加 `--exclude qwen3_5_debugmodel_1rank,qwen3_5_packed_sft_cp2` 跳过这两个用例，保留全部 golden 校验。
+
+仅当本地环境无法与 CI 对齐、但能运行训练时，才可[追加 `--skip-golden-check`](../../tests/integration_tests/README.md#本地运行与基线校验) 跳过固定 loss 数值比对。此时仍检查训练步数和 loss 是否有限，不能据此判定 golden 比对通过。
 
 ## 判断结果与排查失败
 

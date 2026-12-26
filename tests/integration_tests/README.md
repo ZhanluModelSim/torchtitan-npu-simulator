@@ -39,6 +39,8 @@ python -m tests.integration_tests.run_tests \
   --ngpu 4
 ```
 
+本地依赖安装和 CANN 环境配置见[本地测试指南](../../docs/developer_guides/local_testing.md#准备环境)。Python 入口不会继承 CI 脚本的 Qwen 排除项。
+
 `models` suite 通过 [DeepSeek-V4 配方](ci_recipes.py)和 [DeepSeek-V4.1 配方](../../torchtitan_npu_recipes/tests/ci/deepseek_v4_1.py)
 运行已迁移的原生训练用例。Runner 使用 `--output-dir` 设置输出目录。当前 eager Trainer 不支持整模型编译，默认跳过两个 SMLA 编译用例。
 `models` 和 `deepseek_v4_1` 中的 `dsv41_cp2_pypto` 在 A3 上使用 2 张 NPU、4 层 Flash 和逐文档 CP2，通过 `sparse_attn.pypto` 选择 BF16 PyPTO CSA，检查每个 rank 执行融合前向和反向并完成两步训练（`check_loss=False`）。A5 或无法加载 PyPTO 时跳过此用例。
@@ -50,6 +52,21 @@ python -m tests.integration_tests.run_tests \
 > - `--ngpu`：指定单次测试使用的总卡数；
 > - `--test_name`：（可选）仅执行该套件内的单条特定用例；
 > - `--no-parallel`：（可选）强制串行执行，默认会开启多用例并行。
+
+#### 本地运行与基线校验
+
+`models` 套件默认执行 golden 精度校验。三个 DeepSeek golden 用例各训练 30 步，要求 TensorBoard 中每一步的 `loss_metrics/global_avg_loss` 与[仓内基线](../assets/losses)完全相等，不设浮点容差。
+
+即使固定随机种子，设备型号、CANN 或 `torch_npu` 版本不同也可能影响结果。运行前请参考 [CI 环境说明](../../.ci/README.md)，核对本地环境与 A3 集成测试作业 `PreSmoke_A3_part2` 的设备型号和软件版本。
+
+**仅当本地环境无法与 CI 对齐时**，才建议使用 `--skip-golden-check` 验证训练流程。运行前仍需准备训练所需的设备和依赖。
+
+```bash
+python -m tests.integration_tests.run_tests ./test_reports/integration-no-golden-check \
+  --test_suite models --ngpu 4 --skip-golden-check
+```
+
+该参数不改变用例筛选规则，仅跳过与基线的 loss 数值比对。Runner 仍会读取基线文件核对步号，检查是否有缺失或重复的步骤，以及 loss 是否有限。训练失败或续训比对失败仍会报错。报告结果时请注明未验证 golden 数值一致性。
 
 ---
 
