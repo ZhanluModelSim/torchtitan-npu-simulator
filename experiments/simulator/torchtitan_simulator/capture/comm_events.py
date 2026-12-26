@@ -20,7 +20,7 @@ from torchtitan_simulator.capture.tensor_utils import dtype_to_str, tensor_volum
 from torchtitan_simulator.memory.records import FSDPResidencyEvent
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from torchtitan_simulator.ir.tensor_meta import TensorMeta
 
@@ -48,29 +48,6 @@ def collective_dependencies(*tensors):
         _collective_dependencies.reset(token)
 
 
-_default_collective_context: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
-    "simulator_default_collective_context",
-    default=None,
-)
-
-
-def _uses_default_group(group, group_name) -> bool:
-    return group is None or group is dist.group.WORLD or str(group) == "default" or str(group_name) == "default"
-
-
-@contextmanager
-def default_collective_context(
-    dimension: str,
-    group: object,
-) -> Iterator[None]:
-    """Retain the logical group when fake DTensor lowers it to WORLD/None."""
-    token = _default_collective_context.set((dimension, group))
-    try:
-        yield
-    finally:
-        _default_collective_context.reset(token)
-
-
 @dataclass
 class CommEvent:
     event_id: str
@@ -83,7 +60,9 @@ class CommEvent:
     raw_group_name: str = ""  # framework-generated ProcessGroup identifier
     op_id: int = 0  # L0 OpNode ID if this event was also recorded as a synthetic op
     comm_dim: str = ""  # parallel dimension name (e.g. "tp", "ep", "fsdp")
-    comm_ranks: list[list[int]] = field(default_factory=list)  # groups of ranks in this comm domain
+    comm_ranks: Sequence[Sequence[int]] = field(default_factory=list)  # groups of ranks in this comm domain
+    callsite_dimension: str = ""
+    group_key: str | None = None
     # P2P-specific fields (set by patched_isend/irecv for pipeline parallelism):
     p2p_peer_rank: int = -1  # peer rank (isend's dst / irecv's src)
     p2p_direction: str = ""  # "forward_send" / "forward_recv" / "backward_send" / "backward_recv"
@@ -123,10 +102,24 @@ class CommEventRecorder:
         self.memory_tracking_enabled = memory_tracking_enabled
         self.capture_process_rank = capture_process_rank
         self.events: list[CommEvent] = []
+        self.native_rows: dict[dist.ProcessGroup, tuple[tuple[int, ...], ...]] = {}
+        self._ordered_groups: dict[int, tuple[Sequence[Sequence[int]], int, list[int] | None]] = {}
         self.timeline_events: list[dict] = []  # L2 scheduling events (MB 1+ pass-through)
         self.fsdp_residency_events: list[FSDPResidencyEvent] = []
         self.fsdp_schedule_events: list[FSDPResidencyEvent] = []
         self._action_counter = itertools.count()
+
+    def ordered_group(self, rows: Sequence[Sequence[int]], rank: int) -> list[int] | None:
+        """Project one native observation to the legacy list contract once per session."""
+        if type(rows) is tuple and len(rows) == 1 and type(rows[0]) is tuple:
+            cached = self._ordered_groups.get(id(rows))
+            if cached is not None and cached[0] is rows and cached[1] == rank:
+                return cached[2]
+            members = list(rows[0]) if rank in rows[0] else None
+            self._ordered_groups[id(rows)] = (rows, rank, members)
+            return members
+        matching = [row for row in rows if rank in row]
+        return list(matching[0]) if len(matching) == 1 else None
 
     def next_action_order(self) -> int:
         return next(self._action_counter)
@@ -160,7 +153,7 @@ class CommEventRecorder:
         tensor: torch.Tensor,
         *,
         comm_dim: str = "",
-        comm_ranks: list[list[int]] | None = None,
+        comm_ranks: Sequence[Sequence[int]] | None = None,
     ) -> CommEvent:
         """Record a communication event. Returns the CommEvent so the caller
         can set ``op_id`` after optionally registering a synthetic L0 op."""
@@ -298,10 +291,6 @@ def _resolve_world_size(group: Any) -> int:
     group-name string. Returns 1 if unresolvable (e.g. None or
     dist not initialized)."""
     group = _canonical_collective_group(group)
-    active_context = _default_collective_context.get()
-    group_name = getattr(group, "group_name", None)
-    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
-        return _resolve_world_size(active_context[1])
     if group is None:
         return dist.get_world_size() if dist.is_initialized() else 1
     # ProcessGroup
@@ -333,10 +322,6 @@ def _group_name(group: object) -> str:
     """Extract a group-name string from any group type for RankTable
     dimension attribution. Falls back to "default" when unresolvable."""
     group = _canonical_collective_group(group)
-    active_context = _default_collective_context.get()
-    raw_group_name = getattr(group, "group_name", None)
-    if active_context is not None and group is not active_context[1] and _uses_default_group(group, raw_group_name):
-        return active_context[0]
     if group is None:
         return "default"
     # ProcessGroup
@@ -358,16 +343,9 @@ def _group_name(group: object) -> str:
     return "default"
 
 
-def _resolve_comm_ranks(group: Any) -> list[list[int]]:
-    """Best-effort extraction of the rank lists that belong to this
-    communication domain.  Returns a list of groups, where each group is a
-    list of global rank IDs (e.g. ``[[0,1,2,3],[4,5,6,7]]`` for two TP
-    groups of size 4).  Returns ``[]`` when unresolvable."""
+def _resolve_comm_ranks(group: Any) -> Sequence[Sequence[int]]:
+    """Return ordered observations, or an empty sequence when unavailable."""
     group = _canonical_collective_group(group)
-    active_context = _default_collective_context.get()
-    group_name = getattr(group, "group_name", None)
-    if active_context is not None and group is not active_context[1] and _uses_default_group(group, group_name):
-        return _resolve_comm_ranks(active_context[1])
     if group is None:
         ws = dist.get_world_size() if dist.is_initialized() else 1
         return [list(range(ws))] if ws > 0 else []
@@ -375,6 +353,20 @@ def _resolve_comm_ranks(group: Any) -> list[list[int]]:
         return [list(group)] if group else []
     if isinstance(group, str) and dist.is_initialized():
         return _resolve_comm_ranks(cast("Any", dist.distributed_c10d._resolve_process_group)(group))
+    # Only native process groups guarantee a stable membership during capture.
+    # Explicit lists are new observations even when the caller reuses a name.
+    recorder = get_active_recorder()
+    if recorder is not None and isinstance(group, dist.ProcessGroup):
+        if group in recorder.native_rows:
+            return recorder.native_rows[group]
+        try:
+            members = tuple(dist.get_process_group_ranks(group))
+        except (ValueError, RuntimeError, KeyError):
+            return []
+        if members:
+            recorder.native_rows[group] = (members,)
+            return recorder.native_rows[group]
+        return []
     # DeviceMesh: extract ranks from the mesh tensor
     if hasattr(group, "mesh") and hasattr(group, "ndim"):
         try:
@@ -477,7 +469,7 @@ def _record_comm_with_l0(
         # FSDP can flatten dp_shard/cp into a group absent from ParallelDims,
         # or reuse a loss/CP group. Bind the role to this call and primitive.
         if dimension := get_active_fsdp_group_dimension(group, comm_primitive):
-            event.group_name = event.comm_dim = comm_dim = dimension
+            event.callsite_dimension = event.group_name = event.comm_dim = comm_dim = dimension
         # Replicate-only groups skip RS and all-reduce a packed gradient
         # buffer whose framework copy operations are hidden from L0.
         if comm_primitive in {"reduce_scatter", "allreduce"} and event.fsdp_group_id:
@@ -532,7 +524,7 @@ def _record_comm_with_l0(
             event.src_exit_op = source_op_id or 0
             event.seq_idx = native.seq_idx
             if not event.fsdp_group_id and (native.attrs or {}).get("native_spmd_axis") == "cp":
-                event.group_name = event.comm_dim = comm_dim = "cp"
+                event.callsite_dimension = event.group_name = event.comm_dim = comm_dim = "cp"
             native.extra_annotations = {
                 **(native.extra_annotations or {}),
                 "fsdp_group_id": event.fsdp_group_id,
@@ -572,7 +564,7 @@ def _record_comm_with_l0(
             capture._events[-1].group_name = event.group_name
             capture._events[-1].raw_group_name = event.raw_group_name
             capture._events[-1].comm_dim = comm_dim
-            capture._events[-1].comm_ranks_str = ";".join(",".join(str(r) for r in g) for g in comm_ranks)
+            capture._events[-1].comm_ranks = comm_ranks
 
         # Register pending link for dst_entry_op: if this comm produces
         # an output tensor, the next L1 op that consumes it will be the

@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -207,9 +206,6 @@ def run_simulation_step(
 
     from contextlib import nullcontext
 
-    from torchtitan_simulator.capture.comm_events import (
-        default_collective_context,
-    )
     from torchtitan_simulator.capture.optimizer import (
         collect_optimizer_state_refs_and_layers,
         optimizer_state_values,
@@ -224,8 +220,6 @@ def run_simulation_step(
     optimizer_state_layers = None
     optimizer_host_state_tensors = None
     optimizer_workspace_tensors = None
-    get_optional_mesh = getattr(parallel_dims, "get_optional_mesh", None)
-    tp_mesh = get_optional_mesh("tp") if callable(get_optional_mesh) else None
     saved_tensor_context = AutogradSavedTensorCapture() if enable_memory_tracking else nullcontext()
     with (
         observe_collectives(
@@ -269,14 +263,11 @@ def run_simulation_step(
             boundary.mark("forward")
             if not parallel_dims.pp_enabled:
                 _pp_context.update(mb_idx=mb_idx, comp_type="F", phase="forward")
-            with (
-                default_collective_context("tp", tp_mesh.get_group()) if tp_mesh is not None else nullcontext(),
-            ):
-                forward_backward_step(
-                    input_dict=batch_inputs,
-                    labels=batch_labels,
-                    global_valid_tokens=global_valid_tokens,
-                )
+            forward_backward_step(
+                input_dict=batch_inputs,
+                labels=batch_labels,
+                global_valid_tokens=global_valid_tokens,
+            )
         t2 = time.perf_counter()
         timings["forward_backward"] = t2 - t1
         capture.finalize_autograd_saved_tensors()
@@ -313,11 +304,12 @@ def run_simulation_step(
 
     t4 = time.perf_counter()
     rank_table = build_rank_table(parallel_dims)
-    group_names_by_op_id = resolve_comm_event_groups(
+    groups_by_op = resolve_comm_event_groups(
         comm_recorder.events,
         rank_table,
+        capture_rank=rank,
     )
-    capture.apply_comm_group_names(group_names_by_op_id)
+    capture.apply_comm_groups(groups_by_op)
     timings["build_rank_table"] = time.perf_counter() - t4
 
     t5 = time.perf_counter()
@@ -364,10 +356,7 @@ def run_simulation_step(
         action.annotations["logical_rank"] = rank
 
     t7b = time.perf_counter()
-    schedule_graph = project_schedule_plan_to_graph(
-        schedule_plan=schedule_plan,
-        rank_table=rank_table,
-    )
+    schedule_graph = project_schedule_plan_to_graph(schedule_plan=schedule_plan)
     timings["build_schedule_graph"] = time.perf_counter() - t7b
 
     t8 = time.perf_counter()
@@ -382,7 +371,17 @@ def run_simulation_step(
     if capture_metadata:
         schedule_plan.annotations["capture"] = capture_metadata
         wg.iteration.schedule.annotations["capture"] = capture_metadata
-    wg.iteration.schedule.annotations["communication_events"] = [asdict(event) for event in comm_recorder.events]
+    # Keep the legacy list projection shared with operator facts. Deep-copying
+    # the dataclass here would duplicate every observed group on every OP.
+    events = []
+    for event in comm_recorder.events:
+        record = vars(event).copy()
+        if len(event.comm_ranks) == 1:
+            members = comm_recorder.ordered_group(event.comm_ranks, rank)
+            if members is not None:
+                record["comm_ranks"] = [members]
+        events.append(record)
+    wg.iteration.schedule.annotations["communication_events"] = events
     wg.iteration.schedule.annotations["native_dispatch_op_ids"] = native_dispatch_ids
     wg.iteration.schedule.annotations["capture_artifacts"] = {
         "saved_tensor_unpack_detach_count": capture.saved_tensor_unpack_detach_count,

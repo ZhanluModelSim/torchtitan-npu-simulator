@@ -145,7 +145,7 @@ for key in ("NPU", "Meta"):
 
 ## 5. 并行与优化按顺序使能
 
-先建立单 logical rank 的正确 F/B/O，再一次增加一条实际执行路径。当前全局边界仍为 PP=1、非 A5、无 FP8 通信；不能因新模型自身支持就绕过 simulator 的限制。
+先建立单 logical rank 的正确 F/B/O，再一次增加一条实际执行路径。保持 PP=1，根据[能力矩阵](capability-matrix.md)选择目标设备。验证 FSDP FP8 通信时需同时开启量化训练，并核对 AllGather、ReduceScatter 的实际 dtype 和分片域。
 
 ### 原生分片 → AC → FSDP
 

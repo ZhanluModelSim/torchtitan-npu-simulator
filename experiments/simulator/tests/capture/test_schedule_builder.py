@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import numpy as np
 from torchtitan_simulator.capture.comm_events import CommEvent
 from torchtitan_simulator.capture.schedule_builder import build_schedule_graph
 from torchtitan_simulator.ir.step_graph import StepGraph
@@ -13,13 +14,7 @@ def _rank_table() -> RankTable:
     return RankTable(
         world_size=4,
         dim_degrees={"ep": 2, "tp": 1, "pp": 1, "dp_replicate": 1, "fsdp": 2},
-        rank_coordinates={
-            0: {"ep": 0, "pp": 0, "dp_replicate": 0},
-            1: {"ep": 1, "pp": 0, "dp_replicate": 0},
-            2: {"ep": 0, "pp": 0, "dp_replicate": 0},
-            3: {"ep": 1, "pp": 0, "dp_replicate": 0},
-        },
-        process_groups={"ep": [[0, 1], [2, 3]], "fsdp": [[0, 2], [1, 3]]},
+        groups={"ep": np.array([[0, 1], [2, 3]]), "fsdp": np.array([[0, 2], [1, 3]])},
         dim_by_group_name={"grp_ep": "ep", "grp_fsdp": "fsdp"},
     )
 

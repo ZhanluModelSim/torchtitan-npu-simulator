@@ -155,12 +155,26 @@ def validate_workload(workload: WorkloadGraph) -> dict:
     native_ids = annotations["native_dispatch_op_ids"]
     _require(all(op_id in nodes for op_id in native_ids), "native dispatch node lost or duplicated")
     communication = annotations["communication_events"]
+    checked_rows: set[tuple[int, int]] = set()
     for event in communication:
         _require(event["op_id"] in nodes, "communication source missing or duplicated")
-        _require(bool(event["comm_ranks"]), "communication group lost its ranks")
+        _require(event["capture_process_rank"] == worker_rank, "communication capture worker differs")
+        rows = event["comm_ranks"]
+        _require(bool(rows), "communication group lost its ranks")
+        key = event.get("group_key")
+        node = nodes[event["op_id"]]
+        _require(key == node.annotations.get("group_key"), "communication layout differs")
+        if key is not None:
+            _require(key in annotations["rank_table"]["groups"], "communication layout missing")
+            observation = node.annotations["comm_ranks"]
+            _require(len(rows) == len(observation) == 1, "expected one observed group")
+            identity = (id(rows[0]), id(observation[0]))
+            if identity in checked_rows:
+                continue
+            _require(tuple(rows[0]) == tuple(observation[0]), "communication member order differs")
+            checked_rows.add(identity)
         _require(
-            any(coordinates["logical_rank"] in ranks for ranks in event["comm_ranks"]),
-            "communication group excludes logical rank",
+            any(coordinates["logical_rank"] in ranks for ranks in rows), "communication group excludes logical rank"
         )
     expected_dp_reduction = any(
         any(
