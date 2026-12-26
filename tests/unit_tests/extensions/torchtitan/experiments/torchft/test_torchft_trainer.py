@@ -361,9 +361,9 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
 
     def reduce_flops(totals, mesh, extra_pg):
         assert (mesh, extra_pg) == (dp_mesh, engine.ft_manager.loss_sync_pg)
-        assert totals.tolist() == [0, 716, 8]  # Seven real tokens; documents of lengths 4 and 3.
+        assert totals.tolist() == [0, 820, 8]  # All eight slots included, including padding.
         reduced.append(True)
-        return totals + torch.tensor([0, 203, 8])  # A second replica with two real tokens.
+        return totals + torch.tensor([0, 203, 8])  # A second replica with shorter documents.
 
     monkeypatch.setattr(trainer_module, "dist_sum_tensor", reduce_flops)
 
@@ -382,7 +382,7 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
 
     engine.optim_step.side_effect = commit
     trainer._train_step(batches())
-    assert metrics.num_flops_per_token == (716 + 203) // 16
+    assert metrics.num_flops_per_token == (820 + 203) // 16
     assert observed[1][1:] == ([10, 6], [14, 10])
     metrics.reset.assert_called_once()
     log_args = metrics.log.call_args

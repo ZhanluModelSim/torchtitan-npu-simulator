@@ -125,7 +125,7 @@ def test_document_flops_follow_metrics_window_and_sum_over_dp(monkeypatch):
 
     def reduce(totals, mesh, extra_pg):
         assert mesh is dp_mesh and extra_pg is None
-        # The other seven ranks each saw 12 slots but just one non-padding token.
+        # The other seven ranks each contribute (cost + 100) over 12 slots.
         high, low = divmod(7 * (cost + 100), 1 << 32)
         reductions.append(totals)
         return totals + torch.tensor([high, low, 7 * 12], dtype=torch.int64)
@@ -155,7 +155,7 @@ def test_document_flops_follow_metrics_window_and_sum_over_dp(monkeypatch):
         trainer.engine.num_completed_steps += 1
 
     consume([0, 1, 2, 3, 4, 5], [False] * 6)
-    # Validation closes the window. Step 5 has two real tokens in each document.
+    # Validation closes the window. Step 5 includes padding slots in both 3-slot segments.
     metrics.step_last_log = 4
     consume([0, 1, 2, 0, 1, 2], [False, False, True, False, False, True])
     assert not reductions
@@ -168,7 +168,7 @@ def test_document_flops_follow_metrics_window_and_sum_over_dp(monkeypatch):
     assert len(metrics.data_loading_times) == 1
 
     consume([0, 1, 2, 3, 4, 5], [False] * 6)
-    expected_flops = (6 + 21 + 7) * cost + (4 + 6 + 7) * 100
+    expected_flops = (12 + 21 + 7) * cost + (6 + 6 + 7) * 100
     assert len(reductions) == 2
     assert reductions[0].tolist() == reductions[1].tolist()
     assert expected_flops > torch.iinfo(torch.int64).max

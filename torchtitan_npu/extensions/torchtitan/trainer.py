@@ -449,9 +449,9 @@ class TrainerEx(Trainer):
     def _accumulate_flops(self, microbatch: "TrainingMicrobatch") -> None:
         if self._attention_flops is None:
             return
-        inputs = microbatch.as_input_dict()
-        padding_mask = inputs.get("padding_mask")
-        positions = inputs["positions"] if padding_mask is None else inputs["positions"][~padding_mask]
+        # Match upstream TorchTitan's MFU convention and include padding slots:
+        # dense/MoE GEMMs and attention kernels execute on all microbatch slots.
+        positions = microbatch.as_input_dict()["positions"]
         parameter_flops = self._parameter_flops_per_token * positions.numel()
         self._local_num_flops_since_last_log += parameter_flops + self._attention_flops(positions)
 
@@ -468,7 +468,7 @@ class TrainerEx(Trainer):
             totals = torch.tensor([high, low, throughput_tokens], dtype=torch.int64, device=engine.device)
             high, low, throughput_tokens = dist_sum_tensor(totals, mesh, extra_pg).tolist()
             flops = high * radix + low
-        # The 0.4 metrics processor multiplies this rate by TPS, which includes padding.
+        # Match the 0.4 metrics processor's per-slot TPS denominator.
         return flops // throughput_tokens
 
     def microbatch_generator(self, data_iterable):
