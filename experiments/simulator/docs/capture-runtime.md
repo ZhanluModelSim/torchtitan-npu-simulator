@@ -68,6 +68,16 @@ FSDP wrapper 可能延迟安装或刷新。正式观察器在结构预热后安�
 
 至少验证：延后 AG/RS/AR 会沿真实等待边延后必要计算与 clip/update；无等待的其他流仍能重叠。参考[流控制依赖](stream-control-dependencies.md)、[EP 交换](ep-single-transport.md)、`tests/test_fsdp_stream_capture.py`、`tests/capture/test_native_collectives.py`。host polling/synchronize 和真实硬件时序不能由这些 Meta 测试推导。
 
+### 并发通信域
+
+单进程只捕获一个 logical rank 的图。调度计划和投影图共享 `annotations["rank_table"]`。对已关联的集合通信，用节点或通信事件的 `group_key` 查 `rank_table["groups"][group_key]`，得到完整的只读 NumPy `int32[G, K]` 矩阵。每行对应一个通信域，列保留域内顺序。`rank_table["axes"]` 记录目标轴顺序。键在当前负载内有效。首版假设这 G 个域同步参与同一 OP，单 rank 观测不能验证该并发假设，也不能证明各 peer 流量相等。
+
+[RankTable](../torchtitan_simulator/rank_table.py) 从全局 DeviceMesh 提取布局。TP 交错时从数据加载网格的 `batch × cp` 恢复全部 loss 行。稠密 FSDP 可以合并 `dp_shard × cp`，专家分片使用 `efsdp`，两者都可显示为 `fsdp`。调度仍使用原有并行度。`world_size` 为任务规模，`dim_degrees` 为训练维度，矩阵宽度直接从形状读取。显式调用 `RankTable.to_dict()` 才展开旧式成员列表与坐标。
+
+[关联逻辑](../torchtitan_simulator/capture/comm_group_resolver.py) 保留框架原始组名、调用点角色和语义维度，按 logical rank 所在行核对组宽和成员顺序。`capture_process_rank` 记录工作进程。组缺失、歧义或顺序冲突时，保留原始观测，`group_key` 为空，下游不得推断全域。捕获日志按原始组名、调用角色和失败原因去重，记录逻辑 Rank 和首次触发的 OP。独立 P2P 不复制为集合通信。
+
+节点 `comm_ranks` 使用有序嵌套序列。原生 ProcessGroup 在一次捕获内复用不可变成员行。旧事件与通信事实中的列表供只读消费，可能共享对象。需要修改时先复制。回归见 [矩阵与顺序](../tests/capture/test_rank_table.py) 和 [真实 FSDP 角色](../tests/test_fsdp_group_capture.py)。
+
 ### 通信语义事实 v2
 
 `attrs["collective_facts"]` 向下游通信模型交付语义事实。捕获按原生 overload 识别 `c10d._allgather_base_.default`、`c10d._reduce_scatter_base_.default`、`c10d.allreduce_.default`、`_c10d_functional.all_reduce.default`、`_c10d_functional.all_gather_into_tensor.default`、`_c10d_functional.reduce_scatter_tensor.default`、`_c10d_functional.all_to_all_single.default`、`c10d.alltoall_base_.default`、`c10d.alltoall_.default` 和 `_dtensor.shard_dim_alltoall.default`。
@@ -81,6 +91,8 @@ Meta 运行时在 `torch.distributed.reduce_scatter_single` 调用边界读取�
 EP 适配在所有 router 的 force-load-balance 已核验、且入口明确交付同 geometry 的 synthetic SPMD 来源时，生成版本化 `torchtitan_balanced_ep_v1` 证明，区分 dispatch／combine；count exchange 交付完整 equal 行矩阵。不从本 rank 的一行 split 或均匀 shape 推断全组矩阵。原生 A2A autograd 节点 metadata 保存对应证明，反向捕获读取实际节点，转置矩阵并交换全组 input／output shape，不替换原生求梯度函数。
 
 Qwen 的 `_dtensor.shard_dim_alltoall` 由原生 gather/shard 维直接证明均匀 shard 转置。捕获校验两轴不同、其余轴一致，gather 维放大 CP 倍、shard 维缩小 CP 倍，再交付全组等分矩阵与逐 rank 形状，来源为 `native_dtensor_shard_dim_alltoall_v1`。反向原生调用交换两轴，同一规则独立校验；不添加观察器算子，也不从模块名猜 ranks。
+
+[捕获器](../torchtitan_simulator/capture/collective_facts.py)为上述已证明的 token 和 router score 交换附加 `collective_facts["moe_uniform"] = ("uniform_moe_v1", direction, M, 0)`。方向取当前原生操作的 `dispatch` 或 `combine`，反向求导时随证明翻转。单个 EP 域本次有效分配数 `M = sum(num_tokens_per_rank) * top_k` 包含本地自留，末项表示已发送的无效补齐行数。当前训练证明没有这类补齐。该字段允许下游按每对 `M / K²` 行建模，保留原始整数分片、实际张量、存储与依赖。专家计数交换、CP、Muon 和 Engram 不声明这项近似。
 
 System3／Sys2Mot／DeepSeek-V4.1 Engram 的 Meta 查表使用去重前的请求位置数估算通信量。每个 EP 源 rank 将请求均分给表分片，余数依有序组顺序分给前几个分片。计数交换时每个 peer 收发一个整数。行 ID 和反向 FP32 梯度使用请求矩阵，返回表行使用其转置。每次原生 A2A 的本地 splits、全组收发矩阵和逐 rank 输入输出形状取自同一计划，来源为 `system3_engram_balanced_lookup_v1`。
 
@@ -122,11 +134,13 @@ Omni100T DSA 和 DSA Tiny 的 `omni_engram_residency` 可取 `host` 或 `npu`。
 
 ### FSDP 通信视图
 
-默认返回图根据实际 `framework_scopes` 隐藏 FSDP unshard/wait/reshard/post-backward/state hook/finalize 中的非通信工作，保留模型计算、通信与流控制。禁止按根 FQN 筛除节点，根模块内也可能存在正常计算。
+`enable_quantized_training=True` 时可另设 `enable_fsdp_allgather_fp8=True`。该开关在 [FSDP 通信钩子](../torchtitan_simulator/compat/fsdp_fp8_comm.py)中同时启用两类操作。对非空的 BF16、FP16 和 FP32 输入，钩子先做 MX 量化。AllGather 分开发送 E4M3FN 数据和 E8M0 Scale。ReduceScatter 只发送 E4M3FN 数据，保留原生归约操作及其缩放事实。空张量或其他 dtype 走原生路径，已打包的 uint8 输入不会再次量化。回归见 [FSDP 分片域捕获测试](../tests/test_fsdp_group_capture.py)。
+
+默认返回图保留输入或输出涉及 float8 的节点，包括 FSDP 量化。其余节点根据实际 `framework_scopes` 隐藏 FSDP unshard/wait/reshard/post-backward/state hook/finalize 中的非通信工作，保留模型计算、通信与流控制。禁止按根 FQN 筛除节点，根模块内也可能存在正常计算。
 
 投影沿原有路径将可见前驱传递给可见后继，更新 successors、模板边界和 stream/event 前沿，不给保留节点分配新 ID。通信、slot 与 DataPass 的单值展示锚点同步调整；多分支执行依赖仍以全部正式图边为准，不能用单值锚点替代。
 
-`captured_workload` 保留完整源图。投影初始共用 MemoryPlan；卸载变换随后创建派生预算，保留原始事件/lifetime。内存事件原始 ID 在源图解析，不要求都在交付图可见。`fsdp_communication_view` 注记记录隐藏范围和耗时假设；下游通信视图有意不计 FSDP 打包、copy、cast 等准备开销。
+`captured_workload` 保留完整源图。投影初始共用 MemoryPlan；卸载变换随后创建派生预算，保留原始事件/lifetime。内存事件原始 ID 在源图解析，不要求都在交付图可见。`fsdp_communication_view` 注记记录隐藏范围和耗时假设；不涉及 float8 的 FSDP 打包、copy、cast 等准备开销由默认投影隐藏。
 
 实现：[fsdp_communication_view.py](../torchtitan_simulator/capture/fsdp_communication_view.py)；回归：`tests/capture/test_fsdp_communication_view.py`、`tests/test_fsdp_stream_capture.py`。
 

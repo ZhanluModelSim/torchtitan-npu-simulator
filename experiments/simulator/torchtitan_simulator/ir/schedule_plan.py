@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torchtitan_simulator.ir.step_graph import StepGraph
 
 SCHEDULE_PLAN_SCHEMA_VERSION = 2
@@ -89,7 +91,7 @@ class CommDetail:
     dst_stage: int = -1  # DataPass.dst_device analogue
     mb_idx: int = -1
     peer_rank: int = -1  # P2P peer rank (TimelineEntry.comm_peer_rank)
-    comm_group_ranks: list[list[int]] = field(default_factory=list)  # DataPass.comm_group_ranks
+    comm_group_ranks: Sequence[Sequence[int]] = field(default_factory=list)  # DataPass.comm_group_ranks
     src_exit_op: int = 0  # L1 template exit op (producer side)
     dst_entry_op: int = 0  # L1 template entry op (consumer side)
     is_local_transfer: bool = False

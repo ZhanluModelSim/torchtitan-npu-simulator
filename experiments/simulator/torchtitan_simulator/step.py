@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -313,11 +312,12 @@ def run_simulation_step(
 
     t4 = time.perf_counter()
     rank_table = build_rank_table(parallel_dims)
-    group_names_by_op_id = resolve_comm_event_groups(
+    groups_by_op = resolve_comm_event_groups(
         comm_recorder.events,
         rank_table,
+        capture_rank=rank,
     )
-    capture.apply_comm_group_names(group_names_by_op_id)
+    capture.apply_comm_groups(groups_by_op)
     timings["build_rank_table"] = time.perf_counter() - t4
 
     t5 = time.perf_counter()
@@ -364,10 +364,7 @@ def run_simulation_step(
         action.annotations["logical_rank"] = rank
 
     t7b = time.perf_counter()
-    schedule_graph = project_schedule_plan_to_graph(
-        schedule_plan=schedule_plan,
-        rank_table=rank_table,
-    )
+    schedule_graph = project_schedule_plan_to_graph(schedule_plan=schedule_plan)
     timings["build_schedule_graph"] = time.perf_counter() - t7b
 
     t8 = time.perf_counter()
@@ -382,7 +379,17 @@ def run_simulation_step(
     if capture_metadata:
         schedule_plan.annotations["capture"] = capture_metadata
         wg.iteration.schedule.annotations["capture"] = capture_metadata
-    wg.iteration.schedule.annotations["communication_events"] = [asdict(event) for event in comm_recorder.events]
+    # Keep the legacy list projection shared with operator facts. Deep-copying
+    # the dataclass here would duplicate every observed group on every OP.
+    events = []
+    for event in comm_recorder.events:
+        record = vars(event).copy()
+        if len(event.comm_ranks) == 1:
+            members = comm_recorder.ordered_group(event.comm_ranks, rank)
+            if members is not None:
+                record["comm_ranks"] = [members]
+        events.append(record)
+    wg.iteration.schedule.annotations["communication_events"] = events
     wg.iteration.schedule.annotations["native_dispatch_op_ids"] = native_dispatch_ids
     wg.iteration.schedule.annotations["capture_artifacts"] = {
         "saved_tensor_unpack_detach_count": capture.saved_tensor_unpack_detach_count,

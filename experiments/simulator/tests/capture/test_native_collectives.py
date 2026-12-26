@@ -42,9 +42,11 @@ def test_native_meta_collective_has_real_forward_backward_nodes_and_memory(tmp_p
         for event in recorder.events:
             node = nodes[event.op_id]
             assert node.annotations["raw_op_type"].startswith("_c10d_functional.")
-            assert event.comm_ranks == [[0, 1]] and event.world_size == 2
+            assert tuple(event.comm_ranks[0]) == (0, 1) and event.world_size == 2
         forward = recorder.events[0]
         backward = recorder.events[1]
+        assert forward.comm_ranks is backward.comm_ranks
+        assert isinstance(forward.comm_ranks[0], tuple)
         assert forward.comm_primitive == primitive
         assert (
             backward.comm_primitive

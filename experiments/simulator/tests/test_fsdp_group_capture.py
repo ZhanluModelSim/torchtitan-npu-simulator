@@ -5,9 +5,13 @@
 
 """Actual FSDP group roles survive flattened meshes and shared process groups."""
 
+from collections import Counter
+from math import prod
+
 import pytest
 from torchtitan_simulator.config import SimulationConfig
 from torchtitan_simulator.runner import simulate
+from torchtitan_simulator.validation import validate_workload
 
 
 @pytest.mark.parametrize("config", ["deepseek_v4_smoketest", "kimi_k3_smoketest"], ids=["dsv4", "kimi"])
@@ -66,3 +70,82 @@ def test_fsdp_capture_labels_actual_shard_and_replicate_groups(
         assert {event["raw_group_name"] for event in loss_events} <= {event["raw_group_name"] for event in shard_events}
     assert any(event["comm_dim"] == "ep" for event in events)
     assert any(event["comm_dim"] == "cp" for event in events)
+
+    table = workload.schedule_plan.annotations["rank_table"]
+    assert table is workload.iteration.schedule.annotations["rank_table"]
+    assert workload.schedule_plan.dp_degree == world // 2
+    for event in events:
+        node = nodes[event["op_id"]]
+        key = event["group_key"]
+        assert key == node.annotations["group_key"]
+        assert "group_key_issue" not in event and "group_key_issue" not in node.annotations
+        matrix = table["groups"][key]
+        assert matrix[(matrix == rank).any(axis=1)].tolist() == event["comm_ranks"]
+
+    dense = [event for event in shard_events if tuple(event["comm_ranks"][0]) == dense_ranks]
+    members = dense[0]["comm_ranks"][0]
+    assert dense[1]["comm_ranks"][0] is members
+    members.reverse()
+    with pytest.raises(RuntimeError, match="communication member order differs"):
+        validate_workload(workload)
+
+
+def test_fp8_fsdp_collectives_keep_shard_groups_and_native_reduction(tmp_path):
+    workload = simulate(
+        SimulationConfig(
+            config="deepseek_v4_smoketest",
+            world_size=8,
+            logical_rank=7,
+            data_parallel_replicate_degree=2,
+            data_parallel_shard_degree=2,
+            context_parallel_degree=2,
+            expert_parallel_degree=2,
+            local_batch_size=1,
+            global_batch_size=8,
+            seq_len=512,
+            activation_checkpoint_mode="selective",
+            enable_quantized_training=True,
+            enable_fsdp_allgather_fp8=True,
+            output_dir=str(tmp_path),
+        )
+    )
+    validate_workload(workload)
+    annotations = workload.iteration.schedule.annotations
+    groups = annotations["rank_table"]["groups"]
+    assert groups["fsdp"].tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert groups["efsdp"].tolist() == [[0, 2], [1, 3], [4, 6], [5, 7]]
+    nodes = {node.op_id: node for template in workload.step_templates.values() for node in template.nodes.values()}
+    gathers = Counter()
+    reductions = set()
+    for event in annotations["communication_events"]:
+        if not event["fsdp_group_id"] or event["comm_primitive"] not in {"allgather", "reduce_scatter"}:
+            continue
+        node = nodes[event["op_id"]]
+        payload = node.inputs[-1]
+        # Already packed uint8 weights follow the native pass-through path.
+        if payload.dtype == "uint8" and event["comm_primitive"] == "allgather":
+            continue
+        key = event["group_key"]
+        facts = node.attrs["collective_facts"]
+        members = {"fsdp": [4, 5, 6, 7], "efsdp": [5, 7]}[key]
+        assert node.annotations["group_key"] == key
+        assert facts["capture_rank"] == 7
+        assert facts["ordered_group"] == members
+        assert event["comm_ranks"] == [members]
+        assert node.outputs[0].dtype == payload.dtype
+        if event["comm_primitive"] == "allgather":
+            assert payload.dtype in {"float8_e4m3fn", "float8_e8m0fnu"}
+            assert prod(node.outputs[0].shape) == prod(payload.shape) * len(members)
+            gathers[key, payload.dtype] += 1
+        else:
+            assert payload.dtype == "float8_e4m3fn"
+            assert prod(payload.shape) == prod(node.outputs[0].shape) * len(members)
+            reduction = facts["reduction"]
+            assert reduction["operation"] == "PREMUL_SUM"
+            assert reduction["source"] == "native_reduceop_factor_v1"
+            assert reduction["pre_scale"] == reduction["post_scale"] == 1.0
+            assert reduction["scale_implemented_by_nodes"] is False
+            reductions.add(key)
+    assert reductions == {"fsdp", "efsdp"}
+    for key in reductions:
+        assert gathers[key, "float8_e4m3fn"] == gathers[key, "float8_e8m0fnu"] > 0

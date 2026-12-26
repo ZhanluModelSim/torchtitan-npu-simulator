@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from types import SimpleNamespace
+
 import torch.distributed as dist
 from torchtitan_simulator.capture.comm_events import (
     _group_name,
@@ -63,3 +65,21 @@ def test_explicit_context_names_a_numeric_fake_dtensor_group(monkeypatch):
     with default_collective_context("tp", group):
         assert _resolve_world_size(group) == 2
         assert _resolve_comm_ranks(group) == [[0, 1]]
+
+
+def test_numeric_world_context_uses_the_same_effective_members_and_width(monkeypatch):
+    class World:
+        group_name = "0"
+
+        def size(self):
+            return 8
+
+    world = World()
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=world))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist.distributed_c10d, "_resolve_process_group", lambda _: world)
+    with default_collective_context("tp", [1, 3]):
+        assert _group_name("0", use_context=False) == "0"
+        assert _group_name("0") == "tp"
+        assert _resolve_comm_ranks("0") == [[1, 3]]
+        assert _resolve_world_size("0") == 2

@@ -117,6 +117,7 @@ DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel �
 - 默认同模型／optimizer 执行一次实际 GA 的无捕获结构预热，再捕获一个 microbatch 的 F/B 与一次 O。平台负责按 GA 组织阶段，见[稳态捕获](docs/steady-state-capture.md)。
 - DeepSeek-V4 与 DeepSeek-V4.1 均可用 `--optimizer.name Muon` 选择原生 DistMuon＋AdamW（V4.1 保留 host Engram 的 SparseAdam 分组）；保留内部计算、all-to-all 和预取依赖；支持常驻缓冲统计和整段聚合状态卸载，范围与限制见 [Muon 捕获](docs/muon.md)。
 - Qwen3-32B（dense）attention 走真实 `npu_fusion_attention_v3` 融合算子并经 Meta 桥接 autograd；并行（FSDP/HSDP/DDP/TP×AC）、双卸载与 CPU 数值参考已验证，量化与真机数值边界见 [Qwen3 接入说明](docs/qwen3-integration.md)。
+- 量化训练下可显式开启 [FSDP FP8 通信](docs/capture-runtime.md#fsdp-通信视图)。`enable_fsdp_allgather_fp8` 同时控制 AllGather 和 ReduceScatter，默认关闭。
 - 返回图保持 FSDP 通信视图，完整源图在 `captured_workload`；显存依据完整原始事件，不依据裁剪图。数据、alias/mutation、stream/event 依赖均保留，零耗时等待也不能删除。
 - 默认通过 Python 对象交付；仅显式 `mem` 导出显存汇总和诊断文件。无图折叠或强制图文件中转。
 - 激活和优化器卸载是独立开关，训练仓生成传输节点／依赖并修正静态显存，平台计算传输时间；不执行真实主机 copy。
@@ -125,6 +126,6 @@ DeepSeek-V4、DeepSeek-V3.2、GLM-5.2 及 DeepSeek-V4.1 的 Flash／debugmodel �
 
 ## 专题
 
-[捕获契约](docs/capture-runtime.md) · [张量角色与轴](docs/custom-tensor-semantics.md) · [流控制](docs/stream-control-dependencies.md) · [静态显存](docs/steady-state-memory.md) · [激活卸载](docs/activation-offload-design.md) · [优化器卸载](docs/optimizer-offload.md)
+[捕获契约](docs/capture-runtime.md) · [并发通信域](docs/capture-runtime.md#并发通信域) · [张量角色与轴](docs/custom-tensor-semantics.md) · [流控制](docs/stream-control-dependencies.md) · [静态显存](docs/steady-state-memory.md) · [激活卸载](docs/activation-offload-design.md) · [优化器卸载](docs/optimizer-offload.md)
 
 开发验证按 [开发导航](docs/developer-guide.md) 选择组件、真实模型和交付检查。历史迁移、自审及冻结运行数字由 Git 历史保留，当前文档不再以 S0–S5 阶段组织，也不把旧环境日志当作当前验收证明。
