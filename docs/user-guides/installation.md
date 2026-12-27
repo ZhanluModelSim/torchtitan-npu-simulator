@@ -20,9 +20,9 @@ torchtitan-npu 支持 Atlas 800T A3 等昇腾训练硬件。软件版本配套�
 
 在 Atlas A3（aarch64）上，使用同一构建的 CANN 9.3.0 软件包。下面是通过 A3 集成测试的 2026-11-25 周包，安装步骤见 [CANN 安装指南](https://www.hiascend.com/cann/download)。
 
-- 开发套件 [`Ascend-cann-toolkit_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343/Ascend-cann-toolkit_9.3.0~weekly.20261125.01_linux-aarch64.run)
-- A3 算子包 [`Ascend-cann-A3-ops_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343/Ascend-cann-A3-ops_9.3.0~weekly.20261125.01_linux-aarch64.run)
-- 如需 ATB，请在已加载 CANN 环境的终端安装配套的 NNAL 加速库 [`Ascend-cann-nnal_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343/Ascend-cann-nnal_9.3.0~weekly.20261125.01_linux-aarch64.run)
+- 开发套件 [`Ascend-cann-toolkit_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/legacy/20261125000323343/Ascend-cann-toolkit_9.3.0~weekly.20261125.01_linux-aarch64.run)
+- A3 算子包 [`Ascend-cann-A3-ops_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/legacy/20261125000323343/Ascend-cann-A3-ops_9.3.0~weekly.20261125.01_linux-aarch64.run)
+- 如需 ATB，请在已加载 CANN 环境的终端安装配套的 NNAL 加速库 [`Ascend-cann-nnal_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/legacy/20261125000323343/Ascend-cann-nnal_9.3.0~weekly.20261125.01_linux-aarch64.run)
 
 ### 2. 下载 torchtitan-npu 源码
 
