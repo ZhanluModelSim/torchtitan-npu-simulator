@@ -11,25 +11,22 @@ import spmd_types as spmd
 from torchtitan.models.common import Linear
 from torchtitan.models.common.activation import SwiGLU
 from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.decoder_sharding import rope_cache_sharding_config
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.common.vision_encoder import (
-    InvariantRowParallelLinear,
-    VisionAttention,
-    VisionMLP,
-    VisionTransformerBlock,
-)
+from torchtitan.models.common.vision_encoder import InvariantRowParallelLinear, VisionMLP
 from torchtitan.models.common.vision_encoder_sharding import (
     invariant_norm_sharding_config,
-    vision_attention_sharding_config,
     vision_colwise_sharding_config,
     vision_inner_attention_sharding_config,
     vision_invariant_linear_sharding_config,
     vision_rowwise_sharding_config,
 )
-from torchtitan.models.qwen3_5.sharding import vision_rotary_embedding_sharding_config
 
-from .vision_encoder import DeepSeekVisionAligner, DeepSeekVisionEncoder, VisionRotaryEmbedding
+from .rope import VisionRoPE
+from .vision_block import DeepSeekVisionAttention, DeepSeekVisionTransformerBlock
+from .vision_encoder import DeepSeekVisionAligner, DeepSeekVisionEncoder
 from .vision_sharding import (
+    vision_attention_positions_sharding_config,
     vision_encoder_sharding_config,
     vision_fused_colwise_sharding_config,
 )
@@ -44,6 +41,7 @@ def vision_encoder_config(
     patch_size: int,
     in_channels: int = 3,
     rope_theta: float = 10000.0,
+    max_hw: int = 4096,
 ) -> DeepSeekVisionEncoder.Config:
     head_dim = dim // num_heads
     return DeepSeekVisionEncoder.Config(
@@ -53,14 +51,13 @@ def vision_encoder_config(
         intermediate_size=intermediate_size,
         patch_size=patch_size,
         in_channels=in_channels,
-        rotary_dim=head_dim // 2,
         patch_embed=Linear.Config(
             in_features=in_channels * patch_size * patch_size,
             out_features=dim,
             bias=True,
             sharding_config=vision_invariant_linear_sharding_config(),
         ),
-        block=VisionTransformerBlock.Config(
+        block=DeepSeekVisionTransformerBlock.Config(
             norm1=RMSNorm.Config(
                 normalized_shape=dim,
                 eps=1e-6,
@@ -71,9 +68,15 @@ def vision_encoder_config(
                 eps=1e-6,
                 sharding_config=invariant_norm_sharding_config(),
             ),
-            attn=VisionAttention.Config(
+            attn=DeepSeekVisionAttention.Config(
                 dim=dim,
                 num_heads=num_heads,
+                rope=VisionRoPE.Config(
+                    dim=head_dim,
+                    max_context_length=max_hw,
+                    theta=rope_theta,
+                    sharding_config=rope_cache_sharding_config(),
+                ),
                 wq=Linear.Config(
                     in_features=dim,
                     out_features=dim,
@@ -99,7 +102,7 @@ def vision_encoder_config(
                     sharding_config=vision_rowwise_sharding_config(),
                 ),
                 inner_attention=FlexInnerAttention.Config(sharding_config=vision_inner_attention_sharding_config()),
-                sharding_config=vision_attention_sharding_config(rope_cache_dp=spmd.V),
+                sharding_config=vision_attention_positions_sharding_config(),
             ),
             mlp=VisionMLP.Config(
                 fc1=Linear.Config(
@@ -117,11 +120,6 @@ def vision_encoder_config(
                 ),
                 act_fn=SwiGLU.Config(),  # pyrefly: ignore [bad-argument-type]
             ),
-        ),
-        rotary_pos_emb=VisionRotaryEmbedding.Config(
-            dim=head_dim // 2,
-            theta=rope_theta,
-            sharding_config=vision_rotary_embedding_sharding_config(),
         ),
         norm=RMSNorm.Config(
             normalized_shape=dim,

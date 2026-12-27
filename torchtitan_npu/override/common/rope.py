@@ -210,6 +210,7 @@ def asc_complex(cfg: ComplexRoPE.Config) -> AscComplexRoPE.Config:
 
 @override(
     target=CosSinRoPE.Config,
+    exact=True,
     description="AscendC fused CosSinRoPE via torch_npu.npu_rotary_mul (half mode)",
 )
 def asc_cossin(cfg: CosSinRoPE.Config) -> AscCosSinRoPE.Config:

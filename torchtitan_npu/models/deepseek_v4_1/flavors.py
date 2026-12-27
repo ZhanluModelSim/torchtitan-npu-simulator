@@ -797,7 +797,7 @@ def _debugmodel(
         moe_inter_dim=256,
         candidate_topk_blocks=4,
         vision_dim=128,
-        vision_heads=8,
+        vision_heads=2,  # head_dim=64: a flash_attn-supported geometry
         vision_inter_dim=256,
         max_seq_len=512,
         n_layers=40,

@@ -127,7 +127,8 @@ torchtitan_npu/override/deepseek_v4_1/
 │   ├── __init__.py
 │   ├── a3_csa.py
 │   └── ascendc.py
-└── tilelang.py
+├── tilelang.py
+└── vision.py
 ```
 
 - `common/` 存放只依赖 TorchTitan 公共组件、不依赖具体模型配置或元数据契约的实现。
@@ -261,7 +262,7 @@ config.checkpointer.extensions.verify_hash_manifest = True
 | `rms_norm.asc` | `RMSNorm.Config` | `AscRMSNorm.Config` | 使用 `torch_npu.npu_rms_norm` |
 | `rope.workaround` | `ComplexRoPE.Config` | `WorkaroundComplexRoPE.Config` | 预展开 cos/sin cache，并使用 PyTorch 小算子计算 interleaved RoPE；仅精确匹配 `ComplexRoPE.Config` |
 | `rope.asc_complex` | `ComplexRoPE.Config` | `AscComplexRoPE.Config` | 使用 interleave 模式的 `torch_npu.npu_rotary_mul`；仅精确匹配 |
-| `rope.asc_cossin` | `CosSinRoPE.Config` | `AscCosSinRoPE.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul` |
+| `rope.asc_cossin` | `CosSinRoPE.Config` | `AscCosSinRoPE.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul`；仅精确匹配 |
 | `rope.asc_partial` | `SplitComplexRoPEConfig`（精确匹配） | `AscPartialComplexRoPE.Config` | 整宽（prefix + rotary）partial-RoPE 站点的 query/key 各收敛为一次 `cann_ops_transformer` 融合原地旋转；CANN 依赖在首次调用时惰性加载 |
 | `token_dispatcher.asc` | `AllToAllTokenDispatcher.Config` | `AscAllToAllTokenDispatcher.Config` | 使用 `torch_npu.npu_moe_token_permute` `npu_moe_token_unpermute` 融合 MoE dispatch/combine |
 | `token_dispatcher.asc_deepep` | `DeepEPTokenDispatcher.Config` | `AscDeepEPTokenDispatcher.Config` | 使用 `cann_ops_transformer.ElasticBuffer` 实现训练路径的 MoE DeepEP dispatch/combine；当前要求 `expert_parallel_degree > 1`；详见 [DeepEP](../../docs/feature_guides/deepep.md) |
@@ -535,6 +536,10 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `engram.host_offload` | `HostEngramTable.Config`（精确匹配） | `HostOffloadEngramTable.Config` | CANN EngramFetch/EngramFetchGrad |
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
 | `engram.shard_over_efsdp` | `HostEngramTable.Config`（精确匹配） | `HostEngramTable.Config` | 将 Host Engram 表与 SparseAdam 状态按 EFSDP 与 EP 联合分片 |
+| `vision.asc_attn` | `FlexInnerAttention.Config`（`fqns=model.vision_encoder.block.attn.inner_attention`） | `AscVisionInnerAttention.Config` | `cann_ops_transformer.flash_attn` 的 TND 变长路径：canonical `segment_lengths` 变成 int32 `cu_seqlens`，`flash_attn_metadata` 在 `build_vision_attention_metadata` 里按 `num_heads`/`head_dim`（override 参数，默认 16/64；`num_heads` 是每 rank 本地头数，TP=1 时即 `vision_heads`）预计算一次，每张图只关注自身 patch；只接受 vision 的纯全注意力调用，只用于 eager。`head_dim` 仅支持 (64,64)/(72,72)/(128,128)/(256,256)/(192,128)；`FlashAttnGrad` 的 tilingKey 分片 bug 要求 CANN weekly 20261223.01 及以后（release 9.3.0 反向报 `Cannot find tilingKey`） |
+| `vision.asc_rope` | `VisionRoPE.Config`（`fqns=model.vision_encoder.block.attn.rope`） | `AscVisionRoPE.Config` | 与文本 `common.rope.asc_cossin` 同型：`VisionRoPE` 是 `CosSinRoPE` 子类、由 `DeepSeekVisionAttention` 自己持有，`apply_rotary_emb` 改用 `torch_npu.npu_rotary_mul` 的 half 模式 |
+
+`vision.asc_attn` / `vision.asc_rope` 不加入 `_flash_overrides()` 的默认列表，按需通过 `--override` 启用。vision RoPE 已按 torchtitan 的 RoPE module 方式统一：`DeepSeekVisionAttention` 持有 `self.rope`（`VisionRoPE`，`CosSinRoPE` 子类），encoder 由 `grid_thw` 生成 `(num_tokens, 2)` 的 row/col `positions`，`rope(q, k, positions)` 走 `RoPE.forward -> _reshape_cache -> apply_rotary_emb`；不再有 encoder 侧的 `rope_cache`/`rope_apply` seam。`VisionRoPE.Config.max_context_length` 是 patch 网格最大边长（`vision_encoder_config(max_hw=4096)`）。
 
 ```text
 torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc

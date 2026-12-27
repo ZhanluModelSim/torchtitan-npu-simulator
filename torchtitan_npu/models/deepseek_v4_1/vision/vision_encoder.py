@@ -13,21 +13,14 @@ patches. The aligner applies the 3x3 pixel-unshuffle and a two-layer MLP.
 
 from dataclasses import dataclass, field
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 from torchtitan.models.base.module import Module, ModuleDict, ModuleList
 from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import GELU, RMSNorm
-from torchtitan.models.common.rope import CosSinRoPE
-from torchtitan.models.common.vision_encoder import VisionTransformerBlock
 
-# Qwen3.5 already implements the vision frequency table and the 2D grid
-# cache. With spatial_merge_size=1 this is exactly DeepSeek's row-major
-# image RoPE layout.
-from torchtitan.models.qwen3_5.vision_encoder import (
-    VisionRotaryEmbedding,
-    _compute_2d_rope_cache,
-)
+from .vision_block import DeepSeekVisionTransformerBlock
 
 
 class DeepSeekVisionEncoder(Module):
@@ -41,11 +34,8 @@ class DeepSeekVisionEncoder(Module):
         intermediate_size: int = 2816
         patch_size: int = 14
         in_channels: int = 3
-        rotary_dim: int = 32
-
         patch_embed: Linear.Config
-        block: VisionTransformerBlock.Config
-        rotary_pos_emb: VisionRotaryEmbedding.Config
+        block: DeepSeekVisionTransformerBlock.Config
         norm: RMSNorm.Config
 
     def __init__(self, config: Config):
@@ -55,31 +45,14 @@ class DeepSeekVisionEncoder(Module):
         head_dim = config.dim // config.num_heads
         if head_dim % 2 != 0:
             raise ValueError(f"vision head_dim ({head_dim}) must be even")
-        if config.rotary_dim != head_dim // 2:
-            raise ValueError(f"rotary_dim ({config.rotary_dim}) must equal head_dim // 2 ({head_dim // 2})")
-        if config.rotary_pos_emb.dim != config.rotary_dim:
-            raise ValueError(
-                f"rotary_pos_emb.dim ({config.rotary_pos_emb.dim}) must equal rotary_dim ({config.rotary_dim})"
-            )
 
         self.config = config
         self.patch_embed = config.patch_embed.build()
         self.layers = ModuleDict({str(i): config.block.build() for i in range(config.num_layers)})
-        self.rotary_pos_emb = config.rotary_pos_emb.build()
         self.norm = config.norm.build()
-        self._cached_freq_table: torch.Tensor | None = None
-
-    def compute_rotation_cache(self, grids: list[list[int]]) -> torch.Tensor:
-        head_dim = self.config.dim // self.config.num_heads
-        max_hw = max(max(h, w) for _, h, w in grids)
-        if self._cached_freq_table is None or self._cached_freq_table.shape[0] < max_hw:
-            self._cached_freq_table = self.rotary_pos_emb(max_hw)
-        return _compute_2d_rope_cache(
-            self._cached_freq_table,
-            grids,
-            1,
-            head_dim,
-        )
+        # Host-side bound of the per-layer VisionRoPE tables (no device assert:
+        # torch._assert_async on the replayed placeholder positions segfaults on NPU).
+        self.max_hw = getattr(getattr(config.block.attn, "rope", None), "max_context_length", None)
 
     def forward(
         self,
@@ -95,12 +68,15 @@ class DeepSeekVisionEncoder(Module):
             raise ValueError(f"pixel_values contains {total_tokens} patches but grid_thw describes {expected_tokens}.")
         if any(t != 1 for t, _, _ in grids):
             raise ValueError("DeepSeek-V4.1-Flash supports single-frame images only")
+        max_hw = max(max(h, w) for _, h, w in grids)
+        if self.max_hw is not None and max_hw > self.max_hw:
+            raise ValueError(f"vision patch grid side {max_hw} exceeds VisionRoPE max_context_length {self.max_hw}")
 
         # The processor and dummy-input builder hand over float32 pixels. Under
         # FSDP2 mixed precision the patch embedding is bf16/fp16, so align the
         # activations to the parameter dtype (no-op when both are float32).
         x_TD = self.patch_embed(pixel_values.to(dtype=self.patch_embed.weight.dtype))
-        rope_cache = self.compute_rotation_cache(grids)
+        positions = _build_vision_positions(grids, x_TD.device)
         segment_lengths = grid_thw[:, 1] * grid_thw[:, 2]
         inner_attention_config = self.config.block.attn.inner_attention
         attention_mask = inner_attention_config.build_vision_attention_metadata(  # pyrefly: ignore [missing-attribute]
@@ -108,13 +84,24 @@ class DeepSeekVisionEncoder(Module):
             max_segment_length=max(h * w for _, h, w in grids),
         )
         for layer in self.layers.values():
-            x_TD = layer(
-                x_TD,
-                rope_cache=rope_cache,
-                rope_apply=CosSinRoPE.apply_rotary_emb,
-                attention_mask=attention_mask,
-            )
+            x_TD = layer(x_TD, positions=positions, attention_mask=attention_mask)
         return self.norm(x_TD)
+
+
+def _build_vision_positions(grids: list[list[int]], device: torch.device) -> torch.Tensor:
+    """Build ``(num_tokens, 2)`` row/col patch indices for packed single-frame images."""
+    rows, cols = [], []
+    for t, h, w in grids:
+        rows.append(torch.arange(h, device=device).repeat_interleave(w).repeat(t))
+        cols.append(torch.arange(w, device=device).repeat(h).repeat(t))
+    positions = torch.stack((torch.cat(rows), torch.cat(cols)), dim=-1)
+    if spmd.is_type_checking():
+        # torch.arange builds R tensors; the positions are DP-local and invariant
+        # across CP/TP, as declared by vision_attention_positions_sharding_config.
+        positions = spmd.mutate_type(positions, "tp", src=spmd.R, dst=spmd.I)
+        positions = spmd.mutate_type(positions, "cp", src=spmd.R, dst=spmd.I)
+        positions = spmd.mutate_type(positions, "dp", src=spmd.R, dst=spmd.V)
+    return positions
 
 
 class _DeepSeekVisionAlignerBlock(Module):

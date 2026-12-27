@@ -81,3 +81,67 @@ def test_vision_aligner_downsample_forward_and_backward():
     for name, parameter in aligner.named_parameters():
         assert parameter.grad is not None, f"{name} has no gradient"
         assert torch.isfinite(parameter.grad).all(), f"{name} gradient is not finite"
+
+
+def test_vision_encoder_passes_spmd_typechecking():
+    from unittest.mock import patch
+
+    import spmd_types as spmd
+    from spmd_types._testing import fake_pg
+    from torchtitan.distributed import parallelism_context
+    from torchtitan.distributed.parallelism_context import ParallelismContext
+    from torchtitan.distributed.spmd_types import spmd_local_context
+
+    config = vision_encoder_config(dim=16, num_layers=1, num_heads=2, intermediate_size=24, patch_size=2)
+    with fake_pg(world_size=4):
+        context = ParallelismContext(
+            dp_replicate=1, dp_shard=2, cp=2, tp=1, pp=1, ep=1, world_size=4, enable_sequence_parallel=False
+        )
+        with patch.object(parallelism_context, "device_type", "cpu"):
+            context.build_mesh()
+        encoder = config.build()
+        with context.activate_spmd():
+            encoder._parallelize(context)
+        with context.activate_spmd(typechecking=True), spmd_local_context("dp"):
+            pixel_values = torch.randn(20, 12)
+            spmd.assert_type(pixel_values, spmd.SpmdType({"dp": spmd.V, "cp": spmd.I, "tp": spmd.I}))
+            out = encoder(pixel_values, grid_thw=torch.tensor([[1, 4, 4], [1, 2, 2]]))
+    assert out.shape == (20, 16)
+
+
+def test_vision_flash_attn_override_metadata_contract(monkeypatch):
+    from torchtitan_npu.override.deepseek_v4_1.vision import AscVisionInnerAttention
+
+    metadata_calls = []
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "flash_attn_metadata",
+        lambda **kw: metadata_calls.append(kw) or torch.zeros(4, dtype=torch.int32),
+        raising=False,
+    )
+    calls = []
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "flash_attn",
+        lambda q, k, v, **kw: calls.append(kw) or (q, torch.empty(0)),
+        raising=False,
+    )
+    config = AscVisionInnerAttention.Config(num_heads=2, head_dim=8)
+    metadata = config.build_vision_attention_metadata(torch.tensor([16, 4]), max_segment_length=16)
+    assert metadata.cu_seqlens.tolist() == [0, 16, 20]
+    assert metadata_calls[0]["num_heads_q"] == metadata_calls[0]["num_heads_kv"] == 2
+    assert metadata_calls[0]["head_dim"] == 8
+    assert metadata_calls[0]["batch_size"] == 2
+    assert metadata_calls[0]["max_seqlen_q"] == metadata_calls[0]["max_seqlen_kv"] == 16
+    attention = config.build()
+    q = torch.randn(20, 2, 8)
+    assert attention(q, q, q, attention_metadata=metadata) is q
+    assert calls[0]["cu_seqlens_q"].tolist() == calls[0]["cu_seqlens_kv"].tolist() == [0, 16, 20]
+    assert calls[0]["metadata"] is metadata.flash_attn_metadata
+    wrong = torch.randn(20, 4, 8)
+    with pytest.raises(ValueError, match="num_heads"):
+        attention(wrong, wrong, wrong, attention_metadata=metadata)
+    with pytest.raises(ValueError, match="divisible by 4"):
+        from torchtitan_npu.models.deepseek_v4_1.vision.rope import VisionRoPE
+
+        VisionRoPE.Config(dim=6, max_context_length=5, theta=10000.0)

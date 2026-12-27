@@ -40,3 +40,13 @@ def vision_fused_colwise_sharding_config() -> ShardingConfig:
         out_src_shardings=output_layout,
         local_spmd=True,
     )
+
+
+def vision_attention_positions_sharding_config() -> ShardingConfig:
+    """Vision attention boundary: gather ``x`` and the 2D ``positions`` across TP."""
+    layout = SpmdType({DP: spmd.V, CP: spmd.I, TP: spmd.I})
+    gathered = SpmdType({DP: spmd.V, CP: spmd.I, TP: spmd.R})
+    return ShardingConfig(
+        in_src_shardings={"x": layout, "positions": layout},
+        in_dst_shardings={"x": gathered, "positions": gathered},
+    )
