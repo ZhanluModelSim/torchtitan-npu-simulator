@@ -26,6 +26,20 @@ def vision_encoder_sharding_config() -> ShardingConfig:
     )
 
 
+def vision_aligner_sharding_config() -> ShardingConfig:
+    """Aligner output: the CP-invariant vision path's declarative boundary.
+
+    Declaring the output replicate across CP makes the boundary backward
+    all-reduce sum the per-rank token gradients, like the other VLMs' encoder
+    output.
+    """
+    layout = SpmdType({DP: spmd.V, CP: spmd.I, TP: spmd.I})
+    return ShardingConfig(
+        out_src_shardings=layout,
+        out_dst_shardings=SpmdType({DP: spmd.V, CP: spmd.R, TP: spmd.I}),
+    )
+
+
 def vision_fused_colwise_sharding_config() -> ShardingConfig:
     """Stacked w13-style linear: [N, F, D] weight sharded on F across TP."""
     input_layout = SpmdType({DP: spmd.V, CP: spmd.I, TP: spmd.I})

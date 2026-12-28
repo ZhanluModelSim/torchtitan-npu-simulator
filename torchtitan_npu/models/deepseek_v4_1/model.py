@@ -379,6 +379,9 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
         _supports_disable_expert_replication: ClassVar[bool] = True
+        # Document CP needs the transformed config and input sharding installed by
+        # configure_context_parallel; reject an untransformed model before training.
+        _is_document_cp_config: ClassVar[bool] = False
         n_layers: int
         hc_mult: int = 4
         compress_ratios: tuple[int, ...]
@@ -737,6 +740,14 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         special_embeds = self.image_special_embeddings(table_indices.clamp(min=0))
         return torch.where(mask.unsqueeze(-1), special_embeds, inputs_embeds)
 
+    def _text_backbone_tokens(self, tokens, padding_mask, special_tokens):
+        """Tokens as the text backbone sees them: padding and special ids masked to 0."""
+        text_tokens = tokens if padding_mask is None else tokens.masked_fill(padding_mask, 0)
+        if special_tokens is not None:
+            for token_id in special_tokens.values():
+                text_tokens = text_tokens.masked_fill(text_tokens == token_id, 0)
+        return text_tokens
+
     def _image_mask_from_tokens(self, tokens, special_tokens):
         if special_tokens is None:
             return None
@@ -807,6 +818,7 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         special_tokens: dict[str, int] | None = None,
         image_vision_bank_indices_T: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
+        engram_token_history: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
     ):
@@ -826,17 +838,14 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
             )
         image_mask = self._image_mask_from_tokens(tokens, special_tokens)
         # The text backbone (notably Engram) indexes a vocabulary-sized token map.
-        # Mask special ids and padding before that lookup.
-        text_tokens = tokens if padding_mask is None else tokens.masked_fill(padding_mask, 0)
-        if special_tokens is not None:
-            for token_id in special_tokens.values():
-                text_tokens = text_tokens.masked_fill(text_tokens == token_id, 0)
+        text_tokens = self._text_backbone_tokens(tokens, padding_mask, special_tokens)
         return super().forward(
             text_tokens,
             positions,
             attention_metadata=attention_metadata,
             input_embeds=embeds,
             image_mask=image_mask,
+            engram_token_history=engram_token_history,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
         )

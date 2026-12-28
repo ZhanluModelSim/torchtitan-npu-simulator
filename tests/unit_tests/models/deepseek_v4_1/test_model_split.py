@@ -15,7 +15,7 @@ import torch.nn as nn
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.decoder_sharding import dense_param_placement
+from torchtitan.models.common.decoder_sharding import dense_activation_placement, dense_param_placement
 from torchtitan.models.common.multimodal import MultimodalModel
 
 from tests.unit_tests.models.mtp_test_utils import build_cpu_model
@@ -69,13 +69,80 @@ def test_image_special_embeddings_are_explicitly_replicated(registry):
     assert sharding.state_shardings["weight"] == dense_param_placement(tp=spmd.R)
 
 
-def test_multimodal_rejects_context_parallel(registry, recipes):
+def test_multimodal_accepts_context_parallel(registry, monkeypatch):
+    from torchtitan.config.configs import TrainingConfig
+    from torchtitan.models.common.attention.cp_attention import CPInnerAttention
+
+    from torchtitan_npu.models.deepseek_v4_1.parallelize import validate_deepseek_v4_1_parallelism
+    from torchtitan_npu.override.deepseek_v4 import context_parallel as cp_module
+    from torchtitan_npu.override.deepseek_v4.context_parallel import (
+        _V41DocumentCPModel,
+        _V41MultimodalDocumentCPModel,
+        configure_context_parallel,
+    )
+
     parallelism = ParallelismConfig(context_parallel_degree=2)
     config = registry.build_model_config("deepseek_v4_1_debugmodel", parallelism=parallelism, seq_len=512)
-    with torch.device("meta"):
-        model = config.build()
-    with pytest.raises(NotImplementedError, match="CP=1"):
-        model.parallelize(parallelism=parallelism)
+    with pytest.raises(ValueError, match="document CP model config"):
+        validate_deepseek_v4_1_parallelism(config, training=TrainingConfig(), parallelism=parallelism)
+    # Keep the Engram layer and trim the model so the transformed model builds
+    # quickly on CPU for the history-path assertions below.
+    config.layers = config.layers[:2]
+    config.n_layers = len(config.layers)
+    config.compress_ratios = config.compress_ratios[: config.n_layers]
+    config.kv_source_layers = tuple(i for i in config.kv_source_layers if i < config.n_layers)
+    config.index_source_layers = tuple(i for i in config.index_source_layers if i < config.n_layers)
+    config.candidate_source_layer = -1
+    transformed = configure_context_parallel(config, parallelism)
+    validate_deepseek_v4_1_parallelism(transformed, training=TrainingConfig(), parallelism=parallelism)
+    assert type(transformed) is _V41MultimodalDocumentCPModel.Config
+    assert isinstance(transformed, DeepSeekV41MultimodalModel.Config)
+    assert isinstance(transformed, _V41DocumentCPModel.Config)
+    assert all(isinstance(layer.attention.inner_attention, CPInnerAttention.Config) for layer in transformed.layers)
+    assert transformed.vision_encoder is config.vision_encoder
+
+    model = transformed.build()
+    model.init_states(buffer_device=torch.device("cpu"))
+    assert model.engram_history_size == 3
+    assert model._engram_table().pad_id == 2
+
+    base = 129280
+    special_tokens = {
+        "image_id": base,
+        "vision_start_id": base + 1,
+        "vision_end_id": base + 2,
+        "image_newline_id": base + 3,
+    }
+    tokens = torch.tensor([4, 5, base, base + 1, 8, base + 2, 10, 11, base + 3, 99999], dtype=torch.int64)
+    padding_mask = torch.zeros(10, dtype=torch.bool)
+    padding_mask[9] = True
+    input_dict = {"input": tokens, "padding_mask": padding_mask, "special_tokens": special_tokens}
+    captured = {}
+
+    def fake_shard_documents(input_dict, input_shardings, parallelism):
+        captured["history"] = input_dict["engram_token_history"]
+        captured["sharding"] = input_shardings["engram_token_history"]
+        return input_dict
+
+    monkeypatch.setattr(cp_module, "_shard_documents", fake_shard_documents)
+    model._cp_shard(input_dict, {}, None, parallelism)
+    expected_history = torch.tensor(
+        [
+            [2, 2, 2],
+            [4, 2, 2],
+            [2, 2, 2],
+            [2, 2, 2],
+            [2, 2, 2],
+            [2, 2, 2],
+            [2, 2, 2],
+            [10, 2, 2],
+            [2, 2, 2],
+            [2, 2, 2],
+        ],
+        dtype=torch.int64,
+    )
+    torch.testing.assert_close(captured["history"], expected_history, rtol=0, atol=0)
+    assert captured["sharding"] == dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
 
 
 def test_text_recipe_builds_the_text_stack_and_loader(recipes):

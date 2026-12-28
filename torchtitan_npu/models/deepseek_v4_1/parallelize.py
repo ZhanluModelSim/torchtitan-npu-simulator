@@ -43,7 +43,6 @@ from torchtitan_npu.models.common.compile_policy import configure_model_compile
 from torchtitan_npu.models.common.fsdp import disable_expert_replication_dims, make_param_dtype_override_fn
 
 from .engram.host import HostEngramTable
-from .model import DeepSeekV41MultimodalModel
 
 
 def validate_deepseek_v4_1_parallelism(
@@ -59,8 +58,11 @@ def validate_deepseek_v4_1_parallelism(
         if not allow_context_parallel:
             raise NotImplementedError("DeepSeek-V4.1 GraphTrainer requires TP=CP=PP=1.")
         raise NotImplementedError("DeepSeek-V4.1 training requires TP=PP=1.")
-    if parallelism.context_parallel_degree > 1 and isinstance(config, DeepSeekV41MultimodalModel.Config):
-        raise NotImplementedError("DeepSeek-V4.1 multimodal training requires CP=1.")
+    if parallelism.context_parallel_degree > 1 and not getattr(config, "_is_document_cp_config", False):
+        raise ValueError(
+            "DeepSeek-V4.1 CP requires a document CP model config; "
+            "call configure_context_parallel before building the trainer."
+        )
     for layer in config.layers:
         if layer.engram is not None and layer.engram.table.num_embeddings % parallelism.expert_parallel_degree:
             raise ValueError("Engram physical table size must be divisible by EP degree")

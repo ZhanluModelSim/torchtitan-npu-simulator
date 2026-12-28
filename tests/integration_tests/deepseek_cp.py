@@ -16,13 +16,14 @@ def build_deepseek_cp_test_list() -> list[OverrideDefinitions]:
     return [
         OverrideDefinitions(
             test_name=f"{model}_cp2_{layout}",
-            test_descr=f"Fused {model} CP2 with {layout} document layout",
+            test_descr=f"Fused {model} CP2 with {layout} document layout"
+            + (" and Engram" if model == "dsv41_multimodal" else ""),
             ngpu=2,
             env_vars={"MODULE": __name__, "CONFIG": f"{model}_cp2_{layout}"},
             expected_steps=((1, 2),),
             check_loss=False,
         )
-        for model in ("dsv4", "dsv41")
+        for model in ("dsv4", "dsv41", "dsv41_multimodal")
         for layout in ("chunk",)
     ] + build_deepseek_graph_cp_test_list()
 
@@ -63,13 +64,13 @@ def build_deepseek_cp_overlap_test_list() -> list[OverrideDefinitions]:
     ]
 
 
-def _config(family, *, cp_degree=2, dp_degree=1, ep_degree=1):
+def _config(family, *, cp_degree=2, dp_degree=1, ep_degree=1, multimodal=False):
     from torchtitan.components.optim import AdamW
     from torchtitan.config.parallelism import ParallelismConfig
 
     from torchtitan_npu.config import OptimizerConfig
     from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
-    from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _make_trainer_config
+    from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _make_trainer_config, _vision_dataloader_config
 
     parallelism = ParallelismConfig(
         context_parallel_degree=cp_degree,
@@ -81,12 +82,35 @@ def _config(family, *, cp_degree=2, dp_degree=1, ep_degree=1):
         config = deepseek_v4_debugmodel(parallelism=parallelism, seq_len=2048)
         geometry = {"num_heads": 16, "index_num_heads": 8}
     else:
+        from torchtitan_npu.models.deepseek_v4_1 import EngramArgs
+
+        flavor = (
+            "deepseek_v4_1_flash_40layers_16experts_vision"
+            if multimodal
+            else "deepseek_v4_1_flash_40layers_16experts_text"
+        )
+        seq_len = 512 if multimodal else 2048
+        engram = (
+            EngramArgs(
+                layer_ids=(1,),
+                ngram_orders=(2, 3, 4),
+                vocab_size_per_ngram=(1024, 1024, 1024),
+                n_embed_per_ngram=256,
+                num_heads_per_ngram=2,
+                pad_id=2,
+                norm_eps=1e-20,
+                require_token_id_map=False,
+            )
+            if multimodal
+            else None
+        )
         config = _make_trainer_config(
-            "deepseek_v4_1_flash_40layers_16experts_text",
+            flavor,
             parallelism=parallelism,
-            seq_len=2048,
+            seq_len=seq_len,
             hf_assets_path="tests/assets/deepseek_v3",
-            engram_enabled=False,
+            engram=engram,
+            engram_enabled=multimodal,
         )
         from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
 
@@ -99,21 +123,44 @@ def _config(family, *, cp_degree=2, dp_degree=1, ep_degree=1):
         model.kv_source_layers = (2,)
         model.index_source_layers = (2,)
         geometry = {}
+        if multimodal:
+            from torchtitan_npu.override.deepseek_v4.cp_metadata import document_alignment
+
+            config.dataloader = _vision_dataloader_config(
+                dataset_path="tests/assets/cc12m_test",
+                num_packing_bins=4,
+                per_doc_alignment=document_alignment(model.compress_ratios, parallelism),
+            )
     config.override.imports += [
         (f"torchtitan_npu.override.{family}.sparse_attn.asc", geometry),
         f"torchtitan_npu.override.{family}.lightning_indexer.asc",
     ]
-    config.optim.optimizer = OptimizerConfig(optimizers=[AdamW.Config(pattern=".*", lr=1e-4, fused=True)])
+    if multimodal:
+        from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+        from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
+
+        config.optim.optimizer = HostSparseOptimizersContainer.Config(
+            optimizers=[
+                EngramTableOptimizerConfig(pattern=r".*\.engram\.table\.weight$", lr=5e-5, betas=(0.9, 0.95), eps=1e-6),
+                AdamW.Config(pattern=".*", lr=1e-4, fused=True),
+            ]
+        )
+    else:
+        config.optim.optimizer = OptimizerConfig(optimizers=[AdamW.Config(pattern=".*", lr=1e-4, fused=True)])
     config.training.steps = 2
     config.training.num_tokens_per_train_step = config.training.max_context_length
     config.metrics.log_freq = 1
     config.metrics.enable_tensorboard = True
     config.metrics.save_tb_folder = "tb_phase_0"
+    if multimodal:
+        # Keep the smoke case runnable on torch_npu builds without placeholder storage support.
+        config.activation_remat = None
     return config
 
 
 dsv4_cp2_chunk = partial(_config, "deepseek_v4")
 dsv41_cp2_chunk = partial(_config, "deepseek_v4_1")
+dsv41_multimodal_cp2_chunk = partial(_config, "deepseek_v4_1", multimodal=True)
 
 
 def _graph_config(*, cp_degree, dp_degree=1, ep_degree=1):

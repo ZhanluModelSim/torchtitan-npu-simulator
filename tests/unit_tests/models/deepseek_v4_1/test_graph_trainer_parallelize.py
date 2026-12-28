@@ -228,7 +228,7 @@ def test_graph_parallelize_rejects_cp_enabled_after_graph_recipe():
     with torch.device("meta"):
         model = recipe.model.build()
 
-    with pytest.raises(ValueError, match="requires a document CP graph model"):
+    with pytest.raises(ValueError, match="document CP model config"):
         parallelize_graph_trainer_deepseek_v4_1(
             model,
             parallelism_context=SimpleNamespace(cp=2),

@@ -487,9 +487,11 @@ def deepseek_v4_1_debugmodel_text(
     )
 
 
-def deepseek_v4_1_debugmodel_multimodal(*, hf_assets_path: str | None = None) -> DeepSeekV41Trainer.Config:
+def deepseek_v4_1_debugmodel_multimodal(
+    *, parallelism: ParallelismConfig | None = None, hf_assets_path: str | None = None
+) -> DeepSeekV41Trainer.Config:
     """Build the multimodal debug model for image-caption pretraining."""
-    return _make_trainer_config("deepseek_v4_1_debugmodel", hf_assets_path=hf_assets_path)
+    return _make_trainer_config("deepseek_v4_1_debugmodel", parallelism=parallelism, hf_assets_path=hf_assets_path)
 
 
 def deepseek_v4_1_debugmodel_text_hmc_megamoe() -> TrainerEx.Config:
@@ -554,12 +556,14 @@ def deepseek_v4_1_flash_40layers_16experts_text_hmc_megamoe() -> TrainerEx.Confi
     return _with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_text())
 
 
-def deepseek_v4_1_flash_40layers_16experts_multimodal() -> TrainerEx.Config:
+def deepseek_v4_1_flash_40layers_16experts_multimodal(
+    *, parallelism: ParallelismConfig | None = None
+) -> TrainerEx.Config:
     """Build the 16-expert multimodal pretraining recipe for eight A3 ranks at 2K context."""
     config = _make_trainer_config(
         "deepseek_v4_1_flash_40layers_16experts_vision",
         seq_len=2048,
-        parallelism=ParallelismConfig(data_parallel_shard_degree=8, expert_parallel_degree=8),
+        parallelism=parallelism or ParallelismConfig(data_parallel_shard_degree=8, expert_parallel_degree=8),
     )
     config.override.imports = _flash_overrides(a5=False, fused_attention=True)
     return config

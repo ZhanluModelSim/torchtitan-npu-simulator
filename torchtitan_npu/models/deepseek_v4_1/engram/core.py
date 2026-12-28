@@ -33,6 +33,24 @@ def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
+def _image_window_alive(image_mask_T: torch.Tensor, history_size: int) -> torch.Tensor:
+    """``(T, H)``: column ``d - 1`` is dead when an image token falls in ``[i - d, i]``.
+
+    A window may not cross an image token (including a multi-token image span) nor
+    start before the sequence.
+    """
+    alive = ~image_mask_T
+    alive_history = []
+    for distance in range(1, history_size + 1):
+        previous = torch.zeros_like(alive)
+        previous[distance:] = ~image_mask_T[:-distance]
+        alive = alive & previous
+        alive_history.append(alive)
+    if not alive_history:
+        return torch.empty((image_mask_T.shape[0], 0), dtype=torch.bool, device=image_mask_T.device)
+    return torch.stack(alive_history, dim=1)
+
+
 class EngramTable(Module):
     """Shared hashing and metadata for Host Engram table implementations."""
 
@@ -235,7 +253,12 @@ class EngramTable(Module):
         image_mask: torch.Tensor | None = None,
         token_history: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Return global row IDs with shape ``(T, orders * heads)``."""
+        """Return global row IDs with shape ``(T, orders * heads)``.
+
+        A 2-D ``token_history`` (document CP) is pre-masked by ``token_history``: a
+        dead slot holds this table's ``pad_id``, so the local ``image_mask`` alive
+        mask only applies to the no-history path.
+        """
         if positions_T is not None and positions_T.shape != input_ids_T.shape:
             raise ValueError(
                 "Engram positions must have the same shape as input_ids: "
@@ -257,22 +280,19 @@ class EngramTable(Module):
                 raise ValueError("Engram per-token history must have one entry per input token.")
             if positions_T is None:
                 raise ValueError("Engram token history requires document-relative positions.")
-            if image_mask is not None:
-                raise ValueError("Engram context parallelism currently supports text-only inputs.")
+            if image_mask is not None and token_history.ndim == 1:
+                raise ValueError("Engram image_mask requires a per-token (2-D) token history.")
             token_history = token_id_map[token_history.long()]
         shifts = [
             self._shift_tokens(compressed_ids_T, positions_T, distance, token_history)
             for distance in range(max(self.ngram_orders))
         ]
-        if image_mask is not None:
-            # No n-gram may cross an image token, including a multi-token image span.
-            alive = ~image_mask
-            for distance in range(len(shifts)):
-                if distance:
-                    previous = torch.zeros_like(alive)
-                    previous[distance:] = ~image_mask[:-distance]
-                    alive = alive & previous
-                shifts[distance] = torch.where(alive, shifts[distance], _local_tensor(self.compressed_pad_id))
+        if image_mask is not None and token_history is None:
+            dead = _local_tensor(self.compressed_pad_id)
+            alive_windows = _image_window_alive(image_mask, len(shifts) - 1)
+            shifts[0] = torch.where(~image_mask, shifts[0], dead)
+            for distance in range(1, len(shifts)):
+                shifts[distance] = torch.where(alive_windows[:, distance - 1], shifts[distance], dead)
         multipliers = _local_tensor(self.hash_multipliers)
         head_vocab_sizes = _local_tensor(self.head_vocab_sizes)
         offsets = _local_tensor(self.offsets)
@@ -289,6 +309,23 @@ class EngramTable(Module):
             hashes.append(torch.remainder(mixed.unsqueeze(-1), moduli) + head_offsets)
             table_idx = end
         return torch.cat(hashes, dim=-1)
+
+    def token_history(
+        self, tokens_T: torch.Tensor, history_size: int, *, image_mask_T: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Each token's predecessors, before the shared document permutation.
+
+        With an image mask a window that reaches an image token holds this table's
+        ``pad_id`` (``hash`` maps it to ``compressed_pad_id``), the rows the
+        full-sequence alive mask would produce.
+        """
+        rows = torch.arange(tokens_T.size(0), device=tokens_T.device)
+        distances = torch.arange(1, history_size + 1, device=tokens_T.device)
+        history = tokens_T[(rows[:, None] - distances).clamp_min(0)]
+        if image_mask_T is None:
+            return history
+        alive = _image_window_alive(image_mask_T, history_size)
+        return torch.where(alive, history, self.pad_id)
 
     def _distributed_lookup(
         self, row_ids: torch.Tensor, *, gradient_anchor: torch.Tensor | None = None

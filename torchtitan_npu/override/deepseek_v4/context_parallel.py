@@ -33,6 +33,8 @@ from torchtitan_npu.models.deepseek_v4_1.compressor import Compressor as V41Comp
 from torchtitan_npu.models.deepseek_v4_1.model import (
     DeepSeekV41Metadata,
     DeepSeekV41Model,
+    DeepSeekV41MultimodalModel,
+    DeepSeekV41TransformerBlock,
     GraphTrainerDeepSeekV41Model,
 )
 
@@ -317,13 +319,6 @@ class ContextParallelCompressor41(V41Compressor):
         return super().forward(x_TD, positions_T, cmp_k, attention_metadata=attention_metadata)
 
 
-def engram_history(tokens: torch.Tensor, history_size: int) -> torch.Tensor:
-    """Collect each token's predecessors before applying the shared document permutation."""
-    rows = torch.arange(tokens.size(0), device=tokens.device)
-    distances = torch.arange(1, history_size + 1, device=tokens.device)
-    return tokens[(rows[:, None] - distances).clamp_min(0)]
-
-
 def _shard_documents(input_dict, input_shardings, parallelism):
     # v0.4.0 discovers a balancer from the first full-attention backend and keys
     # its metadata by backend type. These sparse stacks share a document grid
@@ -398,13 +393,43 @@ class GraphTrainerV4DocumentCPModel(_GraphTrainerDocumentCPMixin, GraphTrainerDe
 class _V41DocumentCPModel(DeepSeekV41Model):
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV41Model.Config):
-        pass
+        _is_document_cp_config: ClassVar[bool] = True
+
+    def _engram_table(self):
+        """The Engram table that owns the shared document-CP token history."""
+        tables = []
+        for layer in self.layers.values():
+            engram = cast("DeepSeekV41TransformerBlock", layer).engram
+            if engram is not None:
+                tables.append(engram.table)
+        if len({table.pad_id for table in tables}) > 1:
+            raise ValueError("DeepSeek-V4.1 document CP requires all Engram tables to share one pad_id.")
+        return tables[0]
+
+    def _engram_history(self, input_dict):
+        return self._engram_table().token_history(input_dict["input"], self.engram_history_size)
 
     def _cp_shard(self, input_dict, input_shardings, parallelism_context, parallelism):
         if self.engram_history_size:
-            input_dict["engram_token_history"] = engram_history(input_dict["input"], self.engram_history_size)
+            input_dict["engram_token_history"] = self._engram_history(input_dict)
             input_shardings["engram_token_history"] = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         return _shard_documents(input_dict, input_shardings, parallelism)
+
+
+class _V41MultimodalDocumentCPModel(DeepSeekV41MultimodalModel, _V41DocumentCPModel):
+    """DeepSeek-V4.1 multimodal eager model: vision stays CP-invariant, text is document-sharded."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV41MultimodalModel.Config, _V41DocumentCPModel.Config):
+        pass
+
+    def _engram_history(self, input_dict):
+        tokens = input_dict["input"]
+        special_tokens = input_dict.get("special_tokens")
+        # The history uses the same ids the text backbone looks up.
+        text_tokens = self._text_backbone_tokens(tokens, input_dict.get("padding_mask"), special_tokens)
+        image_mask = self._image_mask_from_tokens(tokens, special_tokens)
+        return self._engram_table().token_history(text_tokens, self.engram_history_size, image_mask_T=image_mask)
 
 
 class GraphTrainerV41DocumentCPModel(_GraphTrainerDocumentCPMixin, GraphTrainerDeepSeekV41Model, _V41DocumentCPModel):
@@ -428,8 +453,14 @@ class DeepSeekContextParallelTransform(ModelConfigTransform):
         elif type(model) is DeepSeekV41Model.Config:
             decoder = cast("DeepSeekV41Model.Config", convert_config_type(model, _V41DocumentCPModel))
             is_v4 = False
+        elif type(model) is DeepSeekV41MultimodalModel.Config:
+            decoder = cast(
+                "DeepSeekV41MultimodalModel.Config",
+                convert_config_type(model, _V41MultimodalDocumentCPModel),
+            )
+            is_v4 = False
         else:
-            raise ValueError("DeepSeek document CP requires an eager V4 or V4.1 text model.")
+            raise ValueError("DeepSeek document CP requires an eager V4 or V4.1 text or multimodal model.")
 
         if is_v4:
             for _, compressor, parent, name in decoder.traverse(V4Compressor.Config):

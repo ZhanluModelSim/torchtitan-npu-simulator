@@ -154,12 +154,12 @@ def test_hash_with_compressed_tokens_matches_scalar_ngram_oracle(tmp_path, ids, 
     torch.testing.assert_close(fetched, F.embedding(expected, table.weight).flatten(1), rtol=0, atol=0)
 
 
-def test_token_history_requires_positions_and_text_only():
+def test_token_history_requires_positions_and_per_token_mask():
     table = _build_engram().table
     ids, history = torch.tensor([4, 5]), torch.tensor([1])
     with pytest.raises(ValueError, match="document-relative positions"):
         table.hash(ids, token_history=history)
-    with pytest.raises(ValueError, match="text-only"):
+    with pytest.raises(ValueError, match="per-token"):
         table.hash(ids, torch.arange(2), token_history=history, image_mask=torch.zeros(2, dtype=torch.bool))
 
 
@@ -190,14 +190,33 @@ def test_per_row_history_and_one_window_state_the_same_rows():
     [[4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23], [0, 1, 8, 9, 10, 11, 6, 7, 20, 21, 22, 23]],
 )
 def test_document_cp_engram_history_matches_full_document_hashes(local_rows):
-    from torchtitan_npu.override.deepseek_v4.context_parallel import engram_history
-
     tokens = torch.arange(24)
     positions = torch.cat((torch.arange(8), torch.arange(16)))
-    history = engram_history(tokens, 2)[local_rows]
     table = _build_engram().table
+    history = table.token_history(tokens, 2)[local_rows]
     expected = table.hash(tokens, positions)[local_rows]
     actual = table.hash(tokens[local_rows], positions[local_rows], token_history=history)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "local_rows",
+    [[4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23], [0, 1, 8, 9, 10, 11, 6, 7, 20, 21, 22, 23]],
+    ids=["chunk", "head_tail"],
+)
+def test_document_cp_engram_image_mask_history_matches_full_document_hashes(tmp_path, local_rows):
+    mapping_path = tmp_path / "token_map.npy"
+    np.save(mapping_path, np.array([(i * 5 + 4) % 11 for i in range(32)], dtype=np.int64))
+    tokens = torch.arange(24) + 3
+    positions = torch.cat((torch.arange(8), torch.arange(16)))
+    image_mask = torch.zeros(24, dtype=torch.bool)
+    image_mask[[3, 7, 8, 12, 19]] = True
+    table = _build_engram(str(mapping_path)).table
+    history = table.token_history(tokens, 2, image_mask_T=image_mask)[local_rows]
+    actual = table.hash(
+        tokens[local_rows], positions[local_rows], token_history=history, image_mask=image_mask[local_rows]
+    )
+    expected = _numpy_hash_reference(table, tokens, positions, image_mask=image_mask)[local_rows]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 

@@ -12,7 +12,6 @@ from torchtitan.components.optim import AdamW
 from torchtitan.config import ParallelismConfig, override
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 
-from torchtitan_npu.models.common.alignment import compression_alignment
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
 from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41Trainer
@@ -115,10 +114,13 @@ def deepseek_v4_1_debugmodel_multimodal(*, parallelism: ParallelismConfig | None
         hf_assets_path="tests/assets/deepseek_v3",
     )
     assert isinstance(config.model, DeepSeekV41Model.Config)
+    from torchtitan_npu.override.deepseek_v4.cp_metadata import document_alignment
+
+    per_doc_alignment = document_alignment(config.model.compress_ratios, config.parallelism)
     config.dataloader = model_recipes._vision_dataloader_config(
         dataset_path="tests/assets/cc12m_test",
         num_packing_bins=4,
-        per_doc_alignment=compression_alignment(config.model.compress_ratios),
+        per_doc_alignment=per_doc_alignment,
     )
     return config
 

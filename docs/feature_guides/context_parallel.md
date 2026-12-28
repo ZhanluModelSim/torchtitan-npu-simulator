@@ -1,6 +1,6 @@
 # DeepSeek-V4 系列上下文并行
 
-DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，拓扑使用 `TP=PP=1`。配方需同时启用对应模型的 AscendC `sparse_attn.asc` 和 `lightning_indexer.asc`，保证 teacher 的生产端和消费端配套。
+DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，V4.1 的 eager 多模态配方（如 `deepseek_v4_1_debugmodel_multimodal`、`deepseek_v4_1_flash_40layers_16experts_multimodal`，通过各自的 `parallelism` 参数设置）也支持（vision 塔在每个 CP rank 上编码完整图像），拓扑使用 `TP=PP=1`。配方需同时启用对应模型的 AscendC `sparse_attn.asc` 和 `lightning_indexer.asc`，保证 teacher 的生产端和消费端配套。
 
 ## 配置
 
@@ -11,7 +11,7 @@ DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，拓�
 | 连续切分 | 第 `r` 个片段 | `CP × lcm(compress_ratios)` |
 | HeadTail | 第 `r` 个片段及其镜像片段 | `2 × CP × lcm(compress_ratios)` |
 
-文本配方根据布局和压缩比设置 `AlignedTextProcessor.Config.per_doc_alignment`。手动设置该字段时，取表中对应值的整数倍。融合 override 和模型版本需要匹配。参考、量化和多模态配方使用 CP=1。
+文本配方根据布局和压缩比设置 `AlignedTextProcessor.Config.per_doc_alignment`，多模态 CPT 加载器设置 `DeepSeekVisionProcessor.Config.per_doc_alignment`（含 packing）。手动设置该字段时，取表中对应值的整数倍。融合 override 和模型版本需要匹配。参考、量化配方使用 CP=1；V4.1 多模态 eager 配方同样支持逐文档 CP（含 Engram），也需要 AscendC sparse attention 和 lightning_indexer override。
 
 | 1M 文本配方 | 默认 CP | 默认每篇文档对齐 |
 | --- | --- | --- |
@@ -41,10 +41,15 @@ config.override.imports += [
 - 各 `Compressor` 通过 all-to-all 恢复自己的连续输入区间。V4 的 ratio-4 压缩器额外交换前一个四 token 块用于重叠池化，并丢弃该块对应的压缩输出。
 - 压缩 KV 和 indexer key 通过 `cp_all_gather_tensors` 收集。默认使用 FP32 执行反向的 reduce-scatter。
 - AscendC 后端直接根据本 rank 的 `q`、`swa_k` 和 `cmp_k` frame 构建 AI_CPU 记录。arch22 使用 `A3KeyWorkaround` 压实 key。
+- vision encoder 和 aligner 保持 CP-invariant（每个 CP rank 编码完整图像，FSDP 只分 `dp_shard`）；aligner 输出处的 CP I→R 边界在 backward 把各 rank 的 token 梯度 all-reduce 求和。
 
 ## 双卡集成用例
 
-`deepseek_cp` 套件包含 V4 和 V4.1 的 CP=2 连续切分用例，各执行两步。`check_loss=False` 表示用例检查训练流程能否完成。HeadTail 的置换和 frame 由 CPU 单测覆盖。
+`deepseek_cp` 套件包含 V4、V4.1 文本和 V4.1 多模态（`dsv41_multimodal_cp2_chunk`，`num_packing_bins=4`）的 CP=2 连续切分用例，各执行两步。`check_loss=False` 表示用例检查训练流程能否完成。HeadTail 的置换和 frame 由既有 CPU 单测覆盖；多模态 CP 的 document 切分（含 Engram token history 与 image 索引）、Engram image-mask history 和 vision aligner 的 CP I→R 梯度边界由新增 CPU 单测覆盖。
+
+A5（8×Ascend950DT_9582，单卡 92GB HBM）上以 4 层 Flash 形状多模态配方（24 experts、小规模 Engram、`seq_len=512`、`num_packing_bins=4`、确定性模式、共享 seed checkpoint）做 CP=1（1 卡）与 CP=2（2 卡）对照：step-1 `loss` 一致（11.73390），`grad_norm` 相对差 5.2e-5；step-2 `loss` 相对差 6.1e-5、`grad_norm` 相对差 3.2e-4；100 步 `loss` 的 MEAN_AE 0.0021、MAX_RE 0.0022、MEAN_RE 3.7e-4。step-1 逐层探针中 4 层 attention/FFN/router 与 aligner 输出逐元素一致。当前多模态 CP 路径的默认 FullAC 重计算依赖 PTA 的 placeholder storage 支持；运行环境暂不支持时需在配方中关闭 activation remat。
+
+packing 模式下 `seq_len=16384`（CP=2 每 rank 8192 token、首批 54 篇文档）的 100 步对照同样满足数值近似阈值：`loss` 的 MEAN_AE 4.7e-4、MAX_RE 3.7e-4、MEAN_RE 1.0e-4，`grad_norm` 的 MEAN_AE 8.1e-3、MAX_RE 3.9e-3、MEAN_RE 9.3e-4；router top-k/scores、vision encoder、aligner 与 final hidden 探针在 CP=1 与 CP=2 间逐元素一致。CP=1 单卡峰值显存约 87.3 GiB（接近单卡 92GB HBM 上限），CP=2 单卡约 58.6 GiB。
 
 ```bash
 python -m tests.integration_tests.run_tests ./test_reports/deepseek-cp \

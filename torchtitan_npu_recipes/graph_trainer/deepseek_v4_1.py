@@ -19,6 +19,7 @@ from torchtitan.trainer import Trainer
 from torchtitan_npu.extensions.compile.lm_head_grad_reuse import reuse_lm_head_grad_buffer_pass
 from torchtitan_npu.models.deepseek_v4_1 import EngramArgs
 from torchtitan_npu.models.deepseek_v4_1.model import (
+    DeepSeekV41MultimodalModel,
     GraphTrainerDeepSeekV41Model,
     GraphTrainerDeepSeekV41MultimodalModel,
 )
@@ -59,6 +60,8 @@ def _make_graph_trainer_config(
             _V41DocumentCPModel,
         )
 
+        if isinstance(base.model, DeepSeekV41MultimodalModel.Config):
+            raise NotImplementedError("DeepSeek-V4.1 GraphTrainer does not support multimodal context parallelism.")
         if not isinstance(base.model, _V41DocumentCPModel.Config):
             raise ValueError(
                 "DeepSeek-V4.1 GraphTrainer CP requires configure_context_parallel before graph conversion."

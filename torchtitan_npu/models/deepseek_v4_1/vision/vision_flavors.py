@@ -26,6 +26,7 @@ from .rope import VisionRoPE
 from .vision_block import DeepSeekVisionAttention, DeepSeekVisionTransformerBlock
 from .vision_encoder import DeepSeekVisionAligner, DeepSeekVisionEncoder
 from .vision_sharding import (
+    vision_aligner_sharding_config,
     vision_attention_positions_sharding_config,
     vision_encoder_sharding_config,
     vision_fused_colwise_sharding_config,
@@ -145,4 +146,5 @@ def vision_aligner_config(*, vision_dim: int, text_dim: int, downsample_ratio: i
             bias=True,
             sharding_config=vision_rowwise_sharding_config(),
         ),
+        sharding_config=vision_aligner_sharding_config(),
     )
