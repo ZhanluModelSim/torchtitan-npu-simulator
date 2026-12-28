@@ -25,13 +25,35 @@ The pooling is a softmax-gated sum over each group; the norm and the rope are th
 modules the config builds, with the rope's prefix width set by the site.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.protocols.module import Module
+
+
+class CompressorImplementation(Module):
+    """Parameterless projection/pooling backend; weights remain on Compressor.
+
+    Norm and RoPE are sibling configs, so replacing this leaf does not claim
+    either post-processing module. The reference calls the projection modules
+    themselves to preserve their forward behavior and hooks.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Module.Config):
+        pass
+
+    def __init__(self, config: Config):
+        super().__init__()
+
+    def forward(self, hidden, wkv, wgate, ratio):
+        keys = wkv(hidden).unflatten(1, (-1, ratio))
+        scores = wgate(hidden).unflatten(1, (-1, ratio))
+        pooled = (keys.float() * scores.float().softmax(dim=2)).sum(dim=2)
+        return pooled.to(hidden.dtype)
 
 
 class Compressor(Module):
@@ -52,6 +74,7 @@ class Compressor(Module):
         # Gate of the softmax pooling; only used when ``compress_ratio > 1``.
         wgate: Linear.Config | None = None
         norm: RMSNorm.Config | None = None
+        implementation: CompressorImplementation.Config = field(default_factory=CompressorImplementation.Config)
 
     def __init__(self, config: Config):
         super().__init__()
@@ -67,6 +90,7 @@ class Compressor(Module):
             if config.wgate is None:
                 raise ValueError("A Compressor with compress_ratio > 1 requires a wgate config.")
             self.wgate = config.wgate.build()
+            self.implementation = config.implementation.build()
         self.norm = config.norm.build()
         self.rope = config.rope.build()
 
@@ -109,21 +133,17 @@ class Compressor(Module):
             raise ValueError(f"token count ({seqlen}) must be divisible by compress_ratio ({ratio})")
 
         if ratio == 1:
-            latent_BLD = self.norm(self.wkv(x_BLD))
+            latent_bld = self.norm(self.wkv(x_BLD))
         else:
-            # The softmax pooling runs in fp32; the projection itself stays in the model
-            # dtype, as every other projection in the model does.
-            kv_BLrD = self.wkv(x_BLD).unflatten(1, (-1, ratio))
-            gate_BLrD = self.wgate(x_BLD).unflatten(1, (-1, ratio))  # pyrefly: ignore [not-callable]
-            pooled_BLD = (kv_BLrD.float() * gate_BLrD.float().softmax(dim=2)).sum(dim=2)
-            latent_BLD = self.norm(pooled_BLD.to(x_BLD.dtype))
+            pooled_bld = self.implementation(x_BLD, self.wkv, self.wgate, ratio)
+            latent_bld = self.norm(pooled_bld)
 
         # Entry j stands for the group starting at token j * R, so it rotates at that
         # token's position; the packed positions reset per document, so the stride
         # selects each group's first token.  The latent is one rank-2 head; the rope
         # rotates rank-3 [B, N, 1, H].
-        rotated_BLD = self.rope(latent_BLD.unsqueeze(2), positions=positions_BL[..., ::ratio]).squeeze(2)
-        return self._post_rotate_main_kv(rotated_BLD), latent_BLD
+        rotated_bld = self.rope(latent_bld.unsqueeze(2), positions=positions_BL[..., ::ratio]).squeeze(2)
+        return self._post_rotate_main_kv(rotated_bld), latent_bld
 
     def _post_rotate_main_kv(self, main_kv: torch.Tensor) -> torch.Tensor:
         """Post-process a source layer's rotated main KV before any CP gather."""

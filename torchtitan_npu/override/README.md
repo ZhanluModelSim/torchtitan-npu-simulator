@@ -115,6 +115,9 @@ torchtitan_npu/override/
 ```text
 torchtitan_npu/override/deepseek_v4_1/
 ├── chat_dataloader.py
+├── compressor/
+│   ├── __init__.py
+│   └── ascendc.py
 ├── engram/
 │   ├── __init__.py
 │   ├── ascendc.py
@@ -488,12 +491,25 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `vision_attn.asc` | `VisionInnerAttention.Config`（精确匹配） | `AscVisionInnerAttention.Config` | Ascend 950 ViT 注意力（`cann_ops_transformer.flash_attn`，全层共享一份 `flash_attn_metadata`） |
 | `chat_dataloader.sft` | `AlignedHuggingfaceDataloader.Config`（`fqns=["dataloader"]`，精确匹配） | `DeepSeekV41ChatDataLoader.Config` | 纯文本 SFT，复用 CPT packing 和文档对齐；`--dataloader.dataset-path` 指向 JSON/JSONL/Parquet |
 | `vision_language_dataloader.sft` | `DeepSeekV41DataLoader.Config`（`fqns=["dataloader"]`） | V4.1 结构化多模态 SFT dataloader | 数据行不覆盖 `thinking_mode` 等策略字段 |
+| `compressor.asc` | `CompressorImplementation.Config`（精确匹配） | `AscV41CompressorImplementation.Config` | 使用 CANN `compressor_v2` 完成压缩比 2 的投影、池化及反向计算 |
 
 ```text
+torchtitan_npu.override.deepseek_v4_1.compressor.asc
 torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc
 torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc
 torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn
 ```
+
+将 `torchtitan_npu.override.deepseek_v4_1.compressor.asc` 加入 `override.imports` 可启用融合池化。
+默认使用 PyTorch 实现。仅压缩比为 2 的源层调用融合算子，压缩比 1 的直接投影和非源层的 KV 复用保持原逻辑。
+Norm 和 RoPE 仍由各自的配置决定。训练环境需提供带 autograd 的 `cann_ops_transformer.ops.attention.compressor.compressor_v2`。
+
+- 输入为本地 BF16 张量 `[B, L, H]`，B 为正数，L 为正偶数，H 在 1024 到 10240 之间且为 512 的倍数。
+  两组权重均为同设备 BF16 张量 `[D, H]`，D 为 128 或 512。宽度 512、头维 64 的 debug 模型不适用。
+- 仅支持无偏置的普通 `Linear`。融合路径直接读取 `wkv.weight` 和 `wgate.weight`，不会执行投影模块的
+  `forward` 或其 hooks，不能用于依赖这些 hooks 的实现、LoRA 或量化投影替换。
+- 使用 `spmd_types` 和 TP=1。融合路径不接受 DTensor（包括全复制布局），即使 TP=1 也不能配合
+  `full_dtensor` 使用。需要该后端时移除 `compressor.asc`，保留默认实现。
 
 `tilelang.tilelang_hc_pre` 与 `tilelang.tilelang_hc_post` 分别替换 `HcPre.Config` 与 `HcPost.Config`。
 同节点互斥关系：pre 侧 `tilelang_hc_pre` 与 `mhc.asc_sinkhorn` / `mhc.asc_hc_premix` 三者互斥；post 侧

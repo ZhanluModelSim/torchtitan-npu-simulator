@@ -223,9 +223,18 @@ _FUSED_ATTENTION_OVERRIDES = (
 )
 
 
-def _requested_fused_attention(override) -> tuple[bool, bool]:
-    """``(fused core, fused selector)``, as the run's overrides request them."""
-    requested = {entry if isinstance(entry, str) else entry[0] for entry in override.imports or ()}
+def _check_compressor_backend(requested: set[str], parallelism) -> None:
+    if (
+        "torchtitan_npu.override.deepseek_v4_1.compressor.asc" in requested
+        and parallelism.spmd_backend == "full_dtensor"
+    ):
+        raise ValueError(
+            "DeepSeek V4.1 compressor.asc requires local tensors. full_dtensor can pass DTensors even at TP=1. "
+            "Use spmd_types or disable the compressor.asc override."
+        )
+
+
+def _requested_fused_attention(requested: set[str]) -> tuple[bool, bool]:
     core, selector = _FUSED_ATTENTION_OVERRIDES
     return core in requested, selector in requested
 
@@ -304,7 +313,9 @@ class DeepSeekV41Model(Decoder):
             # compile (aot_eager / inductor) is supported: the cross-layer
             # state is threaded explicitly and the sparse core is the
             # traceable gather_attn reference implementation.
-            fused_core, fused_selector = _requested_fused_attention(config.override)
+            requested = {entry if isinstance(entry, str) else entry[0] for entry in config.override.imports or ()}
+            _check_compressor_backend(requested, parallelism)
+            fused_core, fused_selector = _requested_fused_attention(requested)
             _check_indexer_teacher_pair(fused_core, fused_selector)
             self._check_batch_size_contract(config, parallelism, fused_core)
             self._check_context_parallel(parallelism.context_parallel_degree, fused_core, fused_selector)
