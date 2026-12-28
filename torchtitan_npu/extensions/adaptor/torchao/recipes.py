@@ -28,7 +28,7 @@ from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuan
 from torchtitan.config import derive
 from torchtitan.config.transform.quantization import QuantizationConverter
 
-from .filters import ConfigFilterFn, _match_fqn_suffix, _replace_config
+from .filters import ConfigFilterFn, _match_fqn_suffix, _override_kwargs, _replace_config
 from .logging_utils import GroupedConverterLogger
 from .param_swaps import _is_prequantizing_block_mx, _param_swap_without_prequantize
 
@@ -307,39 +307,68 @@ class NpuQuantizeConverter(QuantizationConverter):
 
 
 class NpuAllToAllQuantizeConverter(QuantizationConverter):
-    """Replace only the EP dispatcher; routed experts keep their own quantizer.
-
-    The wire format is the experts' activation quantizer, so this converter runs
-    after the recipe has quantized ``w13``/``w2``. Select the MXFP8 dispatcher
-    for the model's existing Standard AllToAll or DeepEP backend.
-    """
+    """Select the EP dispatcher for MXFP8 token communication."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(QuantizationConverter.Config):
-        pass
+        # The trainer applies overrides after quantization conversion. Keep the
+        # pending override list as selection context; the dispatcher owner is
+        # still the source of truth once overrides have already been applied.
+        override_config: Annotated[object | None, tyro.conf.Suppress] = None
 
     def __init__(self, config: Config) -> None:
         self.config = config
 
-    @staticmethod
-    def _resolve_dispatcher_factory(routed_config, fqn):
+    def _resolve_dispatcher_factory(self, routed_config, fqn):
         from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher, DeepEPTokenDispatcher
 
         dispatcher_config = routed_config.token_dispatcher
+        pending_moonep = (
+            _override_kwargs(
+                self.config.override_config,
+                "torchtitan_npu.override.common.token_dispatcher.asc_moonep",
+            )
+            is not None
+        )
+        if pending_moonep:
+            if not isinstance(dispatcher_config, DeepEPTokenDispatcher.Config):
+                raise ValueError(f"{fqn}.token_dispatcher: MoonEP requires DeepEPTokenDispatcher.Config")
+            from .moonep_token_dispatcher import resolve_moonep_dispatcher_factory
+
+            return DeepEPTokenDispatcher.Config, resolve_moonep_dispatcher_factory(routed_config), True
         if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config):
             from .token_dispatcher import resolve_mxfp8_deepep_dispatcher_factory
 
-            return DeepEPTokenDispatcher.Config, resolve_mxfp8_deepep_dispatcher_factory(routed_config)
+            return DeepEPTokenDispatcher.Config, resolve_mxfp8_deepep_dispatcher_factory(routed_config), False
         if isinstance(dispatcher_config, AllToAllTokenDispatcher.Config):
             from .standard_token_dispatcher import resolve_mxfp8_alltoall_dispatcher_factory
 
-            return AllToAllTokenDispatcher.Config, resolve_mxfp8_alltoall_dispatcher_factory(routed_config)
+            return AllToAllTokenDispatcher.Config, resolve_mxfp8_alltoall_dispatcher_factory(routed_config), False
         raise ValueError(
             f"MXFP8 communication does not support {type(dispatcher_config).__qualname__} at {fqn}.token_dispatcher"
         )
 
-    @staticmethod
-    def _expert_activation_config(param_swap: ParamSwapConfig | None, path: str) -> MXQuantizeConfig:
+    def _expert_activation_config(
+        self, param_swap: ParamSwapConfig | None, path: str, *, moonep: bool
+    ) -> MXQuantizeConfig | None:
+        if moonep:
+            if not isinstance(param_swap, ParamSwapConfig):
+                raise ValueError(f"{path}: MoonEP requires quantized expert weights from the compute recipe")
+            weight = param_swap.weight_config
+            if (
+                type(weight) not in (MXQuantizeConfig, BlockMXQuantizeConfig)
+                or weight.elem_dtype is not torch.float8_e4m3fn
+                or weight.block_size != 32
+            ):
+                raise ValueError(f"{path}: MoonEP requires E4M3 MX or BlockMX weights with block_size=32")
+            activation = param_swap.activation_config
+            if (
+                not isinstance(activation, MXQuantizeConfig)
+                or activation.elem_dtype is not torch.float8_e4m3fn
+                or activation.block_size != 32
+            ):
+                raise ValueError(f"{path}: MoonEP requires E4M3 MX activations with block_size=32")
+            return activation
         if not isinstance(param_swap, ParamSwapConfig) or not isinstance(
             param_swap.weight_config, BlockMXQuantizeConfig
         ):
@@ -354,10 +383,10 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
 
         routed_configs = list(model_config.traverse(RoutedExperts.Config))
         if not routed_configs:
-            raise ValueError("all_to_all_quant_format='mxfp8' requires RoutedExperts nodes")
+            raise ValueError("EP communication conversion requires RoutedExperts nodes")
 
         first_fqn, first_routed_config, _, _ = routed_configs[0]
-        dispatcher_family, dispatcher_factory = self._resolve_dispatcher_factory(
+        dispatcher_family, dispatcher_factory, moonep = self._resolve_dispatcher_factory(
             first_routed_config, f"model.{first_fqn}" if first_fqn else "model"
         )
         replacements = []
@@ -366,7 +395,7 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
             dispatcher_config = routed_config.token_dispatcher
             if not isinstance(dispatcher_config, dispatcher_family):
                 raise ValueError(
-                    "MXFP8 communication requires one dispatcher family per model; "
+                    "EP communication requires one dispatcher family per model; "
                     f"{expert_path}.token_dispatcher is {type(dispatcher_config).__qualname__}, "
                     f"expected {dispatcher_family.__qualname__}"
                 )
@@ -377,12 +406,14 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
 
             w13_swap = getattr(routed_config.w13, "_torchao_npu_config", None)
             w2_swap = getattr(routed_config.w2, "_torchao_npu_config", None)
-            activation_config = self._expert_activation_config(w13_swap, f"{expert_path}.w13")
+            activation_config = self._expert_activation_config(w13_swap, f"{expert_path}.w13", moonep=moonep)
             if w2_swap is not w13_swap:
-                w2_activation_config = self._expert_activation_config(w2_swap, f"{expert_path}.w2")
+                w2_activation_config = self._expert_activation_config(w2_swap, f"{expert_path}.w2", moonep=moonep)
                 # Dataclass equality excludes rounding and the scale algorithm.
                 if w2_activation_config is not activation_config and (
-                    w2_activation_config != activation_config
+                    w2_activation_config is None
+                    or activation_config is None
+                    or w2_activation_config != activation_config
                     or w2_activation_config.round_mode != activation_config.round_mode
                     or w2_activation_config.scale_alg != activation_config.scale_alg
                 ):
@@ -407,7 +438,7 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
             )
 
         replacement_logger.flush()
-        logger.info("Installed torchao-npu MXFP8 communication on %d dispatcher node(s)", len(replacements))
+        logger.info("Installed torchao-npu MXFP8 MoonEP/EP communication on %d dispatcher node(s)", len(replacements))
         return model_config
 
 

@@ -34,10 +34,53 @@ from torchao_npu.quantized_tensors import BlockMXTensor, DualAxisMXTensor, Group
 from torchao_npu.quantized_tensors.base_quantized_tensor import BaseQuantizedTensor
 
 __all__ = [
+    "prepare_block_mx_weight",
     "to_block_mx_then_bmm",
     "to_block_mx_then_grouped_mm",
     "to_block_mx_then_mm",
 ]
+
+
+def prepare_block_mx_weight(
+    weight: torch.Tensor,
+    config_a: MXQuantizeConfig,
+    config_b: BlockMXQuantizeConfig,
+    axis: int,
+) -> BlockMXTensor:
+    """Prepare a shared BlockMX weight from a master or pre-quantized tensor."""
+    if isinstance(weight, MXTensor):
+        assert config_b.mxfp4_fake_quantize_config == weight.quant_config, (
+            "The quantization configuration of the pre-quantized ``weight`` is not consistent with "
+            f"``config_b.mxfp4_fake_quantize_config``, {weight.quant_config=}, "
+            f"{config_b.mxfp4_fake_quantize_config=}"
+        )
+
+        if weight.act_quant_config is not None:
+            assert weight.act_quant_config == config_a, (
+                "The activation quantization configuration of the pre-quantized ``weight`` is not consistent with "
+                f"that of the wrapper tensor, ``weight.act_quant_config`` is {weight.act_quant_config}, that of the "
+                f"wrapper tensor is {config_a}."
+            )
+
+        weight = weight.to_block_mx(config_b)
+
+    if isinstance(weight, BlockMXTensor):
+        assert weight.quant_config is config_b, (
+            "The quantization configuration of the pre-quantized ``weight`` is not consistent with ``config_b``, "
+            f"``weight.quant_config`` is {weight.quant_config}, "
+            f"``config_b`` is {config_b}."
+        )
+
+        if weight.act_quant_config is not None:
+            assert weight.act_quant_config == config_a, (
+                "The activation quantization configuration of the pre-quantized ``weight`` is not consistent with "
+                f"that of the wrapper tensor, ``weight.act_quant_config`` is {weight.act_quant_config}, that of the "
+                f"wrapper tensor is {config_a}."
+            )
+
+        return weight
+
+    return BlockMXTensor.from_hp(weight, config_b, axis, config_a)
 
 
 def _maybe_quantize_weight_operand(
@@ -68,42 +111,8 @@ def _maybe_quantize_weight_operand(
             (the nested MXFP4 config for an ``MXTensor``), or an ``act_quant_config``
             that is neither ``None`` nor ``config_A``.
     """
-    if isinstance(B, MXTensor):
-        assert config_B.mxfp4_fake_quantize_config == B.quant_config, (
-            "The quantization configuration of the pre-quantized ``B`` is not consistent with "
-            f"``config_B.mxfp4_fake_quantize_config``, {B.quant_config=}, "
-            f"{config_B.mxfp4_fake_quantize_config=}"
-        )
-
-        if B.act_quant_config is not None:
-            assert B.act_quant_config == config_A, (
-                "The activation quantization configuration of the pre-quantized ``B`` is not consistent with "
-                f"that of the wrapper tensor, ``B.act_quant_config`` is {B.act_quant_config}, that of the "
-                f"wrapper tensor is {config_A}."
-            )
-
-        B = B.to_block_mx(config_B)
-
-    if isinstance(B, BlockMXTensor):
-        assert B.quant_config is config_B, (
-            "The quantization configuration of the pre-quantized ``B`` is not consistent with ``config_B``, "
-            f"``B.quant_config`` is {B.quant_config}, "
-            f"``config_B`` is {config_B}."
-        )
-
-        if B.act_quant_config is not None:
-            assert B.act_quant_config == config_A, (
-                "The activation quantization configuration of the pre-quantized ``B`` is not consistent with "
-                f"that of the wrapper tensor. ``B.act_quant_config`` is {B.act_quant_config}, that of the "
-                f"wrapper tensor is {config_A}."
-            )
-
-        quantized_B = B
-
-    else:
-        quantized_B = BlockMXTensor.from_hp(B, config_B, axis, config_A)
-
-    return quantized_B.to_mx_tensor(-2), quantized_B.to_mx_tensor(-1)
+    quantized_weight = prepare_block_mx_weight(B, config_A, config_B, axis)
+    return quantized_weight.to_mx_tensor(-2), quantized_weight.to_mx_tensor(-1)
 
 
 def _maybe_quantize_operands_then_save_for_backward(

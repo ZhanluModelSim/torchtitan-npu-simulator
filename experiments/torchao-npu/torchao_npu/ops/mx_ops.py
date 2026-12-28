@@ -427,6 +427,25 @@ def to_mx_then_mm(
     return _MXQuantMM.apply(A, B, config_A, config_B)
 
 
+def _grouped_mx_rows(tensor: torch.Tensor, config: MXQuantizeConfig, *, name: str) -> MXTensor:
+    """Reuse a matching row-wise activation or gradient received from the dispatcher."""
+    if isinstance(tensor, MXTensor):
+        if not _same_mx_quant_config(tensor.quant_config, config):
+            raise ValueError(
+                f"The quantization configuration of the pre-quantized ``{name}`` is not consistent with ``config_A``, "
+                f"``{name}.quant_config`` is {tensor.quant_config}, ``config_A`` is {config}."
+            )
+        if tensor.quant_axis != tensor.ndim - 1:
+            raise ValueError(
+                f"The pre-quantized ``MXTensor`` ``{name}`` must be quantized along its last dim, "
+                f"got quant_axis={tensor.quant_axis} for a {tensor.ndim}D tensor."
+            )
+        return tensor
+    if isinstance(tensor, BaseQuantizedTensor):
+        raise TypeError(f"{name} must be a high precision tensor or an MXTensor, got {type(tensor).__name__}.")
+    return MXTensor.from_hp(tensor, config, axis=-1)
+
+
 def _maybe_quantize_gmm_operands_then_save_for_backward(
     ctx,
     a: torch.Tensor,
@@ -464,31 +483,9 @@ def _maybe_quantize_gmm_operands_then_save_for_backward(
             ``DualAxisMXTensor``, whose stored forms cannot provide the group-aware
             wgrad form.
     """
-    if isinstance(a, MXTensor):
-        if not _same_mx_quant_config(a.quant_config, config_a):
-            raise ValueError(
-                "The quantization configuration of the pre-quantized ``A`` is not consistent with ``config_A``, "
-                f"``A.quant_config`` is {a.quant_config}, "
-                f"``config_A`` is {config_a}."
-            )
-        if a.quant_axis != a.ndim - 1:
-            raise ValueError(
-                "The pre-quantized ``MXTensor`` ``A`` must be quantized along its last dim, "
-                f"got quant_axis={a.quant_axis} for a {a.ndim}D tensor."
-            )
-        forward_a = a
-        backward_a = a
-
-    elif not isinstance(a, BaseQuantizedTensor):
-        # A's contracting-dim form, for the forward grouped matmul.
-        forward_a = MXTensor.from_hp(a, config_a, axis=-1)
-
-        # A's M-dim form, for the wgrad: a grouped quant with zero-boundary padding.
-        # A [M, K] → A_s2 (M-dim scale) [M//64 + E, K, 2]
-        backward_a = GroupedMXTensor.from_hp(a, offs, config_a)
-
-    else:
-        raise TypeError(f"A must be a high precision tensor or an MXTensor, got {type(a).__name__}.")
+    forward_a = _grouped_mx_rows(a, config_a, name="A")
+    # Defer the group-aware M-dim quantization of received rows until wgrad.
+    backward_a = a if isinstance(a, MXTensor) else GroupedMXTensor.from_hp(a, offs, config_a)
 
     forward_b, backward_b = _maybe_quantize_weight_operand(b, config_b)
 
@@ -560,7 +557,8 @@ class _MXQuantGroupedMM(torch.autograd.Function):
 
 
     Backward (``dY = grad_output``):
-        - dY is quantized using A's config.
+        - A matching last-axis MXTensor dY is reused for dgrad. Only wgrad
+          needs a new group-aware quantization of its dequantized values.
         - dgrad ``dA = dY @ B^T`` (contract over N)
         - wgrad ``dB = A^T @ dY`` (contract over M, ``group_type=2``).
         - All multiplications are done in low precision.
@@ -595,13 +593,11 @@ class _MXQuantGroupedMM(torch.autograd.Function):
 
         grouped_mx_a, mx_b, offs = _retrieve_gmm_backward_operands_and_maybe_requantize(ctx)
 
-        # dY is quantized with A's config, providing both GEMMs' operands below: the
-        # N-dim form for the dgrad, the group-aware M-dim form for the wgrad.
-        # dY [M, N] → dY_s1 (N-dim scale) [M, ceil(ceil(N/32)/2), 2]
-        mx_dy = MXTensor.from_hp(dY, grouped_mx_a.quant_config, axis=-1)
-
-        # dY [M, N] → dY_s2 (M-dim scale) [M//64 + E, N, 2]
-        grouped_mx_dy = GroupedMXTensor.from_hp(dY, offs, grouped_mx_a.quant_config)
+        # Inverse combine can supply the N-dim form directly. Only the M-dim
+        # form depends on the expert boundaries.
+        mx_dy = _grouped_mx_rows(dY, grouped_mx_a.quant_config, name="dY")
+        logical_dy = dY.dequantize() if isinstance(dY, MXTensor) else dY
+        grouped_mx_dy = GroupedMXTensor.from_hp(logical_dy, offs, grouped_mx_a.quant_config)
 
         # dgrad: dA = dY @ B^T (group_type=0, contract over N)
         # - dY's N-dim form against the saved B form transposed.

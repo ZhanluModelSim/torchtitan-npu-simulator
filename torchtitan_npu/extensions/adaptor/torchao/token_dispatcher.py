@@ -78,6 +78,7 @@ class _MXFP8DeepEPDispatch(torch.autograd.Function):
         ctx.save_for_backward(topk_idx)
         ctx.handle, ctx.buffer = handle, buffer
         ctx.input_dtype, ctx.hidden = activation.dtype, activation.shape[1]
+        ctx.block_size = quant_config.block_size
         ctx.set_materialize_grads(False)
         ctx.mark_non_differentiable(counts)
         routed = wire_tensor(
@@ -99,7 +100,7 @@ class _MXFP8DeepEPDispatch(torch.autograd.Function):
         if grad_routed is None:
             grad_routed = grad_scores.new_zeros((grad_scores.numel(), ctx.hidden), dtype=ctx.input_dtype)
         else:
-            grad_routed = dequantize_if_mxfp8(grad_routed)
+            grad_routed = dequantize_if_mxfp8(grad_routed, ctx.block_size)
         if grad_scores is None:
             grad_scores = grad_routed.new_empty((0,), dtype=torch.float32)
         (topk_idx,) = ctx.saved_tensors
@@ -129,7 +130,7 @@ class _MXFP8DeepEPCombine(torch.autograd.Function):
     def forward(  # pyrefly: ignore [bad-override]
         ctx, activation, num_permuted_tokens_src, handle, num_tokens, buffer, quant_config
     ):
-        activation = dequantize_if_mxfp8(activation)
+        activation = dequantize_if_mxfp8(activation, quant_config.block_size)
         ctx.handle, ctx.buffer, ctx.quant_config = handle, buffer, quant_config
         # Only the dispatch-produced row count is needed in compiled backward.
         # Score multiplication and its saved tensors belong to the caller's graph.

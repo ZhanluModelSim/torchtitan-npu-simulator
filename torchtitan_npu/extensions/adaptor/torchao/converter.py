@@ -56,6 +56,7 @@ from .configs.deepseek_v4 import (  # noqa: F401  (re-exported for tests)
 from .filters import (  # noqa: F401
     ConfigFilterFn,
     _match_fqn_suffix,
+    _override_kwargs,
     _replace_config,
     any_config_filter,
     match_config_fqn_glob,
@@ -188,8 +189,13 @@ def apply_quantization_converter(
         override_config=override_config,
     )
     if quantization_config.all_to_all_quant_format == "mxfp8":
-        # Communication uses the quantizers installed by the expert compute recipe.
-        converter_configs = [*converter_configs, NpuAllToAllQuantizeConverter.Config()]
+        # MXFP8 communication specializes both token exchange and MoonEP weight prefetch.
+        converter_configs = [
+            *converter_configs,
+            NpuAllToAllQuantizeConverter.Config(
+                override_config=override_config,
+            ),
+        ]
     validate_converter_compatibility(list(converter_configs))
 
     built_converters: list[object] = []

@@ -8,6 +8,7 @@
 from dataclasses import fields
 
 import torch
+from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
 from torchao_npu import normalize_dim
@@ -218,6 +219,19 @@ class BlockMXTensor(BaseQuantizedTensor):
 
         return self.to_mx_tensor(quant_axis).dequantize(output_dtype)
 
+    @staticmethod
+    def recover_scale2(scale1: torch.Tensor, cols: int, block_size: int = 32) -> torch.Tensor:
+        """Repack the shared tile exponents for the other axis, including partial tiles."""
+        rows = scale1.shape[-3]
+        row_blocks = (rows + block_size - 1) // block_size
+        tiles = scale1[..., ::block_size, :, :].flatten(-2)
+        columns = torch.arange(cols, device=scale1.device) // block_size
+        expanded = tiles.index_select(-1, columns)
+        scale2 = scale1.new_zeros((*scale1.shape[:-3], (row_blocks + 1) // 2, cols, 2))
+        scale2[..., 0] = expanded[..., 0::2, :]
+        scale2[..., : row_blocks // 2, :, 1] = expanded[..., 1::2, :]
+        return scale2
+
     def to_mx_tensor(self, quant_axis: int) -> MXTensor:
         """Convert to the single-axis :class:`~torchao_npu.quantized_tensors.mx_tensor.MXTensor`
         quantized along ``quant_axis``.
@@ -266,6 +280,11 @@ class BlockMXTensor(BaseQuantizedTensor):
 
 
 implements = BlockMXTensor.implements
+
+
+@implements(torch.ops.torchao_npu.mxfp8_dequantize_tensor.default)  # pyrefly: ignore [missing-attribute]
+def _(func, types, args, kwargs):
+    return args[0].dequantize()
 
 
 def _permute(x: BlockMXTensor, perm: list[int]) -> BlockMXTensor:
@@ -364,6 +383,8 @@ def _view(func, x: BlockMXTensor, new_shape: tuple[int, ...]) -> BlockMXTensor:
         ValueError: If an unsupported re-shape is requested.
     """
     src_shape = x.shape
+    if statically_known_true(sym_eq(new_shape, src_shape)):
+        return x._apply_fn_to_data(lambda tensor: func(tensor, tensor.shape))
     dst_shape = resolve_view_shape(x.numel(), new_shape)
     block_size = x.quant_config.block_size
     packed_block_size = 2 * block_size

@@ -11,7 +11,6 @@ CANN kernels or communication between ranks.
 """
 
 import importlib
-import sys
 import types
 from typing import NamedTuple
 
@@ -43,29 +42,6 @@ def moonep_ops():
         opaque_object.CustomClassBase = custom_class_base
     if not hasattr(opaque_object, "register_custom_class"):
         pytest.skip("PyTorch build lacks the opaque-object registration API")
-
-    # The shared conftest installs a call-recorder fake in place of the real
-    # ``cann_ops_transformer`` package, but it has no ``ops.mc2`` submodule.
-    # Production imports ``EPHandle`` and ``ops.mc2.moonep.Buffer/MoonepPlan``
-    # at module scope, so provide that surface before loading it.
-    cann = sys.modules["cann_ops_transformer"]
-    if not hasattr(cann, "ElasticBuffer"):
-        cann.ElasticBuffer = type("ElasticBuffer", (), {})
-    if not hasattr(cann, "EPHandle"):
-        cann.EPHandle = type("EPHandle", (), {})
-    ops_module = sys.modules["cann_ops_transformer.ops"]
-    mc2 = getattr(ops_module, "mc2", None) or sys.modules.get("cann_ops_transformer.ops.mc2")
-    if mc2 is None:
-        mc2 = types.ModuleType("cann_ops_transformer.ops.mc2")
-        mc2.__path__ = []
-        ops_module.mc2 = mc2
-        sys.modules["cann_ops_transformer.ops.mc2"] = mc2
-    if not hasattr(mc2, "moonep"):
-        moonep_module = types.ModuleType("cann_ops_transformer.ops.mc2.moonep")
-        moonep_module.Buffer = type("Buffer", (), {})
-        moonep_module.MoonepPlan = _FakeMoonepPlan
-        mc2.moonep = moonep_module
-        sys.modules["cann_ops_transformer.ops.mc2.moonep"] = moonep_module
 
     return importlib.import_module("torchtitan_npu.ops.ascendc.moonep")
 
@@ -169,10 +145,13 @@ def test_moonep_ops_register(moonep_ops):
     for name in (
         "moonep_plan",
         "moonep_dispatch",
+        "moonep_dispatch_quantized",
         "moonep_dispatch_backward",
         "moonep_combine",
         "moonep_combine_backward",
+        "moonep_combine_backward_quantized",
         "moonep_prefetch_weight",
+        "moonep_prefetch_weight_quantized",
         "moonep_reduce_grad",
     ):
         assert getattr(torch.ops.torchtitan_npu, name).default is not None
@@ -230,6 +209,35 @@ def test_combine_prefetch_reduce_fake_shapes(moonep_ops):
         home = torch.ops.torchtitan_npu.moonep_reduce_grad(*staged, plan_handle, buffer)
         assert [tuple(t.shape) for t in home] == [w13.shape, w2.shape]
         assert all(t.dtype == torch.bfloat16 for t in (*staged, *home))
+
+
+def test_quantized_fake_preserves_fused_axes_and_one_receive_size(moonep_ops):
+    buffer = moonep_ops.MoonEPBufferHandle(object())
+    plan = moonep_ops.MoonEPPlanHandle()
+    with FakeTensorMode(shape_env=ShapeEnv()):
+        qdata = torch.empty(16, 128, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(16, 4, dtype=torch.uint8)
+        cu = torch.empty(4, dtype=torch.int32)
+        copies = torch.empty(2, 2, dtype=torch.int32)
+        ids = torch.empty(16, 2, dtype=torch.int32)
+        data, scales, scores, handle = moonep_ops.dispatch_quantized(
+            qdata, scale, torch.empty(16, 2), cu, copies, ids, buffer
+        )
+        assert isinstance(handle, moonep_ops.MoonEPDispatchHandle)
+        assert isinstance(data.shape[0], torch.SymInt)
+        assert data.shape[0] == scales.shape[0] == scores.shape[0]
+        assert (data.dtype, scales.dtype, scores.dtype) == (qdata.dtype, scale.dtype, torch.float32)
+        grads = moonep_ops.combine_backward_quantized(qdata, scale, cu, copies, ids, buffer, 7)
+        assert [g.shape for g in grads] == [(7, 128), (7, 4)]
+        payload = (
+            qdata.new_empty(2, 2, 64, 128),
+            scale.new_empty(2, 512),
+            qdata.new_empty(2, 128, 64),
+            scale.new_empty(2, 256),
+        )
+        staged = moonep_ops.prefetch_weight_quantized(*payload, plan, buffer)
+        for source, snapshot in zip(payload, staged, strict=True):
+            assert snapshot.shape == (4, *source.shape[1:]) and snapshot.dtype == source.dtype
 
 
 def test_dispatch_fake_keeps_receive_rows_dynamic(moonep_ops):
@@ -448,38 +456,6 @@ def test_routed_experts_use_fused_replica_weights(moonep_ops, cpu_moonep_kernels
 
 def test_combine_backward_accepts_none_grad(moonep_ops):
     assert moonep_ops._combine_backward(None, None) == (None,) * 8
-
-
-def test_moonep_rejects_quantized_expert_config():
-    from dataclasses import dataclass
-
-    from torchtitan.models.common.linear import GroupedLinear
-
-    from torchtitan_npu.override.common.moonep import MoonEPRoutedExperts
-    from torchtitan_npu.override.common.token_dispatcher import AscMoonEPTokenDispatcher
-
-    @dataclass(kw_only=True, slots=True)
-    class QuantizedGroupedLinearConfig(GroupedLinear.Config):
-        _torchao_npu_config: object | None = None
-
-    config = MoonEPRoutedExperts.Config(
-        w13=QuantizedGroupedLinearConfig(
-            group_size=2,
-            in_features=4,
-            out_features=8,
-            num_linears=2,
-            _torchao_npu_config=object(),
-        ),
-        w2=GroupedLinear.Config(group_size=2, in_features=8, out_features=4),
-        token_dispatcher=AscMoonEPTokenDispatcher.Config(
-            num_experts=2,
-            top_k=1,
-            num_max_tokens_per_rank=2,
-            expert_hidden_dim=8,
-        ),
-    )
-    with pytest.raises(ValueError, match="quantized expert weights"):
-        config.build()
 
 
 def test_moonep_prefetch_rejects_non_bf16_and_quantized_weights(moonep_ops):

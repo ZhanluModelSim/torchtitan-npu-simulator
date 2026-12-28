@@ -179,6 +179,9 @@ def _fake_cann_ops():
     ct.mc2_module = types.ModuleType("cann_ops_transformer.ops.mc2")
     ct.mc2_module.__path__ = []
     ct.mc2_module.mega_moe = ct.mega_moe_module
+    ct.mc2_module.moonep = types.ModuleType("cann_ops_transformer.ops.mc2.moonep")
+    ct.mc2_module.moonep.Buffer = type("Buffer", (), {})
+    ct.mc2_module.moonep.MoonepPlan = types.SimpleNamespace
     ct.ops.mc2 = ct.mc2_module
 
     for fn_name in _FAKE_FUNCTIONS:
@@ -227,6 +230,7 @@ def install():
     sys.modules["cann_ops_transformer"] = recorder
     sys.modules["cann_ops_transformer.ops"] = recorder.ops
     sys.modules["cann_ops_transformer.ops.mc2"] = recorder.mc2_module
+    sys.modules["cann_ops_transformer.ops.mc2.moonep"] = recorder.mc2_module.moonep
     sys.modules["cann_ops_transformer.ops.mc2.mega_moe"] = recorder.mega_moe_module
     sys.modules["cann_ops_transformer.ops.inplace_partial_rotary_mul"] = recorder.inplace_partial_rotary_mul_module
     sys.modules["cann_ops_transformer.ops.mhc_post_backward"] = recorder.mhc_post_backward_module

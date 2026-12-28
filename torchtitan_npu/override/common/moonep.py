@@ -30,9 +30,6 @@ class MoonEPRoutedExperts(RoutedExperts):
         dispatcher = config.token_dispatcher
         if not isinstance(dispatcher, AscMoonEPTokenDispatcher.Config):
             raise ValueError("MoonEPExpertsTransform requires the asc_moonep dispatcher override.")
-        for name in ("w13", "w2"):
-            if getattr(getattr(config, name), "_torchao_npu_config", None) is not None:
-                raise ValueError(f"MoonEP does not support quantized expert weights; {name} is quantized.")
         dispatcher = replace(
             dispatcher,
             hidden_dim=config.w13.in_features,

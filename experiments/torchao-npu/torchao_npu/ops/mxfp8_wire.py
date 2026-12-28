@@ -11,10 +11,7 @@ op is NPU-only and exposes a fake kernel, so a compiled graph keeps the wire
 layout symbolic and an empty sender never reaches the NPU kernel.
 """
 
-__all__ = [
-    "_mxfp8_dequantize_or_empty",
-    "_mxfp8_quantize_or_empty",
-]
+__all__ = ["_mxfp8_dequantize_or_empty", "_mxfp8_quantize_or_empty"]
 
 from collections.abc import Sequence
 
