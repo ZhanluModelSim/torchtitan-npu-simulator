@@ -193,6 +193,7 @@ class AscV4Metadata(DeepSeekV4Metadata):
             cmp_k=cmp_k,
             position_k=metadata.position_k,
             xchg=metadata.xchg,
+            padding_mask=metadata.padding_mask,
             aicpu_metadata=aicpu,
             a3_workaround=workaround,
         )

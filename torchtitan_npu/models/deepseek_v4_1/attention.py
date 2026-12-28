@@ -110,8 +110,8 @@ class CompressedSparseInnerAttention2(Module):
             so the core never folds a boundary set it was handed.  A fused port starts from the
             same row and adds the records only it reads.
             """
-            del padding_mask, max_num_documents, max_context_length
-            return DeepSeekV41Metadata.from_positions(positions, self.compress_ratio)
+            del max_num_documents, max_context_length
+            return DeepSeekV41Metadata.from_positions(positions, self.compress_ratio, padding_mask=padding_mask)
 
     def __init__(self, config: Config):
         super().__init__()
@@ -217,6 +217,7 @@ class CompressedSparseInnerAttention2(Module):
             cu_seqlens_k,
             softmax_scale=self.softmax_scale,
             carrier=out_BLHD,
+            padding_mask=attention_metadata.padding_mask,
         )
 
 

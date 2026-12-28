@@ -52,22 +52,27 @@ def test_packed_images_supervision_and_positions(tokenizer):
     assert len(packed) < len(unpacked)
     actual_captions = []
     for inputs, labels in packed:
-        tokens, positions, types, indices = [
-            inputs[k][0] for k in ("input", "positions", "token_types", "image_feature_indices")
-        ]
+        keys = ("input", "positions", "padding_mask", "token_types", "image_feature_indices")
+        tokens, positions, padding_mask, types, indices = [inputs[k][0] for k in keys]
+        assert padding_mask.dtype == torch.bool
         starts = (tokens == tokenizer.bos_id).nonzero().flatten().tolist()
         ends = (tokens == tokenizer.eos_id).nonzero().flatten().tolist()
         assert len(starts) == len(ends) == inputs["pixel_values"].shape[0]
         assert (types == IMAGE_START).sum() == (types == IMAGE_END).sum() == len(starts)
         assert torch.equal(indices[indices >= 0], torch.arange((indices >= 0).sum()))
         for start, end in zip(starts, ends, strict=True):
-            assert torch.equal(positions[start : end + 1], torch.arange(end - start + 1))
+            doc_end = end + 1
+            assert torch.equal(positions[start:doc_end], torch.arange(doc_end - start))
+            assert (~padding_mask[start:doc_end]).all()
             actual_captions.append(tuple(labels[0, start:end][labels[0, start:end] != -100].tolist()))
             assert labels[0, end] == -100  # no cross-document BOS prediction
         assert (labels[0, :-1][types[1:] >= 0] == -100).all()
         mask = labels[0, :-1] != -100
         assert torch.equal(labels[0, :-1][mask], tokens[1:][mask])
-        assert (labels[0, int(ends[-1]) :] == -100).all()
+        last_end = int(ends[-1])
+        tail_start = last_end + 1
+        assert (labels[0, last_end:] == -100).all()
+        assert padding_mask[tail_start:].all()
     assert sorted(actual_captions) == sorted(unpacked)
 
 
@@ -75,6 +80,8 @@ def test_multi_row_batch_keeps_rows_independent(tokenizer):
     inputs, labels = next(iter(_loader(tokenizer, batch_size=2)))
     assert inputs["input"].shape == (2, 512)
     assert inputs["positions"].shape == (2, 512)
+    assert inputs["padding_mask"].shape == (2, 512)
+    assert inputs["padding_mask"].dtype == torch.bool
     assert inputs["token_types"].shape == (2, 512)
     assert inputs["image_feature_indices"].shape == (2, 512)
     assert labels.shape == (2, 512)
@@ -145,10 +152,13 @@ def test_mm_sample_is_padded_to_the_alignment(tokenizer):
         pytest.skip("no odd-length document in the test tar")
 
     aligned = _process_mm_sample(dict(sample), tokenizer, per_doc_alignment=2)
+    raw_len = int(unaligned["input_ids"].numel())
     # One pad, appended; the real ids are a prefix and the pad is unsupervised.
-    assert int(aligned["input_ids"].numel()) == int(unaligned["input_ids"].numel()) + 1
-    assert aligned["input_ids"][: unaligned["input_ids"].numel()].tolist() == unaligned["input_ids"].tolist()
-    assert (aligned["labels"][unaligned["labels"].numel() :] == -100).all()
+    assert int(aligned["input_ids"].numel()) == raw_len + 1
+    assert aligned["input_ids"][:raw_len].tolist() == unaligned["input_ids"].tolist()
+    assert (aligned["labels"][raw_len:] == -100).all()
+    assert (~aligned["padding_mask"][:raw_len]).all()
+    assert aligned["padding_mask"][raw_len:].all()
     # Positions keep running through the pad, so it stays inside its document.
     assert torch.equal(aligned["positions"], torch.arange(aligned["input_ids"].numel()))
 

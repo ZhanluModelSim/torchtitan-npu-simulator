@@ -42,15 +42,19 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
     ids = torch.tensor([tokenizer.bos_id, *image_ids.tolist(), *caption, tokenizer.eos_id], dtype=torch.long)
     labels = ids.clone()
     labels[: 1 + image_ids.numel()] = -100
+    raw_len = ids.numel()
     # One document is one segment here, so the whole sample is padded at once.  The
     # pad stays inside its own document (positions continue; the next BOS still
     # resets) and is unsupervised, so it only rounds the document up to a whole
     # number of pooling groups.
     ids, labels = pad_segments_to_multiple((ids, labels), multiple=per_doc_alignment)
+    padding_mask = torch.zeros(ids.numel(), dtype=torch.bool)
+    padding_mask[raw_len:] = True
     return {
         "input_ids": ids,
         "labels": labels,
         "positions": torch.arange(ids.numel()),
+        "padding_mask": padding_mask,
         # The upstream packer preserves this ordered list for every document.
         "pixel_values": [(patches, grid)],
     }
@@ -58,6 +62,13 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
 
 class _BufferedSamplePacker(MMSamplePacker):
     """Use upstream packing with bounded admission even without an exact fit."""
+
+    @staticmethod
+    def _merge_samples(samples):
+        merged = MMSamplePacker._merge_samples(samples)
+        if all("padding_mask" in sample for sample in samples):
+            merged["padding_mask"] = torch.cat([sample["padding_mask"] for sample in samples])
+        return merged
 
     def add_sample(self, sample):
         super().add_sample(sample)
@@ -105,11 +116,15 @@ class _V41Collator:
         tokens = torch.nn.functional.pad(ids, (0, pad))
         token_types = torch.nn.functional.pad(types, (0, pad), value=TEXT)
         feature_indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
+        sample_padding_mask = sample.get("padding_mask")
+        if sample_padding_mask is None:
+            sample_padding_mask = torch.zeros(ids.numel(), dtype=torch.bool)
+        padding_mask = torch.nn.functional.pad(sample_padding_mask, (0, pad), value=True)
         # BOS labels are already masked, so shifting a pack never supervises
         # EOS -> the next document's BOS. Padding is a separate document.
         targets = torch.nn.functional.pad(labels[1:], (0, pad + 1), value=-100)
         positions = torch.cat((positions, torch.arange(pad)))
-        return tokens, positions, token_types, feature_indices, targets, images, feature_base
+        return tokens, positions, padding_mask, token_types, feature_indices, targets, images, feature_base
 
     def __call__(self, batch):
         rows = [self._row(sample) for sample in batch]
@@ -117,14 +132,22 @@ class _V41Collator:
         total_features = 0
         for row in rows:
             offsets.append(total_features)
-            total_features += row[6]
-        tokens, positions, token_types, feature_indices, targets = [], [], [], [], []
+            total_features += row[7]
+        tokens, positions, padding_masks, token_types, feature_indices, targets = [], [], [], [], [], []
         all_images = []
-        for offset, (row_tokens, row_positions, row_types, row_indices, row_targets, images, _) in zip(
-            offsets, rows, strict=True
-        ):
+        for offset, (
+            row_tokens,
+            row_positions,
+            row_padding_mask,
+            row_types,
+            row_indices,
+            row_targets,
+            images,
+            _,
+        ) in zip(offsets, rows, strict=True):
             tokens.append(row_tokens)
             positions.append(row_positions)
+            padding_masks.append(row_padding_mask)
             token_types.append(row_types)
             feature_indices.append(torch.where(row_indices >= 0, row_indices + offset, row_indices))
             targets.append(row_targets)
@@ -132,6 +155,7 @@ class _V41Collator:
         return {
             "input": torch.stack(tokens),
             "positions": torch.stack(positions),
+            "padding_mask": torch.stack(padding_masks),
             "token_types": torch.stack(token_types),
             "image_feature_indices": torch.stack(feature_indices),
             "pixel_values": pad_sequence([p for p, _ in all_images], batch_first=True),

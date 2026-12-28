@@ -112,20 +112,25 @@ class CompressedSparseInnerAttention(Module):
             builder's contract refuses context parallel; the fused core's config builds an entry
             whose hook rebuilds it for this rank.
             """
-            del padding_mask, max_num_documents, max_context_length
+            del max_num_documents, max_context_length
             # A document starts where ``positions`` resets to 0; this layer's ratio folds the row
             # into the pool grid its kernels address.  The selector's records are the selector
             # port's business: this builder produces the row's frames only, and a fused selector
             # backend attaches its own records.
-            return DeepSeekV4Metadata.from_positions(positions, self.compress_ratio)
+            return DeepSeekV4Metadata.from_positions(positions, self.compress_ratio, padding_mask=padding_mask)
 
-        def build_aclgraph_metadata(self, positions, *, document_capacity, **_kwargs):
+        def build_aclgraph_metadata(self, positions, *, document_capacity, padding_mask=None, **_kwargs):
             """Build fixed frames only for an enabled ACLGraph pass."""
             if type(self) is not CompressedSparseInnerAttention.Config:
                 raise ValueError(f"ACLGraph fixed frames do not support {type(self).__qualname__}")
             from .aclgraph_metadata import build_v4_metadata as build_fixed_metadata
 
-            return build_fixed_metadata(positions, self.compress_ratio, document_capacity=document_capacity)
+            return build_fixed_metadata(
+                positions,
+                self.compress_ratio,
+                document_capacity=document_capacity,
+                padding_mask=padding_mask,
+            )
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -235,6 +240,7 @@ class CompressedSparseInnerAttention(Module):
             cu_seqlens_k,
             softmax_scale=self.softmax_scale,
             carrier=out_BLHD,
+            padding_mask=attention_metadata.padding_mask,
         )
 
 

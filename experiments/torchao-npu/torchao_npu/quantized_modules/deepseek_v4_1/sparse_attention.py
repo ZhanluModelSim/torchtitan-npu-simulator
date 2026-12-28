@@ -107,6 +107,7 @@ class _SparseMLA(torch.autograd.Function):
             return_softmax_lse=True,
             **options,
         )
+        padding_mask = getattr(attention_metadata, "padding_mask", None)
         ctx.save_for_backward(
             q,
             qdq_swa_k,
@@ -116,6 +117,7 @@ class _SparseMLA(torch.autograd.Function):
             output,
             lse,
             topk_scores,
+            padding_mask,
         )
         ctx.softmax_scale, ctx.ratio, ctx.window_size = softmax_scale, ratio, window_size
         # The loss is attached exactly when the forward carried a teacher edge (see the caller),
@@ -135,7 +137,7 @@ class _SparseMLA(torch.autograd.Function):
         del grad_lse  # the LSE is a teacher signal, never a loss input
         # Nothing but the operand tensors is saved, and ``swa_k`` here is the quantized
         # one -- the backward has to differentiate the same graph the forward built.
-        q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores = ctx.saved_tensors
+        q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores, padding_mask = ctx.saved_tensors
         options = _kernel_options(ctx.attention_metadata, ctx.ratio, ctx.window_size)
         # The gradient side rides the same metadata, so the backward launches nothing either.
         smla_grad_metadata = ctx.attention_metadata.aicpu_metadata.sparse_attn.bwd
@@ -173,7 +175,9 @@ class _SparseMLA(torch.autograd.Function):
         # probability; the objective masks it, scores itself and then scales what the
         # indexer's kernel differentiates.
         p_TK = cmp_softmax_l1_norm.masked_fill(topk_indices < 0, 0.0)
-        teacher_TK = score_and_scale(ctx.aux_loss, p_TK, topk_scores, cmp_softmax_l1_norm)
+        scaled_teacher = score_and_scale(
+            ctx.aux_loss, p_TK, topk_scores, cmp_softmax_l1_norm, padding_mask=padding_mask
+        )
         # One gradient per forward input, in order: (q, swa_k, cmp_k, topk_indices,
         # sinks, attention_metadata, softmax_scale, ratio, window_size, topk_scores,
         # aux_loss).
@@ -187,7 +191,7 @@ class _SparseMLA(torch.autograd.Function):
             None,
             None,
             None,
-            teacher_TK,
+            scaled_teacher,
             None,
         )
 

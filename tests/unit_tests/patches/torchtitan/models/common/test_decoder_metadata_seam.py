@@ -264,6 +264,43 @@ def test_preprocess_inputs_hands_metadata_masks_or_neither():
     assert "attention_masks" not in extra and "attention_metadata" not in extra
 
 
+def test_preprocess_inputs_forwards_and_pops_padding_mask_for_metadata_backends():
+    """Metadata backends consume ``padding_mask`` into ``attention_metadata``; mask backends keep it in kwargs."""
+    seen: list[torch.Tensor | None] = []
+
+    class _MaskBackend(_Backend):
+        @dataclass(kw_only=True, slots=True)
+        class Config(_Backend.Config):
+            def build_attention_metadata(self, positions, *, padding_mask=None, **kwargs):
+                del positions, kwargs
+                seen.append(padding_mask)
+                return self.record
+
+    padding_mask = torch.tensor([[False, False, True, False, True]])
+    record = object()
+    metadata_model = _model([_Layer.Config(n_heads=1, inner_attention=_MaskBackend.Config(record=record))])
+    _, _, extra = metadata_model.preprocess_inputs(
+        {"input": _TOKENS, "positions": _POSITIONS, "padding_mask": padding_mask},
+        _TOKENS,
+        parallel_dims=_NO_CP,
+        device=_TOKENS.device,
+        parallelism=_NO_SPMD,
+    )
+    assert seen == [padding_mask]
+    assert extra["attention_metadata"] == {_MaskBackend: record}
+    assert "padding_mask" not in extra
+
+    varlen_model = _model([_Layer.Config(n_heads=1, inner_attention=VarlenAttention.Config())])
+    _, _, varlen_extra = varlen_model.preprocess_inputs(
+        {"input": _TOKENS, "positions": _POSITIONS, "padding_mask": padding_mask},
+        _TOKENS,
+        parallel_dims=_NO_CP,
+        device=_TOKENS.device,
+        parallelism=_NO_SPMD,
+    )
+    assert varlen_extra["padding_mask"] is padding_mask
+
+
 def test_input_annotation_is_spmd_types_only_and_full_dtensor_is_rejected(monkeypatch):
     """Upstream's input half: ``spmd_types`` annotates, and the removed ``full_dtensor`` fails fast."""
     monkeypatch.setattr(decoder_patch, "annotate_input_spmd_types", lambda *args: ("annotated", *args[2:]))

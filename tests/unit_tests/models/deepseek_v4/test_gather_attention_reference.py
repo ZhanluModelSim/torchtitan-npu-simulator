@@ -146,6 +146,7 @@ def test_the_reference_core_ignores_the_selector_scores(dsv4):
     assert torch.equal(without, with_scores)
     assert scores.grad is None
 
+
 def test_the_objective_produces_the_reference_indexers_gradient(dsv4):
     """``aux_loss`` gives the selection a gradient; nothing else in the core does.
 
@@ -209,3 +210,29 @@ def test_the_objective_produces_the_reference_indexers_gradient(dsv4):
     # The slots the selection left unused hold no mass and take no gradient.
     unused = picks < 0
     assert torch.equal(grad[unused], torch.zeros_like(grad[unused]))
+
+    # Padded query rows contribute neither gradient nor logged KL, leaving valid rows unchanged.
+    half = seqlen // 2
+    padding_mask = torch.zeros(1, seqlen, dtype=torch.bool)
+    padding_mask[:, half:] = True
+    masked_meta = dsv4.metadata.DeepSeekV4Metadata.from_positions(
+        torch.cat([torch.arange(length) for length in torch.diff(_SHORT).tolist()]).unsqueeze(0),
+        4,
+        padding_mask=padding_mask,
+    )
+    AuxLoss.set_step_denominator(torch.tensor(8.0))
+    masked_scores = base.clone().requires_grad_(True)
+    masked_core = _core(dsv4, 4, aux_loss=IndexerLoss.Config(coeff=1.0))
+    masked_out = masked_core(
+        q,
+        swa_k,
+        sink,
+        cmp_k=cmp_k,
+        topk_indices=picks,
+        topk_scores=masked_scores,
+        attention_metadata=masked_meta,
+    )
+    masked_out.sum().backward()
+    assert masked_scores.grad is not None
+    assert torch.equal(masked_scores.grad[:, half:], torch.zeros_like(masked_scores.grad[:, half:]))
+    torch.testing.assert_close(masked_scores.grad[:, :half], grad[:, :half])

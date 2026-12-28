@@ -250,13 +250,26 @@ class DeepSeekV4Metadata:
     xchg: CPExchanges | None = None
     head: DeepSeekV4Metadata | None = None
     tail: DeepSeekV4Metadata | None = None
+    padding_mask: torch.Tensor | None = None
 
     @classmethod
-    def from_positions(cls, positions: torch.Tensor, ratio: int) -> Self:
+    def from_positions(
+        cls,
+        positions: torch.Tensor,
+        ratio: int,
+        *,
+        padding_mask: torch.Tensor | None = None,
+    ) -> Self:
         if ratio < 0:
             raise ValueError(f"a compression ratio must not be negative, got {ratio}.")
         if positions.dim() != 2:
             raise ValueError(f"positions must be [B, S], got shape {tuple(positions.shape)}.")
+        if padding_mask is not None:
+            if padding_mask.shape != positions.shape:
+                raise ValueError(
+                    f"padding_mask must match positions {tuple(positions.shape)}, got {tuple(padding_mask.shape)}."
+                )
+            padding_mask = padding_mask.to(device=positions.device, dtype=torch.bool)
         from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import (
             attention_metadata_build_context,
         )
@@ -306,7 +319,15 @@ class DeepSeekV4Metadata:
                 residual=None if ratio == 1 else (lengths % ratio).to(torch.int32),
             )
         frame = KernelFrame(cu_seqlens=cu_seq_q, seqused=lengths)
-        return cls(ratio=ratio, cu_seqlens=cu_seq_q, q=frame, swa_k=frame, cmp_k=cmp_k, position_k=positions)
+        return cls(
+            ratio=ratio,
+            cu_seqlens=cu_seq_q,
+            q=frame,
+            swa_k=frame,
+            cmp_k=cmp_k,
+            position_k=positions,
+            padding_mask=padding_mask,
+        )
 
     @staticmethod
     def prepare_cp_metadata(
@@ -429,6 +450,7 @@ class DeepSeekV4Metadata:
                 token_locations_work,
                 cmp_plan,
                 swa_plan,
+                rank_tokens,
                 local_position_k,
                 head_rank,
                 head_win_rank,
@@ -444,6 +466,7 @@ class DeepSeekV4Metadata:
                 token_locations_work,
                 cmp_plan,
                 swa_plan,
+                rank_tokens,
                 local_position_k,
                 head_rank,
                 head_win_rank,
@@ -472,13 +495,20 @@ class DeepSeekV4Metadata:
             cmp_gather_to_flat = perm_blocks.to(out_dev, non_blocking=True)
 
         local = replace(self, position_k=self.position_k[:, cp_rank * width : (cp_rank + 1) * width])
+        if self.padding_mask is not None:
+            local = replace(local, padding_mask=self.padding_mask.index_select(1, rank_tokens))
         head_entry = local._query_chunk(head_rank, head_win_rank)
         if tail_rank is None:
             local = head_entry
         else:
             if tail_win_rank is None:
                 raise RuntimeError("tail_win_rank must be initialized when zigzag is enabled.")
-            local = replace(local, head=head_entry, tail=local._query_chunk(tail_rank, tail_win_rank))
+            half = width // 2
+            tail_entry = local._query_chunk(tail_rank, tail_win_rank)
+            if local.padding_mask is not None:
+                head_entry = replace(head_entry, padding_mask=local.padding_mask[:, :half])
+                tail_entry = replace(tail_entry, padding_mask=local.padding_mask[:, half:])
+            local = replace(local, head=head_entry, tail=tail_entry)
         return replace(
             local,
             xchg=CPExchanges(

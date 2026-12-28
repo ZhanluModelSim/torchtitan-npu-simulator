@@ -52,6 +52,6 @@ class QuantizedV4SparseAttention(AscCompressedSparseInnerAttention):
             The frames are the model's; the builder is this backend's, which builds every operator
             output the fused builder builds and hands the selector's grid to its own operator.
             """
-            del padding_mask, max_num_documents, max_context_length
-            metadata = DeepSeekV4Metadata.from_positions(positions, self.compress_ratio)
+            del max_num_documents, max_context_length
+            metadata = DeepSeekV4Metadata.from_positions(positions, self.compress_ratio, padding_mask=padding_mask)
             return QuantV4Metadata.build_aicpu_metadata(metadata, geometry=self.geometry, quant_mode=self.quant_mode)

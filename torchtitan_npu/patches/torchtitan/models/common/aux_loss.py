@@ -39,22 +39,27 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import spmd_types as spmd
 import torch
 from torch import nn
 from torch.distributed._functional_collectives import all_reduce
+from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.distributed import utils as dist_utils
 from torchtitan.protocols.module import Module
 from torchtitan.tools.utils import device_type
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from torchtitan.components.optimizer import OptimizersContainer
     from torchtitan.distributed import ParallelDims
 
 __all__ = [
     "AuxLoss",
     "collect_aux_loss_metrics",
+    "compute_aux_loss_denominator",
     "register_aux_loss_zero_hook",
 ]
 
@@ -237,6 +242,43 @@ class AuxLoss(Module):
         with spmd.no_typecheck(), torch.no_grad():
             self.instance_acc.add_(raw_sum * scale)
         return _AuxLossInjection.typecheck_forward(carrier, injected)
+
+
+def compute_aux_loss_denominator(
+    microbatch_groups: Sequence[Sequence[tuple[Mapping[str, Any], torch.Tensor]]],
+    *,
+    global_valid_tokens: torch.Tensor,
+    parallel_dims: ParallelDims,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Return the step's global token count for auxiliary losses.
+
+    When batches carry a boolean ``padding_mask`` (``True`` for padding), auxiliary
+    losses that score every non-padding token normalize by global non-padding tokens
+    instead of supervised label tokens (``labels != IGNORE_INDEX``).  When no batch
+    carries ``padding_mask``, reuse ``global_valid_tokens`` directly with no extra
+    collective.
+    """
+    if not any(
+        input_dict.get("padding_mask") is not None
+        for microbatches in microbatch_groups
+        for input_dict, _ in microbatches
+    ):
+        return global_valid_tokens
+
+    local_aux_tokens = torch.tensor(0, dtype=torch.int64)
+    for microbatches in microbatch_groups:
+        for input_dict, labels in microbatches:
+            padding_mask = input_dict.get("padding_mask")
+            if padding_mask is not None:
+                local_aux_tokens += (~padding_mask.to(dtype=torch.bool)).sum().to(device="cpu", dtype=torch.int64)
+            else:
+                local_aux_tokens += (labels != IGNORE_INDEX).sum().to(device="cpu", dtype=torch.int64)
+
+    global_aux_tokens = local_aux_tokens.to(device)
+    if parallel_dims.dp_enabled:
+        global_aux_tokens = dist_utils.dist_sum_tensor(global_aux_tokens, parallel_dims.get_mesh("batch"))
+    return global_aux_tokens.clamp_min(1)
 
 
 def _zero_aux_losses(model_parts) -> None:

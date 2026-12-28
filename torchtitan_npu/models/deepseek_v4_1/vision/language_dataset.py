@@ -31,6 +31,7 @@ from .language_encoder import (
 _STACKED_INPUT_KEYS = (
     "input",
     "positions",
+    "padding_mask",
     "token_types",
 )
 
@@ -313,8 +314,11 @@ class DeepSeekV41VisionLanguageProcessor:
             patch_dim = 3 * self.processor.patch_size**2
             patches = [torch.zeros((1, patch_dim), dtype=torch.bfloat16)]
             grids = [(1, 1)]
-        pad = self.seq_len - len(ids)
+        valid_len = len(ids)
+        pad = self.seq_len - valid_len
         tokens = torch.tensor(ids + [self.tokenizer.eos_id] * pad, dtype=torch.long)
+        padding_mask = torch.zeros(self.seq_len, dtype=torch.bool)
+        padding_mask[valid_len:] = True
         token_types = torch.tensor(types + [TEXT] * pad, dtype=torch.long)
         feature_indices = torch.tensor(indices + [-1] * pad, dtype=torch.long)
         labels = torch.full((self.seq_len,), -100, dtype=torch.long)
@@ -324,6 +328,7 @@ class DeepSeekV41VisionLanguageProcessor:
         inputs = {
             "input": tokens,
             "positions": torch.arange(self.seq_len),
+            "padding_mask": padding_mask,
             "pixel_values": pad_sequence(patches, batch_first=True),
             "image_grid": torch.tensor(grids),
             "token_types": token_types,

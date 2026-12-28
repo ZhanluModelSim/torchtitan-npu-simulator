@@ -125,12 +125,14 @@ def kernel_aicpu_metadata(
     return smla_metadata, smla_grad_metadata
 
 
-def score_and_scale(aux_loss, p_TK, topk_scores, teacher):
+def score_and_scale(aux_loss, masked_teacher, topk_scores, teacher, *, padding_mask: torch.Tensor | None = None):
     """Record the objective's value and scale the teacher the kernel differentiates.
 
     A fused port has no injection point: the marginal appears in the attention's backward and the
     indexer's kernel turns it into parameter gradients, so ``coeff`` over the step's token count is
-    applied here, where the teacher is produced.
+    applied here, where the teacher is produced.  When ``padding_mask`` is provided, padded query
+    rows are zeroed on both ``masked_teacher`` and ``teacher`` so they contribute neither logged KL
+    nor SLIKG gradients.
     """
     denominator = AuxLoss._step_denominator
     if denominator is None:
@@ -138,8 +140,14 @@ def score_and_scale(aux_loss, p_TK, topk_scores, teacher):
             "AuxLoss.set_step_denominator() must be called with the step's global valid-token "
             "count before the first forward."
         )
+    if padding_mask is not None:
+        pad = padding_mask.reshape(-1, *([1] * (masked_teacher.ndim - 1))).to(
+            device=masked_teacher.device, dtype=torch.bool
+        )
+        masked_teacher = masked_teacher.masked_fill(pad, 0.0)
+        teacher = teacher.masked_fill(pad, 0.0)
     with torch.no_grad():
-        aux_loss.instance_acc.add_(aux_loss._logged_kl(p_TK, topk_scores) / denominator)
+        aux_loss.instance_acc.add_(aux_loss._logged_kl(masked_teacher, topk_scores) / denominator)
     return teacher * (aux_loss.coeff / denominator)
 
 
@@ -192,7 +200,8 @@ class _SparseMLA(torch.autograd.Function):
             **options,
         )
         # Saved so the backward can score the objective: the teacher arrives there, not here.
-        ctx.save_for_backward(q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores)
+        padding_mask = getattr(attention_metadata, "padding_mask", None)
+        ctx.save_for_backward(q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores, padding_mask)
         ctx.softmax_scale, ctx.ratio, ctx.window_size = softmax_scale, ratio, window_size
         ctx.aux_loss = aux_loss
         # Not the same fact as ``aux_loss``: a forward may carry no carrier while the loss stays
@@ -207,7 +216,7 @@ class _SparseMLA(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, grad_lse):  # pyrefly: ignore [bad-override]
         del grad_lse
-        q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores = ctx.saved_tensors
+        q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores, padding_mask = ctx.saved_tensors
         options = kernel_options(
             q=ctx.attention_metadata.q,
             swa_k=ctx.attention_metadata.swa_k,
@@ -249,7 +258,7 @@ class _SparseMLA(torch.autograd.Function):
         # An unused slot holds tiling residue, not a probability: the indexer's kernel stops at the
         # first ``-1``, and the objective masks those slots for its own ``Z``.  ``p`` travels on.
         p_TK = teacher.masked_fill(topk_indices < 0, 0.0)
-        teacher_TK = score_and_scale(ctx.aux_loss, p_TK, topk_scores, teacher)
+        scaled_teacher = score_and_scale(ctx.aux_loss, p_TK, topk_scores, teacher, padding_mask=padding_mask)
         # One gradient per forward input, in order.
         return (
             dq,
@@ -261,7 +270,7 @@ class _SparseMLA(torch.autograd.Function):
             None,
             None,
             None,
-            teacher_TK,
+            scaled_teacher,
             None,
         )
 
@@ -396,15 +405,20 @@ class AscCompressedSparseInnerAttention(AscSparseMLAMixin, CompressedSparseInner
             The model-dir plain row plus the AI_CPU metadata tier: this geometry's four ``*_metadata``
             kernel outputs, computed here once per microbatch for every layer of the geometry.
             """
-            del padding_mask, max_num_documents, max_context_length
-            metadata = DeepSeekV4Metadata.from_positions(positions, self.compress_ratio)
+            del max_num_documents, max_context_length
+            metadata = DeepSeekV4Metadata.from_positions(positions, self.compress_ratio, padding_mask=padding_mask)
             return AscV4Metadata.build_aicpu_metadata(metadata, geometry=self.geometry)
 
-        def build_aclgraph_metadata(self, positions, *, document_capacity, **_kwargs):
+        def build_aclgraph_metadata(self, positions, *, document_capacity, padding_mask=None, **_kwargs):
             """Build this backend's AI_CPU metadata from ACLGraph's fixed frames."""
             from torchtitan_npu.models.deepseek_v4.aclgraph_metadata import build_v4_metadata
 
-            metadata = build_v4_metadata(positions, self.compress_ratio, document_capacity=document_capacity)
+            metadata = build_v4_metadata(
+                positions,
+                self.compress_ratio,
+                document_capacity=document_capacity,
+                padding_mask=padding_mask,
+            )
             if hasattr(self, "quant_mode"):
                 from torchao_npu.quantized_modules.deepseek_v4.attention_metadata import QuantV4Metadata
 

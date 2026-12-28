@@ -26,7 +26,7 @@ from torchtitan.trainer import Trainer
 from torchtitan_npu.patches.torchtitan.components.checkpoint import EMACheckpointManager
 from torchtitan_npu.patches.torchtitan.components.ema import EMAOptimizersContainer
 from torchtitan_npu.patches.torchtitan.config.format import format_config
-from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss, compute_aux_loss_denominator
 
 logger = logging.getLogger(__name__)
 
@@ -137,12 +137,19 @@ def patch_train_step() -> None:
     # -- which is how this call once ended up inside the ``else:`` branch of the dp check and never
     # ran when data parallelism was enabled.
     indent = " " * (len(anchor) - len(anchor.lstrip()))
-    statement = f"{indent}AuxLoss.set_step_denominator(global_valid_tokens)"
+    statement = (
+        f"{indent}AuxLoss.set_step_denominator("
+        "compute_aux_loss_denominator("
+        "microbatch_groups, global_valid_tokens=global_valid_tokens, "
+        "parallel_dims=parallel_dims, device=self.device"
+        "))"
+    )
     src = src.replace(anchor, f"{statement}\n\n{anchor}")
     assert f"\n{statement}\n" in src
 
     scope = dict(Trainer.train_step.__globals__)
     scope["AuxLoss"] = AuxLoss
+    scope["compute_aux_loss_denominator"] = compute_aux_loss_denominator
     exec(src, scope)
     Trainer.train_step = scope["train_step"]
 

@@ -270,6 +270,9 @@ def preprocess_inputs(
             )
         if attention_metadata:
             extra_kwargs["attention_metadata"] = attention_metadata
+            # ``padding_mask`` has been consumed into ``attention_metadata``; drop it so
+            # metadata-driven decoders do not receive an unexpected forward kwarg.
+            extra_kwargs.pop("padding_mask", None)
         else:
             # positions and attention_masks are optional (Decoder.forward
             # defaults both to None). Build masks only for the masked

@@ -13,9 +13,9 @@ from torch.utils._pytree import SUPPORTED_NODES, register_dataclass, tree_map_wi
 from .metadata import DeepSeekV4Metadata
 
 
-def build_v4_metadata(positions, ratio, *, document_capacity):
+def build_v4_metadata(positions, ratio, *, document_capacity, padding_mask=None):
     """Validate the original row, then add empty leading document slots for replay."""
-    metadata = DeepSeekV4Metadata.from_positions(positions, ratio)
+    metadata = DeepSeekV4Metadata.from_positions(positions, ratio, padding_mask=padding_mask)
     boundaries = metadata.q.cu_seqlens
     documents = boundaries.numel() - 1
     if document_capacity < documents:

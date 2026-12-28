@@ -44,7 +44,7 @@ from torchtitan_npu.extensions.torchtitan.experiments.torchft.recovery.step_reco
 )
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
-from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss, compute_aux_loss_denominator
 
 from .last_words.rng import RNG_STATE, RNGCheckpointState
 
@@ -413,7 +413,14 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
         global_valid_tokens = local_valid_tokens.to(self.device)
         if parallel_dims.dp_enabled:
             global_valid_tokens = dist_utils.dist_sum_tensor(global_valid_tokens, parallel_dims.get_mesh("batch"))
-        AuxLoss.set_step_denominator(global_valid_tokens)
+        AuxLoss.set_step_denominator(
+            compute_aux_loss_denominator(
+                microbatch_groups,
+                global_valid_tokens=global_valid_tokens,
+                parallel_dims=parallel_dims,
+                device=self.device,
+            )
+        )
 
         accumulated_loss: torch.Tensor | None = None
         for microbatches in microbatch_groups:

@@ -116,6 +116,7 @@ class QuantV4Metadata(AscV4Metadata):
             swa_k=asc.swa_k,
             cmp_k=asc.cmp_k,
             xchg=asc.xchg,
+            padding_mask=asc.padding_mask,
             aicpu_metadata=replace(
                 asc.aicpu_metadata,
                 lightning_indexer=replace(asc.aicpu_metadata.lightning_indexer, fwd=fwd),

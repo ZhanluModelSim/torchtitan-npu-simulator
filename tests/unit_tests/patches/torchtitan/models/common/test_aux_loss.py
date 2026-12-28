@@ -24,6 +24,7 @@ from torchtitan_npu.patches.torchtitan.models.common.aux_loss import (
     AuxLoss,
     _zero_aux_losses,
     collect_aux_loss_metrics,
+    compute_aux_loss_denominator,
 )
 
 _COEFF = 0.25
@@ -163,3 +164,52 @@ def test_the_metrics_patch_merges_the_aux_metric_into_the_logged_step_metrics(mo
 
     assert logged["step"] == 3
     assert logged["extra_metrics"] == {"lr": 0.1, "demo_loss/mean": pytest.approx(0.5)}
+
+
+def test_compute_aux_loss_denominator_prefers_non_padding_tokens(monkeypatch):
+    """Use non-padding tokens when ``padding_mask`` is present; reuse ``global_valid_tokens`` otherwise."""
+    from torchtitan.distributed import utils as dist_utils
+
+    reduced: list[torch.Tensor] = []
+    mesh = object()
+
+    def fake_sum(tensor, batch_mesh):
+        assert batch_mesh is mesh
+        reduced.append(tensor.clone())
+        return tensor * 2
+
+    monkeypatch.setattr(dist_utils, "dist_sum_tensor", fake_sum)
+    dp_dims = SimpleNamespace(dp_enabled=True, get_mesh=lambda name: mesh)
+    global_valid = torch.tensor(3, dtype=torch.int64)
+
+    # Without padding_mask: exact reuse and no extra collective.
+    plain_groups = [[({}, torch.tensor([[1, -100, -100]]))]]
+    assert (
+        compute_aux_loss_denominator(
+            plain_groups, global_valid_tokens=global_valid, parallel_dims=dp_dims, device="cpu"
+        )
+        is global_valid
+    )
+    assert not reduced
+
+    # With padding_mask: counts non-padding tokens across microbatches, reduces over DP, clamps empty batch to 1.
+    masked_groups = [
+        [({"padding_mask": torch.tensor([[False, False, False, True]])}, torch.tensor([[1, -100, -100, -100]]))],
+        [({"padding_mask": torch.tensor([[False, True, True, True]])}, torch.tensor([[-100, -100, -100, -100]]))],
+    ]
+    denom = compute_aux_loss_denominator(
+        masked_groups, global_valid_tokens=global_valid, parallel_dims=dp_dims, device="cpu"
+    )
+    assert int(reduced[-1]) == 4
+    assert int(denom) == 8
+
+    no_dp = SimpleNamespace(dp_enabled=False, get_mesh=lambda name: None)
+    all_pad_groups = [[({"padding_mask": torch.ones((1, 4), dtype=torch.bool)}, torch.full((1, 4), -100))]]
+    assert (
+        int(
+            compute_aux_loss_denominator(
+                all_pad_groups, global_valid_tokens=global_valid, parallel_dims=no_dp, device="cpu"
+            )
+        )
+        == 1
+    )

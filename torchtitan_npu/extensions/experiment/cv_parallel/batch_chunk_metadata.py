@@ -68,8 +68,12 @@ def _plain_batch_chunk_metadata(
     for end_index, token_offset in ((split_index, 0), (len(cu_host) - 1, split_token)):
         # The chunk's boundaries are its positions' own: the split is a document boundary, and
         # each of its documents restarts at zero, which is where the builder reads them from.
-        local_positions = positions[..., token_offset : cu_host[end_index]]
-        chunks.append(DeepSeekV4Metadata.from_positions(local_positions, ratio))
+        end_token = cu_host[end_index]
+        local_positions = positions[..., token_offset:end_token]
+        local_padding_mask = (
+            None if metadata.padding_mask is None else metadata.padding_mask[..., token_offset:end_token]
+        )
+        chunks.append(DeepSeekV4Metadata.from_positions(local_positions, ratio, padding_mask=local_padding_mask))
     return cast(
         "tuple[DeepSeekV4Metadata, DeepSeekV4Metadata]",
         tuple(chunks),

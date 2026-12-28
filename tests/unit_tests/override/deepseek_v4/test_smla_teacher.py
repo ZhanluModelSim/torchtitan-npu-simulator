@@ -125,6 +125,38 @@ def test_the_teacher_reaches_the_carrier_unmasked(monkeypatch):
     torch.testing.assert_close(attention.aux_loss.instance_acc, log_y.sum())
 
 
+def test_padding_mask_zeros_padded_teacher_rows_and_logged_kl(monkeypatch):
+    _patch_smla(monkeypatch)
+    config = _config()
+    attention = _attention(config)
+    padding_mask = torch.tensor([[False, False, True, True]])
+    metadata = config.build_attention_metadata(torch.arange(4).unsqueeze(0), padding_mask=padding_mask)
+    indices = torch.tensor([[[0, 1, -1], [0, -1, -1], [0, 1, 2], [0, 1, 2]]], dtype=torch.int64)
+    scores = torch.zeros(1, 4, 3, requires_grad=True)
+    q = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16)
+
+    out = attention(
+        q,
+        q.squeeze(2),
+        torch.zeros(1),
+        cmp_k=torch.zeros(1, 1, 4, dtype=torch.bfloat16),
+        topk_indices=indices,
+        topk_scores=scores,
+        attention_metadata=metadata,
+    )
+    out.sum().backward()
+
+    assert scores.grad is not None
+    assert torch.equal(scores.grad[:, 2:], torch.zeros_like(scores.grad[:, 2:]))
+    expected_valid = torch.tensor([[[0.1, 0.3, 7.0], [0.1, 7.0, 7.0]]])
+    torch.testing.assert_close(scores.grad[:, :2], expected_valid, rtol=0, atol=0)
+    p_valid = torch.tensor([[0.1, 0.3, 0.0], [0.1, 0.0, 0.0]])
+    z = p_valid.sum(dim=-1, keepdim=True)
+    logits = torch.zeros(2, 3)
+    expected_kl = (torch.special.xlogy(p_valid, p_valid / z) - p_valid * logits.log_softmax(dim=-1)).sum()
+    torch.testing.assert_close(attention.aux_loss.instance_acc, expected_kl)
+
+
 @pytest.mark.parametrize("mode", ["eval", "hca"])
 def test_layers_that_must_not_emit_a_teacher(monkeypatch, mode):
     _patch_smla(monkeypatch)

@@ -49,13 +49,14 @@ class IndexerLoss(AuxLoss):
         *,
         softmax_scale: float,
         carrier: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Score the microbatch and inject the objective on the attention's output.
 
         The teacher side is constant (the trunk must not receive this gradient); only the student
         logits stay live.
         """
-        p_TK = self._teacher(
+        teacher = self._teacher(
             q_THD,
             cmp_k_SD,
             topk_indices_TK,
@@ -64,7 +65,10 @@ class IndexerLoss(AuxLoss):
             cu_seqlens_k,
             softmax_scale=softmax_scale,
         )
-        return self.inject(self._logged_kl(p_TK, topk_scores_TK), carrier=carrier)
+        if padding_mask is not None:
+            pad = padding_mask.reshape(-1, 1).to(device=teacher.device, dtype=torch.bool)
+            teacher = teacher.masked_fill(pad, 0.0)
+        return self.inject(self._logged_kl(teacher, topk_scores_TK), carrier=carrier)
 
     @torch.no_grad()
     def _teacher(
