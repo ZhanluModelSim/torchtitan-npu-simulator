@@ -127,6 +127,17 @@ class TrainingEngineEx(TrainingEngine):
                         setattr(model_config, "block_compile", model_compile)  # noqa: B010
                         self.model_config = model_config
         super()._initialize_model(hf_assets_path=hf_assets_path, create_seed_checkpoint=create_seed_checkpoint)
+        # Bind before graph capture as well as eager forward, after FSDP has
+        # established the actual parameter owners and pipeline partitions.
+        extension = getattr(self.config, "extension", None)
+        if (
+            extension is not None
+            and extension.quantization.enable_quantized_training
+            and extension.quantization.enable_fsdp_prequantize
+        ):
+            from torchtitan_npu.extensions.adaptor.torchao.logging_utils import bind_prequantize_diagnostics
+
+            bind_prequantize_diagnostics(self.model_parts, self.parallelism_context)
 
     def _non_pp_forward_backward_microbatch(self, **kwargs):
         if self.anticipatory_schedule is not None:

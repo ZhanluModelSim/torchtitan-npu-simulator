@@ -7,8 +7,8 @@
 
 Owns the shared recipe contract types (``RecipeContext`` / ``ParamSwapSpec`` /
 ``FilterSpec``), the dynamic quantized-module class factory, and the converter
-classes (``NpuQuantizeConverter`` / ``KVNormFakeQuantConverter`` /
-``_check_prequantize_policy``) so callers and the family config modules import
+classes (``NpuQuantizeConverter`` / ``NpuAllToAllQuantizeConverter``)
+so callers and the family config modules import
 everything from here.  ``configs`` is imported lazily in the methods below to
 avoid an import cycle (configs -> deepseek/components -> recipes).
 """
@@ -69,6 +69,7 @@ class ParamSwapSpec:
     filter: ConfigFilterFn
     scope: str | None = None
     replacement_kwargs: dict[str, object] = field(default_factory=dict)
+    unsupported_prequantize_layouts: tuple[str, ...] = ()
 
 
 class FilterSpec(TypedDict):
@@ -126,6 +127,7 @@ def _quantization_converter(
     replacement_config_type: type | None = None,
     replacement_kwargs: dict[str, object] | None = None,
     prequantize_fqns: tuple[str, ...] | None = None,
+    unsupported_prequantize_layouts: tuple[str, ...] = (),
     unified_npu_quant_modules: tuple[type, ...] | None = None,
     specific_npu_quant_modules: dict[type, type] | None = None,
     recurse: bool = False,
@@ -136,6 +138,7 @@ def _quantization_converter(
         replacement_config_type=replacement_config_type,
         replacement_kwargs=replacement_kwargs or {},
         prequantize_fqns=prequantize_fqns,
+        unsupported_prequantize_layouts=unsupported_prequantize_layouts,
         unified_npu_quant_modules=unified_npu_quant_modules,
         specific_npu_quant_modules=specific_npu_quant_modules,
         recurse=recurse,
@@ -150,13 +153,8 @@ def _resolve_prequantize_fqns(
 ) -> dict[str, tuple[str, ...]] | None:
     if not enabled:
         return None
-    if user_fqns is None:
-        logger.info(
-            "fsdp_prequantize whitelist = recipe default (%s)",
-            {scope: list(fqns) for scope, fqns in prequantize_default_fqns.items()},
-        )
+    if not user_fqns:
         return dict(prequantize_default_fqns)
-    logger.info("fsdp_prequantize whitelist = user (%d patterns)", len(user_fqns))
     resolved = tuple(user_fqns)
     return dict.fromkeys(prequantize_default_fqns, resolved)
 
@@ -187,10 +185,10 @@ class NpuQuantizeConverter(QuantizationConverter):
         """Whitelist of FQN suffix patterns that keep ``fsdp_prequantize=True``.
         Matched nodes keep the flag, unmatched nodes get an explicit per-node
         ``fsdp_prequantize=False``. ``None`` disables the policy (the base
-        config's flag applies to every node). Shard-alignment violations are
-        caught at runtime by the fail-fast guard in
-        :class:`BlockMXTrainingWeightWrapperTensor`.
+        config's flag applies to every node). Alignment is checked at runtime.
         """
+        unsupported_prequantize_layouts: Annotated[tuple[str, ...], tyro.conf.Suppress] = ()
+        """Module suffixes that cannot gather a multi-component payload, even when explicitly requested."""
 
         def __post_init__(self) -> None:
             if self.base_config is None and self.replacement_config_type is None:
@@ -199,6 +197,7 @@ class NpuQuantizeConverter(QuantizationConverter):
     def __init__(self, config: Config) -> None:
         self.config = config
         self.matched_prequantize_fqns: set[str] = set()
+        self.unsupported_layout_patterns: set[str] = set()
 
     def _apply_prequantize_policy(
         self,
@@ -215,6 +214,10 @@ class NpuQuantizeConverter(QuantizationConverter):
 
         patterns = self.config.prequantize_fqns
         matched = [pattern for pattern in patterns if _match_fqn_suffix(fqn, pattern)]
+        if matched and any(_match_fqn_suffix(fqn, suffix) for suffix in self.config.unsupported_prequantize_layouts):
+            self.unsupported_layout_patterns.update(matched)
+            policy_logger.record("fsdp_prequantize=disabled (unsupported_layout)", fqn)
+            return _param_swap_without_prequantize(base_config)
         if matched:
             self.matched_prequantize_fqns.update(matched)
             policy_logger.record(
@@ -514,6 +517,7 @@ def _recipe_converters(
                 param_swap_spec.swap_config,
                 param_swap_spec.filter,
                 prequantize_fqns=_scope_fqns(param_swap_spec),
+                unsupported_prequantize_layouts=param_swap_spec.unsupported_prequantize_layouts,
                 replacement_kwargs=param_swap_spec.replacement_kwargs,
                 unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
                 specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,

@@ -338,6 +338,7 @@ CASES = {
         "qwen3_5_packed_sft_cp2": {"qwen"},
     },
     "a5": {
+        "dsv4_prequantize_fallback_fsdp4": {"v4", "block_fp8", "quant_config", "torchao_converter", "fsdp", "trainer"},
         "dsv4_flash_a5_4p_ep4_eager": V4_QUANT | {"v4", "v4_cp", "muon", "quant_config"},
         "dsv4_flash_a5_4p_ep4_eager_bf16": {"v4", "v4_cp", "muon"},
         "dsv41_flash_a5_4p_ep4_eager_bf16": _DISTRIBUTED | {"v41", "muon", "novaswap", "cpu_offload"},

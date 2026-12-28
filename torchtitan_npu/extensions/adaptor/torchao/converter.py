@@ -30,7 +30,7 @@ from torchao_npu.quantization.quant_configs import (  # noqa: F401  (re-exported
 )
 from torchtitan.config import derive  # noqa: F401  (re-exported)
 from torchtitan.config.transform import validate_converter_compatibility
-from torchtitan.models.base.module import Module  # noqa: F401  (re-exported for tests)
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import GroupedLinear, Linear  # noqa: F401  (re-exported for tests)
 
 import torchtitan_npu  # noqa: F401  (apply package patches before binding model classes)
@@ -73,7 +73,6 @@ from .recipes import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from torchtitan.config.transform.quantization import QuantizationConverter
     from torchtitan.models.base.model import BaseModel
 
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
@@ -84,72 +83,64 @@ def _save_block_ops_under_selective_ac(level: int) -> None:
         raise NotImplementedError("NPU selective rematerialization save policies are not supported in this upgrade")
 
 
-def _check_prequantize_policy(
+def _log_prequantize_policy(
+    model_config: Module.Config,
     converters: list[object],
-    prequantize_fqns: tuple[str, ...],
     *,
-    strict: bool,
-) -> None:
-    """Validate whitelist coverage after conversion.
-
-    ``strict`` distinguishes the two whitelist sources. A *user-provided*
-    whitelist is a promise that every pattern exists, so a pattern matching no
-    pre-quantizing node is a typo or stale name and must fail fast. The
-    *recipe default* whitelist enumerates the full projection set including
-    optional modules, so a zero-match default entry is a legitimate absent module
-    and only logs.
-    """
-    if not prequantize_fqns:
-        return
-    matched: set[str] = set()
-    for converter in converters:
-        matched |= getattr(converter, "matched_prequantize_fqns", set())
-    unmatched = [pattern for pattern in prequantize_fqns if pattern not in matched]
-    if not unmatched:
-        return
-    if not strict:
-        logger.info(
-            "fsdp_prequantize default whitelist entries not present in this model, skipped: %s",
-            unmatched,
-        )
-        return
-    raise ValueError(
-        f"fsdp_prequantize_fqns patterns matched no quantized weight: {unmatched}. "
-        f"Check the spelling against the model's quantized projections "
-        f"(all patterns: {list(prequantize_fqns)})."
-    )
-
-
-def _validate_fsdp_prequantize_policy(
-    *,
-    converter_configs: list[QuantizationConverter.Config],
-    built_converters: list[object],
-    enable_fsdp_prequantize: bool,
     recipe: str,
-    strict: bool,
+    user_fqns: list[str] | None,
 ) -> None:
-    """Validate the fsdp-prequantize config against what was actually quantized.
+    """Report the union of all weight scopes without changing compute quantization."""
+    declared: dict[str, None] = {}
+    matched: set[str] = set()
+    unsupported_layouts: set[str] = set()
+    for converter in converters:
+        if isinstance(converter, NpuQuantizeConverter) and converter.config.prequantize_fqns:
+            declared.update(dict.fromkeys(converter.config.prequantize_fqns))
+            matched.update(converter.matched_prequantize_fqns)
+            unsupported_layouts.update(converter.unsupported_layout_patterns)
 
-    1. Union the prequantize whitelist patterns declared by every converter config.
-    2. Fail fast if prequantize is enabled but the recipe pre-quantizes no scope.
-    3. Verify every declared pattern matched a real node (via
-       :func:`_check_prequantize_policy`): fail-fast for a user whitelist, log-only
-       for the recipe-default whitelist.
-    """
-    effective_fqns = tuple(
-        dict.fromkeys(
-            fqn
-            for converter_config in converter_configs
-            for fqn in (getattr(converter_config, "prequantize_fqns", None) or ())
+    # Plain MX, HiF8 and INT8 recipes never receive the explicit request.
+    requested = user_fqns or list(declared)
+    selected = [pattern for pattern in requested if pattern in matched]
+    modules: set[str] = set()
+    weights: set[str] = set()
+    enabled = 0
+    for fqn, node, _, _ in model_config.traverse(Module.Config, recurse=True):
+        modules.add(fqn)
+        weight = getattr(getattr(node, "_torchao_npu_config", None), "weight_config", None)
+        if weight is not None:
+            weights.add(fqn)
+            if isinstance(weight, BlockMXQuantizeConfig) and weight.fsdp_prequantize:
+                enabled += 1
+
+    log_skipped = logger.warning if user_fqns else logger.info
+    for pattern in requested:
+        if pattern in matched:
+            continue
+        if pattern in unsupported_layouts:
+            reason = "unsupported_layout"
+        elif any(_match_fqn_suffix(fqn, pattern) for fqn in weights):
+            reason = "unsupported_weight_config"
+        elif any(_match_fqn_suffix(fqn, pattern) for fqn in modules):
+            reason = "not_quantized"
+        else:
+            reason = "not_found"
+        log_skipped("[FSDP Prequantize] skipped=%s reason=%s", pattern, reason)
+
+    if not selected:
+        logger.warning(
+            "[FSDP Prequantize] %s; compute quantization unchanged",
+            "no_eligible_match" if declared else "no_eligible_scope",
         )
+    logger.info(
+        "[FSDP Prequantize] source=%s recipe=%s configured=%s enabled_nodes=%d skipped_patterns=%d",
+        "user" if user_fqns else "default",
+        recipe,
+        selected,
+        enabled,
+        len(requested) - len(selected),
     )
-    if enable_fsdp_prequantize and not effective_fqns:
-        raise ValueError(
-            f"enable_fsdp_prequantize=True but recipe {recipe!r} pre-quantizes no "
-            "weight scope; use all_block_fp8 (or mix, which pre-quantizes routed experts only) "
-            "or disable enable_fsdp_prequantize."
-        )
-    _check_prequantize_policy(built_converters, effective_fqns, strict=strict)
 
 
 def apply_quantization_converter(
@@ -204,20 +195,13 @@ def apply_quantization_converter(
         built_converters.append(converter)
         model_config = converter.convert(model_config)
 
-    # Aggregate the per-node whitelist decisions. Only patterns actually handed
-    # to a pre-quantizing scope participate (e.g. "mix" runs dense as plain MX,
-    # so dense patterns are not passed there and must not be reported as
-    # unmatched). Zero-match handling is source-dependent: user whitelists fail
-    # fast on typos, the recipe default tolerates absent optional modules.
-    # Shard-alignment validation depends on the runtime FSDP sharding and is
-    # left to the fail-fast guard in the wrapper tensor.
-    _validate_fsdp_prequantize_policy(
-        converter_configs=converter_configs,
-        built_converters=built_converters,
-        enable_fsdp_prequantize=quantization_config.enable_fsdp_prequantize,
-        recipe=quantization_config.recipe,
-        strict=quantization_config.fsdp_prequantize_fqns is not None,
-    )
+    if quantization_config.enable_fsdp_prequantize:
+        _log_prequantize_policy(
+            model_config,
+            built_converters,
+            recipe=quantization_config.recipe,
+            user_fqns=quantization_config.fsdp_prequantize_fqns,
+        )
 
     logger.info(
         "Applied TorchAO-NPU recipe=%s, sparse_attention_quantization=%s, mxfp4_qat=%s, "

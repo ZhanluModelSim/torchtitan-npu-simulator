@@ -59,4 +59,8 @@ def build_a5_test_list() -> list[OverrideDefinitions]:
             "dsv41_flash_a5_4p_ep4_eager_block_fp8",
             "DeepSeek-V4.1 Flash A5 4P, EP4/FSDP4 block-FP8 eager, 2 steps",
         ),
+        _flash_case(
+            "dsv4_prequantize_fallback_fsdp4",
+            "DeepSeek-V4 debugmodel A5 EP1/FSDP4, mixed whitelist and unaligned wq_a fallback, 2 steps",
+        ),
     ]

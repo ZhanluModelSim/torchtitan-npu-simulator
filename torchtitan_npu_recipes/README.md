@@ -82,6 +82,14 @@ ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 TORCHFT_REPLICA_ID=1 LOG_PREFIX=ft_r1 \
 
 ### 3.3 常见配置修改方式
 
+- **FSDP 权重预量化**：在已启用 `all_block_fp8` 量化训练的配方中，返回 `config` 前设置下列字段。`None` 或 `[]` 恢复模型默认范围，会覆盖基础配方已有的显式名单；关闭预量化应设 `enable_fsdp_prequantize = False`。只选部分模块时使用 Python 列表，例如 `[".attention.wq_b", ".attention.wo_a"]`，不向 launcher 追加 `--extension.quantization.*`。筛选规则和分片回退见 [FSDP 权重预量化](../docs/feature_guides/low_precision_training.md#fsdp-权重预量化)。
+
+```python
+q = config.extension.quantization
+q.enable_fsdp_prequantize = True
+q.fsdp_prequantize_fqns = None
+```
+
 - **训练步数**：直接修改 `config.training.steps`（如设置了 `lr_scheduler.total_steps`，按需同步调整）：
 
 ```python

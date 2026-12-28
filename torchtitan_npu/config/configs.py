@@ -95,12 +95,7 @@ class KVNormQuantizationConfig:
 
 @dataclass(kw_only=True, slots=True)
 class QuantizationExtensionConfig:
-    """TorchAO-NPU quantized-training options.
-
-    These fields define the public CLI schema. The quantization integration can
-    consume them after CLI parsing without adding model-specific options to the
-    upstream TorchTitan configuration.
-    """
+    """TorchAO-NPU quantized-training options set by Python recipes."""
 
     enable_quantized_training: bool = False
     enable_sparse_attention_quantization: bool = False
@@ -122,12 +117,9 @@ class QuantizationExtensionConfig:
     """
     fsdp_prequantize_fqns: list[str] | None = None
     """FQN suffix patterns that ENABLE FSDP pre-quantize, only meaningful with
-    ``enable_fsdp_prequantize=True``. ``None`` (unset) falls back to the recipe
-    default whitelist; only whitelisted weights are enabled, non-whitelisted
-    weights are explicitly disabled. A whitelisted weight whose shard breaks
-    the pre-quantize alignment contract fails fast at runtime with a fix hint.
-    An explicitly empty list with the master switch on is a contradictory
-    configuration and raises ``ValueError``.
+    ``enable_fsdp_prequantize=True``. Unset or empty selects recipe defaults.
+    A nonempty request selects only matching, supported quantized projections.
+    Unmatched patterns are logged and skipped, never replaced by defaults.
     """
     kv_norm_quantization: KVNormQuantizationConfig = field(default_factory=KVNormQuantizationConfig)
     enable_hif8_save_quant_codes: bool = False
@@ -147,11 +139,13 @@ class QuantizationExtensionConfig:
             raise ValueError("li_quantization must be None or one of: mxfp4, mxfp8, fp8, hif8")
         if self.all_to_all_quant_format not in (None, "mxfp8"):
             raise ValueError("all_to_all_quant_format must be None or 'mxfp8'")
-        if self.enable_fsdp_prequantize and self.fsdp_prequantize_fqns is not None and not self.fsdp_prequantize_fqns:
-            raise ValueError(
-                "fsdp_prequantize_fqns is explicitly empty while enable_fsdp_prequantize is enabled; "
-                "unset it to use the recipe default whitelist, or list the FQN patterns to enable."
-            )
+        fqns = self.fsdp_prequantize_fqns
+        if self.enable_fsdp_prequantize and fqns is not None:
+            if not isinstance(fqns, list) or not all(isinstance(pattern, str) for pattern in fqns):
+                raise ValueError("fsdp_prequantize_fqns must be a list of strings or None")
+            # Normalize the request, not its matches: an all-miss list must not restore defaults.
+            patterns = (pattern.strip() for pattern in fqns)
+            self.fsdp_prequantize_fqns = list(dict.fromkeys(pattern for pattern in patterns if pattern)) or None
 
 
 @dataclass(kw_only=True, slots=True)

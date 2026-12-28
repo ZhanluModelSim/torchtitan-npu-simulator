@@ -8,6 +8,7 @@
 import sys
 import types
 
+import pytest
 from torchtitan.config import ConfigLoader
 from torchtitan.trainer import Trainer
 
@@ -28,6 +29,28 @@ def test_loader_converts_upstream_recipe_before_applying_launch_options(monkeypa
     assert isinstance(config.training, TrainingConfig)
     assert config.compile is None
     assert config.dump_folder == str(tmp_path)
+
+
+def test_loader_keeps_prequantization_in_the_python_recipe(monkeypatch):
+    module = types.ModuleType("_npu_prequantization_recipe")
+
+    def recipe():
+        config = TrainerEx.Config(model=None)
+        quantization = config.extension.quantization
+        quantization.enable_quantized_training = True
+        quantization.enable_fsdp_prequantize = True
+        quantization.fsdp_prequantize_fqns = [".attention.wq_b"]
+        return config
+
+    module.recipe = recipe
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    args = ["--module", module.__name__, "--config", "recipe"]
+    config = ConfigLoader().load(args)
+    assert config.extension.quantization.enable_fsdp_prequantize
+    assert config.extension.quantization.fsdp_prequantize_fqns == [".attention.wq_b"]
+    with pytest.raises(SystemExit) as exc:
+        ConfigLoader().load([*args, "--extension.quantization.fsdp-prequantize-fqns", ".attention.wkv"])
+    assert exc.value.code == 2
 
 
 def test_loader_preserves_upstream_ema_config(monkeypatch):

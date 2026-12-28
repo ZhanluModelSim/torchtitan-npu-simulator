@@ -100,6 +100,25 @@ def dsv41_flash_a5_4p_ep4_eager_block_fp8():
     return _a5_flash_run(config)
 
 
+def dsv4_prequantize_fallback_fsdp4():
+    config = deepseek_v4_debugmodel(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=1,
+            fsdp_reshard_after_forward="always",
+        ),
+        seq_len=256,
+    )
+    # FSDP4 splits wq_a into [32, 256] (fallback) but wq_b into [2048, 128] (FP8).
+    config.extension.quantization = QuantizationExtensionConfig(
+        enable_quantized_training=True,
+        recipe="all_block_fp8",
+        enable_fsdp_prequantize=True,
+        fsdp_prequantize_fqns=[".attention.wq_a", ".attention.wq_b", ".invalid.module", "lm_head"],
+    )
+    return _a5_flash_run(config)
+
+
 def dsv4_mxfp4_communication_fsdp2():
     config = deepseek_v4_debugmodel(
         parallelism=ParallelismConfig(

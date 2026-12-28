@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import logging
+from threading import Lock
 from typing import Any
 
 import torch
@@ -30,6 +32,68 @@ from torchao_npu.wrapper_tensors.base_wrapper_tensor import (
     _pad_uneven_shard_dim0,
 )
 
+_logger = logging.getLogger(__name__)
+_warning_lock = Lock()
+
+
+def _prequantize_fallback(
+    shape: torch.Size, outer_size: torch.Size, world_size: int, config: BlockMXQuantizeConfig
+) -> tuple[tuple[int, ...], str] | None:
+    """Decide from dimensions common to the entire FSDP shard group."""
+    dtype = config.fsdp_prequantize_dtype
+    if dtype not in ("fp8", "mxfp4"):
+        raise ValueError(f"Unsupported fsdp_prequantize_dtype value '{dtype}'")
+    # FSDP only permits uneven shards on dim 0. A change to any trailing
+    # extent identifies a matrix-axis split, even for stacked [E, 2, F, D].
+    if shape[1:] != outer_size[1:]:
+        return tuple(shape), f"non-dim-0 sharding of {tuple(outer_size)} cannot reassemble multiple components"
+    if dtype == "fp8" and len(shape) == 2 and outer_size[0] % world_size:
+        # scale2 counts packed row blocks. Padding it to the weight row count
+        # corrupts the layout even when every individual chunk is aligned.
+        return tuple(outer_size), "uneven dim-0 sharding of a 2D FP8 weight cannot preserve scale2 layout"
+    chunk = -(-outer_size[0] // world_size)
+    if chunk * (world_size - 1) >= outer_size[0]:
+        return tuple(outer_size), "dim-0 sharding would produce an empty shard"
+    if dtype == "mxfp4":
+        assert config.mxfp4_fake_quantize_config is not None
+        alignment = 2 * config.mxfp4_fake_quantize_config.block_size
+        if shape[-1] % alignment:
+            return tuple(shape), f"last dimension must be divisible by {alignment}"
+    else:
+        alignment = 2 * config.block_size
+        if shape[-2] % alignment or shape[-1] % alignment:
+            return tuple(shape), f"last two dimensions must be divisible by {alignment}"
+    return None
+
+
+def _warn_fallback_once(module, mesh, dtype, shape, reason):
+    # Offload can replace the local wrapper between calls. Keep the registry
+    # on the owning module, shared across equivalent layers by the trainer.
+    context = getattr(module, "_fsdp_prequantize_diagnostics", None)
+    if context is None:
+        if isinstance(mesh, DeviceMesh) and mesh.get_local_rank() != 0:
+            return
+        name = type(module).__qualname__ if module is not None else "<unknown>"
+        seen = vars(module).setdefault("_fsdp_prequantize_warned", set()) if module is not None else set()
+    else:
+        name, seen = context
+        if seen is None:
+            return
+    key = (name, dtype, shape, mesh.size(), reason)
+    with _warning_lock:
+        if key in seen:
+            return
+        seen.add(key)
+    _logger.warning(
+        "[FSDP Prequantize] module=%s dtype=%s shard_mesh_size=%d shape=%s: "
+        "%s; using high-precision all-gather, compute quantization unchanged",
+        name,
+        dtype,
+        mesh.size(),
+        shape,
+        reason,
+    )
+
 
 class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     """Applies block MX quantized matmul on NPU.
@@ -41,7 +105,9 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     pre-quantized to MXFP4 before the block MX matmul.
 
     When ``weight_config.fsdp_prequantize`` is set, the sharded weight is
-    quantized prior to FSDP communication.
+    quantized prior to FSDP communication when the shard layout and alignment
+    allow it; otherwise the high-precision shard is gathered and quantized at
+    compute time.
     """
 
     _data: torch.Tensor
@@ -144,24 +210,17 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         all-gather communication is executed), the high precision shard is
         all-gathered.
 
-        Raises:
-            RuntimeError: If ``fsdp_prequantize`` is set on a multi-rank mesh but
-                the local shard shape would make the quantization pad zeros, which
-                would land in the middle of the gathered tensors.
-            ValueError: If ``fsdp_prequantize_dtype`` is unsupported on a
-                multi-rank mesh.
+        Unsupported layouts use the same high-precision path as an unselected
+        weight. Metadata distinguishes this from the size-1 post quantization.
         """
-        if self.weight_config.fsdp_prequantize is True and mesh.size() > 1:
-            shard_shape_error = (
-                "Cannot quantize sharded weight before FSDP: local shard shape "
-                f"{tuple(self._data.shape)}, fsdp_prequantize_dtype={self.weight_config.fsdp_prequantize_dtype}."
-            )
-
+        prequantize = self.weight_config.fsdp_prequantize and mesh.size() > 1
+        fallback = (
+            _prequantize_fallback(self._data.shape, outer_size, mesh.size(), self.weight_config)
+            if prequantize
+            else None
+        )
+        if prequantize and fallback is None:
             if self.weight_config.fsdp_prequantize_dtype == "fp8":
-                quant_block_size = self.weight_config.block_size * 2
-                if self._data.shape[-2] % quant_block_size != 0 or self._data.shape[-1] % quant_block_size != 0:
-                    raise RuntimeError(shard_shape_error)
-
                 quantized = BlockMXTensor.from_hp(
                     self._data,
                     quant_config=self.weight_config,
@@ -169,23 +228,13 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                     act_quant_config=self.activation_config,
                 )
 
-            elif self.weight_config.fsdp_prequantize_dtype == "mxfp4":
+            else:
                 assert self.weight_config.mxfp4_fake_quantize_config is not None, "mxfp4_fake_quantize_config is None"
-
-                quant_block_size = self.weight_config.mxfp4_fake_quantize_config.block_size * 2
-                if self._data.shape[-1] % quant_block_size != 0:
-                    raise RuntimeError(shard_shape_error)
-
                 quantized = MXTensor.from_hp(
                     self._data,
                     quant_config=self.weight_config.mxfp4_fake_quantize_config,
                     axis=-1,
                     act_quant_config=self.activation_config,
-                )
-
-            else:
-                raise ValueError(
-                    f"Unsupported fsdp_prequantize_dtype value '{self.weight_config.fsdp_prequantize_dtype}'"
                 )
 
             quantized = quantized.to(mp_policy.param_dtype)
@@ -204,11 +253,14 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         all_gather_inputs, all_gather_metadata = super().fsdp_pre_all_gather(
             mesh, outer_size, outer_stride, module, mp_policy
         )
-        # Stash only when dim 0 is actually FSDP-sharded (local dim-0 < outer
-        # dim-0); the base pre-hook pads dim 0 exactly then. A dim-1-sharded
-        # weight (e.g. shared_experts.w13) keeps its full dim 0 and is skipped.
-        if self._data.size(0) != outer_size[0]:
+        # For one row over multiple ranks the first shard has the full row
+        # count but still needs to trim its peers' padding. Non-leading shards
+        # must omit the marker so post can restore the original view.
+        if mesh.size() > 1 and self._data.shape[1:] == outer_size[1:]:
             all_gather_metadata = {"_uneven_logical_dim0": outer_size[0]}
+        if fallback is not None:
+            _warn_fallback_once(module, mesh, self.weight_config.fsdp_prequantize_dtype, *fallback)
+            all_gather_metadata = {**dict(all_gather_metadata), "_fsdp_prequantize_fallback": True}
         return all_gather_inputs, all_gather_metadata
 
     def fsdp_post_all_gather(
@@ -221,9 +273,8 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
     ):
         """Rebuild the wrapper tensor from the gathered and potentially quantized components.
 
-        With ``fsdp_prequantize`` set, a high-precision payload -- the size-1-mesh
-        fallback of :meth:`fsdp_pre_all_gather` -- is quantized here, so the unsharded
-        ``_data`` matches the multi-rank path.
+        Quantize selected size-1 weights here. Multi-rank fallback weights
+        stay in high precision until the compute op, including on out reuse.
         """
         if len(all_gather_outputs) == 1:
             (data,) = all_gather_outputs
@@ -232,7 +283,8 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                 f"{_SUPPORTED_HP_DTYPES}, got a {data.dtype} tensor."
             )
 
-            if self.weight_config.fsdp_prequantize is True:
+            fallback = isinstance(metadata, dict) and metadata.get("_fsdp_prequantize_fallback", False)
+            if self.weight_config.fsdp_prequantize and not fallback:
                 if self.weight_config.fsdp_prequantize_dtype == "fp8":
                     quantized = BlockMXTensor.from_hp(
                         data,

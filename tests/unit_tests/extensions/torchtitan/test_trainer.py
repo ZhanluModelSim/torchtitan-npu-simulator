@@ -50,6 +50,42 @@ def test_set_allow_hf32_updates_all_backends(monkeypatch, allow_hf32):
     assert fake_torch_npu.npu.aclnn.allow_hf32 is allow_hf32
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_training_engine_groups_prequantize_warnings_per_stage(monkeypatch, rank):
+    from torchtitan.training_engine import TrainingEngine
+
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+    for layer in model.layers:
+        layer.attention = torch.nn.Module()
+        layer.attention.wkv = torch.nn.Linear(2, 2)
+        layer.attention.wkv.weight.weight_config = types.SimpleNamespace(fsdp_prequantize=True)
+
+    def initialize(engine, **kwargs):
+        engine.model_parts = [model]
+
+    monkeypatch.setattr(TrainingEngine, "_initialize_model", initialize)
+    engine = object.__new__(trainer_module.TrainingEngineEx)
+    engine.config = trainer_module.TrainerEx.Config(model=None)
+    engine.config.extension.quantization.enable_quantized_training = True
+    engine.config.extension.quantization.enable_fsdp_prequantize = True
+    mesh = types.SimpleNamespace(get_local_rank=lambda: rank)
+    engine.parallelism_context = types.SimpleNamespace(get_optional_mesh=lambda axis: mesh if axis == "dp" else None)
+    engine._initialize_model(hf_assets_path="")
+    first, second = (layer.attention.wkv for layer in model.layers)
+    name, seen = first._fsdp_prequantize_diagnostics
+    assert name == "layers.*.attention.wkv"
+    assert second._fsdp_prequantize_diagnostics[0] == name
+    assert second._fsdp_prequantize_diagnostics[1] is seen
+    if rank == 0:
+        assert seen == set()
+        seen.add("previous run")
+        engine._initialize_model(hf_assets_path="")
+        assert first._fsdp_prequantize_diagnostics[1] == set()
+    else:
+        assert seen is None
+
+
 def test_training_engine_bridges_compile_model_before_super_init(monkeypatch):
     from dataclasses import dataclass
 

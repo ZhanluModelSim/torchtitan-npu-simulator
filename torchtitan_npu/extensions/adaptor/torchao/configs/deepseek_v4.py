@@ -38,6 +38,7 @@ UNIFIED_NPU_QUANTIZED_MODULES = (
 # ``h_proj``, that the suffixes below miss; its attention / shared experts are
 # already covered by those suffixes, so only these two are MTP-specific.
 _MTP_PROJECTIONS = (".e_proj", ".h_proj")
+_STACKED_GATE_UP = ".feed_forward.shared_experts.w13"
 
 _DENSE = (
     ".attention.wq_a",
@@ -46,7 +47,7 @@ _DENSE = (
     ".attention.wo_a",
     ".attention.wo_b",
     ".attention.indexer.wq_b",
-    ".feed_forward.shared_experts.w13",
+    _STACKED_GATE_UP,
     ".feed_forward.shared_experts.w2",
     *_MTP_PROJECTIONS,
 )
@@ -56,12 +57,12 @@ _ROUTED = (".feed_forward.routed_experts.w13", ".feed_forward.routed_experts.w2"
 # stacked gate/up weight and minus the MTP projections.
 # Pre-quantizing turns one all-gather payload into ``qdata`` plus two scale
 # grids, which FSDP2 only reassembles for dim-0 shards; ``w13`` is a stacked
-# ``[2, F, D]`` Linear sharded on dim 1, so a larger dense mesh crashes.
+# ``[2, F, D]`` Linear sharded on dim 1, so it stays on the high-precision
+# gather. Only the stacked weight is excluded even when an explicit pattern
+# matches it; other non-dim-0 shards fall back at runtime.
 # ``e_proj`` / ``h_proj`` are ordinary dim-0 shards as well (same placement as
 # the attention projections in ``torchtitan_npu/models/deepseek_v4/sharding.py``),
-# but the MTP projections currently stay off pre-quantize: ``_DENSE`` lists them
-# for quantization only.  Both exclusions keep quantization, gathered in high
-# precision.
+# but stay off by default.
 _PREQUANTIZABLE_DENSE = (
     ".attention.wq_a",
     ".attention.wq_b",
@@ -132,6 +133,7 @@ DEEPSEEK_V4_RECIPE_MATRIX = {
             ),
             filter=filters[V4FilterKeys.DENSE],
             scope=V4FilterKeys.DENSE,
+            unsupported_prequantize_layouts=(_STACKED_GATE_UP,),
         ),
         _routed_expert_block_fp8(filters, ctx),
     ],

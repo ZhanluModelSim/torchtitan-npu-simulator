@@ -26,7 +26,7 @@ from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 from ..filters import _match_fqn_suffix, any_config_filter
 from ..param_swaps import _hif8_param_swap, block_fp8_param_swap, mxfp8_param_swap
 from ..recipes import FilterSpec, ParamSwapSpec
-from .deepseek_v4 import _DENSE, _PREQUANTIZABLE_DENSE, _ROUTED, _routed_expert_block_fp8
+from .deepseek_v4 import _DENSE, _PREQUANTIZABLE_DENSE, _ROUTED, _STACKED_GATE_UP, _routed_expert_block_fp8
 
 
 def _is_v41_kv_source(config, fqn: str) -> bool:
@@ -97,6 +97,7 @@ DEEPSEEK_V41_RECIPE_MATRIX = {
             ),
             filter=filters[V41FilterKeys.DENSE],
             scope=V41FilterKeys.DENSE,
+            unsupported_prequantize_layouts=(_STACKED_GATE_UP,),
         ),
         _routed_expert_block_fp8(filters, ctx),
     ],

@@ -162,7 +162,7 @@ def _flash_config(
 
 # Pre-quantize whitelist for the 8-rank eager sample: dim-0 projections whose
 # local shard keeps a multiple of 64 rows at ``dp_shard=8``.  ``.attention.wkv``
-# is 512 rows, so 16-way sharding would trip the wrapper's axis=-2 block guard.
+# is 512 rows, so 16-way sharding falls back to high-precision all-gather.
 # ``.attention.wq_a`` (``q_lora_rank`` 1024 rows -> 128 per rank) is V4-only;
 # V4.1's 1280 rows are 160 per rank and stay out.  The 128-rank full recipe uses
 # ``_A5_PREQUANTIZE_FQNS_FULL`` instead.
@@ -187,8 +187,8 @@ _A5_PREQUANTIZE_FQNS = [
 # Routed experts stay whitelisted: FSDP keeps them on the expert axis (``w13``
 # ``[E, 2, F, D]``, ``w2`` ``[E, dim, F]``) while the expert-axis shard size
 # ``edp_shard * ep`` (= ``dp_shard * cp * tp``) stays within ``num_experts``, so
-# ``F``/``dim`` are never split.  ``ep == dp_shard`` leaves ``edp_shard`` 1: a
-# structural no-op that only engages once ``ep < dp_shard``.
+# ``F``/``dim`` are never split. At ``edp_shard == 1``, the post hook quantizes
+# the local weight without any cross-rank parameter communication.
 _A5_PREQUANTIZE_FQNS_FULL = [
     ".attention.wq_b",
     ".attention.wo_a",
