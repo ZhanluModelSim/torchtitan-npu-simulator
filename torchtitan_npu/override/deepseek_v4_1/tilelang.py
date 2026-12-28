@@ -14,6 +14,7 @@ returned for the next sub-layer and the branches collapse with the incoming
 operator.
 """
 
+import warnings
 from dataclasses import dataclass
 
 import torch
@@ -21,11 +22,11 @@ from torch.distributed.tensor import DTensor
 from torchtitan.config import derive, override
 
 from torchtitan_npu.models.deepseek_v4_1.mhc import HcPost, HcPre
-from torchtitan_npu.ops.tilelang import tilelang_mhc_post, tilelang_mhc_pre_v41
+from torchtitan_npu.ops.tilelang import tilelang_expand_to_mhc, tilelang_mhc_post, tilelang_mhc_pre_v41
 
 
 class TilelangV41HcPre(HcPre):
-    """V4.1 HcPre backed by the TileKernels split/Sinkhorn/apply kernels."""
+    """Expand the stack input once, then run split/Sinkhorn/apply at each sub-layer."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(HcPre.Config):
@@ -33,6 +34,22 @@ class TilelangV41HcPre(HcPre):
 
     def _to_local(self, tensor):
         return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+    @staticmethod
+    def expand_branches(x_BLD: torch.Tensor, hc_mult: int) -> torch.Tensor:
+        if isinstance(x_BLD, DTensor):
+            raise ValueError("TileLang V4.1 HcPre does not support DTensor activations; use spmd_types")
+        if x_BLD.device.type != "npu":
+            return HcPre.expand_branches(x_BLD, hc_mult)
+        # Expand requires stricter alignment than the per-layer kernels (128 vs 64).
+        if x_BLD.dtype != torch.bfloat16 or not x_BLD.is_contiguous() or x_BLD.shape[-1] % 128:
+            warnings.warn(
+                "TileLang mHC expand requires contiguous BF16 input with hidden divisible by 128. "
+                "Using torch.repeat for the initial branches.",
+                stacklevel=2,
+            )
+            return HcPre.expand_branches(x_BLD, hc_mult)
+        return tilelang_expand_to_mhc(x_BLD, hc_mult)
 
     def forward(self, x_BLHcD: torch.Tensor, pre_mix_BLHc: torch.Tensor):
         if isinstance(x_BLHcD, DTensor):
@@ -162,7 +179,7 @@ class TilelangV41HcPost(HcPost):
 @override(
     target=HcPre.Config,
     exact=True,
-    description="V4.1 single-pass mHC pre backed by TileKernels split/Sinkhorn/apply",
+    description="V4.1 single-pass mHC pre backed by TileKernels expand and split/Sinkhorn/apply",
 )
 def tilelang_hc_pre(cfg: HcPre.Config) -> TilelangV41HcPre.Config:
     return derive(cfg, TilelangV41HcPre.Config)

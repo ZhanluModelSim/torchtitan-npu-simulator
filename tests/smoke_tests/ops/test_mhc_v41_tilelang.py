@@ -3,15 +3,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""NPU parity smoke for the V4.1 tilelang HcPre Sinkhorn wiring.
+"""Single-NPU parity smoke for V4.1 TileLang branch expansion and HcPre.
 
 Prerequisites: one visible Ascend NPU with ``torch_npu``/CANN loaded, and
-``tile_kernels >= 2.2.0`` exporting ``tile_kernels.mhc.sinkhorn_kernel``.
-Fixed shape/dtype: ``x`` is ``[1, 64, 4, 512]`` bfloat16, ``pre_mix`` is
+``tile_kernels >= 2.2.0`` exporting the expand and Sinkhorn kernels.
+Expansion uses BF16 [2, 32, D] streams at debug and Flash widths. Hidden size
+192, non-contiguous input and FP32 input must use native repeat.
+For HcPre, ``x`` is ``[1, 64, 4, 512]`` bfloat16, ``pre_mix`` is
 ``[1, 64, 4]`` float32, ``sinkhorn_iters=20`` and ``hc_eps=norm_eps=1e-6``.
-A missing top-level ``tile_kernels`` package skips the test; an older install
-without the Sinkhorn symbols fails loudly with the adapter's RuntimeError
-instead of being silently skipped.
+Kernel tests skip a missing ``tile_kernels`` package. An installed package
+missing required expand, split, Sinkhorn or apply symbols raises RuntimeError.
 
 Runs ``TilelangV41HcPre`` (TileKernels split/Sinkhorn/apply) and the model
 reference ``HcPre`` with identical parameters, inputs and upstream gradients,
@@ -24,6 +25,8 @@ error < 5e-3 and cosine similarity >= 0.9999 for every comparison.
 """
 
 import importlib.util
+import logging
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -42,6 +45,7 @@ def _assert_numerically_close(actual: torch.Tensor, expected: torch.Tensor, *, m
     expected_norm = max(torch.linalg.vector_norm(expected_cpu).item(), 1e-12)
     norm_rel = diff_norm / expected_norm
     cos = torch.nn.functional.cosine_similarity(actual_cpu.flatten(), expected_cpu.flatten(), dim=0).item()
+    logging.getLogger(__name__).info("%s norm_rel=%.8e cosine=%.10f", name, norm_rel, cos)
     assert norm_rel < max_norm_rel, f"{name} norm_rel {norm_rel:.6g} >= {max_norm_rel}"
     assert cos >= 0.9999, f"{name} COS {cos:.6g} < 0.9999"
 
@@ -70,6 +74,100 @@ def _run_hc_pre(module, x_data, pre_mix_data, upstream_grads):
     }
 
 
+def _make_expand_inputs(npu_device, dim):
+    if importlib.util.find_spec("tile_kernels") is None:
+        pytest.skip("tile_kernels is not installed")
+
+    torch.npu.set_device(npu_device)
+    generator = torch.Generator().manual_seed(17)
+    x = torch.randn(2, 32, dim, generator=generator).to(npu_device, torch.bfloat16).requires_grad_()
+    upstream = torch.randn(2, 32, dim, 4, generator=generator).to(npu_device, x.dtype).transpose(-1, -2)
+    return x, upstream
+
+
+@pytest.mark.parametrize("dim", [512, 5120], ids=["debug", "flash"])
+def test_tilelang_v41_expand_matches_repeat_and_reduce(npu_device, monkeypatch, dim):
+    from torchtitan_npu.ops.tilelang import expand
+    from torchtitan_npu.override.deepseek_v4_1.tilelang import TilelangV41HcPre
+
+    x, upstream = _make_expand_inputs(npu_device, dim)
+    ref = x.detach().clone().requires_grad_()
+    assert not upstream.is_contiguous()
+    forward, backward = expand._load_expand()
+    fwd, bwd = Mock(wraps=forward), Mock(wraps=backward)
+    monkeypatch.setattr(expand, "_load_expand", lambda: (fwd, bwd))
+
+    actual = TilelangV41HcPre.expand_branches(x, 4)
+    expected = ref.unsqueeze(2).repeat(1, 1, 4, 1)
+    actual.backward(upstream)
+    expected.backward(upstream)
+    torch.npu.synchronize()
+
+    fwd.assert_called_once()
+    bwd.assert_called_once()
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert x.grad is not None and ref.grad is not None
+    _assert_numerically_close(x.grad, ref.grad, max_norm_rel=5e-3, name=f"grad_embeddings[D={dim}]")
+
+
+@pytest.mark.parametrize(
+    ("dim", "dtype", "transpose"),
+    [
+        pytest.param(192, torch.bfloat16, False, id="64-aligned"),
+        pytest.param(512, torch.bfloat16, True, id="noncontiguous"),
+        pytest.param(512, torch.float32, False, id="fp32"),
+    ],
+)
+def test_tilelang_v41_expand_falls_back_to_repeat(npu_device, monkeypatch, dim, dtype, transpose):
+    from torchtitan_npu.ops.tilelang import expand
+    from torchtitan_npu.override.deepseek_v4_1.tilelang import TilelangV41HcPre
+
+    torch.npu.set_device(npu_device)
+    monkeypatch.setattr(expand, "_load_expand", lambda: pytest.fail("fallback must not load TileKernels"))
+    x = torch.arange(2 * 32 * dim).view(2, 32, dim).to(npu_device, dtype)
+    if transpose:
+        x = x.transpose(0, 1)
+        assert not x.is_contiguous()
+    x.requires_grad_()
+
+    with pytest.warns(UserWarning, match="Using torch.repeat"):
+        out = TilelangV41HcPre.expand_branches(x, 4)
+
+    torch.testing.assert_close(out, torch.stack([x] * 4, dim=2), rtol=0, atol=0)
+    out.sum().backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 4))
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_tilelang_v41_expand_opcheck(npu_device, direction):
+    from torchtitan_npu.ops.tilelang import expand
+
+    x, upstream = _make_expand_inputs(npu_device, dim=512)
+    if direction == "forward":
+        op, args = expand.tilelang_expand_to_mhc, (x, 4)
+    else:
+        op, args = expand._tilelang_expand_to_mhc_bwd, (upstream,)
+
+    # test_autograd_registration is covered by test_expand.py on CPU.
+    torch.library.opcheck(op, args, test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_dynamic"))
+
+
+def test_tilelang_v41_expand_compiled_backward(npu_device):
+    from torchtitan_npu.override.deepseek_v4_1.tilelang import TilelangV41HcPre
+
+    x, upstream = _make_expand_inputs(npu_device, dim=512)
+    compiled = torch.compile(TilelangV41HcPre.expand_branches, backend="aot_eager", fullgraph=True)
+
+    eager_out = TilelangV41HcPre.expand_branches(x, 4)
+    compiled_out = compiled(x, 4)
+    (eager_grad,) = torch.autograd.grad(eager_out, x, upstream)
+    (compiled_grad,) = torch.autograd.grad(compiled_out, x, upstream)
+
+    torch.testing.assert_close(compiled_out, eager_out, rtol=0, atol=0)
+    torch.testing.assert_close(compiled_grad, eager_grad, rtol=0, atol=0)
+
+
 def test_tilelang_v41_hcpre_matches_reference_forward_and_backward(npu_device):
     if importlib.util.find_spec("tile_kernels") is None:
         pytest.skip("tile_kernels is not installed")
@@ -96,9 +194,7 @@ def test_tilelang_v41_hcpre_matches_reference_forward_and_backward(npu_device):
     }
     upstream_grads = {
         "y": (torch.randn(batch, seq, dim, generator=generator) * 0.5).to(device=npu_device, dtype=torch.float32),
-        "pre": (torch.randn(batch, seq, hc_mult, generator=generator) * 0.5).to(
-            device=npu_device, dtype=torch.float32
-        ),
+        "pre": (torch.randn(batch, seq, hc_mult, generator=generator) * 0.5).to(device=npu_device, dtype=torch.float32),
         "post": (torch.randn(batch, seq, hc_mult, generator=generator) * 0.5).to(
             device=npu_device, dtype=torch.float32
         ),
@@ -109,9 +205,11 @@ def test_tilelang_v41_hcpre_matches_reference_forward_and_backward(npu_device):
 
     config = HcPre.Config(hc_mult=hc_mult, dim=dim, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6)
     reference = config.build().to(npu_device)
-    candidate = TilelangV41HcPre.Config(
-        hc_mult=hc_mult, dim=dim, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6
-    ).build().to(npu_device)
+    candidate = (
+        TilelangV41HcPre.Config(hc_mult=hc_mult, dim=dim, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6)
+        .build()
+        .to(npu_device)
+    )
     with torch.no_grad():
         for name in ("hc_fn", "hc_base", "hc_scale"):
             value = params[name].to(device=npu_device, dtype=torch.float32)

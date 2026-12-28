@@ -13,6 +13,7 @@ the optional TileLang runtime package.  The tilelang entries also need
 
 __all__ = [
     "mhc_head_compute_mix_tilelang",
+    "tilelang_expand_to_mhc",
     "tilelang_mhc_head_compute_mix_a5",
     "tilelang_mhc_post",
     "tilelang_mhc_pre",
@@ -22,6 +23,7 @@ __all__ = [
     "tilelang_topk_gate",
 ]
 
+from .expand import tilelang_expand_to_mhc
 from .head_compute_mix import mhc_head_compute_mix_tilelang
 from .head_compute_mix_a5 import tilelang_mhc_head_compute_mix_a5
 from .mhc_post import tilelang_mhc_post

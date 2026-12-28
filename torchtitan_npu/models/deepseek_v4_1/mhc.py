@@ -54,6 +54,11 @@ class HcPre(Module):
         self.hc_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
     @staticmethod
+    def expand_branches(x_BLD: torch.Tensor, hc_mult: int) -> torch.Tensor:  # pylint: disable=huawei-invalid-name
+        """Copy the embedding stream into the initial [B, L, hc, D] residual branches."""
+        return x_BLD.unsqueeze(2).repeat(1, 1, hc_mult, 1)
+
+    @staticmethod
     def identity_pre_mix(x_BLHcD: torch.Tensor, hc_mult: int) -> torch.Tensor:
         """Return the one-hot stream mix used at the input of the stack.
 

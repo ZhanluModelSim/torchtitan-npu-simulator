@@ -50,6 +50,39 @@ class TestMHcAdapters:
             for field in ("hc_mult", "dim", "sinkhorn_iters", "hc_eps", "norm_eps"):
                 assert getattr(layer.hc_attn_pre, field) == getattr(ref_layer.hc_attn_pre, field)
 
+    def test_tilelang_pre_expands_embeddings_once_before_first_block(self, monkeypatch):
+        from unittest.mock import Mock
+
+        from torchtitan_npu.override.deepseek_v4_1.tilelang import TilelangV41HcPre
+
+        cfg = model_registry("deepseek_v4_1_debugmodel_text").model
+        cfg.layers = cfg.layers[:1]
+        apply_overrides(OverrideConfig(imports=["torchtitan_npu.override.deepseek_v4_1.tilelang.tilelang_hc_pre"]), cfg)
+        with torch.device("meta"):
+            model = cfg.build()
+        block = model.layers["0"]
+        assert isinstance(block.hc_attn_pre, TilelangV41HcPre)
+        assert type(block.hc_post) is HcPost
+        expand = Mock(wraps=block.hc_attn_pre.expand_branches)
+        monkeypatch.setattr(block.hc_attn_pre, "expand_branches", expand)
+        embeddings = torch.randn(1, 3, cfg.dim, requires_grad=True)
+
+        # Stop at the first consumer: the rest of the block requires a real NPU.
+        def capture_input(hidden, *args, pre_mix, **kwargs):
+            torch.testing.assert_close(hidden, torch.stack([embeddings] * 4, dim=2))
+            torch.testing.assert_close(pre_mix, torch.tensor([1.0, 0.0, 0.0, 0.0]).expand(1, 3, 4))
+            return hidden, pre_mix, None, None, None, None, None
+
+        monkeypatch.setattr(block, "forward", capture_input)
+        model.norm = model.lm_head = None
+        metadata = {block.attention.attention_metadata_key: object()}
+        output = model(torch.zeros(1, 3, dtype=torch.long), input_embeds=embeddings, attention_metadata=metadata)
+
+        expand.assert_called_once_with(embeddings, 4)
+        torch.testing.assert_close(output, embeddings)
+        output.sum().backward()
+        torch.testing.assert_close(embeddings.grad, torch.ones_like(embeddings))
+
     def test_hc_post_matches_reference_arithmetic(self, monkeypatch):
         import torch as torch_mod
 

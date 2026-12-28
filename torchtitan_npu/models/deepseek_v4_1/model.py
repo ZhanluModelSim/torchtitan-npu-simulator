@@ -629,8 +629,10 @@ class DeepSeekV41Model(Decoder):
         """
         hidden = self._embedded_inputs(tokens, input_embeds=input_embeds)
         input_ids = tokens.detach().long()
-        hidden = hidden.unsqueeze(2).repeat(1, 1, self.hc_mult, 1)
-
+        # Use the first block's selected HcPre without registering its parameters twice.
+        first_block = cast("DeepSeekV41TransformerBlock | None", next(iter(self.layers.values()), None))
+        expand = first_block.hc_attn_pre.expand_branches if first_block is not None else HcPre.expand_branches
+        hidden = expand(hidden, self.hc_mult)
         pre_mix = HcPre.identity_pre_mix(hidden, self.hc_mult)
         cmp_k: torch.Tensor | None = None
         idx_k: torch.Tensor | None = None
