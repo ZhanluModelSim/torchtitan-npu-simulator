@@ -477,7 +477,7 @@ def test_moonep_prefetch_rejects_non_bf16_and_quantized_weights(moonep_ops):
     dispatcher._moonep_buffer = moonep_ops.MoonEPBufferHandle(_WeightBuffer())
     plan_handle = moonep_ops.MoonEPPlanHandle()
 
-    with pytest.raises(ValueError, match="BF16 expert weights"):
+    with pytest.raises(ValueError, match="plain BF16 tensors"):
         dispatcher.prefetch_expert_weights((experts.w13.weight.float(), experts.w2.weight), plan_handle)
 
     class FakeQuantizedTensor(torch.Tensor):
@@ -485,5 +485,5 @@ def test_moonep_prefetch_rejects_non_bf16_and_quantized_weights(moonep_ops):
 
     FakeQuantizedTensor.__module__ = "torchao_npu.quantized_tensors.fake"
     quantized_w13 = torch.Tensor._make_subclass(FakeQuantizedTensor, experts.w13.weight.detach(), False)
-    with pytest.raises(ValueError, match="quantized expert weights"):
+    with pytest.raises(ValueError, match="raw quantized tensor"):
         dispatcher.prefetch_expert_weights((quantized_w13, experts.w2.weight), plan_handle)

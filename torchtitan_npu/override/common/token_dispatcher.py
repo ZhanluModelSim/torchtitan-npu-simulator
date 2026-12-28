@@ -733,10 +733,14 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
     @staticmethod
     def _validate_expert_weight(name: str, weight: torch.Tensor) -> None:
         if weight.dtype != torch.bfloat16:
-            raise ValueError(f"MoonEP only supports BF16 expert weights; got {name} with dtype {weight.dtype}.")
+            raise ValueError(
+                f"MoonEP BF16 weight transport requires plain BF16 tensors or TorchAO wrapper weights; "
+                f"got {name} with dtype {weight.dtype}. Quantized expert weights must use a TorchAO wrapper."
+            )
         if type(weight).__module__.split(".")[0] in {"torchao", "torchao_npu"}:
             raise ValueError(
-                f"MoonEP does not support quantized expert weights; got {name} of type {type(weight).__name__}."
+                f"MoonEP BF16 weight transport received a raw quantized tensor for {name} "
+                f"of type {type(weight).__name__}; pass the TorchAO wrapper instead."
             )
 
     def prefetch_expert_weights(
@@ -769,7 +773,10 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
             )
         if any(wrapped):
             if not all(wrapped):
-                raise ValueError("MoonEP BF16 weight transport requires both expert weights to use TorchAO wrappers")
+                raise ValueError(
+                    "MoonEP BF16 weight transport requires w13 and w2 to use the same representation, "
+                    "either plain BF16 tensors or TorchAO wrapper weights; got mixed wrapper states"
+                )
             from torchtitan_npu.extensions.adaptor.torchao.moonep_weights import PrefetchExpertWeights
 
             return PrefetchExpertWeights.apply(w13, w2, plan_handle, buffer, False)

@@ -700,6 +700,40 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> Tra
     return config
 
 
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile_no_load_balance() -> TrainerEx.Config:
+    """Keep the compiled Block FP8 recipe and restore the model's learned routing."""
+    from torchtitan_npu.models.deepseek_v4_1.moe import DeepSeekV41Router
+
+    config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile()
+    assert isinstance(config.model, DeepSeekV41Model.Config)
+    for layer in config.model.layers:
+        moe = layer.feed_forward
+        moe.router = derive(moe.router, DeepSeekV41Router.Config)
+    return config
+
+
+def _block_fp8_moonep_compile(*, transport: Literal["bf16", "mxfp8"]) -> TrainerEx.Config:
+    from torchtitan.config.transform import apply_transforms
+
+    from torchtitan_npu.override.common.moonep import MoonEPExpertsTransform
+
+    config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile_no_load_balance()
+    # The base recipe already set the token dispatcher capacity and score handling.
+    imports = config.override.imports
+    index = imports.index("torchtitan_npu.override.common.token_dispatcher.asc_deepep")
+    imports[index] = "torchtitan_npu.override.common.token_dispatcher.asc_moonep"
+    config.extension.quantization.all_to_all_quant_format = "mxfp8" if transport == "mxfp8" else None
+    return apply_transforms(config, [MoonEPExpertsTransform()])
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_all_block_fp8_moonep_all_to_all_compile() -> TrainerEx.Config:
+    return _block_fp8_moonep_compile(transport="mxfp8")
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_all_block_fp8_moonep_no_all_to_all_compile() -> TrainerEx.Config:
+    return _block_fp8_moonep_compile(transport="bf16")
+
+
 def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile() -> TrainerEx.Config:
     """Use localcompile with the block recipe's round-robin routing and 40-step schedule."""
     config = _a5_block_fp8_round_robin()

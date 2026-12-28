@@ -13,6 +13,32 @@ from torchao_npu.quantization.quant_configs import MXQuantizeConfig
 _MXFP8_CONFIG = MXQuantizeConfig()
 
 
+def test_quantize_payload_does_not_decode_activation(monkeypatch):
+    from torchao_npu.ops import mxfp8_deepep_payload as payload
+
+    activation = torch.ones(2, 64, dtype=torch.bfloat16)
+
+    def fail_decode(_):
+        raise AssertionError("quantize_payload must receive a high-precision activation")
+
+    def quantize(x, block_size, round_mode, scale_alg, dst_type_max):
+        assert x is activation
+        assert (block_size, round_mode, scale_alg, dst_type_max) == (
+            _MXFP8_CONFIG.block_size,
+            _MXFP8_CONFIG.round_mode,
+            _MXFP8_CONFIG.scale_alg,
+            _MXFP8_CONFIG.dst_type_max,
+        )
+        return torch.zeros(2, 64, dtype=torch.float8_e4m3fn), torch.zeros(2, 1, 2, dtype=torch.uint8)
+
+    monkeypatch.setattr(payload, "dequantize_if_mxfp8", fail_decode)
+    monkeypatch.setattr(payload, "_mxfp8_quantize_or_empty", quantize)
+    data, scale = quantize_payload(activation, _MXFP8_CONFIG)
+
+    assert data.shape == activation.shape
+    assert scale.shape == (2, 2)
+
+
 def test_quantize_payload_rejects_rank_three_activation():
     with pytest.raises(ValueError, match="2D BF16/FP16/FP32 activation"):
         quantize_payload(torch.empty(4, 2, 128, dtype=torch.bfloat16), _MXFP8_CONFIG)

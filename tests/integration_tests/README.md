@@ -167,7 +167,7 @@ Python 配方通过模型默认实现和 `config.override.imports` 选择算子�
   - 检查可训练 adapter 权重正常更新；
   - 训练结束后通过真实 Checkpointer 导出 PEFT 权重，自动断言导出文件的 key、shape、数值以及 rank/alpha 配置。
 
-* **Block-FP8 量化场景 (`deepseek_v4_quantized`)**：
+* **Block-FP8 和 MXFP8 量化场景 (`deepseek_v4_quantized`)**：
   需要在支持 Block-FP8 的 Ascend 950 芯片及对应 CANN 运行时下运行，依赖 `torchao==0.17.0` 与可选扩展包 `experiments/torchao-npu`：
   ```bash
   # 安装扩展包
@@ -179,6 +179,10 @@ Python 配方通过模型默认实现和 `config.override.imports` 选择算子�
     --test_name dsv4_lora_block_fp8_ep2_fsdp2 \
     --ngpu 2
   ```
+
+  同一套件的 `dsv4_deepep_mxfp8_ep2_fsdp2` 和 `dsv4_moonep_mxfp8_ep2_fsdp2` 检查两步 EP2 量化训练。
+  `dsv4_moonep_all_mxfp8_ep2_fsdp2` 使用 MX 专家，`dsv4_moonep_mxfp8_weight_payload_ep2_fsdp2`
+  额外检查远程副本的权重和 scale。需安装支持对应通信接口的 CANN，见 [MoonEP](../../docs/feature_guides/moonep.md)。
 
 * **Engram HF 专项验证 (`deepseek_v4_1_engram_hf`)**：
   通过 `tests/integration_tests/engram_hf.py` Python recipe 与 `run_engram_hf.sh` 在四卡上验证 EP4/FSDP4 与 EP2×EFSDP2 两种 Engram 分片布局的原生 DCP / HF safetensors 导出、重载和三步训练对齐，详见[Engram HF 专项验证](#engram-hf-专项验证)。

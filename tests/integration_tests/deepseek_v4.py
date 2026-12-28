@@ -58,7 +58,30 @@ def build_deepseek_v4_checkpoint_resume_test_list() -> list[OverrideDefinitions]
 
 
 def build_deepseek_v4_quantized_test_list() -> list[OverrideDefinitions]:
+    ep_cases = [
+        OverrideDefinitions(
+            test_name=name,
+            test_descr=f"DeepSeek-V4 {description}, two eager training steps on A5",
+            env_vars={
+                "MODULE": "tests.integration_tests.deepep_config",
+                "CONFIG": name,
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:False",
+            },
+            ngpu=2,
+            check_loss=False,
+            expected_steps=((1, 2),),
+            timeout=1800,
+        )
+        for name, description in (
+            ("dsv4_deepep_mxfp8_ep2_fsdp2", "DeepEP MXFP8"),
+            ("dsv4_moonep_mxfp8_ep2_fsdp2", "MoonEP MXFP8 with BlockMX experts"),
+            ("dsv4_moonep_bf16_transport_ep2_fsdp2", "MoonEP BF16 transport with BlockMX experts"),
+            ("dsv4_moonep_all_mxfp8_ep2_fsdp2", "MoonEP MXFP8 with MX experts"),
+            ("dsv4_moonep_mxfp8_weight_payload_ep2_fsdp2", "MoonEP remote weight and scale verification"),
+        )
+    ]
     return [
+        *ep_cases,
         OverrideDefinitions(
             test_name="dsv4_mxfp8_standard_alltoall_ep2",
             test_descr="DeepSeek-V4 Standard AllToAll MXFP8, two eager training steps on A5",

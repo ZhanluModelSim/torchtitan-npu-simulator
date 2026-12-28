@@ -8,6 +8,7 @@
 from dataclasses import dataclass
 
 import pytest
+import torch
 
 # TorchAO-NPU is an optional dependency of the training plugin: skip at
 # collection before the adaptor imports below run.
@@ -108,6 +109,55 @@ def test_converter_keeps_already_quantized_dispatcher(apply_mxfp8):
     apply_mxfp8(experts)
 
     assert experts.token_dispatcher is dispatcher
+
+
+@pytest.mark.parametrize("weight_config", [BlockMXQuantizeConfig, MXQuantizeConfig])
+def test_converter_keeps_moonep_override_and_expert_quantizer(apply_mxfp8, weight_config):
+    from torchtitan_npu.override.common.token_dispatcher import AscMoonEPTokenDispatcher
+
+    experts = _experts()
+    swap = ParamSwapConfig(activation_config=MXQuantizeConfig(), weight_config=weight_config())
+    experts.w13._torchao_npu_config = experts.w2._torchao_npu_config = swap
+    override = OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc_moonep"])
+    apply_mxfp8(experts, override)
+    cfg = experts.token_dispatcher
+    assert isinstance(cfg, AscMoonEPTokenDispatcher.Config)
+    assert cfg._activation_quant_config is swap.activation_config
+    apply_overrides(override, experts)
+    apply_mxfp8(experts, override)
+    assert experts.token_dispatcher is cfg
+    cfg.expert_hidden_dim = 256
+    assert cfg.build().weight_dtype == torch.float8_e4m3fn
+
+
+def test_moonep_rejects_standard_dispatcher(apply_mxfp8):
+    experts = _experts()
+    experts.token_dispatcher = AllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+    override = OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc_moonep"])
+    with pytest.raises(ValueError, match=r"MoonEP requires DeepEPTokenDispatcher.Config"):
+        apply_mxfp8(experts, override)
+
+
+def test_deepep_does_not_restrict_the_weight_transport_layout(apply_mxfp8):
+    experts = _experts()
+    experts.w13._torchao_npu_config = ParamSwapConfig(
+        activation_config=MXQuantizeConfig(), weight_config=BlockMXQuantizeConfig(block_size=64)
+    )
+    apply_mxfp8(experts)
+    assert isinstance(experts.token_dispatcher, AscDeepEPTokenDispatcher.Config)
+
+
+@pytest.mark.parametrize("projection", ["w13", "w2"])
+def test_moonep_rejects_incompatible_expert_before_dispatcher_replacement(apply_mxfp8, projection):
+    experts = _experts()
+    original = experts.token_dispatcher
+    getattr(experts, projection)._torchao_npu_config = ParamSwapConfig(
+        activation_config=MXQuantizeConfig(), weight_config=MXQuantizeConfig(block_size=64)
+    )
+    override = OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc_moonep"])
+    with pytest.raises(ValueError, match=rf"model\.{projection}: .*block_size=32"):
+        apply_mxfp8(experts, override)
+    assert experts.token_dispatcher is original
 
 
 @pytest.mark.parametrize("include_override", [False, True], ids=["automatic-asc", "explicit-asc"])

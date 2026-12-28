@@ -217,7 +217,7 @@ q.fsdp_prequantize_dtype = "mxfp4"
 
 ## MoE 专家激活 MXFP8 通信
 
-Python 字段 `config.extension.quantization.all_to_all_quant_format` 控制 EP token 通信的量化格式，默认 `None`，关闭通信量化。通信后端由模型 recipe 选择。`mxfp8` 支持 Standard AllToAll 和 CANN DeepEP。
+Python 字段 `config.extension.quantization.all_to_all_quant_format` 控制 EP token 通信的量化格式，默认 `None`，关闭通信量化。通信后端由模型 recipe 选择。`mxfp8` 支持 Standard AllToAll、CANN DeepEP 和 MoonEP。
 
 ### Standard AllToAll 启用方式
 
@@ -253,7 +253,19 @@ def deepseek_v4_flash_cpt_4k_a5_mxfp8():
 - 设置 `enable_quantized_training=True`，`recipe` 为 `all_block_fp8` 或 `mix`（两者都对 routed experts 使用 Block FP8 计算量化）。专家的 `w13` 和 `w2` 须使用相同的 E4M3 激活量化配置，块大小为 32。EP token 通信不要求开启 FSDP 权重预量化。
 - 使用 eager 训练和 `expert_parallel_degree > 1`。`num_max_tokens_per_rank` 须覆盖每个 EP rank 的输入 token 数。CANN wheel 须支持普通和 cached 两种 `(qdata, scale)` dispatch。
 
-dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。combine 前向和 dispatch 反向使用高精度。启动日志中 `Installed torchao-npu MXFP8 communication on N dispatcher node(s)` 的 `N > 0` 表示已完成 dispatcher 配置替换。
+dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。combine 前向和 dispatch 反向使用高精度。启动日志中 `Installed torchao-npu MXFP8 MoonEP/EP communication on N dispatcher node(s)` 的 `N > 0` 表示已完成 dispatcher 配置替换。
+
+### MoonEP 启用方式
+
+在 recipe 中同时选择 `MoonEPExpertsTransform` 和 `asc_moonep`。启用量化训练后，将
+`all_to_all_quant_format` 设为 `"mxfp8"`，dispatch 前向和 combine 反向使用 MXFP8 通信，
+W13、W2 预取使用专家的量化格式。`all_block_fp8`、`mix` 使用 BlockMX，`all_mxfp8` 使用 MX。
+将通信格式设回 `None` 可保留量化计算并使用 BF16 通信。详见 [MoonEP 量化训练和通信精度](moonep.md#量化训练和通信精度)。
+
+每个 EP rank 的输入 token 数须等于 `num_max_tokens_per_rank`，接收行数可以随路由变化。
+使用 `all_block_fp8` 和 MXFP8 通信时，MoonEP 为每组权重传输一份 scale，接收端恢复另一轴的 scale。
+两种通信格式下，combine 前向和 dispatch 反向都保持高精度，路由分数使用 FP32，
+副本权重梯度以 BF16 归并。当前 `GraphTrainer` 不支持 MXFP8 all-to-all。
 
 ## 配置与生效检查
 
@@ -270,7 +282,7 @@ dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。c
 | `enable_fsdp_prequantize` | `False` | 启用 FSDP 权重预量化，需要同时开启计算量化 |
 | `fsdp_prequantize_dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT |
 | `fsdp_prequantize_fqns` | `None` | 模块 FQN 后缀列表。`None` 或空列表使用默认范围；非空列表只保留有效匹配。详见[在配方中选择模块](#在配方中选择模块) |
-| `all_to_all_quant_format` | `None` | [EP token 通信量化格式](#moe-专家激活-mxfp8-通信)；`mxfp8` 支持 Standard AllToAll 和 CANN DeepEP，需 `enable_quantized_training` 与 Block MX 专家配置 |
+| `all_to_all_quant_format` | `None` | EP 通信量化格式。`mxfp8` 需启用 `enable_quantized_training`。Standard AllToAll 和 CANN DeepEP 要求 BlockMX 专家，MoonEP 支持 BlockMX 或 MX 专家并同时支持对搬运权重进行量化 |
 | `kv_norm_quantization.format` | 未设置 | V4 nope KV Cache 量化格式，目前为 `mxfp8`（8 bit E4M3） |
 | `kv_norm_quantization.fqns` | 空列表 | V4 的量化插入位置，例如 `[".attention.kv_norm", ".attention.compressor.norm", ".attention.compressor_128.norm"]` |
 | `kv_norm_quantization.block_size` | `32` | V4 KV Cache MXFP8 的 block size；A5 配方使用 `64` |

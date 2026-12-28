@@ -293,6 +293,7 @@ CASES = {
         "anticipatory_routing/": {"anticipatory", "v4"},
         "checkpoint/": {"v4", "mx_loading", "checkpoint", "torch_checkpointing", "ema"},
         "cpu_offload/test_activation_offload_smoke.py": {"activation_offload"},
+        "ops/test_block_mx_scale_reconstruction.py": {"block_fp8"},
         "ops/test_mhc_meta_registration.py": {"v4", "v41", "dependencies", "device"},
         "ops/test_pypto_compressed_sparse_attention.py": {"pypto_csa"},
         "ops/test_mhc_triton.py": {"v4", "mhc_triton"},
