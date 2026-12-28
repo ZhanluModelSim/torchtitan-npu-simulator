@@ -327,12 +327,16 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
     primitive = str(func)
     if primitive not in _SUPPORTED:
         return None
-    from torchtitan_simulator.capture.comm_events import _resolve_comm_ranks
+    from torchtitan_simulator.capture.comm_events import _resolve_comm_ranks, get_active_recorder
 
     capture_rank = dist.get_rank() if dist.is_initialized() else None
     groups = _resolve_comm_ranks(operands.group)
-    matching = [group for group in groups if capture_rank in group]
-    group = matching[0] if len(matching) == 1 else None
+    recorder = get_active_recorder()
+    if recorder is not None and capture_rank is not None:
+        group = recorder.ordered_group(groups, capture_rank)
+    else:
+        matching = [row for row in groups if capture_rank in row]
+        group = list(matching[0]) if len(matching) == 1 else None
     outputs = (result,) if operands.outputs is None else operands.outputs
     dense = all(tensor.layout == torch.strided and tensor.is_contiguous() for tensor in (*operands.inputs, *outputs))
     facts: dict[str, Any] = {
@@ -417,6 +421,12 @@ def native_collective_facts(func, args, kwargs, operands, result) -> dict[str, A
         else:
             uniform = exchange.pop("uniform_across_ranks", False)
             facts.update(exchange)
+            # Autograd has already reversed the direction. Count one EP domain,
+            # including self, without expanding the balanced proof into peer rows.
+            proof = exchange.get("a2a_proof")
+            if proof is not None and proof.get("kind") == "torchtitan_balanced_ep_v1":
+                assignments = sum(proof["num_tokens_per_rank"]) * proof["top_k"]
+                facts["moe_uniform"] = ("uniform_moe_v1", proof["direction"], assignments, 0)
             facts["tensor_contract"] = {
                 **facts["tensor_contract"],
                 "uniform_across_ranks": uniform,

@@ -8,13 +8,12 @@
 import json
 import logging
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Literal
 
 import torch
 
-from torchtitan_simulator.capture.comm_events import default_collective_context
 from torchtitan_simulator.capture.fsdp_residency import install_fsdp_residency_hooks
 from torchtitan_simulator.capture.op_mapping import communication_primitive
 from torchtitan_simulator.compat.checkpoint import logical_named_parameters
@@ -501,11 +500,9 @@ def _simulate(simulation, timings: HostTimings):
                 # The native trainer uses an on-device integer token count.
                 token_count = torch.scalar_tensor(num_global_valid_tokens, dtype=torch.int64, device=labels.device)
                 global_valid_tokens = token_count
-            tp_mesh = dims.get_optional_mesh("tp")
 
             def warmup_microbatch():
-                with default_collective_context("tp", tp_mesh.get_group()) if tp_mesh is not None else nullcontext():
-                    forward_backward(input_dict=inputs, labels=labels, global_valid_tokens=global_valid_tokens)
+                forward_backward(input_dict=inputs, labels=labels, global_valid_tokens=global_valid_tokens)
 
             logging.getLogger(__name__).info("Warming training state with %d microbatches", gradient_accumulation)
             if token_count is not None:

@@ -56,6 +56,10 @@ def test_qwen_cp_preserves_actual_mixed_parallel_process_groups(config, replicat
     assert fsdp
     for event in fsdp:
         assert event["comm_ranks"] == [expected_fsdp]
+        assert event["group_key"]
+        assert "group_key_issue" not in event
+        matrix = annotations["rank_table"]["groups"][event["group_key"]]
+        assert matrix.tolist() == ([[0, 1, 2, 3]] if replicate == 1 else [[0, 1], [2, 3]])
         assert event["world_size"] == len(expected_fsdp)
         assert event["raw_group_name"] != "fsdp"
         facts = nodes[event["op_id"]].attrs["collective_facts"]

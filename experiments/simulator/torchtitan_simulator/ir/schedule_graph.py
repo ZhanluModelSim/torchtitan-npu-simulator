@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torchtitan_simulator.ir.step_graph import StepGraph
 
 
@@ -81,7 +83,7 @@ class DataPass:
     dst_device: int | None = None
     requires_communication: bool = False
     comm_primitive: str = ""
-    comm_group_ranks: list[list[int]] = field(default_factory=list)
+    comm_group_ranks: Sequence[Sequence[int]] = field(default_factory=list)
 
 
 @dataclass

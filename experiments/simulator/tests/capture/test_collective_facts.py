@@ -457,6 +457,11 @@ def test_balanced_routing_produces_count_dispatch_combine_and_backward_facts(spa
     assert [
         n.attrs["collective_facts"]["a2a_proof"]["direction"] for n in (dispatch, combine, grad_combine, grad_dispatch)
     ] == ["dispatch", "combine", "dispatch", "combine"]
+    assert "moe_uniform" not in count.attrs["collective_facts"]
+    for node in (dispatch, grad_combine):
+        assert tuple(node.attrs["collective_facts"]["moe_uniform"]) == ("uniform_moe_v1", "dispatch", 30, 0)
+    for node in (combine, grad_dispatch):
+        assert tuple(node.attrs["collective_facts"]["moe_uniform"]) == ("uniform_moe_v1", "combine", 30, 0)
     proof = dispatch.attrs["collective_facts"]["a2a_proof"]
     assert proof["num_tokens_per_rank"] == [5, 5]
     assert proof["ordered_group"] == [1, 3]
@@ -501,6 +506,7 @@ def test_engram_lookup_return_and_gradient_keep_pairwise_splits(sparse_group, po
     ):
         facts = node.attrs["collective_facts"]
         assert facts["source"] == "system3_engram_balanced_lookup_v1"
+        assert "moe_uniform" not in facts
         assert facts["ordered_group"] == [1, 3] and facts["capture_rank"] == 3
         assert facts["send_rows"] == send and facts["recv_rows"] == receive
         assert node.attrs["input_split_sizes"] == send[1] and node.attrs["output_split_sizes"] == receive[1]

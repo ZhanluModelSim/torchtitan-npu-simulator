@@ -1054,7 +1054,7 @@ def build_schedule_plan(
         annotations={
             "capture_schema_version": SCHEDULE_PLAN_SCHEMA_VERSION,
             "capture_process_rank": rank,
-            "rank_table": rank_table.to_dict(),
+            "rank_table": rank_table.annotations(),
             "comm_events_summary": comm_summary,
             "assembler": "captured_trace" if is_captured_trace else "runtime_or_non_pp",
             "communication_ownership": (
@@ -1087,7 +1087,6 @@ def build_schedule_plan(
 def project_schedule_plan_to_graph(
     *,
     schedule_plan: SchedulePlan,
-    rank_table: RankTable,
 ) -> ScheduleGraph:
     """Project the canonical SchedulePlan into the legacy ScheduleGraph view.
 
@@ -1211,7 +1210,6 @@ def project_schedule_plan_to_graph(
         execution_timeline=execution_timeline,
         annotations={
             **schedule_plan.annotations,
-            "rank_table": rank_table.to_dict(),
             "projection_source": "schedule_plan",
         },
     )
@@ -1240,7 +1238,7 @@ def build_schedule_graph(
     #    whose L0 graph was deduped. Instantiate the matching template for each
     #    so the L2 schedule reflects every microbatch, not just MB 0.
     instances: list[StepInstance] = []
-    coords = rank_table.rank_coordinates.get(rank, {})
+    coords = rank_table.coordinates(rank)
     seen_instance_ids: set[str] = set()
     # Map template_id -> (step_type, fsdp_state) for fallback when a chunk's
     # comp_type has no captured template (e.g. only MB 1+ ran a class but MB 0
@@ -1456,5 +1454,5 @@ def build_schedule_graph(
         pipeline_schedule=pipeline_schedule,
         gradient_accumulation=gradient_accumulation,
         execution_timeline=execution_timeline,
-        annotations={"rank_table": rank_table.to_dict()},
+        annotations={"rank_table": rank_table.annotations()},
     )

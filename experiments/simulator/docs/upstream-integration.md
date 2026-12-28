@@ -64,6 +64,7 @@ workload = main(
 | `mixed_precision_param`／`mixed_precision_reduce` | `--training.mixed-precision-param`／`--training.mixed-precision-reduce` | 实际计算参数与归约 dtype，不是纯内存假设 |
 | `optimizer_name`／`muon_ns_steps` | `--optimizer.name`／`--optimizer.muon-ns-steps` | 保留 recipe 默认或显式选择 AdamW／DSV4 Muon；可选覆盖 Muon 迭代次数；见 [Muon 范围与依赖](muon.md) |
 | `enable_quantized_training` | `--extension.quantization.enable-quantized-training` | 显式启用原生 MXFP8，默认关闭 |
+| `enable_fsdp_allgather_fp8` | `--simulation.enable-fsdp-allgather-fp8` | 需启用量化训练，控制 FSDP AllGather 和 ReduceScatter，默认关闭。见 [FSDP 通信视图](capture-runtime.md#fsdp-通信视图) |
 | `quantization_recipe` | `--extension.quantization.recipe` | 当前仅 `all_mxfp8` |
 | `memory_parameter_storage_dtype` | `--simulation.memory-parameter-storage-dtype` | 仅投影常驻本地参数 shard 字节 |
 | `memory_offload_ac_saved_tensors` | `--simulation.memory-offload-ac-saved-tensors` | 激活卸载执行图及静态预算 |
@@ -73,7 +74,7 @@ workload = main(
 | `model_overrides` | `--model-overrides.*` | 类型化模型几何覆盖，按 preset 重建原生配置树 |
 | `override_imports` | 无对应通用 CLI | Python 显式替换默认 override 列表；并非追加，慎用空列表 |
 
-默认参数和约束应读当前代码，不根据环境 `WORLD_SIZE`／`RANK`／`NGPU` 自动推导。`world_size = DP replicate × DP shard × TP × CP`，shard=-1 自动推导；EP 须整除 DP shard × TP × CP。PP、FP8 通信及 A5 当前明确拒绝，不能删除校验制造假支持。
+默认参数和约束应读当前代码，不根据环境 `WORLD_SIZE`／`RANK`／`NGPU` 自动推导。`world_size = DP replicate × DP shard × TP × CP`，shard=-1 自动推导；EP 须整除 DP shard × TP × CP。默认目标设备为 A5。当前仅支持 PP=1，拒绝 FP8 EP dispatch。
 
 ### 模型几何与 selective AC
 

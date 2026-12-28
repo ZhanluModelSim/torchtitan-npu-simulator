@@ -31,7 +31,7 @@ Meta 没有张量数据，能够执行 shape、dtype、layout 和 autograd 结�
 
 实现入口为 [`runner.simulate`](../torchtitan_simulator/runner.py)，不是替换 `Trainer.train`。
 
-1. **配置解析。** `prepare_config()` 校验请求，创建原生 trainer 配置，重建受支持的模型几何，应用显式 override；关闭本捕获路径不支持的 compile/CUDA graphs，拒绝 PP、FP8 通信等未支持配置。
+1. **配置解析。** `prepare_config()` 校验请求，创建原生 trainer 配置，重建受支持的模型几何，应用显式 override；关闭本捕获路径不支持的 compile/CUDA graphs，拒绝 PP、FP8 EP dispatch 以及未开启量化训练时请求 FSDP FP8 通信的配置。
 2. **建立会话。** `meta_runtime()` 安装可恢复兼容；`logical_world()` 创建指定 world/rank 的 fake process group 和 mesh。单进程代表一个 logical rank，不等于 world=1。
 3. **构建与并行化。** `build_meta_model()` 构建并初始化 Meta 模型，再调用原生 `model_spec.parallelize_fn`，保留实际 local shape、DTensor placement 与 mesh。量化由原生 recipe 选择参数，不用模拟器 FQN 名单重写。
 4. **准备训练组件和输入。** 构造原生 loss、optimizer、post-optimizer hook 与 scheduler；loss 绑定 lm_head。CPU 生成合成单文档 next-token 输入及有效 token 数，调用模型的 attention mask／CP planner，再转为 Meta。

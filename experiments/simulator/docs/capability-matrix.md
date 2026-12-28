@@ -36,10 +36,12 @@
 | --- | --- | --- |
 | DP/FSDP/HSDP、EP、TP/SP、CP | 按原生 parallelize 与合法 mesh 执行；单进程捕获一个 logical rank；各模型组合以对应测试为准，不代表全部并行度笛卡尔积 | `compat/distributed.py`；[test_dsv4_capture.py](../tests/test_dsv4_capture.py)、[test_kimi_parallel.py](../tests/test_kimi_parallel.py) |
 | 原生通信与 autograd | functional/c10d/DTensor transport、实际 group/ranks、归约到 clip/update 的依赖；fake process group 不证明真实 HCCL 性能 | [test_native_collectives.py](../tests/capture/test_native_collectives.py)、[test_fsdp_group_capture.py](../tests/test_fsdp_group_capture.py) |
+| 并发通信域 | 单逻辑 rank 捕获，按已验证的组身份交付只读全域矩阵。域间同步为假设，未知组保留诊断 | [交付契约](capture-runtime.md#并发通信域)、[实际 FSDP 组](../tests/test_fsdp_group_capture.py) |
 | 通信语义事实 v2 | 记录 AG／RS／AR／A2A 的原生组、归约与缓冲关系，覆盖原地 AR 和 functional AR／AG／RS；保留 RS 的原生标量乘数。A2A 全组事实包括 EP 分流、System3／Sys2Mot／DeepSeek-V4.1 Engram 的去重前均衡请求矩阵与回包转置、Multi-Head-MoE 头并行的固定分块和对应反向交换。缺字段时标记 unresolved | [通信事实契约](capture-runtime.md#通信语义事实-v2)、[test_collective_facts.py](../tests/capture/test_collective_facts.py) |
 | EP single exchange | DSV4/Kimi 共用原生 functional single 适配；count/data/score 顺序和异常恢复；均衡路由是声明假设 | [EP 交换说明](ep-single-transport.md)、[test_routing.py](../tests/test_routing.py) |
 | 流与事件等待 | 同流前沿、event record 快照、wait_event/wait_stream、零耗时控制节点；无等待的流保持独立 | [流控制依赖](stream-control-dependencies.md)、[test_fsdp_stream_capture.py](../tests/test_fsdp_stream_capture.py) |
-| FSDP 通信视图 | 默认隐藏 FSDP scope 非通信准备工作，保留通信/模型计算/控制依赖；源图保留作审计，内存不跟随过滤 | [捕获契约](capture-runtime.md#fsdp-通信视图)、[test_fsdp_communication_view.py](../tests/capture/test_fsdp_communication_view.py) |
+| FSDP FP8 通信 | 在量化训练下可选。DeepSeek-V4 的 Meta 回归覆盖普通及专家分片域、独立的 AllGather 数据与 Scale 以及 ReduceScatter 的预乘事实 | [回归](../tests/test_fsdp_group_capture.py)、[接入参数](upstream-integration.md) |
+| FSDP 通信视图 | 保留涉及 FP8 张量的节点，默认隐藏其余 FSDP scope 非通信准备工作，保留通信/模型计算/控制依赖；源图保留作审计，内存不跟随过滤 | [捕获契约](capture-runtime.md#fsdp-通信视图)、[test_fsdp_communication_view.py](../tests/capture/test_fsdp_communication_view.py) |
 | 原生参数与自定义语义 | 原生 schema 参数绑定、标量及 AdamW 列表身份；6 个 Kimi、5 个 MoE 包装、4 个 Qwen3.5 和 4 个 Multi-Head-MoE 虚拟融合 overload 的角色/轴声明 | [参数测试](../tests/capture/test_operator_arguments.py)、[自定义语义](custom-tensor-semantics.md)、[真实交付测试](../tests/test_custom_tensor_semantics_delivery.py) |
 | 会话隔离 | 显式激活，正常／异常退出恢复；同进程串行捕获 | [test_runtime.py](../tests/test_runtime.py)、[test_patch_scope.py](../tests/test_patch_scope.py)、[test_chunked_loss_policy.py](../tests/test_chunked_loss_policy.py) |
 | Python／文件交付 | 默认返回图与 MemoryPlan，不写文件；仅显式 mem 导出摘要／明细；无 JSON/HTML/DOT 图导出 | [test_memory_delivery.py](../tests/test_memory_delivery.py)、[接入接口](upstream-integration.md) |
@@ -58,7 +60,7 @@
 
 ## 未支持或不由本仓证明的范围
 
-- 标准训练入口默认 `target_npu_device_type="a5"`（通用支持 `a5` 与 `non_a5`，其中 DeepSeek-V4.1 因固定使用 A5 融合配方仅支持 `a5`；DeepSeek-V4 使用原生 `mhc_pre_sinkhorn` 及其反向，V4.1 `npu_mhc_sinkhorn` 桥接 Meta autograd），拒绝 PP 与 FP8 FSDP AG／EP dispatch；底层结构或主包存在相关实现不改变该边界。
+- 标准训练入口默认 `target_npu_device_type="a5"`（通用支持 `a5` 与 `non_a5`，其中 DeepSeek-V4.1 因固定使用 A5 融合配方仅支持 `a5`；DeepSeek-V4 使用原生 `mhc_pre_sinkhorn` 及其反向，V4.1 `npu_mhc_sinkhorn` 桥接 Meta autograd），拒绝 PP 与 FP8 EP dispatch。
 - 不支持宿主已有 process group、嵌套或同进程并发仿真；后续多任务应隔离 worker 生命周期。
 - 当前静态显存不是完整 GA／PP 回放，也不包含 allocator cache/reserved、碎片或未建模 workspace。
 - 不提供硬件算子成本、通信带宽、DES 或端到端性能；新算子捕获成功不表示已有 costmodel。

@@ -28,7 +28,7 @@ class _RankTable:
             "tp": 1,
         }
 
-    def to_dict(self) -> dict:
+    def annotations(self) -> dict:
         return {"dim_degrees": dict(self.dim_degrees)}
 
 

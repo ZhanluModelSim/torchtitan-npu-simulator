@@ -20,7 +20,7 @@ class _RankTable:
         self.dim_degrees = {"pp": 2, "dp_shard": dp_shard}
 
     @staticmethod
-    def to_dict() -> dict:
+    def annotations() -> dict:
         return {}
 
 
@@ -116,7 +116,6 @@ def test_runtime_plan_order_is_independent_from_captured_l0_seq_idx() -> None:
 
     graph = project_schedule_plan_to_graph(
         schedule_plan=plan,
-        rank_table=_RankTable(),
     )
     assert graph.annotations["projection_source"] == "schedule_plan"
     assert [entry.schedule_order for entry in graph.execution_timeline] == [

@@ -38,7 +38,7 @@ from torchtitan_simulator.memory.records import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from torchtitan_simulator.capture.comm_events import CommEvent
     from torchtitan_simulator.capture.module_path import ModulePathTracker
@@ -254,7 +254,8 @@ class _RawEvent:
     group_name: str = ""
     raw_group_name: str = ""
     comm_dim: str = ""
-    comm_ranks_str: str = ""
+    comm_ranks: Sequence[Sequence[int]] = ()
+    group_key: str | None = None
     seq_idx: int = 0
     pp_stage: int = -1
     pp_mb_idx: int = -1
@@ -1239,8 +1240,10 @@ class OpDispatchCapture(TorchDispatchMode):
                 annotations["group_name"] = event.group_name
             if event.raw_group_name:
                 annotations["raw_group_name"] = event.raw_group_name
-            if event.comm_ranks_str:
-                annotations["comm_ranks"] = event.comm_ranks_str
+            if event.group_key is not None:
+                annotations["group_key"] = event.group_key
+            if event.comm_ranks:
+                annotations["comm_ranks"] = event.comm_ranks
             if event.pp_stage >= 0:
                 annotations["pp_stage"] = event.pp_stage
             if event.pp_mb_idx >= 0:
@@ -1265,17 +1268,14 @@ class OpDispatchCapture(TorchDispatchMode):
 
         return nodes
 
-    def apply_comm_group_names(
-        self,
-        group_names_by_op_id: dict[int, tuple[str, str]],
-    ) -> None:
-        """Apply resolved and raw communication group names to L0 events."""
+    def apply_comm_groups(self, groups_by_op: dict[int, CommEvent]) -> None:
+        """Propagate the resolved communication identity to the captured L0 node."""
         for event in self._events:
-            names = group_names_by_op_id.get(event.op_id)
-            if names is None:
-                continue
-            event.group_name, event.raw_group_name = names
-            event.comm_dim = event.group_name
+            comm = groups_by_op.get(event.op_id)
+            if comm is not None:
+                event.group_name = event.comm_dim = comm.group_name
+                event.raw_group_name = comm.raw_group_name
+                event.group_key = comm.group_key
 
     def memory_events(self) -> list[RawMemoryEvent]:
         """Return the captured operator events used by static memory planning."""
