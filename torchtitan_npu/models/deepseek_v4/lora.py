@@ -3,6 +3,7 @@
 
 """DeepSeek V4 LoRA exports and offline adapter merge helpers."""
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -194,6 +195,16 @@ def build_lora_merge_plan(
 def merge_lora_weight(base: torch.Tensor, lora_a: torch.Tensor, lora_b: torch.Tensor, scaling: float) -> torch.Tensor:
     if base.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(f"LoRA merge requires a decoded floating-point base, got {base.dtype}")
+    for name, factor in (("lora_A", lora_a), ("lora_B", lora_b)):
+        if factor.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            raise ValueError(
+                f"LoRA merge requires decoded floating-point {name} factors, got {factor.dtype}; "
+                "quantized factors must be dequantized with their scales first"
+            )
+        if not torch.isfinite(factor).all():
+            raise ValueError(f"LoRA {name} factor contains NaN or Inf values")
+    if not math.isfinite(scaling):
+        raise ValueError(f"LoRA scaling must be finite, got {scaling}")
     delta = scaling * (lora_b.to(torch.float32) @ lora_a.to(torch.float32))
     if delta.shape != base.shape:
         raise ValueError(f"LoRA delta shape {tuple(delta.shape)} does not match base weight shape {tuple(base.shape)}")

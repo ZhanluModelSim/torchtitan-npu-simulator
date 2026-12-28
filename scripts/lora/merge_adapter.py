@@ -96,7 +96,13 @@ def _base_shapes(base_dir, weight_map):
 
 
 def _adapter_plans(handle, weight_map, rank, base_shapes, expected_experts):
-    # Meta tensors validate every pair without allocating adapter storage.
+    # Meta tensors validate every pair without allocating adapter storage, but
+    # they would erase the stored dtype: reject quantized/non-float factors
+    # from the safetensors header before planning, mirroring the base check.
+    for key in list(handle.keys()):
+        dtype = handle.get_slice(key).get_dtype()
+        if dtype not in ("F16", "BF16", "F32", "F64"):
+            raise ValueError(f"Decode the quantized adapter factor before merging: {key} has dtype {dtype}")
     adapter = {key: torch.empty(handle.get_slice(key).get_shape(), device="meta") for key in list(handle.keys())}
     options = dict(rank=rank, base_shapes=base_shapes, expected_experts=expected_experts)
     build_lora_merge_plan(adapter, weight_map, **options)

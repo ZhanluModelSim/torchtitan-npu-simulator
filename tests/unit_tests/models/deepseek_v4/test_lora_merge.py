@@ -209,6 +209,47 @@ def test_quantized_input_requires_explicit_conversion(tmp_path, declared):
     assert not output.exists()
 
 
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn, torch.bool])
+def test_merge_rejects_quantized_adapter_factor(tmp_path, dtype):
+    base, adapter, output = (tmp_path / name for name in ("base", "adapter", "output"))
+    base.mkdir()
+    save_file({"proj.weight": torch.ones(4, 4)}, base / "model.safetensors")
+    _write_adapter(
+        adapter,
+        {
+            "base_model.model.proj.lora_A.weight": torch.ones(2, 4).to(dtype),
+            "base_model.model.proj.lora_B.weight": torch.ones(4, 2),
+        },
+    )
+    with pytest.raises(ValueError, match="adapter factor"):
+        merge(str(base), str(adapter), str(output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "lora_a,lora_b,scaling",
+    [
+        (torch.full((2, 4), float("nan")), torch.ones(4, 2), 1.0),
+        (torch.ones(2, 4), torch.full((4, 2), float("inf")), 1.0),
+        (torch.ones(2, 4), torch.ones(4, 2), float("inf")),
+    ],
+)
+def test_merge_tensor_rejects_non_finite_factor_or_scaling(lora_a, lora_b, scaling):
+    with pytest.raises(ValueError, match="NaN or Inf|finite"):
+        merge_lora_weight(torch.zeros(4, 4), lora_a, lora_b, scaling=scaling)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_merge_tensor_accepts_float_factor_dtypes(dtype):
+    result = merge_lora_weight(torch.zeros(4, 4), torch.ones(2, 4, dtype=dtype), torch.ones(4, 2, dtype=dtype), scaling=1.0)
+    assert torch.equal(result, torch.full((4, 4), 2.0))
+
+
+def test_merge_tensor_rejects_complex_factor():
+    with pytest.raises(ValueError, match="adapter factor|floating-point"):
+        merge_lora_weight(torch.zeros(4, 4), torch.ones(2, 4, dtype=torch.complex64), torch.ones(4, 2), scaling=1.0)
+
+
 def test_merge_preserves_untargeted_shards_and_metadata(tmp_path):
     base, adapter, output = (tmp_path / name for name in ("base", "adapter", "output"))
     base.mkdir()
