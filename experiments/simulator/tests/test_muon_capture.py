@@ -112,6 +112,8 @@ def test_dsv4_muon_captures_native_updates_communication_and_state(kwargs):
                 continue
             facts = node.attrs["collective_facts"]
             assert facts["source"] == "torchtitan_muon_packed_routes_v1"
+            # A shared WORLD or an HSDP subgroup still carries sharded optimizer data.
+            assert node.annotations["comm_dim"] == node.annotations["group_name"] == "fsdp"
             assert "unresolved_fields" not in facts
             group = facts["ordered_group"]
             index = group.index(kwargs.get("logical_rank", 0))
@@ -122,6 +124,38 @@ def test_dsv4_muon_captures_native_updates_communication_and_state(kwargs):
             assert receives[index] == list(node.attrs["output_split_sizes"])
             assert facts["rank_input_shapes"][index] == list(node.inputs[-1].shape)
             assert facts["rank_output_shapes"][index] == list(node.outputs[0].shape)
+
+
+def test_muon_world_and_expert_shards_keep_both_directions_separate_from_ep():
+    # Rank 0 stores dense parameters across WORLD and expert parameters on even ranks.
+    # The two return trips must retain each storage axis without relabelling token routing.
+    workload = simulate(
+        SimulationConfig(
+            optimizer_name="Muon",
+            muon_ns_steps=2,
+            world_size=8,
+            data_parallel_shard_degree=8,
+            expert_parallel_degree=2,
+            seq_len=128,
+            local_batch_size=1,
+            global_batch_size=8,
+        )
+    )
+    optimizer = workload.step_templates["s0_OPTIMIZER"].nodes.values()
+    packed = [n for n in optimizer if n.annotations["raw_op_type"] == "c10d.alltoall_base_.default"]
+    assert Counter(n.annotations["group_key"] for n in packed) == {"dp_shard": 2, "efsdp": 2}
+    for node in packed:
+        axis = node.annotations["group_key"]
+        assert node.attrs["native_spmd_axis"] == axis
+        assert node.annotations["comm_dim"] == node.annotations["group_name"] == "fsdp"
+        if axis == "dp_shard":
+            assert node.annotations["raw_group_name"] == "0"
+            assert node.attrs["collective_facts"]["ordered_group"] == list(range(8))
+        else:
+            assert node.attrs["collective_facts"]["ordered_group"] == [0, 2, 4, 6]
+    events = workload.iteration.schedule.annotations["communication_events"]
+    routing = [e for e in events if e["comm_primitive"] == "all_to_all" and e["comm_ranks"] == [[0, 1]]]
+    assert Counter(e["comm_dim"] for e in routing) == {"ep": 28}
 
 
 def test_muon_packed_capture_preserves_local_splits_when_rank_order_is_unverified(monkeypatch):
@@ -145,6 +179,9 @@ def test_muon_packed_capture_preserves_local_splits_when_rank_order_is_unverifie
     assert packed
     for node in packed:
         facts = node.attrs["collective_facts"]
+        # A schedule inconsistent with its process group cannot certify a storage axis.
+        assert "native_spmd_axis" not in node.attrs
+        assert node.annotations["comm_dim"] == node.annotations["raw_group_name"] == "0"
         assert facts["ordered_group"] == [0, 1]
         assert facts["unresolved_fields"] == ["a2a_full_group_split_facts"]
         assert "send_rows" not in facts

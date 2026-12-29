@@ -15,7 +15,7 @@ from torch.distributed.tensor import DTensor
 from torchtitan.distributed.flex_shard import BucketConfig
 
 from torchtitan_simulator.capture.optimizer import capture_parameter_update
-from torchtitan_simulator.compat.muon_exchange import install_muon_exchange_observer
+from torchtitan_simulator.compat.muon_exchange import install_muon_exchange_observer, redistribution_axis
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,10 +33,7 @@ def _bucket_configs_for_count(
             local.append(layout.fqn)
             continue
         mesh = layout.param.device_mesh
-        axis = layout.redistribution_storage_mesh_axis
-        if axis is None or mesh.mesh_dim_names is None:
-            raise RuntimeError(f"Redistributed Muon parameter {layout.fqn!r} has no transport axis")
-        axis_name = mesh.mesh_dim_names[axis]
+        axis_name = redistribution_axis(layout)
         key = (axis_name, tuple(mesh[axis_name].mesh.tolist()))
         groups.setdefault(key, []).append(layout.fqn)
 
