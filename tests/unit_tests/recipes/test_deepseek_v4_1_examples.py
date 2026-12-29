@@ -361,6 +361,7 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     )
     from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41GraphTrainer
     from torchtitan_npu.override.common.rope import AscComplexRoPE, AscPartialComplexRoPE
+    from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher, AscDeepEPTokenDispatcher
 
     name = f"graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_{'a5' if a5 else 'a3'}" + ("_multimodal" if multimodal else "")
     config = ConfigLoader().load(["--module", _GRAPH_MODULE, "--config", name])
@@ -373,14 +374,14 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     assert any(isinstance(group, EngramTableOptimizerConfig) for group in config.optim.optimizer.optimizers)
     assert config.training.num_tokens_per_train_step == -1
     assert config.training.num_tokens_per_microbatch_per_dp_rank == config.model.max_context_length == 4096
-    assert config.compile.ep_overlap.enabled
+    assert not config.compile.ep_overlap.enabled
     assert config.compile.ep_overlap.module_fqn == "layers.*.feed_forward"
     assert config.compile.ep_overlap.chunk_dim == "seq"
-    assert config.compile.pass_pipeline == "mutation-functionalization+npu_auto_overlap"
+    assert config.compile.pass_pipeline == "mutation-functionalization"
     from torchtitan.experiments.graph_trainer.registry import PASS_PIPELINE_REGISTRY
 
-    assert callable(PASS_PIPELINE_REGISTRY["mutation-functionalization"])
     assert callable(PASS_PIPELINE_REGISTRY[config.compile.pass_pipeline])
+    assert callable(PASS_PIPELINE_REGISTRY["mutation-functionalization+npu_auto_overlap"])
     assert config.model.layers[0].feed_forward.router.num_experts == (24 if a5 else 16)
     assert config.extension.quantization.enable_quantized_training == a5
     if a5:
@@ -392,6 +393,13 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     # Trainer applies the complete list to the root, so matching different
     # implementation names must not leave conflicting claims on the same node.
     apply_overrides(config.override, config)
+    dispatcher_cls = AscDeepEPTokenDispatcher if a5 else AscAllToAllTokenDispatcher
+    for layer in config.model.layers:
+        dispatcher = layer.feed_forward.routed_experts.token_dispatcher
+        assert type(dispatcher) is dispatcher_cls.Config
+        if a5:
+            assert dispatcher.num_max_tokens_per_rank == config.training.num_tokens_per_microbatch_per_dp_rank
+            assert dispatcher.absorb_router_scores
     rope_cls = AscPartialComplexRoPE if a5 else AscComplexRoPE
     assert type(config.model.layers[0].attention.rope) is rope_cls.Config
     if a5:

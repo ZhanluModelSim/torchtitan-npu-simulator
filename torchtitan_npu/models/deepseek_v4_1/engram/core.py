@@ -33,7 +33,7 @@ def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-def _image_window_alive(image_mask_T: torch.Tensor, history_size: int) -> torch.Tensor:
+def _image_window_alive(image_mask_T: torch.Tensor, history_size: int, *, functional=False) -> torch.Tensor:
     """``(T, H)``: column ``d - 1`` is dead when an image token falls in ``[i - d, i]``.
 
     A window may not cross an image token (including a multi-token image span) nor
@@ -42,8 +42,11 @@ def _image_window_alive(image_mask_T: torch.Tensor, history_size: int) -> torch.
     alive = ~image_mask_T
     alive_history = []
     for distance in range(1, history_size + 1):
-        previous = torch.zeros_like(alive)
-        previous[distance:] = ~image_mask_T[:-distance]
+        if functional:
+            previous = torch.cat((image_mask_T.new_zeros((distance,)), ~image_mask_T))[:-distance]
+        else:
+            previous = torch.zeros_like(alive)
+            previous[distance:] = ~image_mask_T[:-distance]
         alive = alive & previous
         alive_history.append(alive)
     if not alive_history:
@@ -78,6 +81,7 @@ class EngramTable(Module):
 
     def __init__(self, config: Config):
         super().__init__()
+        self.functional_shifts = False
         if not config.ngram_orders:
             raise ValueError("Engram requires at least one N-gram order.")
         if any(order < 1 for order in config.ngram_orders):
@@ -227,6 +231,12 @@ class EngramTable(Module):
         compressed_pad_id = _local_tensor(self.compressed_pad_id)
         if token_history is not None and token_history.ndim == 2:
             shifted = token_history[:, distance - 1]
+        elif self.functional_shifts:
+            # Keep shifts visible to joint graph replay without writing through a view.
+            prefix = compressed_pad_id.expand(distance)
+            if token_history is not None:
+                prefix = torch.cat((prefix, token_history))[-distance:]
+            shifted = torch.cat((prefix, token_ids_T))[:-distance]
         else:
             shifted = compressed_pad_id.expand_as(token_ids_T).clone()
             if token_history is None:
@@ -289,7 +299,7 @@ class EngramTable(Module):
         ]
         if image_mask is not None and token_history is None:
             dead = _local_tensor(self.compressed_pad_id)
-            alive_windows = _image_window_alive(image_mask, len(shifts) - 1)
+            alive_windows = _image_window_alive(image_mask, len(shifts) - 1, functional=self.functional_shifts)
             shifts[0] = torch.where(~image_mask, shifts[0], dead)
             for distance in range(1, len(shifts)):
                 shifts[distance] = torch.where(alive_windows[:, distance - 1], shifts[distance], dead)

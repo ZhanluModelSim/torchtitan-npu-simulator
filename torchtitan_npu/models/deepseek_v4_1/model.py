@@ -763,6 +763,8 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         grid_thw,
         special_tokens,
         image_vision_bank_indices_T,
+        vision_positions=None,
+        image_patch_indices=None,
     ):
         inputs_embeds = self._embed_special_tokens(tokens, special_tokens)
         if self.vision_encoder is None:
@@ -775,8 +777,8 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
                 grid_thw=(1, grid_size, grid_size),
                 device=inputs_embeds.device,
             )
-        vision_embeds = self.vision_encoder(pixel_values, grid_thw=grid_thw)
-        vision_embeds = self.aligner(vision_embeds, grid_thw=grid_thw)
+        vision_embeds = self.vision_encoder(pixel_values, grid_thw=grid_thw, positions=vision_positions)
+        vision_embeds = self.aligner(vision_embeds, grid_thw=grid_thw, patch_indices=image_patch_indices)
         if image_is_dummy:
             inputs_embeds = add_zero_vision_dependency(inputs_embeds, vision_embeds)
             if self.image_special_embeddings is not None:
@@ -817,6 +819,8 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         grid_thw_videos: torch.Tensor | None = None,
         special_tokens: dict[str, int] | None = None,
         image_vision_bank_indices_T: torch.Tensor | None = None,
+        vision_positions: torch.Tensor | None = None,
+        image_patch_indices: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
         engram_token_history: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -835,6 +839,8 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
                 grid_thw=grid_thw,
                 special_tokens=special_tokens,
                 image_vision_bank_indices_T=image_vision_bank_indices_T,
+                vision_positions=vision_positions,
+                image_patch_indices=image_patch_indices,
             )
         image_mask = self._image_mask_from_tokens(tokens, special_tokens)
         # The text backbone (notably Engram) indexes a vocabulary-sized token map.
@@ -907,3 +913,37 @@ class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, Deep
                 # The bias only affects discrete expert selection, so eager
                 # never computes a gradient for it either.
                 bias.requires_grad_(False)
+
+    def preprocess_inputs(self, input_dict, *, parallelism_context, **kwargs):
+        from torch._dynamo.decorators import mark_unbacked
+        from torchtitan.distributed.spmd_types import annotate_input_spmd_types
+        from torchtitan.models.common.decoder_sharding import token_id_placement
+
+        from .vision.vision_encoder import MAX_SINGLE_IMAGE_PATCHES, image_patch_indices
+
+        batch = super().preprocess_inputs(input_dict, parallelism_context=parallelism_context, **kwargs)
+        inputs, _, model_kwargs, _ = batch
+        patches, grid = model_kwargs.get("pixel_values"), model_kwargs.get("grid_thw")
+        if patches is None or patches.ndim != 2 or grid is None or grid.shape != (1, 3):
+            raise ValueError("DeepSeek V4.1 GraphTrainer requires one image per microbatch")
+        if grid.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Image grid dimensions must be integers")
+        grids = grid.tolist()
+        t, h, w = grids[0]
+        if t != 1 or h <= 0 or w <= 0 or h * w != patches.shape[0]:
+            raise ValueError("Expected a single frame with height * width patches")
+        if patches.shape[0] > MAX_SINGLE_IMAGE_PATCHES:
+            raise ValueError(f"Single-image dense SDPA supports at most {MAX_SINGLE_IMAGE_PATCHES} patches")
+        indices = image_patch_indices(h, w, self.aligner.downsample_ratio, patches.device)
+        bank = build_vision_bank_indices(inputs, placeholder_id=model_kwargs["special_tokens"]["image_id"])
+        if int((bank >= 0).sum()) != indices.shape[0]:
+            raise ValueError("Image placeholder count does not match the aligner output")
+        positions = self.vision_encoder.build_positions(grids, patches.device)
+        layout = multimodal_input_sharding()["pixel_values"]
+        visual = {"image_vision_bank_indices_T": bank, "image_patch_indices": indices, "vision_positions": positions}
+        placements = dict.fromkeys(visual, layout)
+        placements["image_vision_bank_indices_T"] = token_id_placement()
+        model_kwargs.update(annotate_input_spmd_types(parallelism_context, visual, placements))
+        for tensor in (patches, indices, positions):
+            mark_unbacked(tensor, 0, min=1)
+        return batch

@@ -12,7 +12,8 @@ from torch.distributed.tensor import DTensor
 from torchtitan.config import apply_overrides, derive
 from torchtitan.config.parallelism import ParallelismConfig
 
-from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import tiny_v41_model
+from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import preprocess, tiny_v41_model
+from tests.unit_tests.models.mtp_test_utils import build_cpu_model
 from torchtitan_npu.models.deepseek_v4_1.parallelize import _chunk_v41_moe_forward
 from torchtitan_npu_recipes.graph_trainer.deepseek_v4_1 import (
     graph_trainer_deepseek_v4_1_flash_40layers_16experts_text,
@@ -123,6 +124,23 @@ def test_graph_parallelize_initializes_v040_model_parallel_axes(
     assert table.weight._engram_host_offload
     projection.weight.square().sum().backward()
     assert isinstance(projection._parameters["weight"].grad, DTensor)
+
+
+def test_multimodal_graph_prepares_single_image_inputs(monkeypatch):
+    from torchtitan_npu.models.deepseek_v4_1.model import GraphTrainerDeepSeekV41MultimodalModel
+
+    _, tiny = tiny_v41_model(monkeypatch, flavor="deepseek_v4_1_debugmodel")
+    model = build_cpu_model(derive(tiny, GraphTrainerDeepSeekV41MultimodalModel.Config))
+    tokens = torch.arange(128) % 32
+    tokens[1:3] = 64
+    pixels = torch.ones(15, model.vision_encoder.patch_embed.in_features)
+    _, _, extra = preprocess(
+        model, tokens, tokens.clone(), torch.arange(128),
+        pixel_values=pixels, grid_thw=torch.tensor([[1, 3, 5]]), special_tokens={"image_id": 64},
+    )
+    assert extra["vision_positions"].tolist() == [[row, col] for row in range(3) for col in range(5)]
+    assert extra["image_patch_indices"].shape == (2, 9)
+    assert extra["image_vision_bank_indices_T"][1:3].tolist() == [0, 1]
 
 
 @pytest.mark.parametrize("branch", ["hc_attn_pre", "hc_ffn_pre"], ids=["attention", "ffn"])

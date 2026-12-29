@@ -121,7 +121,7 @@ training.num_tokens_per_microbatch_per_dp_rank
 | 组合 | 状态 | 说明 |
 | --- | --- | --- |
 | DP shard + EP（EP>1） | 已实现并测试 | 8 卡 V4/V4.1 recipe 使用 EP8/DP8 |
-| GraphTrainer + DeepEP | 配置入口提供 | `graph_trainer_deepseek_v4_flash_cpt_4k_a5` 复用 `deepseek_v4_flash_cpt_4k_a5` 的 DeepEP 配置；EP overlap 关系见 [GraphTrainer EP overlap](graph_trainer_ep_overlap.md) |
+| GraphTrainer + DeepEP | 配置入口提供 | `graph_trainer_deepseek_v4_flash_cpt_4k_a5` 复用 V4 的 DeepEP 配置。[V4.1 A5 八卡普通配方](deepseek_v4_1_graph_trainer.md#启动训练)的纯文本和多模态入口默认使用 DeepEP，EP overlap 独立配置。 |
 | TP > 1 / PP > 1 | 不支持 | 当前 DeepSeek-V4/V4.1 模型并行化路径要求 TP=PP=1 |
 | `torch.compile` | 支持 | `deepep::*` 提供 fake/meta 与 autograd |
 | `absorb_router_scores` | 支持 | 保留 combine 前按 `recv_scores` 加权的路径；当前 recipe 默认 `True` |
@@ -134,7 +134,7 @@ training.num_tokens_per_microbatch_per_dp_rank
 | EP 通信域分离 | DeepEP 使用 `get_deepep_group` 创建的独立 HCCL group；见 [EP 通信域分离](ep_process_group.md) |
 | MoonEP | 仅复用 `get_deepep_group` 创建的 EP 通信域；MoonEP 使用 CANN MoonEP `Buffer` 自己的 dispatch/combine，并提供专家副本规划、权重预取和副本梯度归并；见 [MoonEP](moonep.md) |
 | 低精度训练 | `all_to_all_quant_format="mxfp8"` 时为 DeepEP 选择 MXFP8 dispatcher 和量化 payload 通信；见 [低精度训练](low_precision_training.md#moe-专家激活-mxfp8-通信) |
-| 标准 all-to-all | A3 与默认路径使用 `AscAllToAllTokenDispatcher` 和 `asc` override；DeepEP 仅在显式选择时替换 dispatcher |
+| 标准 all-to-all | A3 普通配方和显式选择 `asc` 的配方使用 `AscAllToAllTokenDispatcher`。 |
 | GraphTrainer / EP overlap | DeepEP ops 可用于图捕获并提供 fake/meta；具体并行与重叠配置见 [GraphTrainer EP overlap](graph_trainer_ep_overlap.md) |
 
 ## 限制

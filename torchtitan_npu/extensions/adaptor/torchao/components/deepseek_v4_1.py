@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any
 
 import tyro
@@ -42,6 +43,34 @@ if TYPE_CHECKING:
 # The candidate kernel behind the merged QLI entry is built for the released pool, or for none;
 # any other pair would only fail once the first microbatch's metadata is built.
 _QUANTIZED_CANDIDATE_POOLS = frozenset({(-1, -1), (2048, 8)})
+
+
+def _block_mx_linear(flatten, swap, x, weight, bias):
+    from torchao.prototype.moe_training.utils import unwrap_weight
+    from torchao_npu.ops.block_mx_ops import to_block_mx_then_mm
+    from torchao_npu.wrapper_tensors.block_mx_wrapper_tensor import BlockMXTrainingWeightWrapperTensor
+
+    if isinstance(weight, BlockMXTrainingWeightWrapperTensor):
+        weight = unwrap_weight(weight)
+    weight, bias = flatten(weight, bias)
+    out = to_block_mx_then_mm(x, weight.T, swap.activation_config, swap.weight_config)
+    return out if bias is None else out + bias
+
+
+def bind_block_mx_shared_w13(model) -> None:
+    """Keep shared W13 quantized when SimpleFSDP tracing unwraps the stacked weight."""
+    from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
+
+    for layer, config in zip(model.layers.values(), model.config.layers, strict=True):
+        shared = getattr(config.feed_forward, "shared_experts", None)
+        swap = getattr(getattr(shared, "w13", None), "_torchao_npu_config", None)
+        if swap is None:
+            continue
+        if isinstance(swap.weight_config, BlockMXQuantizeConfig) and isinstance(
+            swap.activation_config, MXQuantizeConfig
+        ):
+            proj = layer.feed_forward.shared_experts.w13
+            proj._linear = partial(_block_mx_linear, proj._flatten_weight_and_bias, swap)
 
 
 @component("lightning_indexer", models=(ModelType.V4_1,))

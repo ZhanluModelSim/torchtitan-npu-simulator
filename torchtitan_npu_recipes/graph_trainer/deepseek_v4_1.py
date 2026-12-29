@@ -71,9 +71,9 @@ def _make_graph_trainer_config(
     graph = to_graph_trainer_config(upstream, model_cls.Config)
     graph.loss = derive(graph.loss, CoalescedChunkedLoss.Config)
     graph.compile = GraphTrainerCompileConfig(
-        ep_overlap=EpOverlapConfig(enabled=True, chunk_dim="seq", module_fqn=MOE_BLOCK_FQN),
+        ep_overlap=EpOverlapConfig(enabled=False, chunk_dim="seq", module_fqn=MOE_BLOCK_FQN),
         memory_policy="full",
-        pass_pipeline=f"{functionalize_recompute_mutations.PASS_PIPELINE_NAME}+npu_auto_overlap",
+        pass_pipeline=functionalize_recompute_mutations.PASS_PIPELINE_NAME,
         disable_passes=["cudagraph_pass"],
         extra_passes=[reuse_lm_head_grad_buffer_pass.__name__] if lm_head_grad_reuse else [],
     )

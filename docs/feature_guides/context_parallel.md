@@ -69,7 +69,7 @@ python -m tests.integration_tests.run_tests ./test_reports/dsv4-graph-cp2 \
 
 ## GraphTrainer 四卡集成用例
 
-V4.1 的 `dsv41_graph_cp2_engram_ga2` 用例使用四卡 CP2/GA2 和 Host Engram，保留默认 passes、重计算、EP overlap 和 Auto Overlap。执行三步，检查梯度累积状态、Host 表更新和单 rank 缓存失效后的全员图重建；`check_loss=False` 仅作功能检查。
+V4.1 的 `dsv41_graph_cp2_engram_ga2` 用例使用四卡 CP2/GA2 和 Host Engram，保留默认 passes 和重计算，显式开启 EP overlap 和 Auto Overlap。用例执行三步，检查梯度累积状态、Host 表更新和单 rank 缓存失效后的全员图重建。`check_loss=False` 仅作功能检查。
 
 ```bash
 python -m tests.integration_tests.run_tests ./test_reports/dsv41-graph-cp \

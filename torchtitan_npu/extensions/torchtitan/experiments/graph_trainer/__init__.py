@@ -32,6 +32,9 @@ from ...tools.profiler import CANNProfiler
 from ...trainer import TrainerEx, TrainingEngineEx
 from . import auto_overlap
 from .graph_sdc import apply_graph_sdc_compile_config
+from .passes import configure_full_inductor
+from .passes import uses_full_inductor as uses_full_inductor
+from .runner import configure_v41_graph_runtime as configure_v41_graph_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +63,8 @@ class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
                 config.compile.pass_pipeline = pipeline
         apply_graph_sdc_compile_config(config)
         super().__init__(cast("GraphTrainer.Config", config), *args, **kwargs)
+        if config.compile is not None and (uses_full_inductor(config) or hasattr(config, "full_inductor_options")):
+            configure_full_inductor(config, self.parallelism_context)
 
     def _initialize_forward_backward(self) -> None:
         config = self.config
@@ -175,6 +180,10 @@ class GraphTrainerEx(TrainerEx, GraphTrainer):
             GraphTrainer.Config.__post_init__(self)  # pyrefly: ignore [bad-argument-type]
 
     def __init__(self, config: Config) -> None:
+        if getattr(config.compile, "inductor_compilation", None) == "full":
+            # Resolve the pipeline on the config shared by Trainer, its loggers and the engine.
+            config = copy.copy(config)
+            config.compile = copy.copy(config.compile)
         # This patch must wrap GraphTrainer before its first trace.
         _apply_auto_overlap_runtime_context_patch(config)
         super().__init__(config)

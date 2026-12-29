@@ -16,11 +16,39 @@ from dataclasses import dataclass, field
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import BlockMask
 from torchtitan.models.base.module import Module, ModuleDict, ModuleList
 from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import GELU, RMSNorm
 
 from .vision_block import DeepSeekVisionTransformerBlock
+
+# Keep the single block within the 16 Mi-element dense SDPA mask budget.
+MAX_SINGLE_IMAGE_PATCHES = 4096
+
+
+class _SingleImageMask(BlockMask):
+    dense_sdpa_mask: torch.Tensor
+
+    @classmethod
+    def build(cls, patches: torch.Tensor) -> "_SingleImageMask":
+        tokens, device = patches.shape[0], patches.device
+        mask = cls.from_kv_blocks(
+            kv_num_blocks=torch.ones((1, 1, 1), dtype=torch.int32, device=device),
+            kv_indices=torch.zeros((1, 1, 1, 1), dtype=torch.int32, device=device),
+            BLOCK_SIZE=MAX_SINGLE_IMAGE_PATCHES,
+            seq_lengths=(tokens, tokens),
+            compute_q_blocks=False,
+        )
+        mask.dense_sdpa_mask = torch.ones((1, 1, tokens, tokens), dtype=torch.bool, device=device)
+        return mask
+
+
+def image_patch_indices(height: int, width: int, ratio: int, device: torch.device) -> torch.Tensor:
+    """Map each aligner cell to a row-major patch window, reserving row zero for padding."""
+    patches = torch.arange(1, height * width + 1, device=device).view(height, width)
+    padded = F.pad(patches, (0, -width % ratio, 0, -height % ratio))
+    return padded.unfold(0, ratio, ratio).unfold(1, ratio, ratio).reshape(-1, ratio * ratio)
 
 
 class DeepSeekVisionEncoder(Module):
@@ -59,8 +87,25 @@ class DeepSeekVisionEncoder(Module):
         pixel_values: torch.Tensor,
         *,
         grid_thw: torch.Tensor,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Encode packed image patches into packed raw patch features."""
+        if positions is None:
+            positions, attention_mask = self._packed_metadata(grid_thw, pixel_values)
+        else:
+            torch._check(positions.shape[0] == pixel_values.shape[0])
+            attention_mask = _SingleImageMask.build(pixel_values)
+        x_TD = self.patch_embed(pixel_values.to(dtype=self.patch_embed.weight.dtype))
+        for layer in self.layers.values():
+            x_TD = layer(x_TD, positions=positions, attention_mask=attention_mask)
+        return self.norm(x_TD)
+
+    def build_positions(self, grids: list[list[int]], device: torch.device) -> torch.Tensor:
+        max_hw = max(max(h, w) for _, h, w in grids)
+        if self.max_hw is not None and max_hw > self.max_hw:
+            raise ValueError(f"vision patch grid side {max_hw} exceeds VisionRoPE max_context_length {self.max_hw}")
+        return _build_vision_positions(grids, device)
+
+    def _packed_metadata(self, grid_thw, pixel_values):
         grids = grid_thw.tolist()
         expected_tokens = sum(t * h * w for t, h, w in grids)
         total_tokens = pixel_values.shape[0]
@@ -68,24 +113,15 @@ class DeepSeekVisionEncoder(Module):
             raise ValueError(f"pixel_values contains {total_tokens} patches but grid_thw describes {expected_tokens}.")
         if any(t != 1 for t, _, _ in grids):
             raise ValueError("DeepSeek-V4.1-Flash supports single-frame images only")
-        max_hw = max(max(h, w) for _, h, w in grids)
-        if self.max_hw is not None and max_hw > self.max_hw:
-            raise ValueError(f"vision patch grid side {max_hw} exceeds VisionRoPE max_context_length {self.max_hw}")
 
-        # The processor and dummy-input builder hand over float32 pixels. Under
-        # FSDP2 mixed precision the patch embedding is bf16/fp16, so align the
-        # activations to the parameter dtype (no-op when both are float32).
-        x_TD = self.patch_embed(pixel_values.to(dtype=self.patch_embed.weight.dtype))
-        positions = _build_vision_positions(grids, x_TD.device)
+        positions = self.build_positions(grids, pixel_values.device)
         segment_lengths = grid_thw[:, 1] * grid_thw[:, 2]
         inner_attention_config = self.config.block.attn.inner_attention
         attention_mask = inner_attention_config.build_vision_attention_metadata(  # pyrefly: ignore [missing-attribute]
             segment_lengths,
             max_segment_length=max(h * w for _, h, w in grids),
         )
-        for layer in self.layers.values():
-            x_TD = layer(x_TD, positions=positions, attention_mask=attention_mask)
-        return self.norm(x_TD)
+        return positions, attention_mask
 
 
 def _build_vision_positions(grids: list[list[int]], device: torch.device) -> torch.Tensor:
@@ -126,9 +162,15 @@ class _DeepSeekVisionAlignerBlock(Module):
         hidden_states_TD: torch.Tensor,
         *,
         grid_thw: torch.Tensor,
+        patch_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Downsample each image's patch grid into image tokens."""
         r = self.downsample_ratio
+        if patch_indices is not None:
+            # Match F.unfold channel order. Row zero represents padding.
+            padded = torch.cat((hidden_states_TD.new_zeros((1, hidden_states_TD.shape[1])), hidden_states_TD))
+            blocks = padded[patch_indices].transpose(1, 2).flatten(1)
+            return self.w2(self.act_fn(self.w1(blocks)))
         grids = grid_thw.tolist()
         outputs: list[torch.Tensor] = []
         offset = 0
@@ -186,5 +228,6 @@ class DeepSeekVisionAligner(Module):
         hidden_states_TD: torch.Tensor,
         *,
         grid_thw: torch.Tensor,
+        patch_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.layers[0](hidden_states_TD, grid_thw=grid_thw)
+        return self.layers[0](hidden_states_TD, grid_thw=grid_thw, patch_indices=patch_indices)

@@ -673,24 +673,28 @@ _A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS = (
 
 
 def _a5_block_fp8_round_robin(*, dispatcher: Literal["asc", "asc_deepep"] = "asc_deepep") -> TrainerEx.Config:
-    from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
-
     config = _multimodal_block_fp8_a5(dispatcher=dispatcher)
-    model = config.model
-    assert isinstance(model, DeepSeekV41Model.Config)
-    tokens = 2 * config.training.max_context_length
-    config.training.num_tokens_per_microbatch_per_dp_rank = tokens
+    _configure_round_robin_batch(config)
     config.training.steps = 40
     config.optim.lr_scheduler.total_steps = 40
     config.optim.lr_scheduler.warmup_steps = 2
     config.optim.lr_scheduler.decay_ratio = 1.0
+    return config
+
+
+def _configure_round_robin_batch(config: TrainerEx.Config) -> None:
+    from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
+
+    model = config.model
+    assert isinstance(model, DeepSeekV41Model.Config)
+    tokens = 2 * config.training.max_context_length
+    config.training.num_tokens_per_microbatch_per_dp_rank = tokens
     for layer in model.layers:
         moe = layer.feed_forward
         # For MoE load balance
         moe.router = derive(moe.router, RoundRobinDeepSeekV41Router.Config)
         if hasattr(moe.routed_experts.token_dispatcher, "num_max_tokens_per_rank"):
             moe.routed_experts.token_dispatcher.num_max_tokens_per_rank = tokens
-    return config
 
 
 def _configure_a5_block_fp8_compile(

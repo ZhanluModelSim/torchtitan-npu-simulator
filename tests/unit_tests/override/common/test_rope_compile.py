@@ -16,6 +16,7 @@ compiler can reuse the input buffer.
 import pytest
 import torch
 from torch._inductor.fx_passes.post_grad import post_grad_passes
+from torch._inductor.ir import FallbackKernel
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from tests.unit_tests.rope_test_utils import (
@@ -135,6 +136,11 @@ def test_partial_rope_inductor_reuses_only_dead_contiguous_buffers(input_kind, r
     assert [node.target for node in gm.graph.nodes if node.target in (functional, inplace)] == [
         inplace if reinplaced else functional
     ]
+    if reinplaced:
+        kernel = object.__new__(FallbackKernel)
+        kernel.op_overload = inplace
+        kernel.alias_names = ["kv"]
+        assert kernel.get_inputs_that_alias_output() == ["kv"]
 
     source = original if input_kind == "graph_input" else original + 1
     result = split_workaround_reference(source, SPLIT, ROTARY_DIM, POSITIONS)

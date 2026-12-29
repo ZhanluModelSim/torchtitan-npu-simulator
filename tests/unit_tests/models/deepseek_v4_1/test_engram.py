@@ -138,10 +138,14 @@ def test_hash_resets_ngram_context_at_packed_document_boundary():
     ],
     ids=["short", "repeated-packed", "short-history", "long-history", "reset-history", "image-span"],
 )
-def test_hash_with_compressed_tokens_matches_scalar_ngram_oracle(tmp_path, ids, positions, history, image_mask):
+@pytest.mark.parametrize("functional_shifts", [False, True], ids=["default", "full-inductor"])
+def test_hash_with_compressed_tokens_matches_scalar_ngram_oracle(
+    tmp_path, ids, positions, history, image_mask, functional_shifts
+):
     mapping_path = tmp_path / "token_map.npy"
     np.save(mapping_path, np.array([(i * 5 + 3) % 11 for i in range(32)], dtype=np.int64))
     table = _build_engram(str(mapping_path)).table
+    table.functional_shifts = functional_shifts
     ids, positions = torch.tensor(ids), torch.tensor(positions)
     history = torch.tensor(history) if history is not None else None
     image_mask = torch.tensor(image_mask) if image_mask is not None else None

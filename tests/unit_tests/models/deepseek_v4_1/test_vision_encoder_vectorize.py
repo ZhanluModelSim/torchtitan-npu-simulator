@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from torchtitan_npu.models.deepseek_v4_1.vision.vision_encoder import image_patch_indices
 from torchtitan_npu.models.deepseek_v4_1.vision.vision_flavors import (
     vision_aligner_config,
     vision_encoder_config,
@@ -52,6 +53,25 @@ def test_vision_encoder_masks_cross_image_attention():
     combined = encoder(pixel_values, grid_thw=grid_thw)[:16]
     first_only = encoder(pixel_values[:16], grid_thw=grid_thw[:1])
     torch.testing.assert_close(combined, first_only, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("height,width", [(3, 6), (5, 7)])
+def test_single_image_graph_matches_packed_vision_forward_and_backward(height, width):
+    encoder = _tiny_encoder()
+    aligner = vision_aligner_config(vision_dim=16, text_dim=6, downsample_ratio=3).build()
+    pixels = torch.randn(height * width, 12, requires_grad=True)
+    grid = torch.tensor([[1, height, width]])
+    inputs = (pixels, *encoder.parameters(), *aligner.parameters())
+    reference = aligner(encoder(pixels, grid_thw=grid), grid_thw=grid)
+    grad = torch.randn_like(reference)
+    expected_grads = torch.autograd.grad(reference, inputs, grad)
+
+    positions = encoder.build_positions(grid.tolist(), pixels.device)
+    indices = image_patch_indices(height, width, aligner.downsample_ratio, pixels.device)
+    hidden = encoder(pixels, grid_thw=grid, positions=positions)
+    output = aligner(hidden, grid_thw=grid, patch_indices=indices)
+    torch.testing.assert_close(output, reference, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(torch.autograd.grad(output, inputs, grad), expected_grads, rtol=1e-4, atol=1e-5)
 
 
 def test_vision_encoder_accepts_float32_pixels_with_bfloat16_weights():

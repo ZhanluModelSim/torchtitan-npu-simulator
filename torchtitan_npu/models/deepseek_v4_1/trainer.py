@@ -5,7 +5,7 @@
 
 import copy
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import ClassVar, cast
 
 from torchtitan.config import derive
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
@@ -13,10 +13,12 @@ from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan_npu.config import (
     OptimizerConfig,
 )
+from torchtitan_npu.extensions.torchtitan.experiments import graph_trainer
 from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer import GraphTrainerEx, NPUGraphTrainingEngine
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx, TrainingEngineEx
+from torchtitan_npu.models.deepseek_v4_1.engram.core import EngramTable
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
-from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
+from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model, DeepSeekV41MultimodalModel
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
 from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import GraphTrainerCompileConfig
 
@@ -76,14 +78,21 @@ class DeepSeekV41Trainer(TrainerEx):
 
 class DeepSeekV41GraphTrainingEngine(DeepSeekV41TrainingEngine, NPUGraphTrainingEngine):
     def _initialize_forward_backward(self) -> None:
+        full_inductor = graph_trainer.uses_full_inductor(self.config)
         # Optimizer groups must claim the trainable host weights first. Graph
         # replay then differentiates gate anchors while SparseAdam continues to
         # update the same CPU parameters from the lookup's sparse gradients.
         for part in self.model_parts:
             for module in part.modules():
+                if full_inductor and isinstance(module, EngramTable):
+                    module.functional_shifts = True
                 if isinstance(module, HostEngramTable):
                     module.enable_graph_training()
         super()._initialize_forward_backward()
+        quantized = cast("GraphTrainerEx.Config", self.config).extension.quantization.enable_quantized_training
+        graph_trainer.configure_v41_graph_runtime(
+            self.pp_schedule, self.model_parts[0], quantized=quantized, full_inductor=full_inductor
+        )
 
 
 class DeepSeekV41GraphTrainer(DeepSeekV41Trainer, GraphTrainerEx):
@@ -96,6 +105,13 @@ class DeepSeekV41GraphTrainer(DeepSeekV41Trainer, GraphTrainerEx):
             default_factory=GraphTrainerCompileConfig
         )
         npu_auto_overlap_debug: bool = False
+
+        def full_inductor_options(self):
+            from .parallelize import ENGRAM_COMPILE_OPTIONS
+
+            model = DeepSeekV41MultimodalModel
+            buckets = ("image_special_embeddings", *model.multimodal_encoder_fqns)
+            return ENGRAM_COMPILE_OPTIONS.copy(), buckets if isinstance(self.model, model.Config) else ()
 
         def _validate_upstream_config(self) -> None:
             GraphTrainer.Config.__post_init__(self)  # pyrefly: ignore [bad-argument-type]

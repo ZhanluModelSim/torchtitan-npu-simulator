@@ -124,6 +124,9 @@ def _dense_block_mask(
     key_len: int,
     device: torch.device,
 ) -> torch.Tensor:
+    precomputed = getattr(block_mask, "dense_sdpa_mask", None)
+    if isinstance(precomputed, torch.Tensor):
+        return precomputed
     _validate_dense_mask_size(batch_size, query_len, key_len)
     mask_mod = block_mask.mask_mod
     # Compile-time implicit NPU fallback masks are not marked by the vision
@@ -161,6 +164,7 @@ def _run_eager_flex_attention(
     return_aux,
     kernel_options,
 ):
+    precomputed = isinstance(getattr(block_mask, "dense_sdpa_mask", None), torch.Tensor)
     # During aot_eager, TorchTitan wraps FlexAttention in a regional
     # Inductor subcompile.  The NPU flex lowering then selects CUDA Triton
     # templates; use the bounded dense SDPA path for eligible NPU masks only
@@ -170,7 +174,8 @@ def _run_eager_flex_attention(
         and isinstance(block_mask, BlockMask)
         and block_mask.mask_mod is not None
         and (
-            getattr(block_mask.mask_mod, _DENSE_SDPA_OPT_IN, False)
+            precomputed
+            or getattr(block_mask.mask_mod, _DENSE_SDPA_OPT_IN, False)
             or (torch.compiler.is_compiling() and q.device.type == "npu")
         )
         and block_mask.kv_num_blocks.shape[1] == 1
@@ -185,6 +190,13 @@ def _run_eager_flex_attention(
             key_len=k.shape[2],
             device=q.device,
         )
+        # Avoid specializing the patch count in NPU SDPA's backend selector.
+        if precomputed and q.device.type == "npu" and isinstance(q.shape[2], torch.SymInt) and not enable_gqa:
+            scale = q.shape[-1] ** -0.5 if scale is None else scale
+            out = torch.ops.npu.npu_fusion_attention_v3(
+                q, k, v, q.shape[1], "BNSD", atten_mask=~dense_mask, scale=scale, inner_precise=2
+            )[0]
+            return out, _make_aux_output()
         return _normalize_flex_result(
             (
                 F.scaled_dot_product_attention(

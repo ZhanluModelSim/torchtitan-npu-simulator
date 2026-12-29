@@ -35,6 +35,8 @@ bash scripts/run_train.sh
 | `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_hmc_megamoe` | 纯文本 | 关闭 |
 | `graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_multimodal_hmc_megamoe` | 单图多模态 | 关闭 |
 
+A5 八卡普通配方默认使用 [CANN DeepEP](deepep.md)，可在 `_graph_example` 中设置 `dispatcher="asc"` 改用标准 All-to-All。普通配方默认关闭 EP overlap 和 Auto Overlap。
+
 MegaMoE recipe 使用 BF16 专家计算，关闭 EP overlap，并将 `pass_pipeline` 设为 `mutation-functionalization`。安装方法和适用范围见 [MegaMoE 指南](hmc_megamoe.md)。
 
 默认 8 卡、4K、40 步、FSDP8/EP8，A3 使用 40 层 / 16 experts，A5 使用 40 层 / 24 experts。`num_tokens_per_train_step=-1` 由框架推导 token budget，保持每步一个 microbatch。层数、步数和其他训练字段在 Python recipe 中修改，配置组织见 [recipe 指南](../../torchtitan_npu_recipes/README.md)。
@@ -50,6 +52,11 @@ CONFIG=graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_multimodal \
 bash scripts/run_train.sh
 ```
 
+### A5 上的 Full Inductor
+
+将 `config.compile.inductor_compilation` 设为 `"full"`。默认优化路径要求 PP1、GA1、启用图优化和在线编译。请勿在同一进程中并发编译其他模型。
+八卡固定路由示例沿用上方多模态命令，设置 `TORCHINDUCTOR_NPU_BACKEND=ascendc` 和 `CONFIG=graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_multimodal_ga1_full_inductor`。每个 rank 的每个 microbatch 仅支持一张单帧图片。
+
 ### 三种图执行模式
 
 在返回配置前修改 `config.compile`：
@@ -58,7 +65,7 @@ bash scripts/run_train.sh
 | --- | --- | --- |
 | 基础 GraphTrainer | `False` | `mutation-functionalization` |
 | EP overlap | `True` | `mutation-functionalization` |
-| Auto Overlap（普通配方默认） | `True` | `mutation-functionalization+npu_auto_overlap` |
+| Auto Overlap | `True` | `mutation-functionalization+npu_auto_overlap` |
 
 三种模式保留相同的模型、Host Engram 和优化器配置。Auto Overlap 在正式训练前执行候选图校准，首步耗时包含抓图、校准及编译。
 
@@ -78,7 +85,7 @@ NPU recipe 显式设置 `disable_passes=["cudagraph_pass"]`，不启用上游 CU
 图训练 recipe 复用 DSV4.1 的模型和优化器配置，接入上游 GraphTrainingEngine，并提供以下能力：
 
 - **文本与单图多模态**：保留跨层稀疏注意力和 Lightning Indexer 训练逻辑，多模态路径支持视觉编码、图像特征对齐和图像 token 路由。
-- **MoE 通信重叠**：普通配方支持基础 GraphTrainer、EP overlap 和 Auto Overlap，默认开启 Auto Overlap。多模态的图像 mask 与 token 一起切分。
+- **MoE 通信重叠**：启用 EP overlap 时，沿序列维度切分 MoE 的输入。
 - **Torch Host Engram**：与 FSDP2 一样默认开启，CPU 表使用独立 SparseAdam，稠密参数使用 Muon / AdamW。候选图校准与正式训练的稀疏梯度状态隔离。
 - **CANN Host Engram**：Ascend 950 通过 `override.imports` 选择 `torchtitan_npu.override.deepseek_v4_1.engram.host_offload`（FP32 查表）或 `torchtitan_npu.override.deepseek_v4_1.engram.host_offload_mxfp8`（MXFP8 数据与 E8M0 scale）。使用支持训练和 Host 存储注册的 `cann_ops_transformer`，设置 EP 大于 1，并使 `num_max_tokens_per_rank` 覆盖单卡最大 token 数乘每 token 的哈希行数。联合图调用 Fetch 和 FetchGrad。MXFP8 前向将查表结果解量化为 BF16，反向以 FP32 累积稀疏梯度。SparseAdam 更新 CPU 上的 FP32 主权重后，MXFP8 路径重新量化本步更新的行。
 
@@ -90,12 +97,12 @@ NPU recipe 显式设置 `disable_passes=["cudagraph_pass"]`，不启用上游 CU
 
 | 能力 | 当前范围与限制 |
 | --- | --- |
-| 并行拓扑 | BF16 纯文本支持逐文档 CP，要求 `TP = PP = 1`；eager 多模态配方同样支持逐文档 CP（见 [CP 指南](context_parallel.md)），GraphTrainer 多模态路径尚未接回（多模态 `CP > 1` 显式抛 `NotImplementedError`）。A3 八卡 `FSDP = EP` 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。 |
+| 并行拓扑 | BF16 纯文本支持逐文档 CP，要求 `TP = PP = 1`；eager 多模态配方同样支持逐文档 CP（见 [CP 指南](context_parallel.md)），GraphTrainer 单图多模态要求 `CP = 1`（多模态 `CP > 1` 显式抛 `NotImplementedError`）。A3 八卡 `FSDP = EP` 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。 |
 | 梯度累积 | 默认每步一个 microbatch。`CP>1` 的逐文档路径保留外层实际梯度累积，图内每次回放一个 microbatch；此回退仅用于该 CP 路径，上游原生多 microbatch 图仍不支持与 EP overlap 或自定义 pass pipeline 组合。 |
-| 多模态 | 视觉实现迁移后 GraphTrainer 多模态路径尚未接回；本轮只保证纯文本图配方。 |
+| 多模态 | 支持单帧、单图输入，图片分辨率可随步变化。图像占位符数量必须与 Aligner 下采样后的图像 token 数一致。 |
 | Host Engram | 默认使用 Torch Host lookup。Ascend 950 可显式选择 CANN EngramFetch 和 EngramFetchGrad，支持 FP32 与 MXFP8 查表，CPU 主权重使用 SparseAdam。发布规模表及图路径 checkpoint 保存和恢复尚未验证。 |
 
-使用 Ascend token dispatcher 时，CANN FP32 与 MXFP8 均通过 A5 双卡小规模纯文本图训练验证，覆盖默认 Auto Overlap 的校准隔离、查表、稀疏反向与主权重更新。冻结表的联合图回放在两种后端上均已验证。Torch Host 图路径已与未接入 CANN 的 GraphTrainer 基线完成百步回归，loss 和 grad_norm 比特一致。既有 CANN FP32 百步回归以首次接入 FP32 图查表的版本为基线，验证启用 MXFP8 后 FP32 图训练数值保持一致。
+使用 Ascend token dispatcher 时，CANN FP32 与 MXFP8 均通过 A5 双卡小规模纯文本图训练验证，覆盖 Auto Overlap 的校准隔离、查表、稀疏反向与主权重更新。冻结表的联合图回放在两种后端上均已验证。Torch Host 图路径已与未接入 CANN 的 GraphTrainer 基线完成百步回归，loss 和 grad_norm 比特一致。既有 CANN FP32 百步回归以首次接入 FP32 图查表的版本为基线，验证启用 MXFP8 后 FP32 图训练数值保持一致。
 
 当前已验证 A3 八卡裁层模型的短步功能；A5 FP8、完整模型精度和长期稳定性仍需分别验收。
 

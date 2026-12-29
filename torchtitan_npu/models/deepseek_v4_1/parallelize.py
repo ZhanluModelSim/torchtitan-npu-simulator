@@ -44,6 +44,9 @@ from torchtitan_npu.models.common.fsdp import disable_expert_replication_dims, m
 
 from .engram.host import HostEngramTable
 
+# Limit the workspace of fused Engram and mHC backward reductions on A5.
+ENGRAM_COMPILE_OPTIONS = {"max_fusion_size": 1, "realize_opcount_threshold": 1, "realize_reads_threshold": 1}
+
 
 def validate_deepseek_v4_1_parallelism(
     config, *, training: TrainingConfig | None, parallelism, allow_context_parallel: bool = True
@@ -156,9 +159,6 @@ def _chunk_v41_moe_forward(forward, fqn: str):
 def parallelize_graph_trainer_deepseek_v4_1(
     model, *, parallelism_context, training, parallelism, compile_config, activation_remat, dump_folder
 ):
-    # GraphTrainer cannot trace the multimodal vision/aligner path yet.
-    if getattr(getattr(model, "config", None), "vision_encoder", None) is not None:
-        raise NotImplementedError("DeepSeek-V4.1 GraphTrainer does not support multimodal models yet.")
     validate_deepseek_v4_1_parallelism(
         model.config, training=training, parallelism=parallelism, allow_context_parallel=True
     )
@@ -299,10 +299,9 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
 
     ascendc = compile_config.backend == "inductor" and is_a5()
     for block in blocks:
-        # Fusing the Engram and mHC backward reductions on A5 needs a 58.75 GiB workspace at 8K tokens.
         options = None
         if ascendc and getattr(block, "engram", None) is not None:
-            options = {"max_fusion_size": 1, "realize_opcount_threshold": 1, "realize_reads_threshold": 1}
+            options = ENGRAM_COMPILE_OPTIONS.copy()
         block.compile(backend=compile_config.backend, fullgraph=fullgraph, dynamic=False, options=options)
 
     logger.info(
