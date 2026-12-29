@@ -1,8 +1,8 @@
 name: lite-ci-nightly-alltest
 on:
   schedule:
-    # Daily at 00:00 CST (UTC+8) = 16:00 UTC on latest default-branch commit
-    - cron: '0 16 * * *'
+    # Daily at 00:00 CST (UTC+8; GitCode Actions evaluates schedule cron in UTC+8)
+    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       suite:
