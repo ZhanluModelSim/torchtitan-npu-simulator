@@ -250,14 +250,24 @@ def _staging_reference(fsdp_param: FSDPParam) -> torch.Tensor | None:
     staged view can be handed to ``_rebuild_with_data`` unchanged.
     """
     source = getattr(fsdp_param, "_sharded_param_data", None)
-    if source is None or source.device.type != "cpu" or source.numel() == 0:
+    if source is None:
         return None
     local = getattr(fsdp_param, "_sharded_local_tensor", None)
     if local is None or not hasattr(local, "fsdp_pre_all_gather"):
-        return source
-    if not callable(getattr(local, "_rebuild_with_data", None)):
+        reference = source
+    else:
+        if not callable(getattr(local, "_rebuild_with_data", None)):
+            return None
+        reference = getattr(local, "_data", None)
+    if (
+        reference is None
+        or reference.device.type != "cpu"
+        or reference.numel() == 0
+        or not reference.is_contiguous()
+        or not reference.is_pinned()
+    ):
         return None
-    return getattr(local, "_data", None)
+    return reference
 
 
 def stage_cpu_offload_all_gather_inputs(
@@ -300,14 +310,17 @@ def stage_cpu_offload_all_gather_inputs(
         return False
     destinations: dict[torch.dtype, list[torch.Tensor]] = {}
     pinned_shards: dict[torch.dtype, list[torch.Tensor]] = {}
+    pairs: list[tuple[FSDPParam, torch.Tensor]] = []
     for fsdp_param, reference in entries:
         staged = torch.empty(reference.shape, dtype=reference.dtype, device=device)
-        _STAGED_ALL_GATHER_INPUTS.append((fsdp_param, staged))
+        pairs.append((fsdp_param, staged))
         destinations.setdefault(reference.dtype, []).append(staged.view(-1))
         pinned_shards.setdefault(reference.dtype, []).append(reference.view(-1))
     # Grouped by dtype so each dispatch sees one element type on both sides.
     for dtype, staged_shards in destinations.items():
         torch._foreach_copy_(staged_shards, pinned_shards[dtype], non_blocking=True)
+    # Publish only after every allocation and copy succeeds.
+    _STAGED_ALL_GATHER_INPUTS.extend(pairs)
     return True
 
 

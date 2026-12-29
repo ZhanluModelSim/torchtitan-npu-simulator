@@ -64,7 +64,7 @@ def test_singleton_batched_h2d_preserves_fp32_master_dtype(prequantize):
     assert plan is not None, "the size-1 empty-payload wrapper should use batched H2D"
     assert plan.destination_dtypes == [torch.float32]
     assert extensions_data.all_gather_input_sizes == [wrapper.shape]
-    assert extensions_data.all_gather_metadata == ()
+    assert extensions_data.all_gather_metadata == {"_singleton_batch_full_weight": True}
 
     output, local_input = grad_accum._allocate_and_stage_all_gather_input(
         plan,
@@ -79,7 +79,9 @@ def test_singleton_batched_h2d_preserves_fp32_master_dtype(prequantize):
     assert local_input.dtype is torch.float32
     assert torch.equal(local_input.cpu(), weight.reshape(-1))
 
-    rebuilt, _ = wrapper.fsdp_post_all_gather((output.view(wrapper.shape),), (), torch.bfloat16)
+    rebuilt, _ = wrapper.fsdp_post_all_gather(
+        (output.view(wrapper.shape),), extensions_data.all_gather_metadata, torch.bfloat16
+    )
 
     if prequantize:
         assert isinstance(rebuilt._data, BlockMXTensor)
@@ -138,14 +140,20 @@ def test_nonempty_singleton_payload_returns_managed_storage_and_reuses_out(prequ
             _comparable(getattr(reference, name)),
         )
 
-    result = source.fsdp_post_all_gather((hp,), (), torch.bfloat16, out=out)
+    hp2 = hp + 1
+    if prequantize_dtype == "mxfp4":
+        reference2 = MXTensor.from_hp(hp2, config.mxfp4_fake_quantize_config, axis=-1, act_quant_config=act_config)
+    else:
+        reference2 = BlockMXTensor.from_hp(hp2, config, axis=-1, act_quant_config=act_config)
+
+    result = source.fsdp_post_all_gather((hp2,), (), torch.bfloat16, out=out)
     assert result is None
     assert isinstance(out._data, expected_type)
     assert [getattr(out._data, name).data_ptr() for name in names] == pointers
     for name in names:
         assert torch.equal(
             _comparable(getattr(out._data, name)),
-            _comparable(getattr(reference, name)),
+            _comparable(getattr(reference2, name)),
         )
 
 

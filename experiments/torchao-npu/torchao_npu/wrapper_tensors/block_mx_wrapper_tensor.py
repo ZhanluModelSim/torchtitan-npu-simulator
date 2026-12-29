@@ -35,6 +35,7 @@ from torchao_npu.wrapper_tensors.base_wrapper_tensor import (
 
 _logger = logging.getLogger(__name__)
 _warning_lock = Lock()
+_SINGLETON_BATCH_FULL_WEIGHT_KEY = "_singleton_batch_full_weight"
 
 
 def _prequantize_fallback(
@@ -368,10 +369,13 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         * ``fsdp_pre_all_gather`` returns an empty payload and empty metadata
           so FSDP allocates no all-gather buffer;
         * ``fsdp_post_all_gather`` accepts the complete source shard in that
-          payload with ``metadata=()`` and
+          payload with ``metadata={"_singleton_batch_full_weight": True}`` and
           ``all_gather_input_sizes=[padded_sharded_param_size]``, rebuilding
           the wrapper exactly as the non-offload size-1 path does (including
-          keeping the master dtype when ``fsdp_prequantize`` is off).
+          keeping the master dtype when ``fsdp_prequantize`` is off). That
+          explicit marker permits the master-dtype exception; ordinary
+          non-prequantized high-precision payloads still assert
+          ``inner_tensor.dtype == param_dtype``.
 
         The batch path bypasses ``FSDPParam.all_gather_inputs`` and therefore
         relies on both halves; a wrapper that only satisfies the first half
@@ -464,6 +468,13 @@ class BlockMXTrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
                         inner_tensor = data.narrow(0, 0, logical_dim0)
                     else:
                         inner_tensor = data
+                    singleton_full_weight = singleton_payload or (
+                        isinstance(metadata, dict) and metadata.get(_SINGLETON_BATCH_FULL_WEIGHT_KEY) is True
+                    )
+                    if not singleton_full_weight:
+                        assert inner_tensor.dtype == param_dtype, (
+                            f"HP gather dtype {inner_tensor.dtype} != param_dtype {param_dtype}"
+                        )
                 else:
                     if self.weight_config.fsdp_prequantize_dtype == "fp8":
                         inner_tensor = BlockMXTensor.from_hp(

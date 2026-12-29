@@ -156,8 +156,17 @@ class TestStagedH2DInputs:
     """Batched offload staging: one copy per group, subclass rebuilt on device."""
 
     @pytest.fixture(autouse=True)
-    def _empty_table(self):
+    def _empty_table(self, monkeypatch):
+        pinned_ptrs: set[int] = set()
+        self._pinned_ptrs = pinned_ptrs
+        monkeypatch.setattr(torch.Tensor, "is_pinned", lambda tensor: tensor.data_ptr() in pinned_ptrs)
         fsdp_patch.clear_staged_all_gather_inputs()
+        yield
+        fsdp_patch.clear_staged_all_gather_inputs()
+
+    def _pin(self, tensor: torch.Tensor) -> torch.Tensor:
+        self._pinned_ptrs.add(tensor.data_ptr())
+        return tensor
 
     @staticmethod
     def _rebuild(new):
@@ -172,7 +181,7 @@ class TestStagedH2DInputs:
         return new
 
     def _offloaded_param(self, shape, *, wrapper=True, offload=True, state=ShardedState.SHARDED):
-        source = torch.randn(shape)
+        source = self._pin(torch.randn(shape))
         local = self._rebuild(source) if wrapper else source
         param, _ = _fake_param(local, padded=torch.Size(shape), state=state)
         param.offload_to_cpu = offload
@@ -245,11 +254,11 @@ class TestStagedH2DInputs:
 
     def test_uneven_tail_rank_stages_logical_shard_not_padded_source(self):
         """Rank 1 holds 2 logical rows but ``_sharded_param_data`` is padded to 3."""
-        logical = torch.randn(2, 4)
-        padded = torch.randn(3, 4)
+        logical = self._pin(torch.randn(2, 4))
+        padded = self._pin(torch.randn(3, 4))
         params = []
         for _ in range(2):
-            local = self._rebuild(logical.clone())
+            local = self._rebuild(self._pin(logical.clone()))
             param, _ = _fake_param(local, padded=PADDED)
             param.offload_to_cpu = True
             # Simulate FSDP keeping the padded communication-shaped source.
@@ -262,6 +271,60 @@ class TestStagedH2DInputs:
             assert staged.shape == logical.shape
             assert torch.equal(staged, logical)
         fsdp_patch.clear_staged_all_gather_inputs()
+
+    def test_empty_logical_wrapper_shard_falls_back_even_with_padded_source(self):
+        """Tail rank can have padded rows but zero logical rows."""
+        padded = self._pin(torch.randn(3, 4))
+        logical = torch.empty(0, 4)
+        params = []
+        for _ in range(2):
+            local = self._rebuild(logical)
+            param, _ = _fake_param(local, padded=padded.shape)
+            param.offload_to_cpu = True
+            param._sharded_param_data = padded
+            params.append(param)
+        assert not fsdp_patch.stage_cpu_offload_all_gather_inputs(params, torch.device("cpu"))
+        assert fsdp_patch._STAGED_ALL_GATHER_INPUTS == []
+
+    def test_unpinned_final_reference_is_not_staged(self):
+        params = [self._offloaded_param((2, 2))[0], self._offloaded_param((2, 2))[0]]
+        params[0]._sharded_local_tensor._data = torch.randn(2, 2)
+        assert not fsdp_patch.stage_cpu_offload_all_gather_inputs(params, torch.device("cpu"))
+        assert fsdp_patch._STAGED_ALL_GATHER_INPUTS == []
+
+    def test_noncontiguous_final_reference_is_not_staged(self):
+        params = [self._offloaded_param((2, 2))[0], self._offloaded_param((2, 2))[0]]
+        params[0]._sharded_local_tensor._data = self._pin(torch.randn(4, 2)).t()
+        assert not fsdp_patch.stage_cpu_offload_all_gather_inputs(params, torch.device("cpu"))
+        assert fsdp_patch._STAGED_ALL_GATHER_INPUTS == []
+
+    def test_allocation_failure_leaves_staging_table_empty(self, monkeypatch):
+        params = [self._offloaded_param((2, 2))[0] for _ in range(2)]
+        real_empty = torch.empty
+        calls = 0
+
+        def failing_empty(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("allocation failed")
+            return real_empty(*args, **kwargs)
+
+        monkeypatch.setattr(fsdp_patch.torch, "empty", failing_empty)
+        with pytest.raises(RuntimeError, match="allocation failed"):
+            fsdp_patch.stage_cpu_offload_all_gather_inputs(params, torch.device("cpu"))
+        assert fsdp_patch._STAGED_ALL_GATHER_INPUTS == []
+
+    def test_copy_failure_leaves_staging_table_empty(self, monkeypatch):
+        params = [self._offloaded_param((2, 2))[0] for _ in range(2)]
+
+        def failing_copy(*args, **kwargs):
+            raise RuntimeError("copy failed")
+
+        monkeypatch.setattr(fsdp_patch.torch, "_foreach_copy_", failing_copy)
+        with pytest.raises(RuntimeError, match="copy failed"):
+            fsdp_patch.stage_cpu_offload_all_gather_inputs(params, torch.device("cpu"))
+        assert fsdp_patch._STAGED_ALL_GATHER_INPUTS == []
 
 
 class TestApplyWiring:

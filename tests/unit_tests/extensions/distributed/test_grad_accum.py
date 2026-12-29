@@ -273,7 +273,7 @@ def test_collect_cpu_ag_inputs_accepts_declared_empty_singleton_wrapper_payload(
     assert torch.equal(plan.sources[0], source)
     assert plan.input_split_sizes == [source.numel()]
     assert plan.destination_dtypes == [source.dtype]
-    assert extensions_data.all_gather_metadata == ()
+    assert extensions_data.all_gather_metadata == {"_singleton_batch_full_weight": True}
     assert extensions_data.all_gather_input_sizes == [padded_size]
 
 
@@ -306,7 +306,7 @@ def test_collect_cpu_ag_inputs_prefers_shard_mesh_from_root() -> None:
 
     assert plan is not None
     assert plan.destination_dtypes == [source.dtype]
-    assert extensions_data.all_gather_metadata == ()
+    assert extensions_data.all_gather_metadata == {"_singleton_batch_full_weight": True}
     assert extensions_data.all_gather_input_sizes == [padded_size]
 
 

@@ -309,6 +309,7 @@ def test_prequantize_rebuilds_from_the_sharded_weight_on_size_one_mesh(device, c
         MixedPrecisionPolicy(param_dtype=torch.bfloat16),
     )
     assert len(payload) == 1 and payload[0].dtype is torch.bfloat16
+    assert payload[0].numel() == 0
 
     output, inner = wrapper.fsdp_post_all_gather(payload, metadata, torch.bfloat16)
 

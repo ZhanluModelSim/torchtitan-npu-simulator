@@ -666,6 +666,9 @@ def _decline(fsdp_params: list[Any], index: int, reason: str) -> None:
     )
 
 
+_SINGLETON_BATCH_FULL_WEIGHT_KEY = "_singleton_batch_full_weight"
+
+
 def _collect_cpu_ag_inputs(
     fsdp_params: list[Any],
 ) -> _AllGatherCopyInPlan | None:
@@ -688,7 +691,8 @@ def _collect_cpu_ag_inputs(
     ``fsdp_singleton_payload_is_empty(mesh)`` capability declares the full
     bidirectional contract: at size 1 ``fsdp_pre_all_gather`` returns an
     empty payload and empty metadata, while ``fsdp_post_all_gather`` accepts
-    the complete source shard in that payload with ``metadata=()`` and
+    the complete source shard in that payload with explicit singleton-batch
+    metadata (``{"_singleton_batch_full_weight": True}``) and
     ``all_gather_input_sizes=[padded_sharded_param_size]``. That path keeps
     the master dtype instead of casting to ``param_dtype``, matching
     ``fsdp_post_all_gather``'s size-1 contract.
@@ -747,7 +751,7 @@ def _collect_cpu_ag_inputs(
     # records both values consumed by _unflatten_all_gather_outputs and
     # fsdp_post_all_gather. Commit them only after the whole group is accepted.
     for extensions_data, padded_size in extension_updates:
-        extensions_data.all_gather_metadata = ()
+        extensions_data.all_gather_metadata = {_SINGLETON_BATCH_FULL_WEIGHT_KEY: True}
         extensions_data.all_gather_input_sizes = [padded_size]
     return plan
 

@@ -381,6 +381,43 @@ def test_fsdp_post_all_gather_single_payload_requires_hp_dtype():
         wrapper.fsdp_post_all_gather((torch.empty(64, 128, dtype=torch.float8_e4m3fn),), (), torch.bfloat16)
 
 
+def test_hp_post_all_gather_rejects_gathered_dtype_mismatch():
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    out = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    with pytest.raises(AssertionError, match="param_dtype"):
+        source.fsdp_post_all_gather((torch.zeros(2, 2, 4, dtype=torch.bfloat16),), {}, torch.float32, out=out)
+
+
+def test_hp_post_all_gather_singleton_batch_marker_allows_master_dtype():
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    payload = torch.randn(2, 2, 4, dtype=torch.float32)
+
+    output, _ = source.fsdp_post_all_gather((payload,), {"_singleton_batch_full_weight": True}, torch.bfloat16)
+
+    assert output._data.dtype is torch.float32
+
+    payload2 = payload + 1
+    assert (
+        source.fsdp_post_all_gather((payload2,), {"_singleton_batch_full_weight": True}, torch.bfloat16, out=output)
+        is None
+    )
+    assert output._data.dtype is torch.float32
+    assert torch.equal(output._data, payload2)
+
+
 def test_hp_post_all_gather_trims_to_stashed_logical_dim0_not_out_size():
     # ``out`` is the outer EP DTensor: its dim-0 is the global expert count, larger
     # than the gathered buffer's EP-local padded dim-0. Narrowing to ``out.size(0)``
