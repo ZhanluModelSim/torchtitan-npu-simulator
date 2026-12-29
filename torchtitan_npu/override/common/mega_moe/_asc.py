@@ -3,19 +3,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""
-Override: MoE whose routed and shared experts run in one fused MegaMoE op.
-
-The expert weights keep the stock Torchtitan storage and checkpoint layout, so
-initialization, expert/FSDP sharding and checkpoints are unchanged: ``w13`` is
-stored as ``(..., 2, F, D)`` and ``w2`` as ``(..., D, F)`` for the routed
-experts (``GroupedLinear``), and as ``(2, F, D)`` / ``(D, F)`` for the shared
-experts (``Linear``).
-"""
+"""CANN MegaMoE with fused routed and shared experts."""
 
 from __future__ import annotations
-
-__all__ = ["MegaMoE", "asc"]
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -25,7 +15,6 @@ import torch.distributed as dist
 import torch_npu
 import torch_remat as remat
 from torch.distributed.tensor import DTensor
-from torchtitan.config import derive, override
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.activation import SwiGLU
@@ -500,14 +489,7 @@ def _validate_stock_expert_projections(
         )
 
 
-@override(
-    target=MoE.Config,
-    description="Fused MegaMoE routed+shared experts (torchtitan_npu::npu_mega_moe); requires num_max_tokens_per_rank",
-)
-def asc(cfg: MoE.Config, num_max_tokens_per_rank: int) -> MegaMoE.Config:
-    """Replace the MoE expert computation with the fused MegaMoE implementation."""
-    if num_max_tokens_per_rank <= 0:
-        raise ValueError(f"num_max_tokens_per_rank must be positive, got {num_max_tokens_per_rank}.")
+def build_compute_config(cfg: MoE.Config) -> MegaMoECompute.Config:
     routed = cfg.routed_experts
     shared = cfg.shared_experts
     if routed.output_postprocess is not None:
@@ -534,9 +516,4 @@ def asc(cfg: MoE.Config, num_max_tokens_per_rank: int) -> MegaMoE.Config:
         raise ValueError("MegaMoE requires the routed-expert shardings set by the model builder.")
     compute_sharding = _compute_sharding_config(routed.sharding_config)
     _validate_shared_sharding_consistency(routed, shared)
-    return derive(
-        cfg,
-        MegaMoE.Config,
-        num_max_tokens_per_rank=num_max_tokens_per_rank,
-        expert_compute=MegaMoECompute.Config(sharding_config=compute_sharding, swiglu_limit=routed_limit),
-    )
+    return MegaMoECompute.Config(sharding_config=compute_sharding, swiglu_limit=routed_limit)

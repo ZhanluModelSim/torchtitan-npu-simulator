@@ -406,7 +406,7 @@ def test_v4_fp8_routed_expert_quantization(monkeypatch, hmc):
     from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig
     from torchtitan.config import apply_overrides
 
-    from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+    from torchtitan_npu.override.common.mega_moe import MegaMoeRoutedExperts
     from torchtitan_npu_recipes.tests.models import deepseek_v4
 
     monkeypatch.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)

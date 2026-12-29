@@ -54,6 +54,7 @@ from torchtitan_npu.models.deepseek_v4_1.checkpoint import DeepSeekV41LoRACheckp
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model, DeepSeekV41MultimodalModel
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
 from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41Trainer
+from torchtitan_npu_recipes.tests._mega_moe import with_hmc_megamoe
 
 if TYPE_CHECKING:
     from torchtitan.components.optim.optimizer import BaseOptimizer
@@ -502,7 +503,7 @@ def deepseek_v4_1_debugmodel_text_hmc_megamoe() -> TrainerEx.Config:
     config = deepseek_v4_1_debugmodel_text(
         parallelism=ParallelismConfig(data_parallel_shard_degree=4, expert_parallel_degree=4),
     )
-    return _with_hmc_megamoe(config)
+    return with_hmc_megamoe(config)
 
 
 def deepseek_v4_1_debugmodel_multimodal_sft(
@@ -544,26 +545,9 @@ def deepseek_v4_1_flash_40layers_16experts_text_mega_moe() -> TrainerEx.Config:
     return config
 
 
-def _with_hmc_megamoe(
-    config: TrainerEx.Config,
-    *,
-    variant: Literal["bf16", "bf16_graph", "block_fp8", "block_fp8_graph"] = "bf16",
-    override_kwargs: dict[str, object] | None = None,
-) -> TrainerEx.Config:
-    replaced_overrides = (
-        "torchtitan_npu.override.common.token_dispatcher.asc",
-        "torchtitan_npu.override.common.swiglu_group.asc",
-    )
-    config.override.imports = [entry for entry in config.override.imports if entry not in replaced_overrides]
-    target = f"torchtitan_npu.override.common.hmc_megamoe.{variant}"
-    entry: OverrideImport = (target, override_kwargs) if override_kwargs else target
-    config.override.imports.append(entry)
-    return config
-
-
 def deepseek_v4_1_flash_40layers_16experts_text_hmc_megamoe() -> TrainerEx.Config:
     """Use HyperMulticore routed experts in the eight-rank A3 Flash text eager recipe."""
-    return _with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_text())
+    return with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_text())
 
 
 def deepseek_v4_1_flash_40layers_16experts_multimodal(
@@ -581,7 +565,7 @@ def deepseek_v4_1_flash_40layers_16experts_multimodal(
 
 def deepseek_v4_1_flash_40layers_16experts_multimodal_hmc_megamoe() -> TrainerEx.Config:
     """Use MegaMoE routed experts in the eight-rank A3 Flash multimodal eager recipe."""
-    return _with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_multimodal())
+    return with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_multimodal())
 
 
 def deepseek_v4_1_flash_40layers_16experts_multimodal_sft() -> TrainerEx.Config:
@@ -642,12 +626,12 @@ def _flash_40layers_24experts_bf16_a5(
 
 def deepseek_v4_1_flash_40layers_24experts_text_bf16_a5_hmc_megamoe() -> TrainerEx.Config:
     """Build the eight-rank A5 text eager recipe with BF16 MegaMoE."""
-    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=False, dispatcher="asc"))
+    return with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=False, dispatcher="asc"))
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_a5_hmc_megamoe() -> TrainerEx.Config:
     """Build the eight-rank A5 multimodal eager recipe with BF16 MegaMoE."""
-    return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher="asc"))
+    return with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher="asc"))
 
 
 def _multimodal_block_fp8_a5(*, dispatcher: Literal["asc", "asc_deepep"]) -> TrainerEx.Config:
@@ -671,7 +655,7 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.C
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_hmc_megamoe() -> TrainerEx.Config:
     """Use HMC in place of DeepEP and the routed grouped linears."""
-    return _with_hmc_megamoe(_multimodal_block_fp8_a5(dispatcher="asc"), variant="block_fp8")
+    return with_hmc_megamoe(_multimodal_block_fp8_a5(dispatcher="asc"))
 
 
 # High-ROI light projections + shared experts + 8-layer indexer retained on HBM across all 40
@@ -740,13 +724,11 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile_hmc_mega
         _a5_block_fp8_round_robin(dispatcher="asc"),
         save_regions=("*megamoe*",),
     )
-    return _with_hmc_megamoe(
+    return with_hmc_megamoe(
         config,
-        variant="block_fp8_graph",
-        override_kwargs={
-            "forward_dispatch_dtype": "mxfp8",
-            "token_reduction": "default",
-        },
+        use_fx=True,
+        forward_dispatch_dtype="mxfp8",
+        token_reduction="default",
     )
 
 

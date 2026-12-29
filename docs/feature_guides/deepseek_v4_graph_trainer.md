@@ -15,7 +15,7 @@ GraphTrainer 使用 `minimal_fx_tracer` 将前向、loss 和反向捕获为联�
 | A5 八卡 | `graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_fp8_hmc_megamoe` | 20 |
 | A5 多机（128 卡） | `graph_trainer_deepseek_v4_flash_cpt_4k_a5` | 20 |
 
-MegaMoE 配方均关闭 EP overlap 并使用 `pass_pipeline="mutation-functionalization"`；其中 `*_hmc_megamoe` 使用 BF16 专家计算，`*_fp8_hmc_megamoe` 使用 `all_block_fp8` 与 `hmc_megamoe.block_fp8_graph`。依赖安装和适用范围见 [MegaMoE 安装说明](hmc_megamoe.md)。
+MegaMoE 配方均关闭 EP overlap 并使用 `pass_pipeline="mutation-functionalization"`；其中 `*_hmc_megamoe` 使用 BF16 专家计算，`*_fp8_hmc_megamoe` 使用 `all_block_fp8`，并为 `mega_moe.hmc` 设置 `precision="block_fp8"` 和 `use_fx=True`。依赖安装和适用范围见 [MegaMoE 安装说明](hmc_megamoe.md)。
 
 训练步数由 Python 配方中的 `training.steps` 设置，配置方法见 [recipe 指南](../../torchtitan_npu_recipes/README.md)。TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合。
 

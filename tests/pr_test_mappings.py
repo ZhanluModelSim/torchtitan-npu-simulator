@@ -104,6 +104,7 @@ SOURCE_FEATURES = {
     "torchtitan_npu/patches/torchft/torchft-0.2.0-lighthouse-preemption.patch": {"torchft"},
     "torchtitan_npu/extensions/torchtitan/tools/utils.py": {"peak_flops"},
     # Helpers run only their CPU consumers, independently of the model's NPU recipes.
+    "torchtitan_npu_recipes/tests/_mega_moe.py": {"mega_moe", "recipe_overrides", "v4", "v41"},
     "tests/unit_tests/subprocess_probe.py": {"subprocess_probe"},
     "tests/unit_tests/models/spmd_test_utils.py": {"spmd"},
     "torchtitan_npu/patches/torchtitan/models/deepseek_v3/mtp.py": {"mtp_utils"},
@@ -163,7 +164,7 @@ QUANTIZATION = V4_QUANT | {"mxfp8_alltoall"}
 QUANTIZED_TENSORS = {"block_fp8", "mx_kv_norm"}
 MTP = {"mtp_utils", "tokenizer"}
 PREPROCESS = MTP | {"preprocess"}
-V41_RECIPE = {"v41", "graph", "block_fp8", "hmc_megamoe", "muon"}
+V41_RECIPE = {"v41", "graph", "block_fp8", "mega_moe", "muon"}
 V41_METADATA = {"v41", "v41_quant_metadata", "module_swap"}
 V41_INDEXER = V41_METADATA | {"v41_quant_indexer"}
 AO_HELPERS = {"ao_reference", "ao_utils", "quant_filters"}
@@ -285,7 +286,7 @@ CASES = {
         f"{COMMON_PATCHES}/test_token_dispatcher_ep_mesh.py": MODEL_PATCHES | {"dispatcher_patch"},
         "recipes/test_qwen_examples.py": {"qwen", "qwen_adapter", "hf_export", "qwen_sft", "qwen_sft_launcher"},
         "recipes/test_deepseek_v4_examples.py": V4_QUANT
-        | {"dispatcher_patch", "graph", "hmc_megamoe", "muon", "v4", "c4"},
+        | {"dispatcher_patch", "graph", "mega_moe", "muon", "v4", "c4"},
         "recipes/test_deepseek_v4_1_examples.py": V41_RECIPE | {"moonep", "rope_override", "tokenizer"},
         "test_sdc.py": {"sdc", "graph"},
         "test_dsv4_muon.py": {"v4", "v41", "muon", "novaswap"},
@@ -624,8 +625,7 @@ _unit("ops/ascendc/grouped_mm", "grouped_mm", ASCENDC, npu=_MOE)
 _unit("ops/ascendc/mega_moe", "mega_moe")
 _unit("ops/tilelang/mhc_pre_v41", "mhc_pre_v41")
 _unit("override/a3_workaround", "a3_workaround", {"metadata", "v4", "v41"})
-_unit("override/common/hmc_megamoe", "hmc_megamoe", {"graph", "v4", "v41"})
-_unit("override/common/mega_moe", "mega_moe", {"activation", "v4", "v41"})
+_unit("override/common/mega_moe/", "mega_moe", {"activation", "graph", "v4", "v41"})
 _unit("override/common/rope", "rope_override", COMMON_OVERRIDES | {"rope_patch"}, npu=_VISION | _SWIGLU | _TRAINING)
 _unit("patches/attn_gym/gather_attn", "gather_attn")
 _unit("patches/torch_npu/device", "device")

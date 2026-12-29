@@ -13,7 +13,8 @@ from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
 
 from torchtitan_npu.extensions.torchtitan.tools.profiler import CANNProfiler
 from torchtitan_npu.models.deepseek_v4_1.flavors import _ENGRAM_8P_FLASH_GEOMETRY
-from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _flash_overrides, _with_hmc_megamoe
+from torchtitan_npu_recipes.tests._mega_moe import with_hmc_megamoe
+from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _flash_overrides
 
 
 def _graph_example(*, a5: bool = False, multimodal: bool = False, hmc_megamoe: bool = False):
@@ -44,7 +45,7 @@ def _graph_example(*, a5: bool = False, multimodal: bool = False, hmc_megamoe: b
     # the public recipe's reference RoPE rather than enabling both backends.
     config.override.imports = _flash_overrides(a5=a5, fused_attention=True)
     if hmc_megamoe:
-        _with_hmc_megamoe(config, variant="bf16_graph")
+        with_hmc_megamoe(config, use_fx=True)
     config.debug.print_config = True
     config.profiler = CANNProfiler.Config(enable_profiling=False)
     config.comm.init_timeout_seconds, config.comm.train_timeout_seconds = 7200, 600
@@ -105,7 +106,7 @@ def graph_trainer_deepseek_v4_1_debugmodel_text_hmc_megamoe():
     )
     config.compile.ep_overlap = EpOverlapConfig(enabled=False)
     config.compile.pass_pipeline = "mutation-functionalization"
-    _with_hmc_megamoe(config, variant="bf16_graph")
+    with_hmc_megamoe(config, use_fx=True)
     config.training.steps = 3
     config.metrics.enable_tensorboard = True
     config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"

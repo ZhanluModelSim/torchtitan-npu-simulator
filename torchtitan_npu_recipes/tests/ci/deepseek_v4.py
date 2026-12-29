@@ -27,6 +27,7 @@ from torchtitan_npu.models.deepseek_v4.chat_encoder import DSV4EncoderConfig
 from torchtitan_npu.models.deepseek_v4.chat_processor import DeepSeekV4ChatProcessor
 from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
 from torchtitan_npu_recipes.models.deepseek_v4 import _flash_config, _trainer_config
+from torchtitan_npu_recipes.tests._mega_moe import with_hmc_megamoe
 from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
 if TYPE_CHECKING:
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
     from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 
 
-def _megamoe_smoke(override: str) -> TrainerEx.Config:
+def _megamoe_smoke(*, use_fx: bool) -> TrainerEx.Config:
     config = deepseek_v4_debugmodel(
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=2,
@@ -44,7 +45,7 @@ def _megamoe_smoke(override: str) -> TrainerEx.Config:
         ),
         seq_len=512,
     )
-    config.override.imports.append(override)
+    with_hmc_megamoe(config, use_fx=use_fx)
     config.activation_remat = FullActivationRematConfig()
     config.training.steps = 3
     config.metrics.enable_tensorboard = True
@@ -54,14 +55,14 @@ def _megamoe_smoke(override: str) -> TrainerEx.Config:
 
 def dsv4_hmc_megamoe_ep2_fsdp2() -> TrainerEx.Config:
     """Run eager MegaMoE with FSDP2, EP2, and full activation recomputation."""
-    return _megamoe_smoke("torchtitan_npu.override.common.hmc_megamoe.bf16")
+    return _megamoe_smoke(use_fx=False)
 
 
 def dsv4_hmc_megamoe_ep2_graph_trainer() -> TrainerEx.Config:
     """Run MegaMoE in a GraphTrainer joint FX graph with full recomputation."""
     from torchtitan_npu_recipes.graph_trainer.deepseek_v4 import _to_graph_config
 
-    config = _megamoe_smoke("torchtitan_npu.override.common.hmc_megamoe.bf16_graph")
+    config = _megamoe_smoke(use_fx=True)
     return _to_graph_config(config, enable_ep_overlap=False)
 
 

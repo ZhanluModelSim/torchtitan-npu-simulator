@@ -18,7 +18,7 @@ from torchtitan.models.common.linear import GroupedLinear, Linear
 from torchtitan_npu.models.deepseek_v4.compressor import InnerIndexer as DeepSeekV4InnerIndexer
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
-from ..filters import any_config_filter
+from ..filters import _override_kwargs, any_config_filter
 from ..param_swaps import _hif8_param_swap, block_fp8_param_swap, mxfp8_param_swap
 from ..recipes import FilterSpec, ParamSwapSpec, RecipeContext
 
@@ -123,15 +123,8 @@ def _all_block_fp8(filters: dict, ctx: RecipeContext) -> list[ParamSwapSpec]:
         scope=V4FilterKeys.DENSE,
         unsupported_prequantize_layouts=(_STACKED_GATE_UP,),
     )
-    imports = getattr(ctx.override_config, "imports", ())
-    if any(
-        (entry[0] if isinstance(entry, tuple) else entry)
-        in (
-            "torchtitan_npu.override.common.hmc_megamoe.block_fp8",
-            "torchtitan_npu.override.common.hmc_megamoe.block_fp8_graph",
-        )
-        for entry in imports
-    ):
+    hmc = _override_kwargs(ctx.override_config, "mega_moe.hmc")
+    if hmc and hmc.get("precision") == "block_fp8":
         if ctx.enable_mxfp4_qat:
             raise ValueError("Block FP8 MegaMoE does not support MXFP4 QAT")
         # The override consumes the local expert weights directly, bypassing GroupedLinear.

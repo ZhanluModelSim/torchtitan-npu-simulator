@@ -67,8 +67,10 @@ torchtitan_npu/override/
 ├── common/
 │   ├── __init__.py
 │   ├── fp32_master_adamw.py
-│   ├── mega_moe.py
-│   ├── hmc_megamoe.py
+│   ├── mega_moe/
+│   │   ├── __init__.py
+│   │   ├── _asc.py
+│   │   └── _hmc.py
 │   ├── optimizer.py
 │   ├── rms_norm.py
 │   ├── rope.py
@@ -268,10 +270,7 @@ config.checkpointer.extensions.verify_hash_manifest = True
 | `token_dispatcher.asc_deepep` | `DeepEPTokenDispatcher.Config` | `AscDeepEPTokenDispatcher.Config` | 使用 `cann_ops_transformer.ElasticBuffer` 实现训练路径的 MoE DeepEP dispatch/combine；当前要求 `expert_parallel_degree > 1`；详见 [DeepEP](../../docs/feature_guides/deepep.md) |
 | `token_dispatcher.asc_moonep` | `DeepEPTokenDispatcher.Config` | `AscMoonEPTokenDispatcher.Config` | 使用 CANN MoonEP Buffer 规划并预取专家副本，执行 dispatch/combine；需与 `MoonEPExpertsTransform` 配对且 `expert_parallel_degree > 1`。普通 BF16 专家使用 BF16 通信；TorchAO-NPU 量化专家使用 MXFP8 token/activation 通信，权重格式由 recipe 决定，见 [MoonEP](../../docs/feature_guides/moonep.md) |
 | `mega_moe.asc` | `MoE.Config` | `MegaMoE.Config` | 将 routed + shared experts 的 dispatch、专家 FFN 与 combine 融合为一次 `torchtitan_npu::npu_mega_moe` 调用；需要 `num_max_tokens_per_rank`，要求 `expert_parallel_degree > 1` 且 `tensor_parallel_degree == 1` |
-| `hmc_megamoe.bf16` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 在 eager 中以 HyperMulticore 融合 `routed_experts` 的 token 分发、BF16 专家计算和结果合并。与同节点内的 `token_dispatcher.*`、`swiglu_group.*` 互斥。见 [HyperMulticore MegaMoE 安装说明](../../docs/feature_guides/hmc_megamoe.md) |
-| `hmc_megamoe.block_fp8` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 在 A5 eager 中使用 [Block FP8 路由专家](../../docs/feature_guides/hmc_megamoe.md)，搭配 `all_block_fp8`；与同节点内的 `token_dispatcher.*`、`swiglu_group.*` 互斥 |
-| `hmc_megamoe.bf16_graph` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 在 GraphTrainer 中以 HyperMulticore FX 算子融合 `routed_experts`，前向将激活和路由状态传给反向。与同节点内的 `token_dispatcher.*`、`swiglu_group.*` 互斥。见 [HyperMulticore MegaMoE 安装说明](../../docs/feature_guides/hmc_megamoe.md) |
-| `hmc_megamoe.block_fp8_graph` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 在 A5 GraphTrainer 或 `block_compile` 中使用 Block FP8 路由专家，通过 FX 联合图传递前向状态；与同节点内的 `token_dispatcher.*`、`swiglu_group.*` 互斥 |
+| `mega_moe.hmc` | `RoutedExperts.Config` | `MegaMoeRoutedExperts.Config` | 使用 HyperMulticore 融合路由专家的分发、计算和合并。默认 BF16 eager，通过 `precision` 和 `use_fx` 选择 [Block FP8 和 FX 路径](../../docs/feature_guides/hmc_megamoe.md#配置路由专家) |
 | `swiglu_group.asc` | `SwiGLU.Config`（`fqns=["*.feed_forward.routed_experts.activation_fn"]`） | `AscSwiGLU.Config` | 使用 `cann_ops_nn.swiglu_group` 完成路由专家的 SwiGLU 激活 |
 | `swiglu_group.asc_shared_experts` | `SwiGLU.Config`（`fqns=["*.feed_forward.shared_experts.activation_fn"]`） | `AscSwiGLU.Config` | 使用 `cann_ops_nn.swiglu_group` 完成共享专家的 SwiGLU 激活 |
 
@@ -310,7 +309,7 @@ CANN 实现位于 `common/swiglu_group/ascendc.py`。
 
 ### CANN MegaMoE
 
-同一 MoE 层只能选择一种实现。`mega_moe.asc` 替换整个 MoE，`hmc_megamoe.*` 替换其中的 `routed_experts`，同时配置会触发嵌套 override 冲突。
+同一 MoE 层只能选择一种实现。`mega_moe.asc` 替换整个 MoE，`mega_moe.hmc` 替换其中的 `routed_experts`，同时配置会触发嵌套 override 冲突。
 
 入口为 `torchtitan_npu.override.common.mega_moe.asc`，target 为 `MoE.Config`。它把
 routed experts 与 shared experts 的 token dispatch、专家 FFN 和 combine 合并为一次

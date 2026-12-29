@@ -22,6 +22,8 @@ from torchtitan.models.common.activation import SwiGLU
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.linear import ColumnParallelLinear, GroupedLinear
 
+from torchtitan_npu.override.common.mega_moe import _asc
+
 pytestmark = pytest.mark.cpu
 
 _RECIPE_MODULE = "torchtitan_npu_recipes.tests.models.deepseek_v4"
@@ -127,11 +129,11 @@ def test_swiglu_limit_rejects_non_positive(mega):
     class _CustomLimitSwiGLU(SwiGLU.Config):
         swiglu_limit: float
 
-    assert mega._swiglu_limit(SwiGLU.Config()) is None
-    assert mega._swiglu_limit(_CustomLimitSwiGLU(swiglu_limit=10.0)) == 10.0
+    assert _asc._swiglu_limit(SwiGLU.Config()) is None
+    assert _asc._swiglu_limit(_CustomLimitSwiGLU(swiglu_limit=10.0)) == 10.0
     for limit in (0.0, -1.0):
         with pytest.raises(ValueError, match="positive swiglu_limit"):
-            mega._swiglu_limit(_CustomLimitSwiGLU(swiglu_limit=limit))
+            _asc._swiglu_limit(_CustomLimitSwiGLU(swiglu_limit=limit))
         with pytest.raises(ValueError, match="positive swiglu_limit"):
             mega.MegaMoECompute.Config(swiglu_limit=limit)
     assert mega.MegaMoECompute.Config().swiglu_limit is None
@@ -368,15 +370,15 @@ class _FakeEpProcessGroup:
         return _FakeHcclBackend()
 
 
-def _patch_init_environment(mega, monkeypatch, *, kfc: bool, vendor_factory):
+def _patch_init_environment(monkeypatch, *, kfc: bool, vendor_factory):
     """Fake distributed init and vendor buffer creation for ``init_mega_moe_context``."""
-    monkeypatch.setattr(mega, "_CONTEXT", None)
-    monkeypatch.setattr(mega, "_MEGA_MOE_INIT_SIGNATURE", None)
-    monkeypatch.setattr(mega.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(mega.dist, "get_rank", lambda group=None: 0)
-    monkeypatch.setattr(mega.dist, "get_process_group_ranks", lambda group: [0, 1])
-    monkeypatch.setattr(mega, "is_ascend910", lambda: kfc)
-    monkeypatch.setattr(mega, "_hccl_buffer_size_mb", lambda **kwargs: 200)
+    monkeypatch.setattr(_asc, "_CONTEXT", None)
+    monkeypatch.setattr(_asc, "_MEGA_MOE_INIT_SIGNATURE", None)
+    monkeypatch.setattr(_asc.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_asc.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(_asc.dist, "get_process_group_ranks", lambda group: [0, 1])
+    monkeypatch.setattr(_asc, "is_ascend910", lambda: kfc)
+    monkeypatch.setattr(_asc, "_hccl_buffer_size_mb", lambda **kwargs: 200)
     created_groups = []
     destroyed_groups = []
 
@@ -385,8 +387,8 @@ def _patch_init_environment(mega, monkeypatch, *, kfc: bool, vendor_factory):
         created_groups.append((group, kwargs))
         return group
 
-    monkeypatch.setattr(mega.dist, "new_group", fake_new_group)
-    monkeypatch.setattr(mega.dist, "destroy_process_group", destroyed_groups.append)
+    monkeypatch.setattr(_asc.dist, "new_group", fake_new_group)
+    monkeypatch.setattr(_asc.dist, "destroy_process_group", destroyed_groups.append)
     vendor = importlib.import_module("cann_ops_transformer.ops.mc2.mega_moe")
     monkeypatch.setattr(vendor, "get_symm_buffer_for_mega_moe", vendor_factory)
     return created_groups, destroyed_groups
@@ -417,8 +419,8 @@ def test_init_requires_ep_group(mega):
 
 def test_init_rejects_single_rank_ep_group(mega, monkeypatch):
     """The vendor rejects EP=1, so init refuses a one-rank group."""
-    _patch_init_environment(mega, monkeypatch, kfc=False, vendor_factory=lambda *args, **kwargs: "unused")
-    monkeypatch.setattr(mega.dist, "get_process_group_ranks", lambda group: [0])
+    _patch_init_environment(monkeypatch, kfc=False, vendor_factory=lambda *args, **kwargs: "unused")
+    monkeypatch.setattr(_asc.dist, "get_process_group_ranks", lambda group: [0])
 
     with pytest.raises(ValueError, match="at least 2 ranks"):
         _init_context(mega)
@@ -426,7 +428,7 @@ def test_init_rejects_single_rank_ep_group(mega, monkeypatch):
 
 def test_init_rejects_experts_not_divisible_by_ep_size(mega, monkeypatch):
     """The backward splits routing counts by EP size; reject a bad count up front."""
-    _patch_init_environment(mega, monkeypatch, kfc=False, vendor_factory=lambda *args, **kwargs: "unused")
+    _patch_init_environment(monkeypatch, kfc=False, vendor_factory=lambda *args, **kwargs: "unused")
 
     with pytest.raises(ValueError, match="divisible by the EP group size"):
         mega.init_mega_moe_context(
@@ -446,9 +448,7 @@ def test_init_mega_moe_context_creates_kfc_buffer_and_rejects_repeat(mega, monke
         vendor_calls.append(kwargs)
         return "fake-symm-buffer"
 
-    created_groups, destroyed_groups = _patch_init_environment(
-        mega, monkeypatch, kfc=True, vendor_factory=vendor_factory
-    )
+    created_groups, destroyed_groups = _patch_init_environment(monkeypatch, kfc=True, vendor_factory=vendor_factory)
 
     handle = _init_context(mega)
     assert handle.sym_buffer == "fake-symm-buffer"
@@ -459,7 +459,7 @@ def test_init_mega_moe_context_creates_kfc_buffer_and_rejects_repeat(mega, monke
     # carries the explicit window size.
     assert group_kwargs["pg_options"].hccl_config == {"hccl_buffer_size": 200}
     assert vendor_calls[0]["num_experts"] == 8
-    assert mega.mega_moe_context_initialized()
+    assert _asc.mega_moe_context_initialized()
 
     with pytest.raises(RuntimeError, match="already initialized"):
         _init_context(mega)
@@ -473,19 +473,19 @@ def test_destroy_mega_moe_context_releases_buffer_and_group(mega, monkeypatch):
         def destroy(self):
             destroyed.append(1)
 
-    created_groups, destroyed_groups = _patch_init_environment(
-        mega, monkeypatch, kfc=False, vendor_factory=lambda group, **kwargs: _FakeBuffer()
+    _, destroyed_groups = _patch_init_environment(
+        monkeypatch, kfc=False, vendor_factory=lambda group, **kwargs: _FakeBuffer()
     )
-    monkeypatch.setattr(mega, "_MEGA_MOE_INIT_SIGNATURE", ("signature",))
+    monkeypatch.setattr(_asc, "_MEGA_MOE_INIT_SIGNATURE", ("signature",))
 
     _init_context(mega)
-    assert mega.mega_moe_context_initialized()
+    assert _asc.mega_moe_context_initialized()
 
     mega.destroy_mega_moe_context()
     assert destroyed == [1]
     assert len(destroyed_groups) == 1
-    assert not mega.mega_moe_context_initialized()
-    assert mega._MEGA_MOE_INIT_SIGNATURE is None
+    assert not _asc.mega_moe_context_initialized()
+    assert _asc._MEGA_MOE_INIT_SIGNATURE is None
 
     # Idempotent: the buffer and group are not released twice.
     mega.destroy_mega_moe_context()
@@ -495,7 +495,7 @@ def test_destroy_mega_moe_context_releases_buffer_and_group(mega, monkeypatch):
 
 def test_init_mega_moe_context_non_kfc_skips_buffer_options(mega, monkeypatch):
     created_groups, _ = _patch_init_environment(
-        mega, monkeypatch, kfc=False, vendor_factory=lambda group, **kwargs: "fake-symm-buffer"
+        monkeypatch, kfc=False, vendor_factory=lambda group, **kwargs: "fake-symm-buffer"
     )
 
     _init_context(mega)
@@ -507,12 +507,10 @@ def test_init_mega_moe_context_destroys_group_on_failure(mega, monkeypatch):
     def vendor_factory(group, **kwargs):
         raise RuntimeError("vendor buffer failure")
 
-    created_groups, destroyed_groups = _patch_init_environment(
-        mega, monkeypatch, kfc=True, vendor_factory=vendor_factory
-    )
+    created_groups, destroyed_groups = _patch_init_environment(monkeypatch, kfc=True, vendor_factory=vendor_factory)
 
     with pytest.raises(RuntimeError, match="vendor buffer failure"):
         _init_context(mega)
     assert len(destroyed_groups) == 1
     assert destroyed_groups[0] is created_groups[0][0]
-    assert not mega.mega_moe_context_initialized()
+    assert not _asc.mega_moe_context_initialized()

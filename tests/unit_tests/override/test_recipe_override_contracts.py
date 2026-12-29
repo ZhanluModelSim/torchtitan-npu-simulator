@@ -272,8 +272,8 @@ _REPRESENTATIVE_RECIPE_CONTRACTS = [
         "torchtitan_npu_recipes.tests.models.deepseek_v4",
         "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
         {
-            "torchtitan_npu.override.common.mega_moe.MegaMoE.Config",
-            "torchtitan_npu.override.common.mega_moe.MegaMoECompute.Config",
+            "torchtitan_npu.override.common.mega_moe._asc.MegaMoE.Config",
+            "torchtitan_npu.override.common.mega_moe._asc.MegaMoECompute.Config",
             "torchtitan_npu.override.common.optimizer.OptimizerStateSwapContainer.Config",
             "torchtitan_npu.override.common.rms_norm.AscRMSNorm.Config",
             "torchtitan_npu.override.common.rope.AscComplexRoPE.Config",
@@ -288,7 +288,7 @@ _REPRESENTATIVE_RECIPE_CONTRACTS = [
         "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
         "deepseek_v4_1_flash_40layers_24experts_text_bf16_a5_hmc_megamoe",
         {
-            "torchtitan_npu.override.common.hmc_megamoe.MegaMoeRoutedExperts.Config",
+            "torchtitan_npu.override.common.mega_moe._hmc.MegaMoeRoutedExperts.Config",
             "torchtitan_npu.override.common.optimizer.HostSparseOptimizerStateSwapContainer.Config",
             "torchtitan_npu.override.common.rms_norm.AscRMSNorm.Config",
             "torchtitan_npu.override.common.rope.AscPartialComplexRoPE.Config",
@@ -331,14 +331,14 @@ _KWARGS_OVERRIDE_CONTRACTS = [
     pytest.param(
         "torchtitan_npu_recipes.tests.models.deepseek_v4",
         "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
-        "torchtitan_npu.override.common.mega_moe.MegaMoE.Config",
+        "torchtitan_npu.override.common.mega_moe._asc.MegaMoE.Config",
         {"num_max_tokens_per_rank": 4096},
         id="v4_mega_moe_capacity_kwargs",
     ),
     pytest.param(
         "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
         "deepseek_v4_1_flash_40layers_16experts_text_mega_moe",
-        "torchtitan_npu.override.common.mega_moe.MegaMoE.Config",
+        "torchtitan_npu.override.common.mega_moe._asc.MegaMoE.Config",
         {"num_max_tokens_per_rank": 2048},
         id="v41_mega_moe_capacity_kwargs",
     ),

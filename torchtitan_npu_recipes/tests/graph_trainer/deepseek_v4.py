@@ -30,6 +30,7 @@ from torchtitan_npu.models.common.alignment import AlignedTextProcessor
 from torchtitan_npu.models.deepseek_v4 import build_model_config
 from torchtitan_npu_recipes.graph_trainer.deepseek_v4 import _to_graph_config
 from torchtitan_npu_recipes.models.deepseek_v4 import _dsv4_optimizer_config
+from torchtitan_npu_recipes.tests._mega_moe import with_hmc_megamoe
 
 if TYPE_CHECKING:
     from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
@@ -129,8 +130,7 @@ def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3() -> TrainerEx.Config:
 def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3_hmc_megamoe() -> TrainerEx.Config:
     """Build an A3 EP8 BF16 Flash joint graph with MegaMoE routed experts."""
     config = _flash_8p_a3_config()
-    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
-    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16_graph")
+    with_hmc_megamoe(config, use_fx=True)
     return _to_graph_config(config, enable_ep_overlap=False)
 
 
@@ -169,9 +169,7 @@ def _flash_8p_a5_block_fp8(*, megamoe: bool) -> TrainerEx.Config:
         block_size=64,
     )
     if megamoe:
-        config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
-        config.override.imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
-        config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.block_fp8_graph")
+        with_hmc_megamoe(config, use_fx=True)
     config = _to_graph_config(config, enable_ep_overlap=not megamoe)
     # The NPU memory-policy registry owns this deferred custom policy.
     compile_cfg = cast("GraphTrainerCompileConfig", config.compile)
@@ -196,8 +194,6 @@ def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_hmc_megamoe(
 ) -> TrainerEx.Config:
     """Build an A5 EP8 BF16 Flash joint graph with MegaMoE routed experts."""
     config = _configure_flash_8p_a5(_flash_8p_config(hf_assets_path=hf_assets_path, data_files=data_files))
-    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
-    config.override.imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
-    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16_graph")
+    with_hmc_megamoe(config, use_fx=True)
     # The fused routed experts do not expose the W13 nodes required by dsv4-mhc-moe-save.
     return _to_graph_config(config, enable_ep_overlap=False)

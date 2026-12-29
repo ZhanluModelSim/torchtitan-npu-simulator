@@ -19,7 +19,7 @@ from torchtitan.distributed.parallelism_context import DistributedTopology, Para
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import GroupedLinear
 
-from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+from torchtitan_npu.override.common.mega_moe import MegaMoeRoutedExperts
 from torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1 import (
     graph_trainer_deepseek_v4_1_debugmodel_text_hmc_megamoe,
 )
@@ -42,6 +42,7 @@ def test_text_recipe_replaces_routed_experts_and_preserves_parameter_layout():
     assert experts.w13 is original.w13
     assert experts.w2 is original.w2
     assert experts.sharding_config is original.sharding_config
+    assert experts.precision == "bf16" and not experts.use_fx
     assert experts.top_k == 6
     assert experts.swiglu_limit == 10.0
 
@@ -141,6 +142,21 @@ def test_hmc_megamoe_forward_passes_eoi_weights_and_preserves_autograd(
 
 class _AlternativeGroupedLinearConfig(GroupedLinear.Config):
     """Stand-in for a projection config that changes the expert implementation."""
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"precision": "fp8"}, "Unsupported MegaMoE precision"),
+        ({"use_fx": True, "forward_dispatch_dtype": "mxfp8"}, "require Block FP8"),
+        ({"precision": "block_fp8", "token_reduction": "default"}, "require Block FP8"),
+    ],
+)
+def test_hmc_rejects_unsupported_options(options, message):
+    config = deepseek_v4_1_debugmodel_text_hmc_megamoe()
+    config.override.imports = [("torchtitan_npu.override.common.mega_moe.hmc", options)]
+    with pytest.raises(ValueError, match=message):
+        apply_overrides(config.override, config)
 
 
 @pytest.mark.parametrize(

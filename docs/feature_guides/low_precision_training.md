@@ -43,11 +43,11 @@ Block FP8 的二维 block 路径中，两组 scale 分别覆盖最后一维和�
 | `mix` | MXFP8 | Block FP8 |
 | `all_block_fp8` | Block FP8 | Block FP8 |
 
-recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（`mtp_layers.N`）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 `e_proj` / `h_proj` 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 `all_block_fp8` 同时启用 `hmc_megamoe.block_fp8` 或 `hmc_megamoe.block_fp8_graph` 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。
+recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（`mtp_layers.N`）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 `e_proj` / `h_proj` 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 `all_block_fp8` 同时启用 `mega_moe.hmc`（`precision="block_fp8"`） 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。
 
 ## MXFP4 QAT
 
-`--extension.quantization.enable-mxfp4-qat` 为 routed expert 的 Block FP8 权重增加 MXFP4 fake quant 数值约束，先将权重量化至 MXFP4 格式然后再反量化至 Block FP8，用于在训练中模拟 MXFP4 量化误差。它仅对 `mix` 和 `all_block_fp8` 中的 routed expert 生效，默认关闭；与 `hmc_megamoe.block_fp8*` 同时启用会在转换阶段抛 `ValueError`（见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。
+`--extension.quantization.enable-mxfp4-qat` 为 routed expert 的 Block FP8 权重增加 MXFP4 fake quant 数值约束，先将权重量化至 MXFP4 格式然后再反量化至 Block FP8，用于在训练中模拟 MXFP4 量化误差。它仅对 `mix` 和 `all_block_fp8` 中的 routed expert 生效，默认关闭；与 `mega_moe.hmc`（`precision="block_fp8"`） 同时启用会在转换阶段抛 `ValueError`（见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。
 
 在训练命令中使用以下参数组合：
 
@@ -179,7 +179,7 @@ q.enable_fsdp_prequantize = True
 q.fsdp_prequantize_fqns = None
 ```
 
-`all_block_fp8` 的默认范围包括 attention 投影、shared experts 的 `w2` 和 routed experts 的 `w13`、`w2`；V4.1 还包括模型中存在的 `.engram.gate.wkv`（若 `all_block_fp8` 同时启用 `hmc_megamoe.block_fp8*`，routed experts 不经 TorchAO 参数替换，仅 dense 投影参与 FSDP 预量化，见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。`mix` 只有 routed experts 使用 Block FP8。`all_mxfp8`、`all_hif8` 和 BERT 的 `W8A8_INT` 没有支持此预量化路径的权重，开启时会告警并跳过预量化。
+`all_block_fp8` 的默认范围包括 attention 投影、shared experts 的 `w2` 和 routed experts 的 `w13`、`w2`；V4.1 还包括模型中存在的 `.engram.gate.wkv`（若 `all_block_fp8` 同时启用 `mega_moe.hmc`（`precision="block_fp8"`），routed experts 不经 TorchAO 参数替换，仅 dense 投影参与 FSDP 预量化，见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。`mix` 只有 routed experts 使用 Block FP8。`all_mxfp8`、`all_hif8` 和 BERT 的 `W8A8_INT` 没有支持此预量化路径的权重，开启时会告警并跳过预量化。
 
 - **只选部分模块**：例如 `q.fsdp_prequantize_fqns = [".attention.wq_b", ".attention.wo_a"]`。每项是配置树模块的完整路径或点分后缀，不带 `.weight`，不使用逗号拼接字符串。去除首尾空白、空元素与重复项后，空列表使用默认范围；非空列表替换默认名单，只能选择已有计算量化且支持预量化的节点。
 - **默认排除与强制排除**：MTP 的 `e_proj` 和 `h_proj` 默认只做计算量化，在 `all_block_fp8` 下可显式选中。堆叠的 `.feed_forward.shared_experts.w13` 沿维度 1 分片，显式指定也会剔除。它和 `.feed_forward.routed_experts.w13` 是不同节点。
@@ -311,7 +311,7 @@ W13、W2 预取使用专家的量化格式。`all_block_fp8`、`mix` 使用 Bloc
 | `enable_sparse_attention_quantization` | `False` | V4.1 KV source Compressor 与稀疏 attention 混合量化 |
 | `dst_type_max` | `0.0` | 用于 MXFP4 量化的目标类型最大值，可取值 0.0, 6.0-12.0 |
 | `enable_fsdp_prequantize` | `False` | 启用 FSDP 权重预量化，需要同时开启计算量化 |
-| `fsdp_prequantize_dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT；启用 `hmc_megamoe.block_fp8*` 时 routed experts 不参与 FSDP 预量化通信（见 [HyperMulticore MegaMoE](hmc_megamoe.md)） |
+| `fsdp_prequantize_dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT；启用 `mega_moe.hmc`（`precision="block_fp8"`） 时 routed experts 不参与 FSDP 预量化通信（见 [HyperMulticore MegaMoE](hmc_megamoe.md)） |
 | `fsdp_prequantize_fqns` | `None` | 模块 FQN 后缀列表。`None` 或空列表使用默认范围；非空列表只保留有效匹配。详见[在配方中选择模块](#在配方中选择模块) |
 | `all_to_all_quant_format` | `None` | EP 通信量化格式。`mxfp8` 需启用 `enable_quantized_training`。Standard AllToAll 和 CANN DeepEP 要求 BlockMX 专家，MoonEP 支持 BlockMX 或 MX 专家并同时支持对搬运权重进行量化 |
 | `kv_norm_quantization.format` | 未设置 | V4 nope KV Cache 量化格式，目前为 `mxfp8`（8 bit E4M3） |

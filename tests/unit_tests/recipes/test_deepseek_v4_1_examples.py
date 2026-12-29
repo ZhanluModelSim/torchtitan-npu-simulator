@@ -183,7 +183,7 @@ def test_a5_eight_rank_multimodal_qat_recipe(example_environment):
     ("suffix", "expected"),
     [
         ("mega_moe", ("torchtitan_npu.override.common.mega_moe.asc", {"num_max_tokens_per_rank": 2048})),
-        ("hmc_megamoe", "torchtitan_npu.override.common.hmc_megamoe.bf16"),
+        ("hmc_megamoe", "torchtitan_npu.override.common.mega_moe.hmc"),
     ],
     ids=["cann", "hyper-multicore"],
 )
@@ -203,7 +203,6 @@ def test_mega_moe_text_recipe_selects_one_backend(example_environment, suffix, e
         if (entry[0] if isinstance(entry, tuple) else entry).startswith(
             (
                 "torchtitan_npu.override.common.mega_moe.",
-                "torchtitan_npu.override.common.hmc_megamoe.",
                 "torchtitan_npu.override.common.token_dispatcher.",
             )
         )
@@ -242,7 +241,7 @@ def test_compiled_a5_engram_projection_round_trips_hf_weight(example_environment
 def test_a5_hmc_megamoe_recipes_only_replace_routed_experts(example_environment, graph, multimodal):
     from torchtitan.config import apply_overrides
 
-    from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+    from torchtitan_npu.override.common.mega_moe import MegaMoeRoutedExperts
     from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
 
     example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
@@ -279,13 +278,33 @@ def test_a5_hmc_megamoe_recipes_only_replace_routed_experts(example_environment,
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("dispatcher", ["asc", "asc_deepep"])
+def test_hmc_replaces_tuple_overrides_for_routed_experts_only(dispatcher):
+    from torchtitan_npu_recipes.tests._mega_moe import with_hmc_megamoe
+    from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_debugmodel_text
+
+    cfg = deepseek_v4_1_debugmodel_text()
+    prefix = "torchtitan_npu.override.common."
+    shared = (prefix + "swiglu_group.asc_shared_experts", {})
+    cfg.override.imports = [
+        (f"{prefix}token_dispatcher.{dispatcher}", {}),
+        (prefix + "swiglu_group.asc", {}),
+        shared,
+    ]
+
+    with_hmc_megamoe(cfg)
+
+    assert cfg.override.imports == [shared, prefix + "mega_moe.hmc"]
+
+
+@pytest.mark.cpu
 def test_multimodal_block_fp8_hmc_preserves_a5_recipe(example_environment):
     pytest.importorskip("torchao")
     pytest.importorskip("torchao_npu")
     from torchtitan.config import apply_overrides
 
     from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
-    from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+    from torchtitan_npu.override.common.mega_moe import MegaMoeRoutedExperts
     from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
 
     example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
@@ -300,7 +319,8 @@ def test_multimodal_block_fp8_hmc_preserves_a5_recipe(example_environment):
     assert cfg.parallelism == base.parallelism
     assert cfg.parallelism.expert_parallel_degree == 8
     assert "torchtitan_npu.override.common.token_dispatcher.asc_deepep" in base.override.imports
-    assert not any("token_dispatcher" in entry for entry in cfg.override.imports)
+    targets = [entry[0] if isinstance(entry, tuple) else entry for entry in cfg.override.imports]
+    assert not any(target.startswith("torchtitan_npu.override.common.token_dispatcher.") for target in targets)
     cfg.model = apply_quantization_converter(cfg.model, quant, override_config=cfg.override)
     apply_overrides(cfg.override, cfg)
     assert len(cfg.model.layers) == 40

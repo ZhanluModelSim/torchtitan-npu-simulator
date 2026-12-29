@@ -21,6 +21,7 @@ from torchtitan_npu.models.common.moe import dispatcher_capacity
 from torchtitan_npu.models.deepseek_v4 import build_model_config
 from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
 from torchtitan_npu_recipes.models.deepseek_v4 import _A5_PREQUANTIZE_FQNS, _dsv4_optimizer_config, _trainer_config
+from torchtitan_npu_recipes.tests._mega_moe import with_hmc_megamoe
 
 
 def _eager_observability(config: TrainerEx.Config) -> None:
@@ -187,9 +188,7 @@ def deepseek_v4_flash_43layers_16experts_eager_bf16_hmc_megamoe(
         data_files=data_files,
         per_doc_alignment=per_doc_alignment,
     )
-    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
-    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16")
-    return config
+    return with_hmc_megamoe(config)
 
 
 def deepseek_v4_flash_43layers_16experts_eager_fp8(
@@ -311,10 +310,7 @@ def deepseek_v4_flash_43layers_16experts_eager_block_fp8_hmc_megamoe(
         hf_assets_path=hf_assets_path or os.environ.get("HF_ASSETS_PATH") or "tests/assets/deepseek_v3",
         data_files=data_files,
     )
-    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc_deepep")
-    config.override.imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
-    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.block_fp8")
-    return config
+    return with_hmc_megamoe(config)
 
 
 def deepseek_v4_flash_43layers_16experts_eager_fp8_qat(
@@ -376,9 +372,7 @@ def deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5_hmc_megamoe(
     config = deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5(
         hf_assets_path=hf_assets_path, data_files=data_files
     )
-    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
-    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.bf16")
-    return config
+    return with_hmc_megamoe(config)
 
 
 def deepseek_v4_flash_1p_2k(

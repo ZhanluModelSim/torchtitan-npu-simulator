@@ -10,7 +10,7 @@ from torchtitan.config import apply_overrides
 from torchtitan.config.loader import ConfigLoader
 
 import torchtitan_npu  # noqa: F401
-from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+from torchtitan_npu.override.common.mega_moe import MegaMoeRoutedExperts
 
 pytestmark = pytest.mark.cpu
 
@@ -78,6 +78,15 @@ def test_reduced_dsv4_recipe_surface_contains_only_verified_entries():
     }
 
 
+def test_hmc_eager_recipe_uses_default_override():
+    config = _load("dsv4_hmc_megamoe_ep2_fsdp2", recipe_module="torchtitan_npu_recipes.tests.ci.deepseek_v4")
+    assert "torchtitan_npu.override.common.mega_moe.hmc" in config.override.imports
+    apply_overrides(config.override, config)
+    experts = config.model.layers[0].feed_forward.routed_experts
+    assert isinstance(experts, MegaMoeRoutedExperts.Config)
+    assert experts.precision == "bf16" and not experts.use_fx
+
+
 def test_a5_graph_hmc_megamoe_reuses_graph_baseline_configuration(monkeypatch):
     module = "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4"
     name = "graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5"
@@ -97,7 +106,7 @@ def test_a5_graph_hmc_megamoe_reuses_graph_baseline_configuration(monkeypatch):
             "torchtitan_npu.override.common.token_dispatcher.asc",
             "torchtitan_npu.override.common.swiglu_group.asc",
         }
-    ] + ["torchtitan_npu.override.common.hmc_megamoe.bf16_graph"]
+    ] + [("torchtitan_npu.override.common.mega_moe.hmc", {"use_fx": True})]
     assert not megamoe.extension.quantization.enable_quantized_training
     assert not megamoe.compile.ep_overlap.enabled
     assert megamoe.compile.pass_pipeline == "mutation-functionalization"
@@ -123,7 +132,10 @@ def test_a5_graph_block_fp8_hmc_matches_eight_rank_baseline():
     imports = list(base.override.imports)
     imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
     imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
-    assert hmc.override.imports == [*imports, "torchtitan_npu.override.common.hmc_megamoe.block_fp8_graph"]
+    assert hmc.override.imports == [
+        *imports,
+        ("torchtitan_npu.override.common.mega_moe.hmc", {"precision": "block_fp8", "use_fx": True}),
+    ]
 
 
 def test_eager_fp8_recipe_pins_quantization_and_prequantize_whitelist():

@@ -12,18 +12,14 @@ from weakref import WeakValueDictionary
 import spmd_types as spmd
 import torch_remat as remat
 from torch.distributed.tensor import DTensor
-from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import spmd_sparse_mesh
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.linear import GroupedLinear
-from torchtitan.models.common.moe import RoutedExperts
-
-from torchtitan_npu.models.common.activation import LimitedSwiGLU
 
 if TYPE_CHECKING:
     import torch
     from hyper_multicore import MegaMoeExperts
     from torchtitan.distributed import ParallelismContext
+    from torchtitan.models.common.linear import GroupedLinear
 
 
 def _block_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -136,7 +132,7 @@ class MegaMoeRoutedExperts(Module):
             from hyper_multicore import MegaMoeRecomputeOptions
 
             options["recompute_options"] = MegaMoeRecomputeOptions(permute=True, activation=True)
-        # Eager block_fp8 pins token_reduction="default". FX (block_fp8_graph) keeps None
+        # Eager block_fp8 pins token_reduction="default". FX keeps None
         # unless explicitly set so HMC's preset governs it (under A5's default aiv_bound
         # preset, None resolves to "expert_order_fp32", which requires UDMA); recipes that
         # want "default" pass token_reduction="default" via override kwargs.
@@ -237,72 +233,3 @@ class MegaMoeRoutedExperts(Module):
             topk_weights=scores.float().contiguous(),
             expert_weights=weights,
         ).to(x.dtype)
-
-
-@override(
-    target=RoutedExperts.Config,
-    exact=True,
-    fqns=["*.feed_forward.routed_experts"],
-    description="Fuse BF16 routed experts with HyperMulticore MegaMoE.",
-)
-def bf16(cfg: RoutedExperts.Config) -> MegaMoeRoutedExperts.Config:
-    return _experts_config(cfg, precision="bf16")
-
-
-def _experts_config(
-    cfg: RoutedExperts.Config, *, precision: Literal["bf16", "block_fp8"]
-) -> MegaMoeRoutedExperts.Config:
-    if not isinstance(cfg.activation_fn, LimitedSwiGLU.Config) or not getattr(
-        cfg.token_dispatcher, "absorb_router_scores", False
-    ):
-        raise ValueError("MegaMoE requires clamped SwiGLU with pre-W2 router scores")
-    if cfg.output_postprocess is not None or any(type(proj) is not GroupedLinear.Config for proj in (cfg.w13, cfg.w2)):
-        raise ValueError("MegaMoE requires plain grouped linears and no expert output postprocessing")
-    return derive(
-        cfg,
-        MegaMoeRoutedExperts.Config,
-        precision=precision,
-        top_k=cfg.token_dispatcher.top_k,
-        swiglu_limit=cfg.activation_fn.swiglu_limit,
-    )
-
-
-@override(
-    target=RoutedExperts.Config,
-    exact=True,
-    fqns=["*.feed_forward.routed_experts"],
-    description="Expose MegaMoE as opaque BF16 ops for GraphTrainer without device graph capture.",
-)
-def bf16_graph(cfg: RoutedExperts.Config) -> MegaMoeRoutedExperts.Config:
-    return derive(bf16(cfg), MegaMoeRoutedExperts.Config, use_fx=True)
-
-
-@override(
-    target=RoutedExperts.Config,
-    exact=True,
-    fqns=["*.feed_forward.routed_experts"],
-    description="Run A5 Block FP8 MegaMoE with pre-W2 router scores in eager mode.",
-)
-def block_fp8(cfg: RoutedExperts.Config) -> MegaMoeRoutedExperts.Config:
-    return _experts_config(cfg, precision="block_fp8")
-
-
-@override(
-    target=RoutedExperts.Config,
-    exact=True,
-    fqns=["*.feed_forward.routed_experts"],
-    description="Trace Block FP8 MegaMoE as opaque forward and backward operators.",
-)
-def block_fp8_graph(
-    cfg: RoutedExperts.Config,
-    *,
-    forward_dispatch_dtype: Literal["bf16", "mxfp8"] = "bf16",
-    token_reduction: Literal["default", "expert_order_fp32"] | None = None,
-) -> MegaMoeRoutedExperts.Config:
-    return derive(
-        block_fp8(cfg),
-        MegaMoeRoutedExperts.Config,
-        use_fx=True,
-        forward_dispatch_dtype=forward_dispatch_dtype,
-        token_reduction=token_reduction,
-    )
