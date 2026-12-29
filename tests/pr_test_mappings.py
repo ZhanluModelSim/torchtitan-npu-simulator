@@ -106,6 +106,7 @@ SOURCE_FEATURES = {
     # Helpers run only their CPU consumers, independently of the model's NPU recipes.
     "tests/unit_tests/subprocess_probe.py": {"subprocess_probe"},
     "tests/unit_tests/models/spmd_test_utils.py": {"spmd"},
+    "torchtitan_npu/patches/torchtitan/models/deepseek_v3/mtp.py": {"mtp_utils"},
     "tests/unit_tests/models/mtp_test_utils.py": {"mtp_utils"},
     "tests/unit_tests/models/common/text_data_utils.py": {"text_data"},
     "tests/unit_tests/models/deepseek_v4/lora_test_utils.py": {"lora_utils"},

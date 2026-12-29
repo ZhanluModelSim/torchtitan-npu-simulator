@@ -293,3 +293,137 @@ def test_deepseek_v4_isolated_chunked_loss_preserves_main_gradients():
     for layer in model.mtp_layers:
         assert layer.e_proj.weight.grad is not None
         assert layer.e_proj.weight.grad.count_nonzero()
+
+
+@pytest.fixture
+def expert_mesh(single_rank_spmd):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+
+    # FSDP requires distinct process groups for dense and expert mesh info.
+    group = dist.new_group(backend="gloo")
+    try:
+        yield DeviceMesh.from_group(group, "cpu", mesh_dim_names=("edp_shard",))
+    finally:
+        dist.destroy_process_group(group)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_mtp_fsdp_gather_schedule(single_rank_spmd, expert_mesh, chunked):
+    from torchtitan.models.deepseek_v4.model import apply_fsdp_to_mtp_decoder
+
+    model = build_cpu_model(_build_model_config(num_mtp_layers=2))
+    model._skip_lm_head = chunked
+    tokens = torch.arange(SEQ_LEN) % VOCAB_SIZE
+    inputs, _, kwargs = preprocess_v04(model, tokens, (tokens + 1) % VOCAB_SIZE, PACKED_POSITIONS.clone())
+    with torch.no_grad():
+        expected = model(inputs, **kwargs)
+
+    # Use real CPU FSDP units and exercise 0.4.0's explicit EP prefetch chain.
+    apply_fsdp_to_mtp_decoder(
+        model,
+        single_rank_spmd.get_mesh("dp_shard"),
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        pp_enabled=False,
+        ep_degree=2,
+        edp_mesh=expert_mesh,
+    )
+    first_groups = model.layers["0"]._get_fsdp_state()._fsdp_param_groups
+    (embedding,) = model.tok_embeddings._get_fsdp_state()._fsdp_param_groups
+    events = []
+
+    def record_embedding(module, args, output):
+        events.append((any(g._all_gather_result is not None for g in first_groups), embedding.is_unsharded))
+
+    def record_norm(module, args, output):
+        if chunked:
+            # Check before root forward can force-complete the norm/head group.
+            assert not module._get_fsdp_state()._modules_to_run_forward
+        events.append("norm")
+
+    model.tok_embeddings.register_forward_hook(record_embedding)
+    model.norm.register_forward_hook(record_norm)
+    model.lm_head.register_forward_hook(lambda *_: events.append("head"))
+    for _ in range(2):
+        events.clear()
+        actual = model(inputs, **kwargs)
+        torch.testing.assert_close(actual, expected)
+        assert events == [(True, False), (False, True), (False, True), "norm"] + ([] if chunked else ["head"])
+        assert not embedding.is_unsharded
+        assert all(g._all_gather_result is None for g in first_groups)
+        sum(item.sum() for item in actual).backward()
+
+
+@torch.no_grad()
+def _check_mtp_forward_update(config, dp_mesh, expert_mesh, *, chunked):
+    from torchtitan.models.deepseek_v3.mtp import apply_fsdp_to_mtp_decoder
+
+    model = build_cpu_model(config).eval()
+    reference = build_cpu_model(config).eval()
+    model._skip_lm_head = reference._skip_lm_head = chunked
+    tokens = torch.arange(SEQ_LEN) % VOCAB_SIZE
+    inputs, labels, kwargs = preprocess_v04(model, tokens, (tokens + 1) % VOCAB_SIZE, torch.arange(SEQ_LEN))
+    apply_fsdp_to_mtp_decoder(
+        model,
+        dp_mesh,
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        pp_enabled=False,
+        reshard_after_forward_policy="always",
+        ep_degree=2,
+        edp_mesh=expert_mesh,
+    )
+    first = model(inputs, **kwargs)
+    is_v3 = isinstance(model, MTPDecoder)
+    if chunked and not is_v3:
+        loss_fn = MTPChunkedLossWrapper(
+            MTPChunkedLossWrapper.Config(num_chunks=2, loss_fn=CrossEntropyLoss.Config(global_vocab_size=VOCAB_SIZE))
+        )
+        loss_fn.set_lm_head(model.lm_head)
+        counts = torch.tensor([SEQ_LEN - depth for depth in range(len(labels))])
+        loss, _ = loss_fn(first, labels, counts)
+        assert torch.isfinite(loss)
+
+    # No backward or reset between forwards. A pending gather would hide this update.
+    target = model.norm if is_v3 else model.layers["0"]
+    expected_target = reference.norm if is_v3 else reference.layers["0"]
+    assert all(group._all_gather_result is None for group in target._get_fsdp_state()._fsdp_param_groups)
+    for param in target.parameters():
+        param.to_local().mul_(0.75)
+    for param in expected_target.parameters():
+        param.mul_(0.75)
+    expected = reference(inputs, **kwargs)
+    assert not torch.equal(first[0], expected[0])
+    torch.testing.assert_close(model(inputs, **kwargs), expected, rtol=0, atol=0)
+
+
+def _run_mtp_forward_updates(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.deepseek_v3.flavors import _debugmodel
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90))
+    try:
+        dp_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp_shard",))
+        expert_mesh = DeviceMesh.from_group(dist.new_group(), "cpu", mesh_dim_names=("edp_shard",))
+        v3 = _debugmodel("flex", num_mtp_layers=2, seq_len=SEQ_LEN, parallelism=ParallelismConfig())
+        v3.layers = v3.layers[:2]
+        for chunked in (False, True):
+            _check_mtp_forward_update(v3, dp_mesh, expert_mesh, chunked=chunked)
+
+        for chunked, tied, isolated in [(False, True, True), (True, True, False), (True, False, False)]:
+            v4 = _build_model_config(num_mtp_layers=2)
+            v4.enable_weight_tying = tied
+            v4.mtp_isolate_gradients = isolated
+            _check_mtp_forward_update(v4, dp_mesh, expert_mesh, chunked=chunked)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_mtp_fsdp_forward_only_weight_updates(tmp_path):
+    torch.multiprocessing.spawn(_run_mtp_forward_updates, args=((tmp_path / "gloo-init").as_uri(),), nprocs=2)

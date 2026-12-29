@@ -64,6 +64,7 @@ grep -L -E "(Upstream-PR:|Pending upstream PR:|Upstream PR:) https://github.com/
 | [#5323](https://github.com/pytorch/torchtitan/pull/5323) | 缓存 `BaseEPTokenDispatcher.ep_mesh`，避免每次 MoE dispatch/combine 重复构造 `DeviceMesh["ep"]` 子网，对应 `models/common/token_dispatcher.py` |
 | [#201621](https://github.com/pytorch/pytorch/pull/201621) | 为本地 FileSystemReader 增加可选 mmap 加载，对应 `distributed/checkpoint/filesystem` |
 | [#6180](https://github.com/pytorch/torchtitan/pull/6180) | 回移 override 成功日志分组，对应 `config/override.py` |
+| [#6248](https://github.com/pytorch/torchtitan/pull/6248) | 回移 MTP 共享 embedding 的预取和重分片调度，适配 0.4.0 的 `models/deepseek_v3/mtp.py`。依赖包含该调度后移除补丁及导入 |
 | [#6290](https://github.com/pytorch/torchtitan/pull/6290) | 将 `--print-config` 与 `debug.print_config` 配置输出压缩为无损扁平折叠 JSON，对应 `config/format.py`、`config/loader.py` 和 `trainer.py` |
 | [#6315](https://github.com/pytorch/torchtitan/pull/6315) | 对分组 override 日志中的索引 FQN 做 `{start..end}` 无损范围折叠，对应 `config/format.py` 和 `config/override.py` |
 | [#5769](https://github.com/pytorch/torchtitan/pull/5769) | 将 `SDCReplayer` 重放摘要按位视为 `int64` 兼容 NPU 比较，对应 `observability/sdc_replayer.py` |

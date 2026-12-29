@@ -53,6 +53,7 @@
       ".models.common.rope",
       ".models.common.token_dispatcher",
       ".models.common.vision_encoder",
+      ".models.deepseek_v3.mtp",
       ".models.deepseek_v4",
       ".config.loader",
       ".config.override",

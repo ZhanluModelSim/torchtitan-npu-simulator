@@ -285,19 +285,14 @@ class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
                 padding_mask=padding_mask,
                 aux_loss_denominator=main_aux_loss_denominator,
             )
-        main_hidden = self.hc_head(hidden)
-        main_hidden = self.norm(main_hidden) if self.norm is not None else main_hidden
 
-        if self.mtp_layers is None:
-            if self._skip_lm_head or self.lm_head is None:
-                return main_hidden
-            return self.lm_head(main_hidden)
-        if self.tok_embeddings is None:
-            raise ValueError("DeepSeek-V4 MTP forward requires token embeddings.")
-
-        outputs = [
-            main_hidden,
-            *self._forward_mtp_layers(
+        # MTP consumes the pre-norm hidden state. Delay the grouped norm/head
+        # gather until after the last MTP block (TorchTitan #6248).
+        mtp_outputs = None
+        if self.mtp_layers is not None:
+            if self.tok_embeddings is None:
+                raise ValueError("DeepSeek-V4 MTP forward requires token embeddings.")
+            mtp_outputs = self._forward_mtp_layers(
                 hidden,
                 cast("tuple[torch.Tensor, ...]", tokens),
                 cast("tuple[torch.Tensor, ...]", mtp_input_valid_masks),
@@ -305,13 +300,25 @@ class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
                 positions=positions,
                 padding_mask=padding_mask,
                 aux_loss_denominators=aux_loss_denominators,
-            ),
-        ]
-        if not self._skip_lm_head and self.lm_head is not None:
-            outputs[0] = self.lm_head(outputs[0])
-            with _mtp_head_context(self.lm_head, isolate_gradients=self.mtp_isolate_gradients):
-                outputs[1:] = [self.lm_head(item) for item in outputs[1:]]
-        return tuple(outputs)
+            )
+
+        main_hidden = self.hc_head(hidden)
+        main_hidden = self.norm(main_hidden) if self.norm is not None else main_hidden
+        if mtp_outputs is None:
+            if self._skip_lm_head or self.lm_head is None:
+                return main_hidden
+            return self.lm_head(main_hidden)
+
+        outputs = (main_hidden, *mtp_outputs)
+        if self._skip_lm_head or self.lm_head is None:
+            return outputs
+        if not self.mtp_isolate_gradients:
+            return self.lm_head(torch.cat(outputs)).split(main_hidden.shape[0])
+
+        # Only MTP predictions use detached head weights under isolation.
+        main_logits = self.lm_head(main_hidden)
+        with _mtp_head_context(self.lm_head, isolate_gradients=True):
+            return (main_logits, *(self.lm_head(item) for item in mtp_outputs))
 
     def _forward_mtp_layers(
         self,
