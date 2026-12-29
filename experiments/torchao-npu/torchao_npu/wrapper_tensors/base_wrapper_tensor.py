@@ -293,6 +293,29 @@ class BaseTrainingWeightWrapperTensor(TorchAOBaseTensor):
         result.requires_grad_(self.requires_grad)  # pyrefly: ignore [missing-attribute]
         return result
 
+    def _rebuild_with_data(self, data: torch.Tensor):
+        """Rebuild this wrapper around ``data`` without copying, keeping subclass metadata.
+
+        Used to give an already-materialized buffer (a pinned host shard or a
+        device-resident staging view) the wrapper identity so that the
+        pre/post all-gather extensions and the quantization metadata survive.
+        """
+        tensor_names, tensor_attributes = self.__tensor_flatten__()
+        tensor_data = {name: getattr(self, name) for name in tensor_names}
+        tensor_data["_data"] = data
+        result = type(self).__tensor_unflatten__(
+            tensor_data,
+            tensor_attributes,
+            self.size(),
+            self.stride(),
+        )
+        result.requires_grad_(self.requires_grad)
+        return result
+
+    def _pin_memory_with_pool(self, pin_copy: Callable[[torch.Tensor], torch.Tensor]):
+        """Rebuild this wrapper with pooled storage while retaining subclass metadata."""
+        return self._rebuild_with_data(pin_copy(self._data))
+
     def __repr__(self):
         return (
             f"{type(self).__name__}("

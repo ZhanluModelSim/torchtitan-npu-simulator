@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -64,6 +64,18 @@ def _pow2ceil(n: int) -> int:
     return p
 
 
+def _is_poolable(src: torch.Tensor) -> bool:
+    """Whether ``src`` can be copied into the flat pool without changing semantics."""
+    return src.device.type == "cpu" and src.is_contiguous() and not src.is_pinned()
+
+
+def _call_original_pin_memory(src: torch.Tensor) -> torch.Tensor:
+    if _ORIG_PIN_MEMORY is None:
+        _install_guarded_wrapper()
+    assert _ORIG_PIN_MEMORY is not None
+    return _ORIG_PIN_MEMORY(src)
+
+
 def _install_guarded_wrapper() -> None:
     """Install the thread-local, qualification-guarded pin wrapper once."""
     global _ORIG_PIN_MEMORY
@@ -76,7 +88,7 @@ def _install_guarded_wrapper() -> None:
             if args or kwargs:
                 return original(self, *args, **kwargs)
             pool = getattr(_state, "pool", None)
-            if pool is not None and self.device.type == "cpu" and self.is_contiguous() and not self.is_pinned():
+            if pool is not None and _is_poolable(self):
                 return pool.pin_copy(self)
             return original(self, *args, **kwargs)
 
@@ -127,8 +139,27 @@ class PinnedFlatPool:
         return region.view(dtype).view(shape)
 
     def pin_copy(self, src: torch.Tensor) -> torch.Tensor:
-        """Pinned copy of a CPU, contiguous, not-yet-pinned tensor."""
+        """Copy into the pool while retaining subclasses that expose its protocol.
+
+        Non-qualifying sources (non-CPU, non-contiguous, already pinned) are
+        delegated to the original ``pin_memory`` implementation. The check
+        also covers recursive ``pin_copy(self._data)`` calls made by a
+        subclass protocol, so direct ``pool.pin_copy(wrapper)`` calls cannot
+        bypass it. Exact ``nn.Parameter`` tensors follow the plain-Tensor path
+        and, like native ``pin_memory()``, return a plain ``Tensor``.
+        """
+        if not _is_poolable(src):
+            return _call_original_pin_memory(src)
+        if type(src) not in (torch.Tensor, torch.nn.Parameter):
+            pin_with_pool = getattr(src, "_pin_memory_with_pool", None)
+            if callable(pin_with_pool):
+                pin_copy = cast("Callable[[Callable[[torch.Tensor], torch.Tensor]], torch.Tensor]", pin_with_pool)
+                return pin_copy(self.pin_copy)
+            return _call_original_pin_memory(src)
+
         out = self.allocate(tuple(src.shape), src.dtype)
+        # Keep autograd enabled to mirror native Tensor.pin_memory(), which
+        # produces PinMemoryBackward0 and preserves requires_grad/grad_fn.
         out.copy_(src)
         return out
 

@@ -216,7 +216,12 @@ def test_meta_weights(wrapper_cls, weight_config, act_config):
     ids=["fp32-fp32", "fp32-bf16", "bf16-fp32", "bf16-bf16"],
 )
 def test_fsdp_pre_all_gather(wrapper_cls, weight_config, act_config, dtypes, mock_distributed_env):
-    """fsdp_pre_all_gather casts _data to mp_policy.param_dtype and returns it."""
+    """The base fsdp_pre_all_gather casts _data to mp_policy.param_dtype and returns it.
+
+    On a size-1 mesh the block MX wrapper instead returns an empty payload: no
+    collective runs, and ``fsdp_post_all_gather`` rebuilds the gathered weight
+    from the local full shard.
+    """
     tensor_dtype, param_dtype = dtypes
     w = torch.randn(64, 128, dtype=tensor_dtype)
     wrapper = wrapper_cls(w, activation_config=act_config, weight_config=weight_config)
@@ -227,6 +232,10 @@ def test_fsdp_pre_all_gather(wrapper_cls, weight_config, act_config, dtypes, moc
     (data,) = all_gather_inputs
     assert metadata == ()
     assert data.dtype == param_dtype
+    if wrapper_cls is BlockMXTrainingWeightWrapperTensor:
+        assert data.shape == torch.Size([0])
+        assert wrapper.fsdp_singleton_payload_is_empty(mesh)
+        return
     assert data.shape == w.shape
     assert torch.equal(data, w.to(param_dtype))
 
@@ -346,6 +355,41 @@ def test_fsdp_post_all_gather_existing_out_same_dtype(wrapper_cls, weight_config
     storage_mismatch = data.clone()
     with pytest.raises(AssertionError):
         wrapper.fsdp_post_all_gather((storage_mismatch,), None, dtype, out=out)
+
+
+@pytest.mark.parametrize("wrapper_cls, weight_config, act_config", _ALL_WRAPPER_CASES)
+def test_pin_memory_pool_adapter_preserves_wrapper_and_fsdp_hook(wrapper_cls, weight_config, act_config):
+    data = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    wrapper = wrapper_cls(data, weight_config=weight_config, activation_config=act_config)
+    wrapper.requires_grad_(True)
+    pooled_data = torch.empty_like(data)
+    copied_inputs = []
+
+    def pin_copy(tensor):
+        copied_inputs.append(tensor)
+        pooled_data.copy_(tensor)
+        return pooled_data
+
+    pinned = wrapper._pin_memory_with_pool(pin_copy)
+
+    assert len(copied_inputs) == 1
+    assert copied_inputs[0] is data
+    assert isinstance(pinned, wrapper_cls)
+    assert pinned.weight_config is weight_config
+    assert pinned.activation_config is act_config
+    assert pinned._data is pooled_data
+    assert pinned.requires_grad == wrapper.requires_grad
+    assert torch.equal(pinned._data, data)
+
+    all_gather_inputs, metadata = pinned.fsdp_pre_all_gather(
+        _SizeOnlyMesh(1),
+        pinned.size(),
+        pinned.stride(),
+        None,
+        MixedPrecisionPolicy(param_dtype=torch.float32),
+    )
+    assert len(all_gather_inputs) == 1
+    assert metadata == ()
 
 
 @pytest.mark.parametrize(

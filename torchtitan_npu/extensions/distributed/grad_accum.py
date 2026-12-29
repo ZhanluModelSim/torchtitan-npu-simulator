@@ -84,6 +84,10 @@ from torch.distributed.tensor import DTensor
 from torch.profiler import record_function
 
 from torchtitan_npu.extensions.cpu_offload.runtime import local_tensor
+from torchtitan_npu.patches.torch.distributed.fsdp import (
+    clear_staged_all_gather_inputs,
+    stage_cpu_offload_all_gather_inputs,
+)
 from torchtitan_npu.patches.torch.distributed.fsdp import foreach_reduce as foreach_reduce_owner
 
 _PATCH_MARKER = "_torchtitan_npu_fsdp_grad_accum_v1"
@@ -759,18 +763,44 @@ def _collect_cpu_ag_inputs(
     Returns a shared copy-in plan with the destination (compute) dtype and
     split-size contract used by both singleton and multi-rank paths, or
     ``None`` when the group must keep the upstream path (mixed offload,
-    pre-all-gather extensions, non-SHARDED states, or unavailable CPU
-    storage). Mixed destination dtypes use the plan's raw-byte buffer layout.
+    unsupported pre-all-gather extensions, non-SHARDED states, or unavailable
+    CPU storage). A wrapper may opt into the singleton path only when its
+    ``fsdp_singleton_payload_is_empty(mesh)`` capability declares the full
+    bidirectional contract: at size 1 ``fsdp_pre_all_gather`` returns an
+    empty payload and empty metadata, while ``fsdp_post_all_gather`` accepts
+    the complete source shard in that payload with explicit singleton-batch
+    metadata (``{"_singleton_batch_full_weight": True}``) and
+    ``all_gather_input_sizes=[padded_sharded_param_size]``. That path keeps
+    the master dtype instead of casting to ``param_dtype``.
+    Mixed destination dtypes use the plan's raw-byte buffer layout.
     """
     sources: list[torch.Tensor] = []
     dtypes: list[list[torch.dtype]] = []
     numels: list[list[int]] = []
+    extension_updates: list[tuple[Any, torch.Size]] = []
     for index, fsdp_param in enumerate(fsdp_params):
         if not fsdp_param.offload_to_cpu:
             return _decline(fsdp_params, index, "param not offloaded")
-        local_param_tensor = getattr(fsdp_param, "_sharded_local_tensor", None)
-        if local_param_tensor is not None and hasattr(local_param_tensor, "fsdp_pre_all_gather"):
-            return _decline(fsdp_params, index, "pre-all-gather extension")
+        local_tensor = getattr(fsdp_param, "_sharded_local_tensor", None)
+        singleton_empty_payload = False
+        if local_tensor is not None and hasattr(local_tensor, "fsdp_pre_all_gather"):
+            singleton_payload_is_empty = getattr(local_tensor, "fsdp_singleton_payload_is_empty", None)
+            # Match upstream FSDPParam.all_gather_inputs, which passes the 1D
+            # shard submesh to fsdp_pre_all_gather. mesh_info.mesh is the full
+            # (possibly 2D HSDP) mesh and would reject dp_shard/efsdp == 1.
+            mesh = getattr(fsdp_param, "shard_mesh_from_root", None)
+            if mesh is None:
+                mesh_info = getattr(fsdp_param, "mesh_info", None)
+                mesh = getattr(mesh_info, "mesh", None)
+            if not callable(singleton_payload_is_empty) or mesh is None or not singleton_payload_is_empty(mesh):
+                return _decline(fsdp_params, index, "pre-all-gather extension")
+            extensions_data = getattr(fsdp_param, "_extensions_data", None)
+            if extensions_data is None or not all(
+                hasattr(extensions_data, name) for name in ("all_gather_metadata", "all_gather_input_sizes")
+            ):
+                return _decline(fsdp_params, index, "all-gather extension metadata unavailable")
+            singleton_empty_payload = True
+            extension_updates.append((extensions_data, fsdp_param.padded_sharded_param_size))
         if fsdp_param.sharded_state != ShardedState.SHARDED:
             # SHARDED_POST_FORWARD data is device-resident (no H2D to save);
             # other states have no all-gather inputs to stage.
@@ -778,15 +808,21 @@ def _collect_cpu_ag_inputs(
         source = getattr(fsdp_param, "_sharded_param_data", None)
         if source is None or source.device.type != "cpu":
             return _decline(fsdp_params, index, "sharded param data not on CPU")
-        if type(source) is not torch.Tensor:
+        if type(source) is not torch.Tensor and not singleton_empty_payload:
+            # A pre-all-gather wrapper that declares the singleton empty-payload
+            # contract opts into the batched path (e.g. BlockMXTrainingWeightWrapperTensor).
+            # Arbitrary tensor subclasses still keep the upstream path.
             return _decline(fsdp_params, index, f"unsupported tensor subclass {type(source).__name__}")
         if not source.is_contiguous():
             return _decline(fsdp_params, index, "sharded param data not contiguous")
         if not _is_pinned(source):
             return _decline(fsdp_params, index, "sharded param data not pinned")
-        destination_dtype = fsdp_param.param_dtype
-        if destination_dtype is None:
+        if singleton_empty_payload:
             destination_dtype = source.dtype
+        else:
+            destination_dtype = fsdp_param.param_dtype
+            if destination_dtype is None:
+                destination_dtype = source.dtype
         sources.append(source.view(-1))
         dtypes.append([destination_dtype])
         numels.append([source.numel()])
@@ -795,7 +831,14 @@ def _collect_cpu_ag_inputs(
     # Mixed destination dtypes are fine: callers mirror upstream's uint8 byte
     # path (e.g. non-floating-point parameters whose ``param_dtype`` FSDP
     # clamps to ``None`` ride as raw bytes alongside the cast pairs).
-    return _build_all_gather_copy_in_plan(sources, dtypes, numels)
+    plan = _build_all_gather_copy_in_plan(sources, dtypes, numels)
+    # The batch path bypasses FSDPParam.all_gather_inputs, which normally
+    # records both values consumed by _unflatten_all_gather_outputs and
+    # fsdp_post_all_gather. Commit them only after the whole group is accepted.
+    for extensions_data, padded_size in extension_updates:
+        extensions_data.all_gather_metadata = {"_singleton_batch_full_weight": True}
+        extensions_data.all_gather_input_sizes = [padded_size]
+    return plan
 
 
 def _allocate_and_stage_all_gather_input(
@@ -1079,6 +1122,23 @@ def _patched_foreach_all_gather(
                 all_gather_comm,
                 plan=plan,
             )
+        device_handle = _get_device_handle(device.type)
+        if device_handle is not None:
+            with device_handle.stream(all_gather_copy_in_stream):
+                staged = stage_cpu_offload_all_gather_inputs(fsdp_params, device)
+            if staged:
+                try:
+                    return _ORIGINAL_FOREACH_ALL_GATHER(
+                        fsdp_params,
+                        group,
+                        async_op,
+                        all_gather_copy_in_stream,
+                        all_gather_stream,
+                        device,
+                        all_gather_comm,
+                    )
+                finally:
+                    clear_staged_all_gather_inputs()
     return _ORIGINAL_FOREACH_ALL_GATHER(
         fsdp_params,
         group,

@@ -307,6 +307,7 @@ def test_prequantize_quantizes_the_hp_payload_in_post_all_gather(device, config_
         MixedPrecisionPolicy(param_dtype=torch.bfloat16),
     )
     assert len(payload) == 1 and payload[0].dtype is torch.bfloat16
+    assert payload[0].numel() == 0
 
     output, inner = wrapper.fsdp_post_all_gather(payload, metadata, torch.bfloat16)
 
@@ -319,7 +320,9 @@ def test_prequantize_quantizes_the_hp_payload_in_post_all_gather(device, config_
     if config.fsdp_prequantize_dtype == "mxfp4":
         assert output._data.quant_config == config.mxfp4_fake_quantize_config
         assert output._data.qdata.dtype is torch.float4_e2m1fn_x2
-    assert inner is payload
+    names, _ = output._data.__tensor_flatten__()
+    expected_inner = tuple(getattr(output._data, name) for name in names)
+    assert [id(t) for t in inner] == [id(t) for t in expected_inner]
 
 
 # =========================================================================
@@ -598,8 +601,8 @@ def test_hp_post_all_gather_reused_out_preserves_logical_experts(experts):
 
 
 def test_hp_post_all_gather_size_one_mesh_keeps_full_weight():
-    # E-FSDP=1 gathers the full weight (040 has no empty-payload shortcut): the
-    # stash condition never fires at size 1 and dim-0 must stay intact.
+    # E-FSDP=1 uses the size-1 empty-payload path: dim-0 must stay intact and
+    # out reuse must keep the full-weight storage.
     full = torch.arange(24 * 8, dtype=torch.float32).reshape(24, 2, 4)
     source = BlockMXTrainingWeightWrapperTensor(
         full.clone(),
@@ -611,16 +614,19 @@ def test_hp_post_all_gather_size_one_mesh_keeps_full_weight():
         _SizeOnlyMesh(1), full.shape, full.stride(), None, MixedPrecisionPolicy(param_dtype=torch.float32)
     )
     assert metadata == ()
+    assert len(payload) == 1
+    assert payload[0].numel() == 0
 
     output, _ = source.fsdp_post_all_gather(payload, metadata, torch.float32)
     assert output.shape == full.shape
     assert torch.equal(output._data, full)
 
-    payload[0].copy_(full + 1)
+    source._data.copy_(full + 1)
     out = torch.as_strided(output, full.shape, full.stride())
     assert source.fsdp_post_all_gather(payload, metadata, torch.float32, out=out) is None
     assert out._data.shape == full.shape
     assert torch.equal(out._data, full + 1)
+    assert out._data.untyped_storage().data_ptr() == source._data.untyped_storage().data_ptr()
 
 
 # =========================================================================

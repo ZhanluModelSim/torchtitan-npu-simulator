@@ -214,7 +214,7 @@ def test_prequantize_falls_back_on_size_one_mesh():
     assert metadata == ()
     assert len(payload) == 1
     assert payload[0].dtype is torch.bfloat16
-    assert payload[0].data_ptr() == wrapper._data.data_ptr()
+    assert payload[0].numel() == 0
 
 
 def test_prequantize_disabled_falls_back_to_hp_payload():

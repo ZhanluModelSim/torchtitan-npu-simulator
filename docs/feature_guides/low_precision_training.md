@@ -267,6 +267,14 @@ W13、W2 预取使用专家的量化格式。`all_block_fp8`、`mix` 使用 Bloc
 两种通信格式下，combine 前向和 dispatch 反向都保持高精度，路由分数使用 FP32，
 副本权重梯度以 BF16 归并。当前 `GraphTrainer` 不支持 MXFP8 all-to-all。
 
+## 与 CPU offload 的组合
+
+低精度训练可与 CPU offload 同时启用，详细的 offload 机制与路径说明见 [CPU offload 与量化训练的组合](cpu_offload.md#与量化训练的组合)。
+
+- 支持能力：Block MX 量化权重可在 CPU offload 下保留量化包装类型、量化配置与 FSDP 扩展；参数 pin 到 CPU 内存池后仍参与 FSDP 分片、all-gather 与反分片重建。
+- 批量 H2D：FSDP = 1（参与参数 all-gather 的 FSDP 分片通信组大小为 1）时，上游快速路径默认在 pre-all-gather 返回空 payload，再由 post-all-gather 在设备端基于完整本地高精度分片重建并量化；量化包装通过 `fsdp_singleton_payload_is_empty` 声明支持该 size-1 空 payload 契约后可进入批量 copy-in。FSDP > 1 时，高精度本地分片先按 dtype 批量 H2D 到设备端 staging；随后逐参数重建 wrapper、执行预量化、记录 padding 元数据，并将量化 payload（FP8 数据与多组 scale）逐参数 staging 与 all-gather。这里的“逐参数”仅指量化 payload 的生成与 staging，高精度分片的 H2D 仍为批量搬运。
+- 回退与限制：FSDP > 1 时，参数组少于 2 个、非 `SHARDED`、混合 offload 或 wrapper 未实现 `_rebuild_with_data` 会回退逐参数 H2D；FSDP = 1 时，非 `SHARDED`、wrapper 未声明 size-1 空 payload 契约或批量 copy-in plan 不可用会回退上游逐参数路径；关闭路由专家 `fsdp_prequantize` 时传输高精度分片，批量 copy-in 只减少拷贝次数、不减少字节数；`all-to-all` 低精度通信属于 EP token 通信，与 CPU offload 参数搬运无关。
+
 ## 配置与生效检查
 
 以下字段均位于 Python 配方的 `config.extension.quantization` 下，表中省略公共前缀。各配方可覆盖表中的默认值。
