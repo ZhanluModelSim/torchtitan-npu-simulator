@@ -452,6 +452,8 @@ PRESET_FACTORIES = {
         "torchtitan_npu.models.system3.config_registry.system3_preview40t_l20_multimodal"
     ),
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
+    "etd100t_debugmodel": "torchtitan_npu.models.etd100t.config_registry.etd100t_debugmodel",
+    "etd100t_full": "torchtitan_npu.models.etd100t.config_registry.etd100t_full",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
@@ -547,11 +549,12 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "glm5_2",
         "omni100t",
         "motvla",
+        "etd100t",
     }:
         raise ValueError(
             "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
             "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3, sys2mot, "
-            "glm5_next, glm5_2, omni100t and motvla"
+            "glm5_next, glm5_2, omni100t, motvla and etd100t"
         )
     if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
@@ -742,6 +745,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "glm5_2": [*_COMMON_OVERRIDES, _GLM52_SPARSE_OVERRIDE],
                 "omni100t": [],
                 "motvla": [],
+                "etd100t": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
