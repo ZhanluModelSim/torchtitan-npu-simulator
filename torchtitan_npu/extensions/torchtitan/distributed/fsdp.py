@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import CPUOffloadPolicy, DataParallelMeshDims, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, DataParallelMeshDims, FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import Shard
 from torchtitan.distributed.fsdp import (
     disable_fsdp_gradient_division,
@@ -68,6 +68,15 @@ def _build_replicated_mesh_info(
             spmd_mesh=dp_mesh,
         )
     return HSDPMeshInfo(mesh, shard_mesh_dim=1, replicate_mesh_dim=0)
+
+
+def _forward_prefetch_targets(transformer_block: nn.Module) -> list[nn.Module]:
+    """Include nested FSDP units, such as a separately sharded MoE router."""
+    targets = [transformer_block]
+    router = getattr(getattr(transformer_block, "moe", None), "router", None)
+    if isinstance(router, FSDPModule):
+        targets.append(router)
+    return targets
 
 
 def apply_fsdp_to_vision_encoder(
@@ -369,12 +378,12 @@ def apply_fsdp_to_decoder(
     next_transformer_blocks = transformer_blocks[1:] + [None]
 
     if model.tok_embeddings is not None and len(model.layers) > 0:
-        model.tok_embeddings.set_modules_to_forward_prefetch([transformer_blocks[0]])
+        model.tok_embeddings.set_modules_to_forward_prefetch(_forward_prefetch_targets(transformer_blocks[0]))
 
     for transformer_block, next_transformer_block in zip(transformer_blocks, next_transformer_blocks):
         if next_transformer_block is not None:
             # pyrefly: ignore [not-callable]
-            transformer_block.set_modules_to_forward_prefetch([next_transformer_block])
+            transformer_block.set_modules_to_forward_prefetch(_forward_prefetch_targets(next_transformer_block))
         elif model.norm is not None and model.lm_head is not None:
             # pyrefly: ignore [not-callable]
             transformer_block.set_modules_to_forward_prefetch([model.norm, model.lm_head])

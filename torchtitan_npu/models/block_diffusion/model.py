@@ -6,9 +6,10 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
 from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher, LocalTokenDispatcher
 from torchtitan.protocols.model import BaseModel
+
+from torchtitan_npu.extensions.torchtitan.distributed.fsdp import apply_fsdp_to_decoder
 
 from .reference import ModelArgs, MoE, Transformer, grouped_matmul
 
