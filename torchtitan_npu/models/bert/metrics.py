@@ -1,52 +1,44 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Per-rank pretraining loss for TorchTitan's global maximum metric."""
+"""SQuAD training metrics for partially padded data-parallel batches."""
 
+import math
 from dataclasses import dataclass
 
-import torch
-from torchtitan.distributed.utils import dist_max
+from torchtitan.distributed import utils as dist_utils
 from torchtitan.observability.metrics import MetricsProcessor
 
-from .loss import MLM_DENOMINATOR_EPS, BertPreTrainingLoss
 
-
-class BertPretrainingMetrics(MetricsProcessor):
+class BertQAMetricsProcessor(MetricsProcessor):
     @dataclass(kw_only=True, slots=True)
     class Config(MetricsProcessor.Config):
         pass
 
-    loss_fn: BertPreTrainingLoss
-    _local_totals: tuple[torch.Tensor, torch.Tensor] | None = None
-
-    def should_log(self, step: int) -> bool:
-        should_log = super().should_log(step)
-        self._local_totals = None
-        self.loss_fn.record_local_losses = self._record if should_log and self.parallelism_context.dp_enabled else None
-        return should_log
-
-    def _record(self, mlm_sum: torch.Tensor, nsp_sum: torch.Tensor, labels: torch.Tensor) -> None:
-        sums = torch.stack((mlm_sum, nsp_sum))
-        counts = torch.stack(((labels[:, :-1] != -100).sum(), (labels[:, -1] != -100).sum()))
-        if self._local_totals is None:
-            self._local_totals = sums, counts
-        else:
-            local_sums, local_counts = self._local_totals
-            local_sums.add_(sums)
-            local_counts.add_(counts)
+    def track_training_batches(self, engine, batches):
+        self.engine = engine
+        self.local_positions = 0
+        self.global_positions = 0
+        self.has_padding = False
+        dp_size = self.parallelism_context.get_mesh("dp").size()
+        for batch in batches:
+            self.local_positions += int(batch.loss_token_counts)
+            # Each real training row has two labels, including [CLS] pairs. global_rows excludes padding.
+            self.global_positions += 2 * batch.global_rows
+            self.has_padding |= batch.global_rows < dp_size * batch.labels.shape[0]
+            yield batch
 
     def log(self, step, global_avg_loss, global_max_loss, grad_norm, extra_metrics=None):
-        self.loss_fn.record_local_losses = None
-        if self._local_totals is not None:
-            sums, counts = self._local_totals
-            mlm_sum, nsp_sum = sums.unbind()
-            mlm_count, nsp_count = counts.unbind()
-            # BERT has separate MLM and NSP denominators. The upstream trainer
-            # rescales the joint objective using only the MLM token count.
-            local_mean = mlm_sum / (mlm_count + MLM_DENOMINATOR_EPS) + nsp_sum / nsp_count.clamp_min(1)
-            global_max_loss = dist_max(
-                local_mean,  # pyrefly: ignore [bad-argument-type]
-                self.parallelism_context.get_optional_mesh("loss"),
+        # TorchTitan 0.4 divides by the local label count before its MAX
+        # reduction. All ranks see the same global batch size, so they take
+        # the same collective even on backends with different MAX/NaN rules.
+        if self.parallelism_context.dp_enabled and self.has_padding and math.isfinite(global_avg_loss):
+            mesh = self.parallelism_context.get_mesh("dp")
+            loss = self.engine.loss.detach()
+            local_mean = (
+                loss * self.global_positions / self.local_positions
+                if self.local_positions
+                else loss.new_tensor(-math.inf)
             )
-        return super().log(step, global_avg_loss, global_max_loss, grad_norm, extra_metrics=extra_metrics)
+            global_max_loss = dist_utils.dist_max(local_mean, mesh)
+        super().log(step, global_avg_loss, global_max_loss, grad_norm, extra_metrics)

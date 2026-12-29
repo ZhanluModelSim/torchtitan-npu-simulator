@@ -6,13 +6,15 @@
 """Strict HF safetensors import for native BERT, including sharded checkpoints."""
 
 import logging
+from pathlib import Path
 from typing import Any
 
 import torch
 from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torchtitan.models.base.state_dict_adapter import BaseStateDictAdapter
 
-from .pretrained import read_bert_config, validate_architecture
+from .hf_config import hf_forward_settings, read_bert_config, validate_architecture
+from .tokenizer import read_bert_vocab
 
 logger = logging.getLogger(__name__)
 
@@ -25,36 +27,50 @@ class BertStateDictAdapter(BaseStateDictAdapter):
         self._mapping: dict[str, str] | None = None
         self._retained: dict[str, Any] = {}
 
-    def prepare_load(self, state_dict: dict[str, Any], path: str, *, load_classifier: bool) -> None:
+    def prepare_load(self, state_dict: dict[str, Any], path: str, *, load_head: bool | None) -> dict:
         hf_config = read_bert_config(path)
         validate_architecture(self.model_config, hf_config)
-        if "cls.predictions.decoder.weight" in state_dict and not hf_config.get("tie_word_embeddings", True):
-            raise ValueError("BERT pretraining requires an HF checkpoint with tie_word_embeddings=true")
+        embeddings = self.model_config.bert.embeddings
+        for key, expected in (
+            ("vocab_size", embeddings.word_embeddings.num_embeddings),
+            ("max_position_embeddings", embeddings.position_embeddings.num_embeddings),
+            ("type_vocab_size", embeddings.token_type_embeddings.num_embeddings),
+            ("pad_token_id", embeddings.word_embeddings.padding_idx),
+        ):
+            if hf_config.get(key, 0) != expected:
+                raise ValueError(f"HF tokenizer assets and pretrained weights disagree on {key}")
+        forward = hf_forward_settings(hf_config)
+        weights = Path(path).resolve()
+        assets = Path(self.hf_assets_path).resolve() if self.hf_assets_path else weights
+        if weights != assets and read_bert_vocab(weights) != read_bert_vocab(assets):
+            raise ValueError(f"BERT token-to-ID mappings differ between {weights} and {assets}")
         reader = self.get_hf_storage_reader(path)
         metadata = reader.read_metadata().state_dict_metadata
         prefix = "bert." if "bert.embeddings.word_embeddings.weight" in metadata else ""
+        hf_head_names = {name for name in metadata if name.startswith("qa_outputs.")}
+        if load_head is None:
+            load_head = bool(hf_head_names)
         mapping = {}
         retained = {}
         for name, tensor in state_dict.items():
-            if name.startswith("classifier.") and not load_classifier:
+            if name.startswith("qa_outputs.") and not load_head:
                 retained[name] = tensor
                 continue
             if name.startswith("bert."):
                 hf_name = prefix + name.removeprefix("bert.")
                 hf_name = hf_name.replace(".self_attention.", ".self.").replace(".layer_norm.", ".LayerNorm.")
-            elif name.startswith("cls."):
-                # BERT pre-training checkpoints keep MLM and NSP heads under
-                # ``cls`` regardless of whether the encoder has a ``bert`` prefix.
-                hf_name = name.replace(".layer_norm.", ".LayerNorm.")
-                if name == "cls.predictions.decoder.weight":
-                    hf_name = prefix + "embeddings.word_embeddings.weight"
-                elif name == "cls.predictions.decoder.bias" and hf_name not in metadata:
-                    hf_name = "cls.predictions.bias"
-            elif name.startswith("classifier."):
+            elif name.startswith("qa_outputs."):
                 hf_name = name
             else:
                 raise ValueError(f"Unsupported BERT parameter in HF import: {name}")
             if hf_name not in metadata:
+                # BERT's pooler is not part of the standard
+                # ``BertForQuestionAnswering`` checkpoint.  It remains in the
+                # native model for compatibility with the pretraining encoder
+                # and native DCP checkpoints, but is optional for HF imports.
+                if name.startswith("bert.pooler."):
+                    retained[name] = tensor
+                    continue
                 # The original Google BERT checkpoints use gamma/beta names
                 # for LayerNorm parameters, while newer Transformers exports
                 # commonly use weight/bias. Keep the native model names stable
@@ -77,18 +93,26 @@ class BertStateDictAdapter(BaseStateDictAdapter):
             if not torch.empty((), dtype=info_dtype).is_floating_point():
                 raise ValueError(f"Expected floating-point pretrained parameter: {hf_name}")
             mapping[name] = hf_name
+        # Only freshly initialized parameters are retained. Preserve their random draws
+        # when a separate source specifies a different normal initialization scale.
+        scale = hf_config.get("initializer_range", 0.02) / self.model_config.initializer_range
+        if scale != 1.0:
+            for name, value in retained.items():
+                if name.endswith(".weight"):
+                    retained[name] = value * scale
         self._mapping = mapping
         self._retained = retained
         task_head_status = (
-            "pretraining heads loaded"
-            if any(name.startswith("cls.") for name in state_dict)
-            else ("classifier loaded" if load_classifier else "classifier random initialization")
+            "question-answering head loaded"
+            if any(name.startswith("qa_outputs.") for name in mapping)
+            else "question-answering head random initialization"
         )
         logger.info(
             "BERT HF import: %d tensors; %s",
             len(mapping),
             task_head_status,
         )
+        return forward
 
     def to_hf(self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False) -> dict[str, Any]:
         # DCP also calls to_hf to construct its HF *read* destination tensors.

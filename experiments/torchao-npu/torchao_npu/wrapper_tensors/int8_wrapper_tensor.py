@@ -68,49 +68,55 @@ class Int8TrainingWeightWrapperTensor(BaseTrainingWeightWrapperTensor):
         if kwargs is None:
             kwargs = {}
         if func in (torch.mm, torch.Tensor.mm):
-            return cls._mm(*args, **kwargs)
-        if func in (torch.matmul, torch.Tensor.matmul):
-            return cls._matmul(*args, **kwargs)
-        if func is torch.nn.functional.linear:
-            return cls._linear(*args, **kwargs)
-        if func in (torch.addmm, torch.Tensor.addmm):
-            return cls._addmm(*args, **kwargs)
-        with torch._C.DisableTorchFunctionSubclass():
-            return func(*args, **kwargs)
+            op = cls._mm
+        elif func in (torch.matmul, torch.Tensor.matmul):
+            op = cls._matmul
+        elif func is torch.nn.functional.linear:
+            op = cls._linear
+        elif func in (torch.addmm, torch.Tensor.addmm):
+            op = cls._addmm
+        else:
+            with torch._C.DisableTorchFunctionSubclass():
+                return func(*args, **kwargs)
+
+        if "input" in kwargs:
+            kwargs = kwargs.copy()
+            args = (kwargs.pop("input"), *args)
+        return op(*args, **kwargs)
 
     @classmethod
-    def _mm(cls, input_tensor, mat2, *, out=None):
-        if input_tensor.ndim != 2:
+    def _mm(cls, activation, mat2, *, out=None):
+        if activation.ndim != 2:
             raise ValueError("W8A8 mm expects a two-dimensional input")
-        return cls._matmul(input_tensor, mat2, out=out)
+        return cls._matmul(activation, mat2, out=out)
 
     @classmethod
-    def _matmul(cls, input_tensor, other, *, out=None):
+    def _matmul(cls, activation, other, *, out=None):
         if out is not None:
             raise NotImplementedError("W8A8 training does not support out=")
-        if isinstance(input_tensor, cls) or not isinstance(other, cls):
+        if isinstance(activation, cls) or not isinstance(other, cls):
             raise TypeError("W8A8 matmul expects a floating-point input and wrapped right-hand weight")
         weight_t = _UnwrapWeight.apply(other)
         with torch._C.DisableTorchFunctionSubclass():
-            return _to_int8_then_mm(input_tensor, weight_t, other.activation_config, other.weight_config)
+            return _to_int8_then_mm(activation, weight_t, other.activation_config, other.weight_config)
 
     @classmethod
-    def _linear(cls, input_tensor, weight, bias=None):
-        if isinstance(input_tensor, cls) or not isinstance(weight, cls):
+    def _linear(cls, activation, weight, bias=None):
+        if isinstance(activation, cls) or not isinstance(weight, cls):
             raise TypeError("W8A8 linear expects a floating-point input and wrapped weight")
         weight_data = _UnwrapWeight.apply(weight)
         if weight_data.ndim != 2:
             raise ValueError("W8A8 linear requires a two-dimensional weight")
         with torch._C.DisableTorchFunctionSubclass():
-            output = _to_int8_then_mm(input_tensor, weight_data.t(), weight.activation_config, weight.weight_config)
+            output = _to_int8_then_mm(activation, weight_data.t(), weight.activation_config, weight.weight_config)
             return output if bias is None else output + bias
 
     @classmethod
-    def _addmm(cls, input_tensor, mat1, mat2, *, beta=1, alpha=1, out=None):
-        if isinstance(input_tensor, cls):
+    def _addmm(cls, bias, mat1, mat2, *, beta=1, alpha=1, out=None):
+        if isinstance(bias, cls):
             raise TypeError("W8A8 addmm requires an unwrapped additive input")
         product = cls._mm(mat1, mat2, out=out)
-        bias = input_tensor.expand_as(product)
+        bias = bias.expand_as(product)
         if beta == 0:
             # addmm ignores NaN and Inf in the additive input when beta is zero.
             bias = torch.fill(bias, 0)

@@ -14,7 +14,34 @@ from tokenizers import BertWordPieceTokenizer, Tokenizer  # pyrefly: ignore [mis
 from tokenizers.models import WordPiece
 from torchtitan.components.tokenizer import BaseTokenizer
 
-from .pretrained import read_bert_config
+from .hf_config import read_bert_config
+
+
+def _wordpiece_vocab(root: Path, settings: dict) -> dict[str, int]:
+    if (root / "added_tokens.json").exists():
+        raise ValueError(f"Provide tokenizer.json for added tokens in {root}")
+    vocab = WordPiece.read_file(str(root / "vocab.txt"))
+    for index, token in settings.get("added_tokens_decoder", {}).items():
+        if vocab.get(token["content"]) != int(index):
+            raise ValueError(f"Provide tokenizer.json for added tokens in {root}")
+    return vocab
+
+
+def read_bert_vocab(root: Path) -> dict[str, int]:
+    """Read the token-to-embedding-row mapping shipped with an HF checkpoint."""
+    if (root / "tokenizer.json").is_file():
+        return Tokenizer.from_file(str(root / "tokenizer.json")).get_vocab(with_added_tokens=True)
+    if not (root / "vocab.txt").is_file():
+        raise ValueError(f"Cannot verify BERT vocabulary in {root}. Provide the original tokenizer.json or vocab.txt")
+    settings_path = root / "tokenizer_config.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}
+    return _wordpiece_vocab(root, settings)
+
+
+def bert_vocab_sha256(root: Path) -> str:
+    """Fingerprint the embedding row assigned to every token, including added tokens."""
+    encoded = json.dumps(read_bert_vocab(root), sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class BertTokenizer(BaseTokenizer):
@@ -30,20 +57,17 @@ class BertTokenizer(BaseTokenizer):
         else:
             with (root / "tokenizer_config.json").open(encoding="utf-8") as stream:
                 settings = json.load(stream)
-            if "do_lower_case" not in settings or (root / "added_tokens.json").exists():
+            if "do_lower_case" not in settings:
                 raise ValueError(
                     "Provide tokenizer.json, or vocab.txt plus an explicit do_lower_case without added tokens"
                 )
             self.tokenizer = BertWordPieceTokenizer(
-                str(root / "vocab.txt"),
+                _wordpiece_vocab(root, settings),
                 lowercase=settings["do_lower_case"],
                 strip_accents=settings.get("strip_accents"),
                 handle_chinese_chars=settings.get("tokenize_chinese_chars", True),
                 clean_text=settings.get("clean_text", True),
             )._tokenizer
-            for index, token in settings.get("added_tokens_decoder", {}).items():
-                if self.tokenizer.token_to_id(token["content"]) != int(index):
-                    raise ValueError("Custom added tokens require tokenizer.json")
         if not isinstance(self.tokenizer.model, WordPiece):
             raise ValueError("BERT requires a WordPiece tokenizer")
         self.pad_id = self.tokenizer.token_to_id("[PAD]")

@@ -180,14 +180,13 @@ def test_recipe_converters_select_filters_for_model_type(
     assert bool(sparse_attention_converters) is expect_sparse_attention_converter
 
 
-@pytest.mark.parametrize("task", ["classification", "pretraining"])
-def test_bert_w8a8_wraps_only_ffn_weights(converter_module, task):
+def test_bert_w8a8_wraps_only_ffn_weights(converter_module):
     from torchao_npu.wrapper_tensors.int8_wrapper_tensor import Int8TrainingWeightWrapperTensor
 
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
     from torchtitan_npu.models.bert import model_registry
 
-    config = model_registry("debugmodel", task=task)
+    config = model_registry("debugmodel", task="question_answering")
     before = {fqn: node.inplace_wgrad_accum for fqn, node, _, _ in config.traverse(converter_module.Linear.Config)}
     with torch.device("meta"):
         config = converter_module.apply_quantization_converter(
@@ -209,7 +208,7 @@ def test_bert_bf16_retains_linear_wgrad_policy(converter_module):
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
     from torchtitan_npu.models.bert import model_registry
 
-    config = model_registry("debugmodel", task="pretraining")
+    config = model_registry("debugmodel", task="question_answering")
     before = [
         (fqn, type(node), node.inplace_wgrad_accum)
         for fqn, node, _, _ in config.traverse(converter_module.Linear.Config)

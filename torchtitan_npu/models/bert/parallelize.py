@@ -20,14 +20,7 @@ def apply_bert_fsdp(model, mesh, training, parallelism):
         ),
     }
     reshard = get_fsdp_reshard_after_forward_policy(parallelism.fsdp_reshard_after_forward, pp_enabled=False)
-    # The pre-training decoder shares its weight with the input embeddings.
-    # Keep both modules in one FSDP unit so the shared parameter is gathered and
-    # reduced only once.  Classification models have no decoder module.
-    decoder = getattr(getattr(getattr(model, "cls", None), "predictions", None), "decoder", None)
-    embedding_modules = [model.bert.embeddings]
-    if decoder is not None:
-        embedding_modules.append(decoder)
-    fully_shard(embedding_modules, **fsdp_config, reshard_after_forward=reshard)
+    fully_shard(model.bert.embeddings, **fsdp_config, reshard_after_forward=reshard)
     for layer in model.bert.encoder.layer:
         fully_shard(layer, **fsdp_config, reshard_after_forward=reshard)
     fully_shard(model, **fsdp_config)

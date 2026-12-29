@@ -3,20 +3,20 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""BERT validation with identical iteration counts on all ranks."""
+"""SQuAD validation with Exact Match and token-level F1 metrics."""
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from itertools import islice
+from functools import cached_property
 
 import torch
 import torch.distributed as dist
 from torchtitan.components.validator import BaseValidator, Validator
 
-from .dataloader import BertClassificationDataLoader, BertPretrainingDataLoader
-from .loss import MLM_DENOMINATOR_EPS, bert_pretraining_loss_components
+from .dataloader import BertQuestionAnsweringDataLoader
+from .squad import squad_score_totals
 
 logger = logging.getLogger(__name__)
 
@@ -24,15 +24,13 @@ logger = logging.getLogger(__name__)
 class BertValidator(BaseValidator):
     @dataclass(kw_only=True, slots=True)
     class Config(Validator.Config):
-        dataloader: BertClassificationDataLoader.Config = field(  # pyrefly: ignore [bad-override]
-            default_factory=lambda: BertClassificationDataLoader.Config(
-                infinite=False,
-                shuffle=False,
-                drop_last=False,
+        dataloader: BertQuestionAnsweringDataLoader.Config = field(  # pyrefly: ignore[bad-override]
+            default_factory=lambda: BertQuestionAnsweringDataLoader.Config(
+                infinite=False, shuffle=False, drop_last=False, include_metadata=True
             )
         )
 
-    config: BertValidator.Config  # pyrefly: ignore [bad-override]
+    config: Config  # pyrefly: ignore[bad-override]
 
     def __init__(
         self,
@@ -61,6 +59,63 @@ class BertValidator(BaseValidator):
     def should_validate(self, step):
         return step % self.config.freq == 0
 
+
+class BertQuestionAnsweringValidator(BertValidator):
+    """Official-style SQuAD EM/F1 validation over all context windows."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BertValidator.Config):
+        dataloader: BertQuestionAnsweringDataLoader.Config = field(  # pyrefly: ignore[bad-override]
+            default_factory=lambda: BertQuestionAnsweringDataLoader.Config(
+                infinite=False,
+                shuffle=False,
+                drop_last=False,
+                include_metadata=True,
+            )
+        )
+        n_best_size: int = 20
+        null_score_diff_threshold: float = 0.0
+
+        def __post_init__(self):
+            BertValidator.Config.__post_init__(self)
+            if self.n_best_size <= 0:
+                raise ValueError("SQuAD n_best_size must be positive")
+
+    config: Config  # pyrefly: ignore[bad-override]
+
+    @cached_property
+    def loader(self):
+        return replace(
+            self.config.dataloader,
+            infinite=False,
+            shuffle=False,
+            drop_last=False,
+            include_metadata=True,
+        ).build(
+            dp_world_size=self.dp_world_size,
+            dp_rank=self.dp_rank,
+            tokenizer=self.tokenizer,
+            seq_len=self.seq_len,
+            local_batch_size=self.local_batch_size,
+            training=False,
+        )
+
+    def _predictions(self, model, device, loss_stats):
+        for inputs, labels in self.loader.validation_batches(self.config.steps):
+            self.metrics_processor.ntokens_since_last_log += inputs["input"].numel()
+            feature_ids = inputs.pop("qa_feature_id").tolist()
+            inputs = {key: value.to(device) for key, value in inputs.items()}
+            labels = labels.to(device)
+            with self.parallelism_context.activate_spmd():
+                logits = model(inputs.pop("input"), **inputs)
+                batch_loss, _ = self.loss_fn(logits, labels)
+            loss_stats[0].add_(batch_loss)
+            loss_stats[1].add_((labels[:, 0] != -100).sum())
+            starts, ends = (values.float().cpu().tolist() for values in logits)
+            for index, start, end in zip(feature_ids, starts, ends, strict=True):
+                if index >= 0:
+                    yield self.loader.features[index], start, end
+
     @torch.no_grad()
     def validate(self, model_parts, step: int) -> None:
         (model,) = model_parts
@@ -70,88 +125,43 @@ class BertValidator(BaseValidator):
         try:
             metrics = self.metrics_processor
             metrics.reset()
-            loader = replace(self.config.dataloader, infinite=False, shuffle=False, drop_last=False).build(
-                dp_world_size=self.dp_world_size,
-                dp_rank=self.dp_rank,
-                tokenizer=self.tokenizer,
-                seq_len=self.seq_len,
-                local_batch_size=self.local_batch_size,
+            loader = self.loader
+            loss_stats = torch.zeros(2, dtype=torch.float32, device=device)
+            exact, f1, example_count, feature_count = squad_score_totals(
+                loader.examples,
+                self._predictions(model, device, loss_stats),
+                version_2=loader.version_2_with_negative,
+                n_best_size=self.config.n_best_size,
+                max_answer_length=self.config.dataloader.max_answer_length,
+                null_score_diff_threshold=self.config.null_score_diff_threshold,
             )
-            pretraining = isinstance(self.config.dataloader, BertPretrainingDataLoader.Config)
-            loss_sums = torch.zeros(2 if pretraining else 1, dtype=torch.float32, device=device)
-            counts = torch.zeros(2, dtype=torch.int64, device=device)
-            batches = loader if self.config.steps == -1 else islice(loader, self.config.steps)
-            for inputs, labels in batches:
-                metrics.ntokens_since_last_log += inputs["input"].numel()
-                inputs = {key: value.to(device) for key, value in inputs.items()}
-                labels = labels.to(device)
-                with self.parallelism_context.activate_spmd():
-                    logits = model(inputs.pop("input"), **inputs)
-                    if pretraining:
-                        mlm_sum, nsp_sum, mlm_count, nsp_count = bert_pretraining_loss_components(logits, labels)
-                        loss_sums += torch.stack((mlm_sum, nsp_sum))
-                        counts += torch.stack((mlm_count, nsp_count))
-                    else:
-                        loss_sum, _ = self.loss_fn(logits, labels)
-                        valid = labels != -100
-                        correct = ((logits.argmax(-1) == labels) & valid).sum()
-                        loss_sums[0] += loss_sum
-                        counts += torch.stack((correct, valid.sum()))
+            totals = torch.tensor([exact, f1, example_count, feature_count], dtype=torch.float32, device=device)
+            totals = torch.cat((loss_stats, totals))
             if self.parallelism_context.dp_enabled:
                 group = self.parallelism_context.get_mesh("dp").get_group()
-                dist.all_reduce(loss_sums, group=group)
-                dist.all_reduce(counts, group=group)
-            if pretraining:
-                mlm_sum, nsp_sum = loss_sums.tolist()
-                mlm_count, nsp_count = counts.tolist()
-                if nsp_count == 0:
-                    raise ValueError("BERT pre-training validation requires labeled sentence pairs")
-                loss = mlm_sum / (mlm_count + MLM_DENOMINATOR_EPS) + nsp_sum / nsp_count
-                extra_metrics = {
-                    "validation_metrics/examples": nsp_count,
-                    "validation_metrics/masked_tokens": mlm_count,
-                    "validation_metrics/mlm_loss": mlm_sum / (mlm_count + MLM_DENOMINATOR_EPS),
-                    "validation_metrics/nsp_loss": nsp_sum / nsp_count,
-                }
-                self.metrics_processor.log_validation(loss=loss, step=step, extra_metrics=extra_metrics)
-                logger.info(
-                    "BERT pre-training validation: loss=%.6f mlm_loss=%.6f nsp_loss=%.6f labels=%d",
-                    loss,
-                    mlm_sum / (mlm_count + MLM_DENOMINATOR_EPS),
-                    nsp_sum / nsp_count,
-                    int(mlm_count + nsp_count),
-                )
-            else:
-                (loss_sum,) = loss_sums.tolist()
-                correct, count = counts.tolist()
-                if count == 0:
-                    raise ValueError("BERT validation contains no labeled examples")
-                extra_metrics = {
-                    "validation_metrics/examples": count,
-                    "validation_metrics/accuracy": correct / count,
-                }
-                self.metrics_processor.log_validation(loss=loss_sum / count, step=step, extra_metrics=extra_metrics)
-                logger.info(
-                    "BERT validation: step=%d accuracy=%.6f correct=%d examples=%d loss=%.6f",
-                    step,
-                    correct / count,
-                    int(correct),
-                    int(count),
-                    loss_sum / count,
-                )
+                dist.all_reduce(totals, group=group)
+            loss_total, labeled_features, exact, f1, n_examples, n_features = totals.tolist()
+            example_count, feature_count = int(n_examples), int(n_features)
+            if not example_count or not feature_count:
+                raise ValueError("SQuAD validation contains no features")
+            exact_match = 100 * exact / example_count
+            f1 = 100 * f1 / example_count
+            loss = loss_total / (2 * labeled_features) if labeled_features else float("nan")
+            extra_metrics = {
+                "validation_metrics/examples": example_count,
+                "validation_metrics/features": feature_count,
+                "validation_metrics/labeled_features": int(labeled_features),
+                "validation_metrics/exact_match": exact_match,
+                "validation_metrics/f1": f1,
+            }
+            self.metrics_processor.log_validation(loss=loss, step=step, extra_metrics=extra_metrics)
+            logger.info(
+                "SQuAD validation: step=%d exact_match=%.4f f1=%.4f examples=%d loss=%.6f",
+                step,
+                exact_match,
+                f1,
+                example_count,
+                loss,
+            )
         finally:
             model.train(was_training)
-
-
-class BertPretrainingValidator(BertValidator):
-    """Validation config for MLM+NSP batches."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(BertValidator.Config):
-        dataloader: BertPretrainingDataLoader.Config = field(  # pyrefly: ignore [bad-override]
-            default_factory=lambda: BertPretrainingDataLoader.Config(
-                infinite=False,
-                shuffle=False,
-                drop_last=False,
-            )
-        )

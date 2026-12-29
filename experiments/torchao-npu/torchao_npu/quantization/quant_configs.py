@@ -27,7 +27,6 @@ class Int8QuantizeConfig(FakeQuantizeConfigBase):
     """W8A8 integer quantization settings used by the BERT QAT path."""
 
     quant_mode: Literal["pertoken", "perchannel"] = "pertoken"
-    eps: float = 1e-8
 
 
 @dataclass

@@ -2,7 +2,7 @@
 
 > **启动接口说明：** 本文保留旧字段 CLI 的配置示例，不能直接追加到 TorchTitan 0.4.0 启动命令。当前训练参数在 Python recipe 中设置，见 [Python 配置指南](../developer_guides/python_recipes.md)。下文历史命令及支持记录不代表当前依赖下的对应组合已经完成验证。
 
-torchtitan-npu 通过 TorchAO-NPU 为 DeepSeek-V4 和 DeepSeek-V4.1 提供 MXFP8、Block FP8 低精度训练，以及 MXFP4 量化感知训练（QAT）。量化配置复用现有预训练和续训练循环，可按需选择线性层、专家权重和 attention Q/KV 的量化方式。
+torchtitan-npu 通过 TorchAO-NPU 为 DeepSeek-V4 和 DeepSeek-V4.1  提供 MXFP8、Block FP8 低精度训练，以及 MXFP4 量化感知训练（QAT）。BERT 提供 encoder FFN 投影的 `W8A8_INT` recipe。量化配置复用现有预训练和续训练循环，可按需选择线性层、专家权重和 attention Q/KV 的量化方式。
 
 ## 环境要求
 
@@ -199,6 +199,29 @@ q.fsdp_prequantize_fqns = None
 
 分片组大小为 1（如 `EFSDP=1`）时没有跨 rank 的参数通信。pre hook 返回高精度张量，命中预量化的权重在 post hook 中按指定格式量化，不走多卡回退判断。
 
+### BERT W8A8-int QAT
+
+BERT 通过 `BERT_QUANTIZED_TRAINING=1` 和 `BERT_QUANTIZATION_RECIPE=W8A8_INT` 启用 W8A8-int QAT。Base SQuAD v1 固定入口默认使用仓内示例数据，训练 14598 步。下面的命令用 `BERT_STEPS` 缩短为 100 步。各 Base 入口的默认步数见 [BERT 微调示例](../../examples/bert/readme.md)。
+
+```bash
+mkdir -p outputs
+run_dir="$(mktemp -d ./outputs/bert_w8a8_smoke.XXXXXX)"
+BERT_STEPS=100 BERT_OUTPUT_DIR="$run_dir" bash examples/bert/bert_base_squad_v1_w8a8.sh
+```
+
+该 recipe 只匹配每个 Encoder 层的 FFN 升维投影 `intermediate.dense` 和降维投影 `output.dense`。激活按 token、权重按输出通道分别调用一次 `npu_dynamic_quant`，将返回的 INT8 编码和缩放系数直接传给 `npu_quant_matmul`。
+
+BERT recipe 默认使用 `BERT_TRAINING_DTYPE=float32`、`BERT_MIXED_PRECISION_PARAM=bfloat16` 和 `mixed_precision_reduce=float32`。参数和优化器主状态保持 FP32，FSDP2 前向参数使用 BF16，梯度按 FP32 归约。FFN 量化矩阵乘接收 INT8 激活和权重，输出 BF16。反向保存 INT8 codes 和 scale，先反量化为 BF16，再使用普通矩阵乘计算激活和权重梯度，不执行 INT8 梯度矩阵乘。当前 BERT recipe 配置的是 FSDP2 数据并行路径，未提供 TP、PP、CP 或 EP 并行入口。Base 和 Large 的 BF16、W8A8 recipe 均默认 eager。设置 `BERT_EAGER=0` 可显式编译 Encoder 层。
+
+```bash
+mkdir -p outputs
+run_dir="$(mktemp -d ./outputs/bert_base_squad_v1_w8a8.XXXXXX)"
+HF_ASSETS_PATH=./assets/hf/bert-base-uncased \
+NGPU=4 BERT_STEPS=1000 BERT_WARMUP_STEPS=100 \
+BERT_OUTPUT_DIR="$run_dir" \
+bash examples/bert/bert_base_squad_v1_w8a8.sh
+```
+
 ### MoE 专家低精度通信
 
 专家存在 EFSDP 分片时，也支持 FP8 或 MXFP4 参数通信。该能力主要用于功能支持，不以增加 EFSDP 并行度来获取训练加速为目标。
@@ -282,7 +305,7 @@ W13、W2 预取使用专家的量化格式。`all_block_fp8`、`mix` 使用 Bloc
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enable_quantized_training` | `False` | 低精度训练总开关 |
-| `recipe` | `all_block_fp8` | DeepSeek 选择 `all_mxfp8`、`all_hif8`、`mix` 或 `all_block_fp8`；BERT 使用 `W8A8_INT` |
+| `recipe` | `all_block_fp8` | DeepSeek 选择 `all_mxfp8`、`all_hif8`、`mix` 或 `all_block_fp8`；BERT 选择 `W8A8_INT`，仅作用于 encoder FFN 的两个线性投影 |
 | `enable_mxfp4_qat` | `False` | Routed expert 的 MXFP4 fake quant 约束 |
 | `li_quantization` | `None` | LI Q/K 量化；V4 可选 `fp8`、`mxfp8`、`mxfp4`、`hif8`，V4.1 仅支持 `mxfp4` |
 | `enable_sparse_attention_quantization` | `False` | V4.1 KV source Compressor 与稀疏 attention 混合量化 |

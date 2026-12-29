@@ -18,12 +18,12 @@ from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common import Embedding, LayerNorm, Linear
-from torchtitan.models.common.param_init import skip_param_init
 
-from .pretrained import read_bert_config, validate_architecture
+from .hf_config import hf_forward_settings, read_bert_config, validate_architecture
 from .state_dict_adapter import BertStateDictAdapter
 
-# Google's modeling.py uses the tanh approximation in both the encoder and the MLM transform.
+# Google's original implementation uses the tanh approximation. HF BERT configs
+# can request the exact PyTorch GELU instead.
 _BERT_GELU_APPROXIMATION = "tanh"
 
 
@@ -224,112 +224,37 @@ class BertPooler(Module):
         return torch.tanh(self.dense(hidden_states[:, 0]))
 
 
-class BertPredictionHeadTransform(Module):
-    """The transform used by BERT's masked-token prediction head."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        dense: Linear.Config
-        layer_norm: LayerNorm.Config
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.dense = config.dense.build()
-        self.layer_norm = config.layer_norm.build()
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.layer_norm(F.gelu(self.dense(hidden_states), approximate=_BERT_GELU_APPROXIMATION))
-
-
-class BertLMPredictionHead(Module):
-    """Project encoder states to vocabulary logits for MLM."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        transform: BertPredictionHeadTransform.Config
-        decoder: Linear.Config
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.transform = config.transform.build()
-        self.decoder = config.decoder.build()
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.decoder(self.transform(hidden_states))
-
-
-class BertPreTrainingHeads(Module):
-    """MLM and NSP heads used by the original BERT pre-training objective."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        predictions: BertLMPredictionHead.Config
-        seq_relationship: Linear.Config
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.predictions = config.predictions.build()
-        self.seq_relationship = config.seq_relationship.build()
-
-    def forward(self, sequence_output: torch.Tensor, pooled_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.predictions(sequence_output), self.seq_relationship(pooled_output)
-
-
-def _configure_bert_from_hf(model_config, config, *, pretraining: bool = False) -> dict:
+def _configure_bert_from_hf(model_config, config) -> dict:
     """Apply the shared HF architecture and initialization settings."""
     hf_config = read_bert_config(config.hf_assets_path)
     validate_architecture(model_config, hf_config)
-    checkpoint = config.checkpointer
-    if checkpoint and checkpoint.initial_load_in_hf and checkpoint.initial_load_path:
-        weight_config = read_bert_config(checkpoint.initial_load_path)
-        for key in ("vocab_size", "max_position_embeddings", "type_vocab_size", "pad_token_id"):
-            if hf_config.get(key, 0) != weight_config.get(key, 0):
-                raise ValueError(f"HF tokenizer assets and pretrained weights disagree on {key}")
-        validate_architecture(model_config, weight_config)
-        hf_config = weight_config
-
     embeddings = model_config.bert.embeddings
     embeddings.word_embeddings.num_embeddings = hf_config["vocab_size"]
     embeddings.word_embeddings.padding_idx = hf_config.get("pad_token_id", 0)
     embeddings.position_embeddings.num_embeddings = hf_config["max_position_embeddings"]
     embeddings.token_type_embeddings.num_embeddings = hf_config["type_vocab_size"]
-    hidden_dropout = hf_config.get("hidden_dropout_prob", 0.1)
-    attention_dropout = hf_config.get("attention_probs_dropout_prob", 0.1)
-    classifier_dropout = hf_config.get("classifier_dropout")
-    std = hf_config.get("initializer_range", 0.02)
-    eps = hf_config.get("layer_norm_eps", 1e-12)
-    if (
-        any(not 0 <= p < 1 for p in (hidden_dropout, attention_dropout))
-        or (classifier_dropout is not None and not 0 <= classifier_dropout < 1)
-        or std <= 0
-        or eps <= 0
-    ):
-        raise ValueError("Invalid BERT dropout, initializer_range or layer_norm_eps")
-    embeddings.dropout_prob = hidden_dropout
+    forward = hf_forward_settings(hf_config)
+    std = model_config.initializer_range = hf_config.get("initializer_range", 0.02)
+    embeddings.dropout_prob = forward["hidden_dropout"]
     for _, node, _, _ in model_config.traverse(LayerNorm.Config):
-        node.eps = eps
+        node.eps = forward["layer_norm_eps"]
     weight_init = partial(nn.init.normal_, std=std)
-    if pretraining:
-        weight_init = partial(nn.init.trunc_normal_, std=std, a=-2 * std, b=2 * std)
-        embeddings.word_embeddings.padding_idx = None
     for cls in (Linear.Config, Embedding.Config):
         for _, node, _, _ in model_config.traverse(cls):
             node.param_init = {"weight": weight_init}
             if isinstance(node, Linear.Config) and node.bias:
                 node.param_init["bias"] = nn.init.zeros_  # pyrefly: ignore [bad-typed-dict-key]
-    if not pretraining:
-        embeddings.word_embeddings.param_init = {
-            "weight": partial(_init_word_embeddings, std=std, padding_idx=embeddings.word_embeddings.padding_idx)
-        }
+    embeddings.word_embeddings.param_init = {
+        "weight": partial(_init_word_embeddings, std=std, padding_idx=embeddings.word_embeddings.padding_idx)
+    }
     for layer in model_config.bert.encoder.layer:
-        layer.attention.self_attention.dropout_prob = attention_dropout
-        layer.attention.output.dropout_prob = layer.output.dropout_prob = hidden_dropout
+        layer.intermediate.gelu_approximate = forward["gelu_approximate"]
+        layer.attention.self_attention.dropout_prob = forward["attention_dropout"]
+        layer.attention.output.dropout_prob = layer.output.dropout_prob = forward["hidden_dropout"]
     return hf_config
 
 
 def _validate_bert_training_config(model_config, config) -> None:
-    if not config.dataloader.drop_last:
-        raise ValueError("BERT training requires drop_last=True so every rank has labeled examples")
     max_positions = model_config.bert.embeddings.position_embeddings.num_embeddings
     length = config.training.max_context_length
     if not 3 <= length <= max_positions:
@@ -368,7 +293,8 @@ class BertModel(Module):
         attention_mask: torch.Tensor | None = None,
         token_type_ids: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_pooled_output: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if input_ids.ndim != 2 or not 0 < input_ids.shape[1] <= self.max_position_embeddings:
             raise ValueError("input_ids must have shape [batch, sequence] within max_position_embeddings")
         if attention_mask is None:
@@ -389,7 +315,7 @@ class BertModel(Module):
             hidden_states.dtype
         ).min
         hidden_states = self.encoder(hidden_states, attention_bias)
-        return hidden_states, self.pooler(hidden_states)
+        return hidden_states, self.pooler(hidden_states) if return_pooled_output else None
 
 
 class _BertTaskModel(BaseModel):
@@ -411,46 +337,27 @@ class _BertTaskModel(BaseModel):
         )
 
 
-class BertForSequenceClassification(_BertTaskModel):
+class BertForQuestionAnswering(_BertTaskModel):
+    """BERT extractive question-answering head used by SQuAD."""
+
     state_dict_adapter_cls = BertStateDictAdapter
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseModel.Config):
         bert: BertModel.Config
-        classifier: Linear.Config
-        dropout_prob: float = 0.1
-        truncate_classifier_init: bool = False
+        qa_outputs: Linear.Config
+        initializer_range: float = 0.02
+        # Hugging Face's BertForQuestionAnswering applies no extra dropout
+        # between the encoder and the start/end projection.
+        dropout_prob: float = 0.0
 
         def update_from_config(self, *, config, **kwargs) -> None:
-            hf_config = _configure_bert_from_hf(self, config)
-            embeddings = self.bert.embeddings
-            classifier_dropout = hf_config.get("classifier_dropout")
-            self.dropout_prob = embeddings.dropout_prob if classifier_dropout is None else classifier_dropout
-            if self.truncate_classifier_init:
-                # pyrefly: ignore [unsupported-operation]
-                self.classifier.param_init["weight"] = partial(
-                    nn.init.trunc_normal_,
-                    std=0.02,
-                    a=-0.04,
-                    b=0.04,
-                )
-            self.classifier.out_features = config.dataloader.num_labels
-            if self.classifier.out_features < 2:
-                raise ValueError("BERT classification requires at least two labels")
-            has_sentence_pair = config.dataloader.text_pair_key is not None
-            validator = config.validator
-            if validator is not None:
-                validation_data = validator.dataloader
-                validation_data.label_source_path = config.dataloader.dataset_path
-                if validation_data.num_labels != self.classifier.out_features:
-                    raise ValueError("Training and validation num_labels must match")
-                has_sentence_pair = has_sentence_pair or validation_data.text_pair_key is not None
-            if embeddings.token_type_embeddings.num_embeddings < 2 and has_sentence_pair:
-                raise ValueError("BERT sentence pairs require type_vocab_size >= 2")
+            _configure_bert_from_hf(self, config)
+            self.dropout_prob = 0.0
+            self.qa_outputs.out_features = 2
             _validate_bert_training_config(self, config)
 
         def get_nparams_and_flops(self, model: Module, seq_len: int) -> tuple[int, int]:
-            # Training FLOPs/token: forward GEMMs * 3, including dense bidirectional QK/PV.
             if seq_len <= 0:
                 raise ValueError("seq_len must be positive")
             nparams = sum(param.numel() for param in model.parameters())
@@ -458,13 +365,13 @@ class BertForSequenceClassification(_BertTaskModel):
             ffn_dim = self.bert.encoder.layer[0].intermediate.dense.out_features
             num_layers = len(self.bert.encoder.layer)
             per_token = num_layers * (24 * dim * dim + 12 * dim * ffn_dim + 12 * seq_len * dim)
-            per_token += 6 * (dim * dim + dim * self.classifier.out_features) // seq_len
+            per_token += 6 * dim * self.qa_outputs.out_features
             return nparams, per_token
 
     def __init__(self, config: Config):
         super().__init__()
         self.bert = config.bert.build()
-        self.classifier = config.classifier.build()
+        self.qa_outputs = config.qa_outputs.build()
         self.dropout_prob = config.dropout_prob
 
     def forward(
@@ -474,97 +381,17 @@ class BertForSequenceClassification(_BertTaskModel):
         attention_mask: torch.Tensor | None = None,
         token_type_ids: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        _, pooled = self.bert(
-            input_ids,
-            attention_mask=attention_mask,
-            token_type_ids=token_type_ids,
-            position_ids=position_ids,
-        )
-        return self.classifier(F.dropout(pooled, p=self.dropout_prob, training=self.training))
-
-
-class BertForPreTraining(_BertTaskModel):
-    """BERT encoder with the original masked-LM and NSP objectives."""
-
-    state_dict_adapter_cls = BertStateDictAdapter
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(BaseModel.Config):
-        bert: BertModel.Config
-        cls: BertPreTrainingHeads.Config
-        mlm_projection_slots: int = 0
-
-        def update_from_config(self, *, config, **kwargs) -> None:
-            hf_config = _configure_bert_from_hf(self, config, pretraining=True)
-            self.mlm_projection_slots = getattr(config.dataloader, "mlm_projection_slots", 0)
-            self.cls.predictions.decoder.out_features = hf_config["vocab_size"]
-            # The shared table is initialized by the embedding module.
-            decoder_param_init = self.cls.predictions.decoder.param_init
-            decoder_param_init["weight"] = skip_param_init  # pyrefly: ignore [unsupported-operation]
-            self.cls.seq_relationship.out_features = 2
-            if config.dataloader.text_pair_key is None:
-                raise ValueError("BERT pre-training requires text pairs for the NSP objective")
-            if config.dataloader.mlm_probability <= 0 or config.dataloader.mlm_probability > 1:
-                raise ValueError("BERT mlm_probability must be in (0, 1]")
-            if config.dataloader.mask_replace_probability < 0 or config.dataloader.random_replace_probability < 0:
-                raise ValueError("BERT masking replacement probabilities must be non-negative")
-            if config.dataloader.mask_replace_probability + config.dataloader.random_replace_probability > 1:
-                raise ValueError("BERT masking replacement probabilities must sum to at most one")
-            if self.bert.embeddings.token_type_embeddings.num_embeddings < 2:
-                raise ValueError("BERT pre-training requires type_vocab_size >= 2 for NSP")
-            _validate_bert_training_config(self, config)
-
-        def get_nparams_and_flops(self, model: Module, seq_len: int) -> tuple[int, int]:
-            if seq_len <= 0:
-                raise ValueError("seq_len must be positive")
-            nparams = sum(param.numel() for param in model.parameters())
-            dim = self.bert.embeddings.word_embeddings.embedding_dim
-            ffn_dim = self.bert.encoder.layer[0].intermediate.dense.out_features
-            num_layers = len(self.bert.encoder.layer)
-            vocab_size = self.cls.predictions.decoder.out_features
-            per_token = num_layers * (24 * dim * dim + 12 * dim * ffn_dim + 12 * seq_len * dim)
-            projected = self.mlm_projection_slots or seq_len
-            per_token += 6 * (dim * dim + dim * vocab_size) * projected // seq_len
-            per_token += 6 * (dim * dim + 2 * dim) // seq_len  # Pooler and NSP run once per sequence.
-            return nparams, per_token
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.bert = config.bert.build()
-        self.cls = config.cls.build()
-        # Google BERT uses the input embedding table as the MLM decoder
-        # matrix.  Assigning the existing Parameter preserves one optimizer
-        # update and keeps the two model paths tied during training.
-        self.cls.predictions.decoder.weight = self.bert.embeddings.word_embeddings.weight
-
-    def init_states(self, *, buffer_device: torch.device | None = None) -> None:  # pyrefly: ignore [bad-override]
-        # Materializing a meta model can replace the two parameter references separately.
-        self.cls.predictions.decoder.weight = self.bert.embeddings.word_embeddings.weight
-        super().init_states(buffer_device=buffer_device)  # pyrefly: ignore [bad-argument-type]
-
-    def preprocess_inputs(self, input_dict, **kwargs):
-        tokens, labels, forward_args, extras = super().preprocess_inputs(input_dict, **kwargs)
-        if "masked_lm_positions" in input_dict:
-            forward_args["masked_lm_positions"] = input_dict["masked_lm_positions"]
-        return tokens, labels, forward_args, extras
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        *,
-        attention_mask: torch.Tensor | None = None,
-        token_type_ids: torch.Tensor | None = None,
-        position_ids: torch.Tensor | None = None,
-        masked_lm_positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        sequence_output, pooled_output = self.bert(
+        sequence_output, _ = self.bert(
             input_ids,
             attention_mask=attention_mask,
             token_type_ids=token_type_ids,
             position_ids=position_ids,
+            return_pooled_output=False,
         )
-        if masked_lm_positions is not None:
-            indices = masked_lm_positions.unsqueeze(-1).expand(-1, -1, sequence_output.size(-1))
-            sequence_output = sequence_output.gather(1, indices)
-        return self.cls(sequence_output, pooled_output)
+        logits = self.qa_outputs(F.dropout(sequence_output, p=self.dropout_prob, training=self.training))
+        # FSDP registers a pre-backward hook on model outputs.  Returning a
+        # narrow view of the final projection can make that hook disappear
+        # when a later in-place operation touches the view, so materialize the
+        # two loss inputs as independent tensors.
+        return logits[..., 0].clone(), logits[..., 1].clone()
