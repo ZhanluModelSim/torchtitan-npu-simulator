@@ -7,6 +7,8 @@
 
 import json
 import math
+from collections import Counter
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
@@ -15,9 +17,14 @@ import pytest
 import torch
 from datasets import Dataset
 from PIL import Image
+from torch._dynamo.testing import CompileCounter
+from torchtitan.components.data.types import DatasetBuildContext
 
 import torchtitan_npu.models.deepseek_v4_1.vision.data as vision_data
+from torchtitan_npu.models.common.alignment import compression_alignment
 from torchtitan_npu.models.deepseek_v4_1 import DEEPSEEK_V4_1_SPECIAL_TOKENS
+from torchtitan_npu.models.deepseek_v4_1.flavors import build_model_config
+from torchtitan_npu.models.deepseek_v4_1.indexer import _selection_mask
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41MultimodalModel
 from torchtitan_npu.models.deepseek_v4_1.vision.data import (
     DeepSeekMultiModalTokenizer,
@@ -25,7 +32,10 @@ from torchtitan_npu.models.deepseek_v4_1.vision.data import (
     _process_mm_sample_deepseek,
     vision_dataloader_config,
 )
-from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_debugmodel_multimodal
+from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
+    _vision_dataloader_config,
+    deepseek_v4_1_debugmodel_multimodal,
+)
 
 ASSETS = Path(__file__).resolve().parents[3] / "assets"
 
@@ -77,6 +87,125 @@ def test_caption_processing_starts_with_bos_and_supervises_eos():
     assert processed is not None
     assert processed["input_ids"][0].item() == tokenizer.bos_id
     assert processed["labels"][-1].item() == tokenizer.eos_id
+
+
+@pytest.mark.parametrize("budget", [8, 16], ids=["one-context", "two-contexts"])
+def test_caption_attention_reuses_graph_at_context_limit(single_rank_spmd, budget):
+    recipe = deepseek_v4_1_debugmodel_multimodal(hf_assets_path=str(ASSETS / "deepseek_v3"))
+    loader = recipe.dataloader
+    loader.max_num_documents = 1
+    context = DatasetBuildContext(
+        tokenizer=_tokenizer(),
+        max_context_length=8,
+        num_tokens_per_microbatch=budget,
+        max_num_documents=loader.max_num_documents,
+        read_options=loader.read_options,
+    )
+    collate = loader.collator.build(context=context)
+    with torch.device("meta"):
+        model = recipe.model.build()
+    attention = recipe.model.layers[2].attention.inner_attention
+    core = attention.build().eval()
+    generator = torch.Generator().manual_seed(41)
+    q = torch.randn(budget, 2, 8, generator=generator)
+    keys = torch.randn(budget, 8, generator=generator)
+    pool = torch.randn(budget // 2, 8, generator=generator)
+    sink = torch.randn(2, generator=generator)
+    counter = CompileCounter()
+    compiled = torch.compile(core, backend=counter, fullgraph=True, dynamic=False)
+    try:
+        for length in (6, 8, 6):
+            tokens = torch.arange(length)
+            batch = collate([{"input_ids": tokens, "labels": tokens, "positions": tokens}])
+            _, _, kwargs, _ = model.preprocess_inputs(
+                batch.as_input_dict(),
+                parallelism_context=single_rank_spmd,
+                parallelism=recipe.parallelism,
+                max_num_documents=loader.max_num_documents,
+                max_context_length=context.max_context_length,
+                global_routing_token_counts=batch.routing_token_counts,
+            )
+            frame = kwargs["attention_metadata"][attention.attention_metadata_key]
+            expected = [length, 8 - length] if budget == 8 else [length, 8, 8 - length]
+            assert frame.q.seqused.tolist() == expected
+            assert frame.cmp_k.seqused.tolist() == [n // 2 for n in expected]
+            _, newest, valid, origin = _selection_mask(
+                frame.cu_seq_q, frame.cu_seq_k, num_tokens=budget, num_cmp=len(pool), compress_ratio=2
+            )
+            indices = (newest - origin).masked_fill(~valid, -1)
+            actual = compiled(q, keys, sink, frame, cmp_k=pool, topk_indices=indices)
+            torch.testing.assert_close(actual, core(q, keys, sink, frame, cmp_k=pool, topk_indices=indices))
+        assert counter.frame_count == 1
+    finally:
+        torch._dynamo.reset()
+
+
+def test_caption_loader_limits_documents_per_packed_row_without_dropping_samples():
+    tokenizer = _tokenizer()
+    model = build_model_config("deepseek_v4_1_debugmodel")
+    attention = model.layers[2].attention.inner_attention
+
+    def check_rows(bins, limit):
+        # Leave room for more than two documents so the cap, not the token budget, binds.
+        loader = _vision_dataloader_config(
+            dataset_path=str(ASSETS / "cc12m_test"),
+            num_packing_bins=bins,
+            per_doc_alignment=compression_alignment(model.compress_ratios),
+            max_num_documents=limit,
+            shuffle=False,
+            repeat=False,
+        ).build(
+            tokenizer=tokenizer,
+            dp_rank=0,
+            dp_world_size=1,
+            max_context_length=512,
+            num_tokens_per_microbatch=2048,
+        )
+        try:
+            counts = []
+            documents = Counter()
+            for batch in loader:
+                starts = batch.positions == 0
+                offsets = [*starts.nonzero(as_tuple=True)[0].tolist(), batch.input.numel()]
+                count = int((starts & ~batch.padding_mask).sum())
+                counts.append(count)
+                # CC12M has one image per caption. Keep the image paired with its
+                # tokens and labels even when FirstFit reorders whole documents.
+                grids = batch.model_kwargs["grid_thw"]
+                images = batch.model_kwargs["pixel_values"].split(grids.prod(-1).tolist())
+                assert len(images) == count
+                for i, image in enumerate(images):
+                    doc = slice(offsets[i], offsets[i + 1])
+                    valid = ~batch.padding_mask[doc]
+                    tokens = tuple(batch.input[doc][valid].tolist())
+                    labels = tuple(batch.labels[doc][valid].tolist())
+                    pixels = sha256(image.contiguous().numpy()).digest()
+                    documents[tokens, labels, tuple(grids[i].tolist()), pixels] += 1
+                if limit is None:
+                    continue
+                metadata = attention.build_attention_metadata(
+                    batch.positions,
+                    padding_mask=batch.padding_mask,
+                    max_num_documents=loader.max_num_documents,
+                    max_context_length=512,
+                )
+                # Two real documents, four possible padding segments and the end offset.
+                assert metadata.cu_seq_q.tolist() == offsets + [2048] * (7 - len(offsets))
+            return counts, documents
+        finally:
+            loader.close()
+
+    _, expected = check_rows(0, None)
+    unlimited, uncapped_docs = check_rows(8, None)
+    capped, capped_docs = check_rows(8, 2)
+    assert max(unlimited) > 2
+    assert min(capped) >= 1 and max(capped) == 2
+    assert capped_docs == uncapped_docs == expected
+
+
+def test_caption_loader_rejects_nonpositive_document_capacity():
+    with pytest.raises(ValueError, match="max_num_documents must be positive"):
+        vision_dataloader_config(num_packing_bins=8, max_num_documents=0)
 
 
 class _EmbedProbe(torch.nn.Module):

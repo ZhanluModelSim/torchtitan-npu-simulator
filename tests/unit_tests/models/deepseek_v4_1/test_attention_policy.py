@@ -6,6 +6,7 @@
 import pytest
 import torch
 
+from torchtitan_npu.models.deepseek_v4_1.attention import Attention
 from torchtitan_npu.models.deepseek_v4_1.flavors import (
     V41_CANDIDATE_SOURCE_LAYER,
     V41_FULL_COMPRESS_RATIOS,
@@ -13,7 +14,6 @@ from torchtitan_npu.models.deepseek_v4_1.flavors import (
     V41_KV_SOURCE_LAYERS,
     build_model_config,
 )
-from torchtitan_npu.models.deepseek_v4_1.attention import Attention
 from torchtitan_npu.models.deepseek_v4_1.indexer import (
     FULL,
     REINDEX,
@@ -71,6 +71,147 @@ def test_index_selection_mask_is_document_isolated_and_causal() -> None:
         rtol=0,
         atol=0,
     )
+
+
+def test_fixed_capacity_attention_metadata_keeps_one_shape_for_varying_document_counts() -> None:
+    """Packing document counts must not change attention metadata shapes.
+
+    ``max_num_documents`` reserves a fixed number of document slots; unused
+    slots become zero-length trailing segments instead of shrinking the tensors.
+    """
+    config = build_model_config("deepseek_v4_1_debugmodel_text")
+    attention = config.layers[2].attention.inner_attention  # compress_ratio = 2
+
+    def metadata_for(doc_lengths):
+        total = 16
+        real_tokens = sum(doc_lengths)
+        tail = total - real_tokens
+        parts = [torch.arange(length) for length in doc_lengths]
+        if tail:
+            parts.append(torch.arange(tail))
+        positions = torch.cat(parts)
+        padding_mask = torch.zeros(total, dtype=torch.bool)
+        padding_mask[real_tokens:] = True
+        return attention.build_attention_metadata(
+            positions,
+            padding_mask=padding_mask,
+            max_num_documents=4,
+            max_context_length=8,
+        )
+
+    two_docs = metadata_for([4, 4])
+    three_docs = metadata_for([4, 4, 4])
+
+    # 4 real-document slots + ceil(16 / 8) = 2 padding slots -> 6 segments.
+    for metadata in (two_docs, three_docs):
+        assert metadata.cu_seq_q.shape == (7,)
+        assert metadata.q.seqused.shape == metadata.swa_k.seqused.shape == (6,)
+        assert metadata.cu_seq_k.shape == (7,)
+        assert metadata.cmp_k is not None
+        assert metadata.cmp_k.cu_seqlens.shape == (7,)
+        assert metadata.cmp_k.seqused.shape == metadata.cmp_k.residual.shape == (6,)
+        assert metadata.q.seqused[-1].item() == 0
+        assert metadata.cmp_k.seqused[-1].item() == 0
+        assert not metadata.cmp_k.residual.any().item()
+
+    torch.testing.assert_close(two_docs.cu_seq_q, torch.tensor([0, 4, 8, 16, 16, 16, 16], dtype=torch.int32))
+    torch.testing.assert_close(three_docs.cu_seq_q, torch.tensor([0, 4, 8, 12, 16, 16, 16], dtype=torch.int32))
+    torch.testing.assert_close(two_docs.q.seqused, torch.tensor([4, 4, 8, 0, 0, 0], dtype=torch.int32))
+    torch.testing.assert_close(three_docs.q.seqused, torch.tensor([4, 4, 4, 4, 0, 0], dtype=torch.int32))
+    torch.testing.assert_close(two_docs.cu_seq_k, two_docs.cu_seq_q // 2, rtol=0, atol=0)
+    torch.testing.assert_close(three_docs.cu_seq_k, three_docs.cu_seq_q // 2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "doc_length", "expected_bounds"),
+    [
+        (4096, 4094, [0, 4094, 4096]),
+        (4096, 4096, [0, 4096, 4096]),
+        (8192, 4094, [0, 4094, 8190, 8192]),
+        (8192, 4095, [0, 4096, 8192, 8192]),
+        (8192, 4096, [0, 4096, 8192, 8192]),
+    ],
+    ids=["moonep-padded", "moonep-full", "fp8-padded", "fp8-aligned", "fp8-full"],
+)
+def test_single_document_metadata_keeps_fixed_capacity_at_context_limit(
+    num_tokens, doc_length, expected_bounds
+) -> None:
+    """The last padding segment disappears when the aligned caption fills one context."""
+    config = build_model_config("deepseek_v4_1_debugmodel_text")
+    attention = config.layers[2].attention.inner_attention  # compress_ratio = 2
+    # Alignment padding stays inside the document. Only the row tail resets positions.
+    aligned_length = doc_length + doc_length % 2
+    positions = torch.cat((torch.arange(aligned_length), torch.arange(num_tokens - aligned_length) % 4096))
+    metadata = attention.build_attention_metadata(
+        positions,
+        padding_mask=torch.arange(num_tokens) >= doc_length,
+        max_num_documents=1,
+        max_context_length=4096,
+    )
+
+    bounds = torch.tensor(expected_bounds, dtype=torch.int32)
+    torch.testing.assert_close(metadata.cu_seq_q, bounds)
+    torch.testing.assert_close(metadata.q.seqused, bounds.diff())
+    torch.testing.assert_close(metadata.cu_seq_k, bounds // 2)
+    assert metadata.cmp_k is not None
+    torch.testing.assert_close(metadata.cmp_k.seqused, bounds.diff() // 2)
+    assert not metadata.cmp_k.residual.any().item()
+
+
+@pytest.mark.parametrize("ratio", [0, 1, 2], ids=["window", "ratio-1", "ratio-2"])
+def test_fixed_capacity_empty_segments_preserve_attention_and_gradients(ratio) -> None:
+    """Two four-token documents fill the row. The fixed layout adds three empty segments."""
+    config = build_model_config("deepseek_v4_1_debugmodel_text")
+    attention = config.layers[config.compress_ratios.index(ratio)].attention.inner_attention
+    core = attention.build().eval()
+    positions = torch.arange(4).repeat(2)
+    generator = torch.Generator().manual_seed(41)
+    q = torch.randn(8, 2, 8, generator=generator, requires_grad=True)
+    keys = torch.randn(8, 8, generator=generator, requires_grad=True)
+    sink = torch.randn(2, generator=generator, requires_grad=True)
+    grad = torch.randn(q.shape, generator=generator)
+    pool = torch.randn(8 // ratio, 8, generator=generator, requires_grad=True) if ratio else None
+    inputs = (q, keys, sink) if pool is None else (q, keys, sink, pool)
+
+    # Compute each query independently from its own causal prefix and newest complete group.
+    rows = []
+    for token in range(8):
+        start = token // 4 * 4
+        kv = keys[slice(start, token + 1)]
+        if pool is not None and token + 1 - start >= ratio:
+            end = (token + 1) // ratio
+            kv = torch.cat((kv, pool[slice(end - 1, end)]))
+        scores = (q[token] @ kv.T) * attention.softmax_scale
+        weights = torch.cat((scores, sink[:, None]), dim=-1).softmax(dim=-1)
+        rows.append(weights[:, :-1] @ kv)
+    expected = torch.stack(rows)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+
+    for limit in (None, 4):
+        metadata = attention.build_attention_metadata(
+            positions, padding_mask=torch.zeros(8, dtype=torch.bool), max_num_documents=limit, max_context_length=8
+        )
+        assert metadata.q.seqused.tolist() == ([4, 4] if limit is None else [4, 4, 0, 0, 0])
+        indices = None
+        if pool is not None:
+            _, newest, valid, origin = _selection_mask(
+                metadata.cu_seq_q, metadata.cu_seq_k, num_tokens=8, num_cmp=len(pool), compress_ratio=ratio
+            )
+            indices = (newest - origin).masked_fill(~valid, -1)
+        actual = core(q, keys, sink, metadata, cmp_k=pool, topk_indices=indices)
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad), expected_grads)
+
+
+def test_fixed_capacity_rejects_excess_documents_even_with_unused_padding_slots() -> None:
+    attention = build_model_config("deepseek_v4_1_debugmodel_text").layers[2].attention.inner_attention
+    # Three real documents fit in the offset tensor, but the third slot is reserved for padding.
+    positions = torch.tensor([0, 1, 0, 1, 0, 1, 2, 3])
+    with pytest.raises(RuntimeError, match="nonzero"):
+        attention.build_attention_metadata(
+            positions, padding_mask=torch.zeros(8, dtype=torch.bool), max_num_documents=2, max_context_length=8
+        )
 
 
 def test_student_logits_rescore_a_document_local_selection() -> None:

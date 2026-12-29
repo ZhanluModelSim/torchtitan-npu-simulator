@@ -381,6 +381,52 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
         assert type(config.model.layers[0].feed_forward.shared_experts.activation_fn) is AscSwiGLU.Config
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("variant", "microbatch_tokens"),
+    [
+        ("block_fp8_compile", 8192),
+        ("bf16_moonep_compile", 4096),
+        ("block_fp8_compile_hmc_megamoe", 8192),
+        ("block_fp8_compile_no_load_balance", 8192),
+        ("all_block_fp8_moonep_all_to_all_compile", 8192),
+        ("all_block_fp8_moonep_no_all_to_all_compile", 8192),
+    ],
+    ids=["fp8", "moonep", "fp8-hmc-megamoe", "fp8-learned-routing", "fp8-moonep-mxfp8", "fp8-moonep-bf16"],
+)
+def test_compiled_multimodal_recipes_set_fixed_document_capacity(example_environment, variant, microbatch_tokens):
+    from torchtitan.components.data import GrainDataLoader
+
+    from torchtitan_npu.models.deepseek_v4_1.vision.data import DeepSeekVisionProcessor
+
+    example_environment.setenv("HCCL_ALGO", "")
+    name = f"deepseek_v4_1_flash_40layers_24experts_multimodal_{variant}"
+    config = ConfigLoader().load(["--module", _EAGER_MODULE, "--config", name])
+
+    assert config.model.block_compile is not None
+    assert config.training.max_context_length == 4096
+    assert config.training.num_tokens_per_microbatch_per_dp_rank == microbatch_tokens
+    assert isinstance(config.dataloader, GrainDataLoader.Config)
+    assert isinstance(config.dataloader.dataset.processor, DeepSeekVisionProcessor.Config)
+    assert config.dataloader.dataset.processor.per_doc_alignment == 2
+    assert config.dataloader.max_num_documents == 1
+
+
+@pytest.mark.cpu
+def test_a5_multimodal_compile_keeps_capacity_after_dataset_override(example_environment):
+    example_environment.delenv("DSV41_HF_ASSETS_PATH", raising=False)
+    example_environment.setenv("HCCL_ALGO", "")
+    example_environment.setenv("DATASET_PATH", "custom/cc12m")
+    config = ConfigLoader().load(
+        ["--module", "tests.integration_tests.training_cases.recipes", "--config", "dsv41_flash_a5_8p_cp1_ep8_compile"]
+    )
+
+    assert config.compile.model.backend == "inductor"
+    assert config.dataloader.dataset.source.path == "custom/cc12m"
+    assert config.dataloader.dataset.processor.per_doc_alignment == 2
+    assert config.dataloader.max_num_documents == 1
+
+
 def test_graph_recipe_preserves_base_extension_configuration(example_environment, monkeypatch):
     from torchtitan_npu_recipes.graph_trainer import deepseek_v4_1 as recipes
 

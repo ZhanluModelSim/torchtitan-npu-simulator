@@ -171,4 +171,6 @@ def dsv41_text_a5_8p_cp2_ep8_eager():
 
 
 def dsv41_flash_a5_8p_cp1_ep8_compile():
-    return _compile(_a5_v41_multimodal(deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8))
+    config = _a5_v41_multimodal(deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8)
+    config.dataloader.max_num_documents = 1
+    return _compile(config)

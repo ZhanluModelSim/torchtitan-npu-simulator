@@ -101,14 +101,20 @@ class CompressedSparseInnerAttention2(InnerAttention):
             """The packed row and this geometry's pool grid, built once per microbatch (#4897).
 
             Upstream's ``create_varlen_metadata_for_document`` supplies the row's boundaries --
-            the "a document starts where ``positions`` resets to 0" convention, with the
-            padding-aware and fixed-shape modes this stack does not use yet -- and this backend
-            adds the key grid its own ratio implies, so the core never divides a boundary set it
-            was handed.  A fused port starts from the same two grids and adds the frames and the
-            records only it reads.
+            the "a document starts where ``positions`` resets to 0" convention -- and honors the
+            padding-aware fixed-capacity mode when ``max_num_documents`` and
+            ``max_context_length`` are set.  With fixed capacity, unused document slots are
+            emitted as zero-length trailing segments so every metadata tensor keeps one static
+            shape under ``torch.compile(dynamic=False)``.  This backend adds the key grid its own
+            ratio implies, so the core never divides a boundary set it was handed.  A fused port
+            starts from the same two grids and adds the frames and the records only it reads.
             """
-            del padding_mask, max_num_documents, max_context_length
-            bounds = create_varlen_metadata_for_document(positions).cu_seq_q
+            bounds = create_varlen_metadata_for_document(
+                positions,
+                padding_mask=padding_mask,
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+            ).cu_seq_q
             pooled = bounds if self.compress_ratio <= 1 else (bounds // self.compress_ratio).to(torch.int32)
             q, swa_k, cmp_k = build_v41_frames(bounds, pooled, self.compress_ratio)
             return DeepSeekV41Metadata(

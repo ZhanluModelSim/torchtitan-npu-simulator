@@ -226,6 +226,7 @@ def _vision_dataloader_config(
     dataset_path: str | None = None,
     num_packing_bins: int = 0,
     per_doc_alignment: int = 1,
+    max_num_documents: int | None = None,
     seed: int = 42,
     shuffle: bool = True,
     repeat: bool = True,
@@ -242,6 +243,7 @@ def _vision_dataloader_config(
         dataset_path=dataset_path,
         num_packing_bins=num_packing_bins,
         per_doc_alignment=per_doc_alignment,
+        max_num_documents=max_num_documents,
         seed=seed,
         shuffle=shuffle,
         repeat=repeat,
@@ -615,6 +617,8 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep_compile() -> T
     config = deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep()
     assert isinstance(config.model, DeepSeekV41Model.Config)
     config.model.block_compile = ModelCompileConfig()
+    # Keep a padding slot even when the caption fills the entire context.
+    config.dataloader.max_num_documents = 1
     config.training.steps = 10
     config.optim.lr_scheduler.warmup_steps = 2
     return config
@@ -712,6 +716,8 @@ def _configure_a5_block_fp8_compile(
 ) -> TrainerEx.Config:
     assert isinstance(config.model, DeepSeekV41Model.Config)
     config.model.block_compile = ModelCompileConfig()
+    # Each unpacked row has one caption document. Padding segments have separate slots.
+    config.dataloader.max_num_documents = 1
     config.activation_remat = ActivationRematConfig(save_regions=list(save_regions))
     config.training.enable_activation_offload = True
     config.training.activation_offload_block_input = True

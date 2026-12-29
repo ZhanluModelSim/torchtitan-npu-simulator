@@ -18,6 +18,7 @@ import logging
 import math
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import partial
 from glob import escape
 from pathlib import Path
 from typing import Any, cast
@@ -33,6 +34,8 @@ from torchtitan.components.data.multimodal.mm_datasets import (
     MM_DATASETS,
     MMSamplePackingConfig,
     _filter_overlong_sample,
+    _mm_sample_to_packing_input,
+    _packing_output_to_mm_sample,
     _tokenize_mm_text,
 )
 from torchtitan.components.data.multimodal.utils.image import _decode_image
@@ -472,7 +475,12 @@ class DeepSeekMMSamplePackingConfig(MMSamplePackingConfig):
     """Pack whole documents and retain the alignment-pad mask inside packed rows."""
 
     def build(self, *, context, dataset_iteration_policy):
-        dataset = MMSamplePackingConfig.build(self, context=context, dataset_iteration_policy=dataset_iteration_policy)
+        if context.max_num_documents is None:
+            dataset = MMSamplePackingConfig.build(
+                self, context=context, dataset_iteration_policy=dataset_iteration_policy
+            )
+        else:
+            dataset = self._build_capped_dataset(context, dataset_iteration_policy)
         pad_id = context.tokenizer.pad_id
         return dataset.map(
             lambda sample: {
@@ -480,6 +488,27 @@ class DeepSeekMMSamplePackingConfig(MMSamplePackingConfig):
                 "padding_mask": sample["padding_mask"] | (sample["input_ids"] == pad_id),
             }
         )
+
+    def _build_capped_dataset(self, context, dataset_iteration_policy):
+        # TODO: Remove this method and use MMSamplePackingConfig.build for both paths once
+        # the pinned TorchTitan includes https://github.com/pytorch/torchtitan/pull/6426.
+        # In 0.4.0 only the text packer forwards the document limit to Grain.
+        dataset = self.dataset.build(context=context, dataset_iteration_policy=dataset_iteration_policy)
+        dataset = dataset.filter(lambda sample: len(sample["input_ids"]) <= context.max_context_length)
+        dataset = dataset.map(_mm_sample_to_packing_input)
+        if isinstance(dataset, grain.MapDataset):
+            dataset = dataset.to_iter_dataset(read_options=context.read_options)
+        packed = grain.experimental.FirstFitPackIterDataset(
+            dataset,
+            length_struct=dict.fromkeys(("input_ids", "labels", "positions"), context.num_tokens_per_microbatch),
+            padding_struct={"input_ids": context.tokenizer.pad_id, "labels": IGNORE_INDEX, "positions": 0},
+            num_packing_bins=self.num_packing_bins,
+            meta_features=("labels", "positions", "pixel_values", "pixel_values_videos", "waveforms"),
+            seed=dataset_iteration_policy.seed,
+            shuffle_bins=dataset_iteration_policy.shuffle,
+            max_sequences_per_bin=context.max_num_documents,
+        )
+        return packed.map(partial(_packing_output_to_mm_sample, max_context_length=context.max_context_length))
 
 
 class DeepSeekVisionProcessor(SampleProcessor):
@@ -650,6 +679,7 @@ def vision_dataloader_config(
     dataset_path: str | None = None,
     num_packing_bins: int = 0,
     per_doc_alignment: int = 1,
+    max_num_documents: int | None = None,
     seed: int = 42,
     shuffle: bool = True,
     repeat: bool = True,
@@ -665,7 +695,13 @@ def vision_dataloader_config(
       are rejected because PyArrow JSON corrupts leading nulls in ``images``.
 
     Set ``num_packing_bins > 0`` to enable FirstFit online packing while
-    preserving ``per_doc_alignment`` padding masks.
+    preserving ``per_doc_alignment`` padding masks. ``max_num_documents`` bounds
+    real documents per microbatch for both packing and attention metadata.
+    Padding segments use separate metadata slots. The document cap does not
+    align compression groups. When building a loader outside a recipe, pass
+    ``per_doc_alignment=compression_alignment(model.compress_ratios)`` (2 for
+    V4.1 Flash). With document CP, use ``document_alignment(model.compress_ratios,
+    parallelism)`` so each shard contains whole compression groups.
     """
     if dataset not in ("cc12m", "cc12m-test", "obelics"):
         raise ValueError("V4.1 multimodal CPT requires cc12m, cc12m-test, or obelics")
@@ -702,6 +738,7 @@ def vision_dataloader_config(
             spatial_merge_size=1,
             patch_order="raster",
         ),
+        max_num_documents=max_num_documents,
         seed=seed,
         shuffle=shuffle,
         repeat=repeat,
