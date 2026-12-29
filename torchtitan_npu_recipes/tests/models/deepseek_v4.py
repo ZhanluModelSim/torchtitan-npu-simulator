@@ -299,6 +299,24 @@ def deepseek_v4_flash_43layers_16experts_block_fp8_compile(
     return config
 
 
+def deepseek_v4_flash_43layers_16experts_eager_block_fp8_hmc_megamoe(
+    *,
+    seq_len: int = 4096,
+    hf_assets_path: str | None = None,
+    data_files: str = "tests/assets/c4_test/data.json",
+) -> TrainerEx.Config:
+    """Use A5 block FP8 with Block FP8 routed experts."""
+    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
+        seq_len=seq_len,
+        hf_assets_path=hf_assets_path or os.environ.get("HF_ASSETS_PATH") or "tests/assets/deepseek_v3",
+        data_files=data_files,
+    )
+    config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc_deepep")
+    config.override.imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
+    config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.block_fp8")
+    return config
+
+
 def deepseek_v4_flash_43layers_16experts_eager_fp8_qat(
     *,
     num_mtp_layers: int = 0,

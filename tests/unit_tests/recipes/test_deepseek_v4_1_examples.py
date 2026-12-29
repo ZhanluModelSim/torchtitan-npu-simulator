@@ -279,6 +279,39 @@ def test_a5_hmc_megamoe_recipes_only_replace_routed_experts(example_environment,
 
 
 @pytest.mark.cpu
+def test_multimodal_block_fp8_hmc_preserves_a5_recipe(example_environment):
+    pytest.importorskip("torchao")
+    pytest.importorskip("torchao_npu")
+    from torchtitan.config import apply_overrides
+
+    from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
+    from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+    from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
+
+    example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+    example_environment.setattr("torchtitan_npu.override.deepseek_v4_1.mhc._require_premix_operator", lambda: None)
+    name = "deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8"
+    base = ConfigLoader().load(["--module", _EAGER_MODULE, "--config", name])
+    cfg = ConfigLoader().load(["--module", _EAGER_MODULE, "--config", f"{name}_hmc_megamoe"])
+    quant = cfg.extension.quantization
+    assert quant.enable_quantized_training and quant.recipe == "all_block_fp8"
+    assert quant == base.extension.quantization
+    assert cfg.training == base.training
+    assert cfg.parallelism == base.parallelism
+    assert cfg.parallelism.expert_parallel_degree == 8
+    assert "torchtitan_npu.override.common.token_dispatcher.asc_deepep" in base.override.imports
+    assert not any("token_dispatcher" in entry for entry in cfg.override.imports)
+    cfg.model = apply_quantization_converter(cfg.model, quant, override_config=cfg.override)
+    apply_overrides(cfg.override, cfg)
+    assert len(cfg.model.layers) == 40
+    for layer in cfg.model.layers:
+        moe = layer.feed_forward
+        assert isinstance(moe.routed_experts, MegaMoeRoutedExperts.Config)
+        assert moe.routed_experts.precision == "block_fp8" and not moe.routed_experts.use_fx
+        assert isinstance(moe.shared_experts.activation_fn, AscSwiGLU.Config)
+
+
+@pytest.mark.cpu
 def test_long_context_recipe_uses_document_cp_and_full_recomputation():
     from torchtitan.distributed.activation_remat import FullActivationRematConfig
     from torchtitan.models.common.attention.cp_attention import CPInnerAttention

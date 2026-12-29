@@ -66,6 +66,7 @@ ignore-missing-imports = [
     "cann_ops_transformer",
     "cann_ops_transformer.*",
     "hyper_multicore",
+    "hyper_multicore.*",
     "tile_kernels",
     "tile_kernels.*",
 ]

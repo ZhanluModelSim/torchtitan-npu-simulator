@@ -6,6 +6,7 @@
 """DeepSeek-V4.1 training recipes and shared configuration helpers."""
 
 import os
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -541,13 +542,20 @@ def deepseek_v4_1_flash_40layers_16experts_text_mega_moe() -> TrainerEx.Config:
     return config
 
 
-def _with_hmc_megamoe(config: TrainerEx.Config, *, variant: Literal["bf16", "bf16_graph"] = "bf16") -> TrainerEx.Config:
+def _with_hmc_megamoe(
+    config: TrainerEx.Config,
+    *,
+    variant: Literal["bf16", "bf16_graph", "block_fp8", "block_fp8_graph"] = "bf16",
+    override_kwargs: dict[str, object] | None = None,
+) -> TrainerEx.Config:
     replaced_overrides = (
         "torchtitan_npu.override.common.token_dispatcher.asc",
         "torchtitan_npu.override.common.swiglu_group.asc",
     )
     config.override.imports = [entry for entry in config.override.imports if entry not in replaced_overrides]
-    config.override.imports.append(f"torchtitan_npu.override.common.hmc_megamoe.{variant}")
+    target = f"torchtitan_npu.override.common.hmc_megamoe.{variant}"
+    entry: OverrideImport = (target, override_kwargs) if override_kwargs else target
+    config.override.imports.append(entry)
     return config
 
 
@@ -638,9 +646,8 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_a5_hmc_megamoe() -> T
     return _with_hmc_megamoe(_flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher="asc"))
 
 
-def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.Config:
-    """Build the 8-rank multimodal case with the A5 block-FP8 policy."""
-    config = deepseek_v4_1_flash_40layers_24experts_multimodal_bf16()
+def _multimodal_block_fp8_a5(*, dispatcher: Literal["asc", "asc_deepep"]) -> TrainerEx.Config:
+    config = _flash_40layers_24experts_bf16_a5(multimodal=True, dispatcher=dispatcher)
     config.training.num_tokens_per_train_step = 64 * config.training.max_context_length
     quantization = config.extension.quantization
     quantization.enable_quantized_training = True
@@ -651,6 +658,16 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.C
     if not os.environ.get("HCCL_ALGO"):
         os.environ["HCCL_ALGO"] = "allgather:sole{level0=meshconcur}"
     return config
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.Config:
+    """Build the 8-rank multimodal case with the A5 block-FP8 policy."""
+    return _multimodal_block_fp8_a5(dispatcher="asc_deepep")
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_hmc_megamoe() -> TrainerEx.Config:
+    """Use HMC in place of DeepEP and the routed grouped linears."""
+    return _with_hmc_megamoe(_multimodal_block_fp8_a5(dispatcher="asc"), variant="block_fp8")
 
 
 # High-ROI light projections + shared experts + 8-layer indexer retained on HBM across all 40
@@ -667,10 +684,10 @@ _A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS = (
 )
 
 
-def _a5_block_fp8_round_robin() -> TrainerEx.Config:
+def _a5_block_fp8_round_robin(*, dispatcher: Literal["asc", "asc_deepep"] = "asc_deepep") -> TrainerEx.Config:
     from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
 
-    config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8()
+    config = _multimodal_block_fp8_a5(dispatcher=dispatcher)
     model = config.model
     assert isinstance(model, DeepSeekV41Model.Config)
     tokens = 2 * config.training.max_context_length
@@ -683,21 +700,48 @@ def _a5_block_fp8_round_robin() -> TrainerEx.Config:
         moe = layer.feed_forward
         # For MoE load balance
         moe.router = derive(moe.router, RoundRobinDeepSeekV41Router.Config)
-        moe.routed_experts.token_dispatcher.num_max_tokens_per_rank = tokens
+        if hasattr(moe.routed_experts.token_dispatcher, "num_max_tokens_per_rank"):
+            moe.routed_experts.token_dispatcher.num_max_tokens_per_rank = tokens
     return config
 
 
-def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> TrainerEx.Config:
-    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with selective remat and block-input offload."""
-    config = _a5_block_fp8_round_robin()
+def _configure_a5_block_fp8_compile(
+    config: TrainerEx.Config,
+    *,
+    save_regions: Sequence[str] = _A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS,
+) -> TrainerEx.Config:
     assert isinstance(config.model, DeepSeekV41Model.Config)
     config.model.block_compile = ModelCompileConfig()
-    config.activation_remat = ActivationRematConfig(save_regions=list(_A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS))
+    config.activation_remat = ActivationRematConfig(save_regions=list(save_regions))
     config.training.enable_activation_offload = True
     config.training.activation_offload_block_input = True
     config.training.activation_offload_regions = []
     config.training.activation_offload_keep_last_n_blocks = 1
     return config
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> TrainerEx.Config:
+    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with selective remat and block-input offload."""
+    return _configure_a5_block_fp8_compile(_a5_block_fp8_round_robin())
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile_hmc_megamoe() -> TrainerEx.Config:
+    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with HyperMulticore MegaMoE."""
+    # Keep MegaMoE's selective checkpoint (up + route state, ~16 GiB) resident on
+    # HBM in place of the ~19.3 GiB dense save regions, while retaining the base
+    # recipe's block-input CPU offload without adding region-level offload traffic.
+    config = _configure_a5_block_fp8_compile(
+        _a5_block_fp8_round_robin(dispatcher="asc"),
+        save_regions=("*megamoe*",),
+    )
+    return _with_hmc_megamoe(
+        config,
+        variant="block_fp8_graph",
+        override_kwargs={
+            "forward_dispatch_dtype": "mxfp8",
+            "token_reduction": "default",
+        },
+    )
 
 
 def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile_no_load_balance() -> TrainerEx.Config:

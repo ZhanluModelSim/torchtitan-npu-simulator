@@ -154,8 +154,8 @@ def _configure_flash_8p_a5(config: TrainerEx.Config) -> TrainerEx.Config:
     return config
 
 
-def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5() -> TrainerEx.Config:
-    """Build 8-rank Flash graph CPT on A5 with 43 layers, 16 experts and block-FP8; currently deferred."""
+def _flash_8p_a5_block_fp8(*, megamoe: bool) -> TrainerEx.Config:
+    """Share the A5 eight-rank Block FP8 configuration across both routed expert implementations."""
     config = _configure_flash_8p_a5(_flash_8p_config())
     quantization = config.extension.quantization
     quantization.enable_quantized_training = True
@@ -168,12 +168,25 @@ def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5() -> TrainerEx.Config:
         fqns=[".attention.kv_norm", ".attention.compressor.norm"],
         block_size=64,
     )
-    config = _to_graph_config(config)
+    if megamoe:
+        config.override.imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
+        config.override.imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
+        config.override.imports.append("torchtitan_npu.override.common.hmc_megamoe.block_fp8_graph")
+    config = _to_graph_config(config, enable_ep_overlap=not megamoe)
     # The NPU memory-policy registry owns this deferred custom policy.
-    cast(
-        "GraphTrainerCompileConfig", config.compile
-    ).memory_policy = "dsv4-mhc-moe-save"  # pyrefly: ignore [bad-assignment]
+    compile_cfg = cast("GraphTrainerCompileConfig", config.compile)
+    compile_cfg.memory_policy = "dsv4-mhc-moe-save"  # pyrefly: ignore [bad-assignment]
     return config
+
+
+def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5() -> TrainerEx.Config:
+    """Build the A5 eight-rank Block FP8 graph with AllToAll and Auto Overlap."""
+    return _flash_8p_a5_block_fp8(megamoe=False)
+
+
+def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_fp8_hmc_megamoe() -> TrainerEx.Config:
+    """Use Block FP8 MegaMoE in the same graph without external EP scheduling."""
+    return _flash_8p_a5_block_fp8(megamoe=True)
 
 
 def graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_hmc_megamoe(

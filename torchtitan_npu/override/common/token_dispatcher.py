@@ -49,6 +49,7 @@ import torch
 import torch_npu
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.moe.token_dispatcher import BaseEPTokenDispatcher
 
 from torchtitan_npu.extensions.torchtitan.ep_process_group import get_deepep_group
@@ -130,6 +131,10 @@ def configure_dispatchers_for_compile(model: torch.nn.Module, *, eager_all_to_al
         if eager_all_to_all and isinstance(dispatcher, AllToAllTokenDispatcher) and dispatcher.ep_mesh is not None:
             for name in ("dispatch", "combine"):
                 setattr(dispatcher, name, torch.compiler.disable(getattr(dispatcher, name)))
+        if isinstance(dispatcher, MoE):
+            prepare = getattr(dispatcher.routed_experts, "prepare_for_compile", None)
+            if callable(prepare):
+                prepare()
 
 
 class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):

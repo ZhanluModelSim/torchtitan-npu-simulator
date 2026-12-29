@@ -399,3 +399,44 @@ def test_prequantize_policy_groups_enabled_and_disabled_logs(caplog):
     assert len(debug_policy) == len(all_flags)
     assert any("fsdp_prequantize=enabled (whitelist .attention.wq_a)" in msg for msg in debug_policy)
     assert any("fsdp_prequantize=enabled (whitelist .attention.wq_b)" in msg for msg in debug_policy)
+
+
+@pytest.mark.parametrize("hmc", [False, True])
+def test_v4_fp8_routed_expert_quantization(monkeypatch, hmc):
+    from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig
+    from torchtitan.config import apply_overrides
+
+    from torchtitan_npu.override.common.hmc_megamoe import MegaMoeRoutedExperts
+    from torchtitan_npu_recipes.tests.models import deepseek_v4
+
+    monkeypatch.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+    if hmc:
+        config = deepseek_v4.deepseek_v4_flash_43layers_16experts_eager_block_fp8_hmc_megamoe()
+    else:
+        config = deepseek_v4.deepseek_v4_flash_43layers_16experts_eager_fp8()
+    quantization = config.extension.quantization
+    assert quantization.recipe == "all_block_fp8"
+    config.model = apply_quantization_converter(config.model, quantization, override_config=config.override)
+    apply_overrides(config.override, config)
+    for layer in config.model.layers:
+        moe = layer.feed_forward
+        for proj in (layer.attention.wq_a, moe.shared_experts.w2):
+            weight = proj._torchao_npu_config.weight_config
+            assert isinstance(weight, BlockMXQuantizeConfig) and weight.fsdp_prequantize
+        experts = moe.routed_experts
+        if hmc:
+            assert isinstance(experts, MegaMoeRoutedExperts.Config)
+            assert experts.precision == "block_fp8" and not experts.use_fx
+            assert type(experts.w13) is type(experts.w2) is GroupedLinear.Config
+        else:
+            for proj in (experts.w13, experts.w2):
+                assert isinstance(proj._torchao_npu_config.weight_config, BlockMXQuantizeConfig)
+
+
+def test_v4_fp8_hmc_megamoe_rejects_mxfp4_qat():
+    from torchtitan_npu_recipes.tests.models import deepseek_v4
+
+    config = deepseek_v4.deepseek_v4_flash_43layers_16experts_eager_block_fp8_hmc_megamoe()
+    config.extension.quantization.enable_mxfp4_qat = True
+    with pytest.raises(ValueError, match="does not support MXFP4 QAT"):
+        apply_quantization_converter(config.model, config.extension.quantization, override_config=config.override)

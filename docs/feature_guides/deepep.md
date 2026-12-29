@@ -27,7 +27,7 @@ DeepEP 是 MoE 专家并行训练中的 token dispatch/combine 路径。TorchTit
 - **专用 EP 通信域**：`get_deepep_group()` 为 DeepEP 创建独立 HCCL group，并与其他通信域隔离；详见 [EP 通信域分离](ep_process_group.md)。
 - **MXFP8 通信**：`all_to_all_quant_format="mxfp8"` 时，TorchAO-NPU converter 可选择支持 MXFP8 的 CANN DeepEP dispatcher；详见 [低精度训练](low_precision_training.md#moe-专家激活-mxfp8-通信)。
 - **MoonEP 关系**：MoonEP dispatcher 复用 `get_deepep_group()` 创建的 EP 通信域；MoonEP 的 token dispatch/combine 由 CANN MoonEP `Buffer` 自己的实现完成，还提供专家副本规划、权重预取和梯度归并；详见 [MoonEP](moonep.md)。
-- **训练 recipe**：DeepSeek-V4 的 A5 完整配方 `deepseek_v4_flash_cpt_4k_a5`（含 `deepseek_v4_flash_qat_4k_a5`、`deepseek_v4_flash_cpt_1024k_a5` 派生）和 8 卡 A5 调试配方 `deepseek_v4_flash_43layers_16experts_eager_fp8` 选择 DeepEP；DeepSeek-V4.1 的 8 卡 A5 配方 `deepseek_v4_1_flash_40layers_24experts_multimodal_bf16`（及其 `block_fp8`、`block_fp8_compile`、`qat`、`sft` 派生）、`deepseek_v4_1_flash_4layers_24experts_text_a5` 通过 `TokenDispatcherTransform` 选择 DeepEP。A3 的 `deepseek_v4_flash_43layers_16experts_eager_bf16` 和 `deepseek_v4_1_flash_40layers_16experts_text` 等默认走标准 all-to-all dispatcher。
+- **训练 recipe**：DeepSeek-V4 的 A5 完整配方 `deepseek_v4_flash_cpt_4k_a5`（含 `deepseek_v4_flash_qat_4k_a5`、`deepseek_v4_flash_cpt_1024k_a5` 派生）和 8 卡 A5 调试配方 `deepseek_v4_flash_43layers_16experts_eager_fp8` 选择 DeepEP；DeepSeek-V4.1 的 8 卡 A5 配方 `deepseek_v4_1_flash_40layers_24experts_multimodal_bf16`（及其 `block_fp8`、`block_fp8_compile`、`qat`、`sft` 派生，不含改用 MegaMoE 自带 dispatch 的 `*_hmc_megamoe` 派生）、`deepseek_v4_1_flash_4layers_24experts_text_a5` 通过 `TokenDispatcherTransform` 选择 DeepEP。A3 的 `deepseek_v4_flash_43layers_16experts_eager_bf16` 和 `deepseek_v4_1_flash_40layers_16experts_text` 等默认走标准 all-to-all dispatcher。
 
 ## 启用方式
 

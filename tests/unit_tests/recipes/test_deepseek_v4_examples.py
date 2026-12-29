@@ -68,6 +68,7 @@ def test_reduced_dsv4_recipe_surface_contains_only_verified_entries():
         "deepseek_v4_flash_43layers_16experts_block_fp8_compile",
         "deepseek_v4_flash_43layers_16experts_eager_bf16",
         "deepseek_v4_flash_43layers_16experts_eager_bf16_hmc_megamoe",
+        "deepseek_v4_flash_43layers_16experts_eager_block_fp8_hmc_megamoe",
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
         "deepseek_v4_flash_43layers_16experts_eager_fp8_qat",
         "deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5",
@@ -104,6 +105,25 @@ def test_a5_graph_hmc_megamoe_reuses_graph_baseline_configuration(monkeypatch):
 
     apply_overrides(megamoe.override, megamoe)
     assert isinstance(megamoe.model.layers[0].feed_forward.routed_experts, MegaMoeRoutedExperts.Config)
+
+
+def test_a5_graph_block_fp8_hmc_matches_eight_rank_baseline():
+    module = "torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4"
+    name = "graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5"
+    base = _load(name, recipe_module=module)
+    hmc = _load(f"{name}_fp8_hmc_megamoe", recipe_module=module)
+    assert hmc.training == base.training
+    assert hmc.optim == base.optim
+    assert hmc.parallelism == base.parallelism
+    assert hmc.extension.quantization == base.extension.quantization
+    assert hmc.extension.quantization.recipe == "all_block_fp8"
+    assert base.compile.ep_overlap.enabled and not hmc.compile.ep_overlap.enabled
+    assert base.compile.pass_pipeline == hmc.compile.pass_pipeline + "+npu_auto_overlap"
+    assert base.compile.memory_policy == hmc.compile.memory_policy == "dsv4-mhc-moe-save"
+    imports = list(base.override.imports)
+    imports.remove("torchtitan_npu.override.common.token_dispatcher.asc")
+    imports.remove("torchtitan_npu.override.common.swiglu_group.asc")
+    assert hmc.override.imports == [*imports, "torchtitan_npu.override.common.hmc_megamoe.block_fp8_graph"]
 
 
 def test_eager_fp8_recipe_pins_quantization_and_prequantize_whitelist():

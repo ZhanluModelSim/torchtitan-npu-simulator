@@ -24,9 +24,9 @@ from torchtitan_npu.models.deepseek_v4_1.indexer import InnerIndexer as DeepSeek
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from ..filters import _match_fqn_suffix, any_config_filter
-from ..param_swaps import _hif8_param_swap, block_fp8_param_swap, mxfp8_param_swap
+from ..param_swaps import _hif8_param_swap, mxfp8_param_swap
 from ..recipes import FilterSpec, ParamSwapSpec
-from .deepseek_v4 import _DENSE, _PREQUANTIZABLE_DENSE, _ROUTED, _STACKED_GATE_UP, _routed_expert_block_fp8
+from .deepseek_v4 import _DENSE, _PREQUANTIZABLE_DENSE, _ROUTED, _all_block_fp8, _routed_expert_block_fp8
 
 
 def _is_v41_kv_source(config, fqn: str) -> bool:
@@ -89,16 +89,5 @@ DEEPSEEK_V41_RECIPE_MATRIX = {
         ParamSwapSpec(swap_config=mxfp8_param_swap(), filter=filters[V41FilterKeys.DENSE], scope=V41FilterKeys.DENSE),
         _routed_expert_block_fp8(filters, ctx),
     ],
-    "all_block_fp8": lambda filters, ctx: [
-        ParamSwapSpec(
-            swap_config=block_fp8_param_swap(
-                enable_fsdp_prequantize=ctx.enable_fsdp_prequantize,
-                fsdp_prequantize_dtype="fp8",
-            ),
-            filter=filters[V41FilterKeys.DENSE],
-            scope=V41FilterKeys.DENSE,
-            unsupported_prequantize_layouts=(_STACKED_GATE_UP,),
-        ),
-        _routed_expert_block_fp8(filters, ctx),
-    ],
+    "all_block_fp8": _all_block_fp8,
 }

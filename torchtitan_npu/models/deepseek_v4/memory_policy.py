@@ -149,6 +149,12 @@ def _find_w13_save_nodes(
         # Expert FQNs also occur on graph nodes outside the eager chunk bodies.
         if chunk_id is None and root in chunked_roots:
             continue
+        # The opaque forward exports W13 and its route. SAC propagates MUST_SAVE
+        # through the getitem nodes that feed the corresponding backward.
+        block_ops = [node for node in nodes if _op_name(node) == "hyper_multicore::mega_moe_block_fp8_forward"]
+        if block_ops:
+            saves[root].update(block_ops)
+            continue
         candidates = fused_saves.get((root, chunk_id)) or _fallback_w13_nodes(nodes, root)
         if not candidates:
             gemms = [(node.name, _get_module_fqn(node), _op_name(node)) for node in nodes if _op_name(node) in _GEMMS]

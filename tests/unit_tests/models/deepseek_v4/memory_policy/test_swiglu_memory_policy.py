@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import operator
 from types import SimpleNamespace
 
 import pytest
@@ -289,3 +290,26 @@ def test_fused_mhc_moe_save_policy_rejects_missing_activation_match(swiglu_op):
     )
     with pytest.raises(ValueError, match="Cannot identify"):
         MEMORY_POLICY_REGISTRY["dsv4-mhc-moe-save"](gm, config=config)
+
+
+def test_block_fp8_megamoe_saves_forward_state_and_shared_w13(swiglu_op):
+    def block_forward(x):
+        return x
+
+    block_forward._schema = SimpleNamespace(name="hyper_multicore::mega_moe_block_fp8_forward")
+    gm, nodes, _ = _build_graph(swiglu_op)
+    nodes["routed0"][2].target = block_forward
+    fused = nodes["routed0"][2]
+    with gm.graph.inserting_after(fused):
+        state = gm.graph.call_function(operator.getitem, (fused, 1))
+    with gm.graph.inserting_after(state):
+        up = gm.graph.call_function(operator.getitem, (state, 0))
+    config = SimpleNamespace(
+        parallelism=SimpleNamespace(fsdp_reshard_after_forward="always", pipeline_parallel_degree=1)
+    )
+    MEMORY_POLICY_REGISTRY["dsv4-mhc-moe-save"](gm, config=config)
+    assert nodes["routed0"][1].meta["recompute"] == CheckpointPolicy.MUST_RECOMPUTE
+    for node in (fused, state, up):
+        assert node.meta["recompute"] == CheckpointPolicy.MUST_SAVE
+    assert nodes["shared0"][1].meta["recompute"] == CheckpointPolicy.MUST_SAVE
+    assert nodes["routed1"][1].meta["recompute"] == CheckpointPolicy.MUST_SAVE

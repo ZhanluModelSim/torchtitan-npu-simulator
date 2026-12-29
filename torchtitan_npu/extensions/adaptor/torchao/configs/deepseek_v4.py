@@ -113,6 +113,32 @@ def _routed_expert_block_fp8(filters: dict, ctx: RecipeContext) -> ParamSwapSpec
     )
 
 
+def _all_block_fp8(filters: dict, ctx: RecipeContext) -> list[ParamSwapSpec]:
+    dense = ParamSwapSpec(
+        swap_config=block_fp8_param_swap(
+            enable_fsdp_prequantize=ctx.enable_fsdp_prequantize,
+            fsdp_prequantize_dtype="fp8",
+        ),
+        filter=filters[V4FilterKeys.DENSE],
+        scope=V4FilterKeys.DENSE,
+        unsupported_prequantize_layouts=(_STACKED_GATE_UP,),
+    )
+    imports = getattr(ctx.override_config, "imports", ())
+    if any(
+        (entry[0] if isinstance(entry, tuple) else entry)
+        in (
+            "torchtitan_npu.override.common.hmc_megamoe.block_fp8",
+            "torchtitan_npu.override.common.hmc_megamoe.block_fp8_graph",
+        )
+        for entry in imports
+    ):
+        if ctx.enable_mxfp4_qat:
+            raise ValueError("Block FP8 MegaMoE does not support MXFP4 QAT")
+        # The override consumes the local expert weights directly, bypassing GroupedLinear.
+        return [dense]
+    return [dense, _routed_expert_block_fp8(filters, ctx)]
+
+
 DEEPSEEK_V4_RECIPE_MATRIX = {
     "all_mxfp8": lambda filters, ctx: [
         ParamSwapSpec(
@@ -130,16 +156,5 @@ DEEPSEEK_V4_RECIPE_MATRIX = {
         ParamSwapSpec(swap_config=mxfp8_param_swap(), filter=filters[V4FilterKeys.DENSE], scope=V4FilterKeys.DENSE),
         _routed_expert_block_fp8(filters, ctx),
     ],
-    "all_block_fp8": lambda filters, ctx: [
-        ParamSwapSpec(
-            swap_config=block_fp8_param_swap(
-                enable_fsdp_prequantize=ctx.enable_fsdp_prequantize,
-                fsdp_prequantize_dtype="fp8",
-            ),
-            filter=filters[V4FilterKeys.DENSE],
-            scope=V4FilterKeys.DENSE,
-            unsupported_prequantize_layouts=(_STACKED_GATE_UP,),
-        ),
-        _routed_expert_block_fp8(filters, ctx),
-    ],
+    "all_block_fp8": _all_block_fp8,
 }
