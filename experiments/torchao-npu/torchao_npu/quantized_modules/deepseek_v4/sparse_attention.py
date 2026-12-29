@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import torch
 
+    from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata
+
 from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import (
     AscCompressedSparseInnerAttention,
     AscV4Metadata,
@@ -37,6 +39,11 @@ class QuantizedV4SparseAttention(AscCompressedSparseInnerAttention):
     class Config(AscCompressedSparseInnerAttention.Config):
         quant_mode: int
         """The selector's quantization ABI (``quant_mode`` of the CANN operator pair)."""
+
+        def attach_aicpu_records(self, row: DeepSeekV4Metadata) -> AscV4Metadata:
+            """Build rank-local fused records and swap in the quantized selector record."""
+            metadata = AscCompressedSparseInnerAttention.Config.attach_aicpu_records(self, row)
+            return attach_selector_record(metadata, geometry=self.geometry, quant_mode=self.quant_mode)
 
         def build_attention_metadata(
             self,

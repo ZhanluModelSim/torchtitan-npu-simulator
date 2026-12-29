@@ -113,7 +113,12 @@ def test_mhc_pre_override_preserves_tnd_and_follows_hf32(cpu_mhc, mhc_pre_model)
 
         shape, hc_mult, iters, hc_eps, norm_eps, save_aux, kwargs = cpu_mhc.forward_calls[-1]
         assert (shape, hc_mult, iters, hc_eps, norm_eps, save_aux) == (
-            (1, 3, 4, pre.dim), 4, pre.sinkhorn_iters, pre.eps, pre.norm_eps, True,
+            (1, 3, 4, pre.dim),
+            4,
+            pre.sinkhorn_iters,
+            pre.eps,
+            pre.norm_eps,
+            True,
         )
         if cpu_mhc.supports_hf32:
             assert kwargs.get("enable_hf32", True) is allow_hf32
@@ -123,6 +128,29 @@ def test_mhc_pre_override_preserves_tnd_and_follows_hf32(cpu_mhc, mhc_pre_model)
         torch.testing.assert_close(h_post, torch.ones(3, 4))
         torch.testing.assert_close(h_res, torch.arange(16, dtype=torch.float32).reshape(4, 4).expand(3, -1, -1))
     assert len(cpu_mhc.forward_calls) == 2
+
+
+def test_mhc_pre_probes_schema_once_at_construction(cpu_mhc, monkeypatch):
+    probes = []
+    original = ascendc._mhc_pre_sinkhorn_accepts_hf32
+
+    def counting_probe():
+        probes.append(1)
+        return original()
+
+    monkeypatch.setattr(ascendc, "_mhc_pre_sinkhorn_accepts_hf32", counting_probe)
+    config = deepseek_v4_debugmodel()
+    config.override.imports = ["torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre"]
+    apply_overrides(config.override, config)
+    pre = next(node for _, node, _, _ in config.model.traverse(HcPre.Config))
+    assert isinstance(pre, ascendc.AscHcPre.Config)
+    model = pre.build()
+    assert probes == [1]
+    x = torch.ones(3, 4, pre.dim, dtype=torch.bfloat16)
+    model(x)
+    model(x)
+    assert probes == [1]
+    assert model._accepts_hf32 is cpu_mhc.supports_hf32
 
 
 @pytest.mark.parametrize("used_output", [0, 2], ids=["h-in", "h-res"])

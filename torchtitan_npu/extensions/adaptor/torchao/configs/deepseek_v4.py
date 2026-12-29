@@ -86,7 +86,12 @@ class V4FilterKeys:
 V4_FILTER_SPECS: dict[str, FilterSpec] = {
     V4FilterKeys.DENSE: {"suffixes": _DENSE},
     V4FilterKeys.ROUTED_EXPERT: {"suffixes": _ROUTED},
-    V4FilterKeys.LIGHTNING_INDEXER: {"suffixes": (".attention.indexer.inner_indexer",)},
+    V4FilterKeys.LIGHTNING_INDEXER: {
+        "suffixes": (
+            ".attention.indexer.inner_indexer",
+            ".attention.indexer.inner_indexer.kernel",
+        )
+    },
 }
 
 V4_PREQUANTIZE_DEFAULT_FQNS: dict[str, tuple[str, ...]] = {

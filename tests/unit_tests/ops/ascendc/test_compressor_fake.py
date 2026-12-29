@@ -73,8 +73,14 @@ def test_compressor_fake_shapes_and_dtypes(ratio, coff, shape, batch):
         x = torch.empty(shape, dtype=torch.bfloat16)
         weight = torch.empty((coff * 16, 8))
         outputs = _compressor_forward_fake(
-            x, weight, weight, torch.empty((1, 8, 4 * 16)), torch.empty((ratio, coff * 16)),
-            cmp_ratio=ratio, cu_seqlens=torch.empty((batch + 1,), dtype=torch.int32), coff=coff,
+            x,
+            weight,
+            weight,
+            torch.empty((1, 8, 4 * 16)),
+            torch.empty((ratio, coff * 16)),
+            cmp_ratio=ratio,
+            cu_seqlens=torch.empty((batch + 1,), dtype=torch.int32),
+            coff=coff,
         )
         if len(shape) == 3:
             prefix = (shape[0], (shape[1] + ratio - 1) // ratio)
@@ -151,6 +157,7 @@ def test_loader_replaces_unbacked_fake_and_preserves_autograd(monkeypatch, cann_
 
     def register(op, fake):
         assert fake is _compressor_forward_fake
+
         def adapted(x, cu, ratio):
             weight = x.new_empty((x.shape[1], x.shape[1]))
             return fake(x=x, wkv=weight, wgate=weight, state_cache=x, ape=x, cmp_ratio=ratio, cu_seqlens=cu)[0]
@@ -187,3 +194,24 @@ def test_loader_replaces_unbacked_fake_and_preserves_autograd(monkeypatch, cann_
         actual.sum().backward()
         expected.sum().backward()
         torch.testing.assert_close(x.grad, reference_x.grad)
+
+
+def test_loader_registers_fake_for_graph_compressor_variant(monkeypatch, cann_boundary):
+    registered = []
+    register_fake = torch.library.register_fake
+
+    def register(op, fake):
+        registered.append((op, fake))
+        return register_fake(op, fake)
+
+    monkeypatch.setattr(torch.library, "register_fake", register)
+    namespace = types.SimpleNamespace(_compressor_forward_graph=torch.ops.test_compressor_compat.forward)
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", namespace)
+    module = types.ModuleType("cann_ops_transformer.ops.compressor")
+    module.compressor = cann_boundary
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert load_compressor() is cann_boundary
+    assert len(registered) == 1
+    op, fake = registered[0]
+    assert op is cann_boundary._opoverload
+    assert fake is _compressor_forward_fake

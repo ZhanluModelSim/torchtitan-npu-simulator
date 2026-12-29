@@ -55,21 +55,10 @@ class QuantV4Metadata(AscV4Metadata):
 
     Same interface as the fused one (``aicpu_metadata.sparse_attn`` /
     ``aicpu_metadata.lightning_indexer``), because the forward it feeds is the fused forward.
-    A context-parallel re-cut is refused: this entry's selector record is this backend's own
-    operator, and the re-cut has no backend to ask.
+    Under context parallelism its selector record is rebuilt per rank by the quantized
+    sparse-attention config's ``attach_aicpu_records``, which swaps the fused selector record
+    for this backend's own operator.
     """
-
-    @staticmethod
-    def prepare_cp_metadata(  # pyrefly: ignore [bad-override]
-        attention_metadata: QuantV4Metadata,
-        *,
-        permutation: torch.Tensor | None,
-    ) -> QuantV4Metadata:
-        del attention_metadata, permutation
-        raise ValueError(
-            "the quantized DeepSeek-V4 selector does not rebuild its record per rank yet: run "
-            "with --parallelism.context-parallel-degree 1."
-        )
 
 
 if QuantV4Metadata not in SUPPORTED_NODES:
@@ -98,6 +87,8 @@ def selector_record(
         cmp_ratio=CMP_RATIO,
         cu_seqlens_q=metadata.q.cu_seqlens,
         cu_seqlens_k=cmp_k.cu_seqlens,
+        seqused_q=metadata.q.seqused,
+        seqused_k=cmp_k.seqused,
         cmp_residual_k=cmp_k.residual,
     )
 
@@ -133,6 +124,8 @@ def attach_selector_record(
         q=metadata.q,
         swa_k=metadata.swa_k,
         cmp_k=metadata.cmp_k,
+        batch_size=metadata.batch_size,
+        slots=metadata.slots,
         aicpu_metadata=asc,
         a3_workaround=metadata.a3_workaround,
     )

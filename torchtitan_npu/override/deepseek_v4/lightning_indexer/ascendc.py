@@ -46,28 +46,68 @@ def sort_indices_and_scores(
 
 # Keep the vendor backward as an external call in A5 Inductor graphs. Its
 # multi-output ABI must not be folded into a generated elementwise kernel.
+_sparse_indexer_kl_grad_op: torch._ops.OpOverloadPacket | None = None
 _indexer_ops: torch.library.Library | None = None
+_indexer_ops_attempted = False
 
 
-def _resolve_compiled_grad():
+def register_sparse_indexer_kl_grad() -> torch._ops.OpOverloadPacket | None:
+    """Register and return ``torchtitan_npu::sparse_indexer_kl_grad`` on A5.
+
+    The op re-exports the vendor ``sparse_lightning_indexer_kl_loss_grad``
+    under a ``torchtitan_npu`` namespace so A5 Inductor graphs keep the
+    backward as an external call.  The registration is lazy and idempotent:
+    it happens outside graph capture, because a ``torch.library`` define
+    inside ``torch.compile`` tracing is not allowed.  Callers that compile a
+    graph over the quantized Lightning Indexer resolve their backward op
+    through this entry before forward.
+    """
+    global _sparse_indexer_kl_grad_op
     global _indexer_ops
-    if not _IS_A5:
+    global _indexer_ops_attempted
+    if _sparse_indexer_kl_grad_op is not None:
+        return _sparse_indexer_kl_grad_op
+    if _indexer_ops_attempted or not _IS_A5:
         return None
+    _indexer_ops_attempted = True
     vendor_packet = getattr(torch.ops.cann_ops_transformer, "sparse_lightning_indexer_kl_loss_grad", None)
     if not isinstance(vendor_packet, torch._ops.OpOverloadPacket):
         return None
     existing = getattr(torch.ops.torchtitan_npu, "sparse_indexer_kl_grad", None)
     if isinstance(existing, torch._ops.OpOverloadPacket):
-        return existing
-    vendor_grad = vendor_packet.default
+        _sparse_indexer_kl_grad_op = existing
+        return _sparse_indexer_kl_grad_op
+    vendor_grad_schema = str(vendor_packet.default._schema)
+
+    def _vendor_sparse_lightning_indexer_kl_loss_grad(*args, **kwargs):
+        # Forward to the vendor op through the ``torch.ops`` namespace so the
+        # call keeps the vendor op's dispatch (device kernels and Meta) and the
+        # external-call boundary in Inductor graphs.
+        return torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(*args, **kwargs)
+
     _indexer_ops = torch.library.Library("torchtitan_npu", "FRAGMENT")
-    _indexer_ops.define("sparse_indexer_kl_grad(" + str(vendor_grad._schema).split("(", 1)[1])
-    _indexer_ops.impl("sparse_indexer_kl_grad", vendor_grad, "CompositeExplicitAutograd")
-    _indexer_ops.impl("sparse_indexer_kl_grad", vendor_grad, "Meta")
-    return torch.ops.torchtitan_npu.sparse_indexer_kl_grad
+    _indexer_ops.define("sparse_indexer_kl_grad(" + vendor_grad_schema.split("(", 1)[1])
+    _indexer_ops.impl(
+        "sparse_indexer_kl_grad", _vendor_sparse_lightning_indexer_kl_loss_grad, "CompositeExplicitAutograd"
+    )
+    _indexer_ops.impl("sparse_indexer_kl_grad", _vendor_sparse_lightning_indexer_kl_loss_grad, "Meta")
+    _sparse_indexer_kl_grad_op = torch.ops.torchtitan_npu.sparse_indexer_kl_grad
+    return _sparse_indexer_kl_grad_op
 
 
-_compiled_grad = _resolve_compiled_grad()
+def registered_sparse_indexer_kl_grad() -> torch._ops.OpOverloadPacket | None:
+    """Return the already-registered A5 compiled-backward op, if any.
+
+    Never registers: this is the lookup used while ``torch.compile`` traces
+    the backward, where a ``torch.library`` define is not allowed.
+    """
+    return _sparse_indexer_kl_grad_op
+
+
+# Register the A5 external-call backward once at import, before any graph
+# capture: every consumer of the shared selector (fused BF16 and quantized LI)
+# reaches this module by import, and both backward paths then read the cache.
+register_sparse_indexer_kl_grad()
 
 
 class _LightningIndexerTND(torch.autograd.Function):
@@ -94,11 +134,9 @@ class _LightningIndexerTND(torch.autograd.Function):
         metadata = ctx.attention_metadata.aicpu_metadata.lightning_indexer.bwd
         if metadata is None:
             raise ValueError("the fused selector needs the entry's backward metadata")
-        grad_op = (
-            _compiled_grad
-            if _compiled_grad is not None and torch.compiler.is_compiling()
-            else torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad
-        )
+        grad_op = registered_sparse_indexer_kl_grad() if torch.compiler.is_compiling() else None
+        if grad_op is None:
+            grad_op = torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad
         dq, dk, dw, _ = grad_op(
             q=q,
             k=k,

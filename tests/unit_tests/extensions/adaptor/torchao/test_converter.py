@@ -841,3 +841,97 @@ def test_quantization_converter_empty_match_emits_no_converter_logs(converter_mo
 
     assert converted is source
     assert not [record for record in caplog.records if record.getMessage().startswith("[Converter] ")]
+
+
+def test_v4_quantized_cp_preserves_wrappers_and_rebuilds_quant_metadata(converter_module, monkeypatch):
+    from torchao_npu.configs import DeepSeekV4QuantLightningIndexerConfig
+    from torchao_npu.quantized_modules.deepseek_v4.attention_metadata import QuantV4Metadata
+    from torchao_npu.quantized_modules.deepseek_v4.sparse_attention import QuantizedV4SparseAttention
+    from torchtitan.config import OverrideConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.deepseek_v4 import build_model_config
+    from torchtitan_npu.override.deepseek_v4.context_parallel import (
+        CPAttention,
+        CPIndexer,
+        configure_context_parallel,
+    )
+    from torchtitan_npu.override.deepseek_v4.cp_metadata import DocumentCPLoadBalancer, DocumentCPPlan
+
+    parallelism = ParallelismConfig(context_parallel_degree=2)
+    spec = configure_context_parallel(
+        build_model_config("debugmodel", num_mtp_layers=0, parallelism=parallelism),
+        parallelism,
+    )
+    converted = converter_module.apply_quantization_converter(
+        spec,
+        QuantizationExtensionConfig(
+            enable_quantized_training=True,
+            recipe="all_block_fp8",
+            li_quantization="fp8",
+        ),
+        override_config=OverrideConfig(imports=["torchtitan_npu.override.deepseek_v4.sparse_attn.asc"]),
+    )
+
+    ratio4_layer = None
+    for layer in converted.layers:
+        assert isinstance(layer.attention.inner_attention, CPAttention.Config)
+        assert isinstance(layer.attention.inner_attention.kernel, QuantizedV4SparseAttention.Config)
+        if layer.attention.indexer is not None:
+            assert isinstance(layer.attention.indexer.inner_indexer, CPIndexer.Config)
+            assert isinstance(
+                getattr(layer.attention.indexer.inner_indexer.kernel, "_torchao_npu_config", None),
+                DeepSeekV4QuantLightningIndexerConfig,
+            )
+            ratio4_layer = layer
+    assert ratio4_layer is not None
+
+    from torchao_npu.quantized_modules.deepseek_v4 import sparse_attention as quantized_sparse_attention
+
+    from torchtitan_npu.override.deepseek_v4.sparse_attn import ascendc as v4_ascendc
+
+    original_attach_selector_record = quantized_sparse_attention.attach_selector_record
+    swapped_records: list[tuple] = []
+
+    def spy_attach_selector_record(metadata, **kwargs):
+        result = original_attach_selector_record(metadata, **kwargs)
+        swapped_records.append((metadata, result))
+        return result
+
+    monkeypatch.setattr(quantized_sparse_attention, "attach_selector_record", spy_attach_selector_record)
+    captured_qli: list[dict] = []
+    for name in (
+        "lightning_indexer_metadata",
+        "sparse_flash_mla_metadata",
+        "sparse_flash_mla_grad_metadata",
+        "sparse_lightning_indexer_kl_loss_grad_metadata",
+    ):
+        monkeypatch.setattr(v4_ascendc, name, lambda *a, **kw: torch.tensor([1], dtype=torch.int32))
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "quant_lightning_indexer_metadata",
+        lambda *a, **kw: captured_qli.append(kw) or torch.tensor([7], dtype=torch.int32),
+        raising=False,
+    )
+
+    positions = torch.cat([torch.arange(16), torch.arange(16)])
+    packed = ratio4_layer.attention.inner_attention.build_attention_metadata(positions)
+    layout = DocumentCPLoadBalancer.Config().build(seq_len=positions.numel(), attention_metadata=packed, cp_size=2)
+    permutation = layout.generate_permutation()
+    plan_r0 = DocumentCPPlan.build(permutation, packed.row.q.cu_seqlens, cp_size=2, cp_rank=0, head_tail=False)
+    plan_r1 = DocumentCPPlan.build(permutation, packed.row.q.cu_seqlens, cp_size=2, cp_rank=1, head_tail=False)
+    entry_r0 = CPAttention.prepare_cp_metadata(packed, permutation=permutation, plan=plan_r0).entries[0]
+    entry_r1 = CPAttention.prepare_cp_metadata(packed, permutation=permutation, plan=plan_r1).entries[0]
+
+    assert type(entry_r0) is QuantV4Metadata
+    assert type(entry_r1) is QuantV4Metadata
+    assert swapped_records
+    for fused_entry, quantized_entry in swapped_records:
+        assert quantized_entry.batch_size == fused_entry.batch_size
+        assert quantized_entry.slots is fused_entry.slots
+    assert len(captured_qli) == 2
+    torch.testing.assert_close(captured_qli[0]["seqused_q"], torch.tensor([8, 8], dtype=torch.int32))
+    torch.testing.assert_close(captured_qli[0]["seqused_k"], torch.tensor([2, 2], dtype=torch.int32))
+    torch.testing.assert_close(captured_qli[1]["seqused_q"], torch.tensor([8, 8], dtype=torch.int32))
+    torch.testing.assert_close(captured_qli[1]["seqused_k"], torch.tensor([4, 4], dtype=torch.int32))

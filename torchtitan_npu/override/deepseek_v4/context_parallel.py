@@ -101,7 +101,7 @@ class CPAttention(CPInnerAttention):
                 build_fused_metadata,
             )
 
-            from .sparse_attn.ascendc import AscCompressedSparseInnerAttention, build_aicpu_metadata
+            from .sparse_attn.ascendc import AscCompressedSparseInnerAttention
 
             kernel = self.kernel
             if isinstance(kernel, AscCompressedSparseInnerAttention.Config):
@@ -109,7 +109,7 @@ class CPAttention(CPInnerAttention):
                 with spmd.no_typecheck():
                     cu = torch.unique_consecutive(documents.cu_seq_q)
                 row = build_v4_metadata(positions, kernel.compress_ratio, cu_seq_q=cu, build_slots=False)
-                attach_records = partial(build_aicpu_metadata, geometry=kernel.geometry)
+                attach_records = kernel.attach_aicpu_records
             elif isinstance(kernel, AscV41SparseAttention.Config):
                 row = CompressedSparseInnerAttention2.Config.build_attention_metadata(kernel, positions, **kwargs)
                 attach_records = partial(build_fused_metadata, ratio=row.ratio, geometry=kernel.geometry)

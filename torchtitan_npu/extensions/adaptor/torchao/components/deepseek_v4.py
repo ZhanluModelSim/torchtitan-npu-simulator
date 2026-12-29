@@ -30,6 +30,7 @@ from torchao_npu.quantization.quant_primitives.mx import mx_fake_quantize
 from torchtitan.config import derive
 from torchtitan.config.transform.quantization import QuantizationConverter
 from torchtitan.models.base.module import Module
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 from torchtitan.models.deepseek_v4.attention import DeepSeekV4Attention
 from torchtitan.models.deepseek_v4.compressor import Compressor
 
@@ -50,7 +51,16 @@ _V4_LI_LAYOUT = "TND"
 _V4_LI_MASK_MODE = 3
 _V4_LI_CMP_RATIO = 4
 
-_v4_inner_attention_filter = match_config_fqn_suffix(".attention.inner_attention")
+_v4_inner_attention_suffix_filter = match_config_fqn_suffix(
+    ".attention.inner_attention",
+    ".attention.inner_attention.kernel",
+)
+
+
+def _v4_inner_attention_filter(config: Module.Config, fqn: str) -> bool:
+    # Under CP the inner_attention is wrapped by CPAttention.Config; skip the wrapper and replace only the inner kernel.
+    return not isinstance(config, CPInnerAttention.Config) and _v4_inner_attention_suffix_filter(config, fqn)
+
 
 _DYNAMIC_NORM_CLASS_CACHE: dict[type[Module], type[Module]] = {}
 
@@ -80,7 +90,7 @@ def _prepare_quant_lightning_indexer_inputs(
     cmp_k = attention_metadata.cmp_k
     if cmp_k is None or cmp_k.residual is None:
         raise ValueError("Quantized LI requires the geometry's compressed frame.")
-    # The quantized selector is the unsharded backend (its CP hook refuses a re-cut), and the
+    # The quantized selector rebuilds its record per rank through the CP hook, and the
     # compressor emits exactly the row's compressed blocks -- there is no container to strip.
     return DeepSeekV4QuantizedLightningIndexerInputs(
         query=idx_q,

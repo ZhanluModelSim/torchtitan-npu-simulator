@@ -452,6 +452,10 @@ class AscCompressedSparseInnerAttention(AscSparseMLAMixin, CompressedSparseInner
                 index_head_dim=self.index_head_dim,
             )
 
+        def attach_aicpu_records(self, row: DeepSeekV4Metadata) -> AscV4Metadata:
+            """Attach this backend's AI_CPU records to one geometry row or CP rank chunk."""
+            return build_aicpu_metadata(row, geometry=self.geometry)
+
         def build_attention_metadata(
             self,
             positions: torch.Tensor,

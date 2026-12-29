@@ -16,6 +16,16 @@ import torch
 
 from torchao_npu.ops.li_ops import quant_lightning_indexer
 
+# Importing the shared selector module registers the A5 compiled-backward op
+# (see ``register_sparse_indexer_kl_grad`` in that module) before torch.compile
+# traces the backward; the lookup below only reads that registered op.
+try:  # pragma: no cover - torchtitan_npu is optional for standalone torchao_npu use
+    from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import (
+        registered_sparse_indexer_kl_grad as _registered_sparse_indexer_kl_grad,
+    )
+except ImportError:  # pragma: no cover
+    _registered_sparse_indexer_kl_grad = None
+
 
 @dataclass(frozen=True, slots=True)
 class QuantizedLightningIndexerInputs:
@@ -54,6 +64,8 @@ class _QuantLightningIndexerTND(torch.autograd.Function):
             cmp_ratio=config.cmp_ratio,
             cu_seqlens_q=inputs.cu_seqlens_q,
             cu_seqlens_k=inputs.cu_seqlens_k,
+            seqused_q=inputs.seqused_q,
+            seqused_k=inputs.seqused_k,
             cmp_residual_k=inputs.cmp_residual_k,
             metadata=inputs.metadata,
         )
@@ -74,7 +86,17 @@ class _QuantLightningIndexerTND(torch.autograd.Function):
         inputs, config = ctx.inputs, ctx.config
         if inputs.backward_metadata is None:
             raise RuntimeError("Quantized LI training requires the SLIKG backward record")
-        dq, dk, dw, _ = torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(
+        compiled_grad = None
+        if torch.compiler.is_compiling() and _registered_sparse_indexer_kl_grad is not None:
+            # Only look up the A5 external-call op registered at module load; no
+            # torch.library define here, since this runs while torch.compile traces.
+            compiled_grad = _registered_sparse_indexer_kl_grad()
+        grad_op = (
+            compiled_grad
+            if isinstance(compiled_grad, torch._ops.OpOverloadPacket)
+            else torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad
+        )
+        dq, dk, dw, _ = grad_op(
             q=query,
             k=key,
             w=weights,

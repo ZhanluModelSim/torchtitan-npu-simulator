@@ -39,12 +39,18 @@ class AscHcPre(HcPre):
     class Config(HcPre.Config):
         pass
 
+    def __init__(self, config: Config):
+        super().__init__(config)
+        # Reading the schema per call breaks torch.compile: Dynamo cannot iterate
+        # the C++ argument list.  Ask once and branch on a plain bool.
+        self._accepts_hf32 = _mhc_pre_sinkhorn_accepts_hf32()
+
     def forward(
         self,
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         kwargs: dict[str, bool] = {}
-        if _mhc_pre_sinkhorn_accepts_hf32():
+        if self._accepts_hf32:
             # Follow the run-wide ACLNN HF32 switch instead of the schema default.
             kwargs["enable_hf32"] = _aclnn_allow_hf32()
         h_in, h_post, h_res, *_ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
