@@ -9,13 +9,21 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from torchtitan_simulator.capture.collective_facts import collective_fact_scope
+from torchtitan_simulator.capture.collective_facts import collective_fact_scope, op_attribute_scope
 from torchtitan_simulator.capture.dispatch_capture import get_active_capture
 
 if TYPE_CHECKING:
-    from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import _RedistributionPlan
+    from torchtitan.distributed.flex_shard.dist_muon import _ParameterComputeLayout
 
     from torchtitan_simulator.compat.patches import PatchScope
+
+
+def redistribution_axis(layout: "_ParameterComputeLayout") -> str:
+    axis = layout.redistribution_storage_mesh_axis
+    names = layout.param.device_mesh.mesh_dim_names
+    if axis is None or names is None:
+        raise RuntimeError(f"Redistributed Muon parameter {layout.fqn!r} has no transport axis")
+    return names[axis]
 
 
 def install_muon_exchange_observer(scope: "PatchScope") -> None:
@@ -27,8 +35,8 @@ def install_muon_exchange_observer(scope: "PatchScope") -> None:
         _resolve_routes_to_transfers,
     )
 
-    active_plans: ContextVar[dict[int, tuple[tuple[_RedistributionPlan, ...], _RedistributionDirection]] | None] = (
-        ContextVar("muon_packed_exchange_plans", default=None)
+    active_plans: ContextVar[dict[int, tuple[_RedistributionBucketPlan, _RedistributionDirection]] | None] = ContextVar(
+        "muon_packed_exchange_plans", default=None
     )
     original_run = runtime._BucketedRedistributionRuntime.run
     original_execute = runtime._execute_packed_all_to_all
@@ -41,11 +49,11 @@ def install_muon_exchange_observer(scope: "PatchScope") -> None:
         for plan in plans:
             if isinstance(plan, _RedistributionBucketPlan):
                 schedules[id(plan.storage_to_compute_schedule)] = (
-                    plan.redistribution_plans,
+                    plan,
                     _RedistributionDirection.STORAGE_TO_COMPUTE,
                 )
                 schedules[id(plan.compute_to_storage_schedule)] = (
-                    plan.redistribution_plans,
+                    plan,
                     _RedistributionDirection.COMPUTE_TO_STORAGE,
                 )
         token = active_plans.set(schedules)
@@ -66,13 +74,13 @@ def install_muon_exchange_observer(scope: "PatchScope") -> None:
         ):
             return original_execute(schedule, output=output, input=input)
 
-        plans, direction = native_plan
+        bucket, direction = native_plan
         participants = schedule.participants
         if participants != tuple(dist.get_process_group_ranks(schedule.process_group)):
             return original_execute(schedule, output=output, input=input)
         rank_indices = {rank: index for index, rank in enumerate(participants)}
         send = [[0] * len(participants) for _ in participants]
-        for plan in plans:
+        for plan in bucket.redistribution_plans:
             for source, target, region, _ in _resolve_routes_to_transfers(direction.routes(plan), participants):
                 send[rank_indices[source]][rank_indices[target]] += region.numel
         receive = [list(column) for column in zip(*send, strict=True)]
@@ -86,7 +94,13 @@ def install_muon_exchange_observer(scope: "PatchScope") -> None:
             "rank_input_shapes": [[sum(row)] for row in send],
             "rank_output_shapes": [[sum(row)] for row in receive],
         }
-        with collective_fact_scope(facts):
+        # FlexShard verifies a single transport axis for every redistributed item in a bucket.
+        # The process group can alias WORLD, which alone cannot identify this axis.
+        axis = redistribution_axis(bucket.redistributed_items[0])
+        with (
+            collective_fact_scope(facts),
+            op_attribute_scope({"native_spmd_axis": axis}, raw_name="c10d.alltoall_base_.default"),
+        ):
             return original_execute(schedule, output=output, input=input)
 
     scope.replace(runtime._BucketedRedistributionRuntime, "run", observe_run)
