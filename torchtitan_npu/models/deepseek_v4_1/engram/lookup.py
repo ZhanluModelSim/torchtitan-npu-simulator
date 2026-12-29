@@ -47,7 +47,7 @@ def _lookup_rows(
     recv_splits = recv_counts.tolist()
 
     received_ids = torch.empty(
-        int(recv_counts.sum()),
+        sum(recv_splits),
         dtype=torch.long,
         device=row_ids.device,
     )
@@ -61,7 +61,7 @@ def _lookup_rows(
 
     owned_rows = weight.index_select(0, received_ids.to(device=weight.device)).to(device=row_ids.device)
     unique_rows = torch.empty(
-        int(send_counts.sum()),
+        unique_ids.numel(),
         row_dim,
         dtype=weight.dtype,
         device=row_ids.device,
