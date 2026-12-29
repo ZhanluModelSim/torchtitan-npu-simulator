@@ -218,10 +218,14 @@ python -m torchtitan_npu.train \
   post 侧与 `mhc.asc_hc_post` 互斥。AscendC 入口统一要求 `hc_mult=4`：`mhc.asc_sinkhorn`完成 `comb` 的 Sinkhorn 均衡；
   `mhc.asc_hc_premix` 把系数推导、Sinkhorn 与压流整段融合（需 CANN 提供带 `pre_mix` 的
   `mhc_pre_sinkhorn` 与反向 v2）；TileLang 入口要求 `bfloat16` 输入、`hidden % 64 == 0`，且总 token 数（`B*S`）需为 64 的倍数；
-  Sinkhorn 前后向由 TileKernels `mhc_sinkhorn_fwd` / `mhc_sinkhorn_bwd` 完成（`hc_mult=4`，反向输入 pre-Sinkhorn logits）。
+  `tilelang_hc_pre` 要求 `hc_mult=4`。PyTorch 计算每个 token 的 24 个混合系数 logits 和输入平方和，
+  TileKernels 以 `n_splits=1` 接收这两项结果，用全部 `4 × hidden` 个输入的均方根归一化 logits，再交给 Split。
+  前反向均使用 `norm_eps`，反向通过 logits 和平方和两条路径回传输入梯度。此路径无需安装 DeepGEMM。
+  Sinkhorn 前后向由 TileKernels `mhc_sinkhorn_fwd` / `mhc_sinkhorn_bwd` 完成，使用 `hc_eps`，反向输入为 pre-Sinkhorn logits。
   `tilelang_hc_pre` 还在第一层前将嵌入复制为 4 个残差分支，反向将各分支梯度相加。
   对连续的 NPU BF16 本地张量，若 `hidden % 128 == 0`，这一步调用 `expand_to_mhc_fwd` 和 `expand_to_mhc_bwd`。
-  输入不连续或仅满足 64 对齐时，只有分支展开使用 PyTorch `repeat`，各层仍使用 TileKernels。
+  初始嵌入不连续、类型非 BF16 或 `hidden` 不是 128 的倍数时，分支展开回退到 PyTorch `repeat`。
+  后续各层的 TileLang HcPre 仍要求连续的 BF16 输入，且 `hidden` 必须是 64 的倍数。
   launcher 通过 `USE_TILELANG` 选择。
 - 两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 `fqns` 缩小范围。

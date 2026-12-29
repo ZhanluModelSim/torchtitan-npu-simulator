@@ -483,7 +483,7 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `mhc.asc_sinkhorn` | `HcPre.Config`（精确匹配） | `AscV41HcPre.Config` | 仅融合 Sinkhorn，保留调用方的 pre mix |
 | `mhc.asc_hc_premix` | `HcPre.Config`（精确匹配） | `AscV41HcPrePremix.Config` | 融合 Sinkhorn 与压流。（前向 `mhc_pre_sinkhorn`，反向 `mhc_pre_sinkhorn_backward_v2`）。**约束**：`hc_mult=4`、`sinkhorn_iters=20`，且 `c` 需 128 对齐、取值范围 [1, 100000]。与 `asc_sinkhorn` 同 target，互斥。 |
 | `mhc.asc_hc_post` | `HcPost.Config`（精确匹配） | `AscV41HcPost.Config` | `cann_ops_transformer.ops.mhc_post` |
-| `tilelang.tilelang_hc_pre` | `HcPre.Config`（精确匹配） | `TilelangV41HcPre.Config` | 第一层前展开残差分支，各层使用 TileKernels Split/Sinkhorn/Apply。要求本地 `bfloat16` 张量、`hc_mult=4`、`hidden % 64 == 0`、总 token 数（`B*S`）为 64 的倍数。Sinkhorn 反向使用 pre-Sinkhorn logits。分支展开的额外对齐条件见[融合算子指南](../../docs/feature_guides/fused_ops.md) |
+| `tilelang.tilelang_hc_pre` | `HcPre.Config`（精确匹配） | `TilelangV41HcPre.Config` | 第一层前展开残差分支，各层使用 TileKernels Reduce/RMSNorm、Split、Sinkhorn 和 Apply。要求连续的本地 NPU `bfloat16` 输入、`hc_mult=4`、`hidden % 64 == 0`、本地 token 数（`B*S`）为 64 的倍数。归一化范围和分支展开的额外对齐条件见[融合算子指南](../../docs/feature_guides/fused_ops.md) |
 | `tilelang.tilelang_hc_post` | `HcPost.Config`（精确匹配） | `TilelangV41HcPost.Config` | 由外部 TileKernels `mhc_post` 算子完成 mHC post；与 `mhc.asc_hc_post` 同 target，互斥 |
 | `engram.host_offload` | `HostEngramTable.Config`（精确匹配） | `HostOffloadEngramTable.Config` | CANN EngramFetch/EngramFetchGrad |
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
@@ -514,8 +514,9 @@ Norm 和 RoPE 仍由各自的配置决定。训练环境需提供带 autograd �
 `tilelang.tilelang_hc_pre` 与 `tilelang.tilelang_hc_post` 分别替换 `HcPre.Config` 与 `HcPost.Config`。
 同节点互斥关系：pre 侧 `tilelang_hc_pre` 与 `mhc.asc_sinkhorn` / `mhc.asc_hc_premix` 三者互斥；post 侧
 `tilelang_hc_post` 与 `mhc.asc_hc_post` 互斥。依赖外部 `tile_kernels`：V4.1 的这两个入口只用开源仓的 raw kernel
-（`tile_kernels.mhc.expand_kernel` / `pre_split_mixes_kernel` / `pre_apply_mix_kernel` / `sinkhorn_kernel` / `post_kernel`），安装开源 `TileKernels`
-即可满足；V4.0 的 `mhc.tilelang_hc_pre` 仍走旧布局 `tile_kernels.modeling.mhc.ops`，`mhc.tilelang_hc_head`
+（`tile_kernels.mhc` 下的 `expand_kernel`、`norm_fn_kernel`、`pre_split_mixes_kernel`、`pre_apply_mix_kernel`、`sinkhorn_kernel` 和 `post_kernel`）。
+`tilelang_hc_pre` 要求 `norm_fn_kernel` 提供 `mhc_reduce_partials_and_rmsnorm_fwd` 和 `mhc_reduce_partials_and_rmsnorm_bwd`。
+V4.0 的 `mhc.tilelang_hc_pre` 仍走旧布局 `tile_kernels.modeling.mhc.ops`，`mhc.tilelang_hc_head`
 只在 A5 分支依赖该布局（A3 用仓内 `head_compute_mix.py`，不需要 `tile_kernels`），因此只启用 V4.1 的入口时
 无需旧布局。安装方式见开源仓 <https://github.com/deepseek-ai/TileKernels>（包名 `tile_kernels`，
 `requires-python >= 3.12`，`tilelang>=0.1.15`）。

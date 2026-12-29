@@ -12,11 +12,9 @@ next sub-layer.  The V4.0 op collapses with the freshly computed ``pre``
 instead, so this module adds a V4.1 variant with a backward that additionally
 propagates gradients to ``pre_mix``.
 
-The split/apply/Sinkhorn adapters live here as well (``_load_split_v41`` /
-``_load_apply_v41`` / ``_load_sinkhorn_v41`` / ``_load_sinkhorn_bwd_v41``): they
-call the kernel-level entry points ``tile_kernels.mhc.pre_split_mixes_kernel`` /
-``pre_apply_mix_kernel`` / ``sinkhorn_kernel`` directly, so V4.0's
-``mhc_pre.py`` keeps its own adapters untouched.
+PyTorch computes the mixing logits and row square sums. The V4.1 adapters
+call the TileKernels reduce/RMSNorm, split, Sinkhorn and apply kernels
+directly, independently of the V4.0 adapters in ``mhc_pre.py``.
 """
 
 import importlib
@@ -46,6 +44,77 @@ def _load_tile_kernels_symbol(module_name: str, symbol_name: str):
             f"TileLang V4.1 HcPre requires a tile_kernels version that exports "
             f"{module_name}.{symbol_name}; the installed package does not provide it"
         ) from error
+
+
+@lru_cache(maxsize=1)
+def _load_reduce_rmsnorm_v41():
+    module = "tile_kernels.mhc.norm_fn_kernel"
+    return (
+        _load_tile_kernels_symbol(module, "mhc_reduce_partials_and_rmsnorm_fwd"),
+        _load_tile_kernels_symbol(module, "mhc_reduce_partials_and_rmsnorm_bwd"),
+    )
+
+
+def _reduce_rmsnorm_v41(
+    x: torch.Tensor, hc_fn: torch.Tensor, norm_eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, seq, branches, hidden = x.shape
+    tokens = batch * seq
+    rms_group_size = branches * hidden
+    total_mix = hc_fn.shape[0]
+    if branches != 4 or total_mix != 24:
+        raise ValueError("TileLang V4.1 reduce/RMSNorm requires four branches and 24 mix logits")
+
+    x_float = x.reshape(tokens, rms_group_size).float()
+    logits = F.linear(x_float, hc_fn.float()).float().contiguous()
+    sqr_sum = x_float.square().sum(-1)
+    # PyTorch already computed the row totals: one split and one RMS group
+    # spanning all four residual branches, not one group per branch.
+    reduced_logits = logits.new_empty((tokens, 1, total_mix))
+    reduced_sqr_sum = sqr_sum.new_empty((tokens, 1))
+    mixes = logits.new_empty((tokens, total_mix))
+    forward, _ = _load_reduce_rmsnorm_v41()
+    forward(
+        out_mul_splitted=logits.view(1, tokens, 1, total_mix),
+        sqrsum_splitted=sqr_sum.view(1, tokens, 1),
+        out_mul=reduced_logits,
+        sqrsum=reduced_sqr_sum,
+        out=mixes,
+        rms_group_size=rms_group_size,
+        rms_eps=norm_eps,
+        n_splits=1,
+    )
+    return mixes.view(batch, seq, total_mix), reduced_logits, reduced_sqr_sum
+
+
+def _reduce_rmsnorm_bwd_v41(
+    grad_mixes: torch.Tensor,
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    reduced_logits: torch.Tensor,
+    reduced_sqr_sum: torch.Tensor,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens, _, total_mix = reduced_logits.shape
+    rms_group_size = x.shape[-2] * x.shape[-1]
+    grad_logits = torch.empty_like(reduced_logits)
+    grad_sqr_sum = torch.empty_like(reduced_sqr_sum)
+    _, backward = _load_reduce_rmsnorm_v41()
+    backward(
+        out_grad=grad_mixes.reshape(tokens, total_mix).contiguous(),
+        out_mul=reduced_logits,
+        sqrsum=reduced_sqr_sum,
+        out_mul_grad=grad_logits,
+        sqrsum_grad=grad_sqr_sum,
+        rms_group_size=rms_group_size,
+        rms_eps=norm_eps,
+    )
+    # Backpropagate through both row totals: x @ hc_fn.T and sum(x ** 2).
+    grad_logits = grad_logits.view(tokens, total_mix)
+    x_float = x.reshape(tokens, rms_group_size).float()
+    grad_hc_fn = grad_logits.t() @ x_float
+    grad_x = grad_logits @ hc_fn.float() + x_float * (2 * grad_sqr_sum)
+    return grad_x.view_as(x), grad_hc_fn
 
 
 @lru_cache(maxsize=1)
@@ -319,9 +388,8 @@ def tilelang_mhc_pre_v41_fwd_op(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    """Run TileKernels split/Sinkhorn/apply for the V4.1 mHC pre path.
+    """Run TileKernels reduce/RMSNorm, split, Sinkhorn and apply for V4.1.
 
     ``pre_mix`` collapses the branches (TileKernels apply); the freshly
     computed ``pre`` is returned so the next sub-layer can consume it.
@@ -329,9 +397,7 @@ def tilelang_mhc_pre_v41_fwd_op(
 
     if x.ndim != 4:
         raise ValueError(f"TileLang V4.1 HcPre expects [B,S,N,D], got {tuple(x.shape)}")
-    x_float = x.flatten(2).float().contiguous()
-    rsqrt = torch.rsqrt(x_float.square().mean(-1, keepdim=True) + norm_eps)
-    mixes = F.linear(x_float, hc_fn.float()) * rsqrt
+    mixes, reduced_logits, reduced_sqr_sum = _reduce_rmsnorm_v41(x, hc_fn, norm_eps)
 
     split = _load_split_v41()
     pre, post, comb = split(mixes, hc_scale.float(), hc_base.float(), hc_mult, 2.0, eps)
@@ -343,14 +409,14 @@ def tilelang_mhc_pre_v41_fwd_op(
     layer_input = _load_apply_v41()(x, pre_mix.unsqueeze(-1))
     return (
         layer_input,
-        pre.squeeze(-1).clone(),
+        pre.squeeze(-1),
+        # Only post is also returned for backward, so its two outputs must not alias.
         post.squeeze(-1).clone(),
         comb,
         sinkhorn_in,
-        x_float,
-        rsqrt,
+        reduced_logits,
+        reduced_sqr_sum,
         mixes,
-        pre,
         post,
     )
 
@@ -375,10 +441,9 @@ def _tilelang_mhc_pre_v41_fwd_fake(
         torch.empty((B, S, N), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N, N), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N, N), dtype=torch.float32, device=x.device),
-        torch.empty((B, S, N * D), dtype=torch.float32, device=x.device),
-        torch.empty((B, S, 1), dtype=torch.float32, device=x.device),
+        torch.empty((B * S, 1, total_mix), dtype=torch.float32, device=x.device),
+        torch.empty((B * S, 1), dtype=torch.float32, device=x.device),
         torch.empty((B, S, total_mix), dtype=torch.float32, device=x.device),
-        torch.empty((B, S, N, 1), dtype=torch.float32, device=x.device),
         torch.empty((B, S, N, 1), dtype=torch.float32, device=x.device),
     )
 
@@ -393,10 +458,10 @@ def tilelang_mhc_pre_v41_bwd_op(
     grad_pre: torch.Tensor,
     grad_post: torch.Tensor,
     grad_comb: torch.Tensor,
-    x_float: torch.Tensor,
-    rsqrt: torch.Tensor,
+    x: torch.Tensor,
+    reduced_logits: torch.Tensor,
+    reduced_sqr_sum: torch.Tensor,
     mixes: torch.Tensor,
-    pre: torch.Tensor,
     post: torch.Tensor,
     sinkhorn_in: torch.Tensor,
     hc_fn: torch.Tensor,
@@ -404,6 +469,7 @@ def tilelang_mhc_pre_v41_bwd_op(
     hc_base: torch.Tensor,
     pre_mix: torch.Tensor,
     eps: float,
+    norm_eps: float,
     sinkhorn_iters: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compile-safe backward for the V4.1 TileKernels HcPre composition.
@@ -413,19 +479,7 @@ def tilelang_mhc_pre_v41_bwd_op(
     incoming ``pre_mix`` (consumed by the previous sub-layer's ``pre`` output).
     """
 
-    B, S, nD = x_float.shape
-    hc_mult = pre.shape[-2]
-    x_unflatten = x_float.view(B, S, hc_mult, nD // hc_mult)
-    grad_x_direct, grad_pre_mix = _load_apply_bwd_v41()(grad_y, x_unflatten, pre_mix)
-
-    if grad_pre is None:
-        grad_pre = torch.zeros_like(pre)
-    if grad_comb is None:
-        grad_comb = torch.zeros(
-            (*pre.shape[:-2], hc_mult, hc_mult),
-            dtype=pre.dtype,
-            device=pre.device,
-        )
+    grad_x_direct, grad_pre_mix = _load_apply_bwd_v41()(grad_y, x, pre_mix)
     grad_comb_before_sinkhorn = _load_sinkhorn_bwd_v41()(grad_comb, sinkhorn_in, sinkhorn_iters, eps)
     grad_mixes, grad_scale, grad_base = _load_split_bwd_v41()(
         grad_pre,
@@ -438,14 +492,8 @@ def tilelang_mhc_pre_v41_bwd_op(
         2.0,
     )
 
-    x_norm = x_float * rsqrt
-    grad_x_norm = torch.matmul(grad_mixes, hc_fn)
-    grad_hc_fn = torch.matmul(grad_mixes.reshape(-1, grad_mixes.shape[-1]).t(), x_norm.reshape(-1, nD))
-    grad_x_rms = grad_x_norm * rsqrt - x_float * rsqrt.square() * rsqrt * (
-        (x_float * grad_x_norm).sum(-1, keepdim=True) / nD
-    )
-    grad_x = (grad_x_direct.reshape(B, S, nD) + grad_x_rms).to(dtype=x_float.dtype)
-    grad_x = grad_x.view(B, S, hc_mult, nD // hc_mult)
+    grad_x_rms, grad_hc_fn = _reduce_rmsnorm_bwd_v41(grad_mixes, x, hc_fn, reduced_logits, reduced_sqr_sum, norm_eps)
+    grad_x = (grad_x_direct + grad_x_rms).to(x.dtype)
     return grad_x, grad_pre_mix, grad_hc_fn, grad_scale, grad_base
 
 
@@ -455,10 +503,10 @@ def _tilelang_mhc_pre_v41_bwd_fake(
     grad_pre: torch.Tensor,
     grad_post: torch.Tensor,
     grad_comb: torch.Tensor,
-    x_float: torch.Tensor,
-    rsqrt: torch.Tensor,
+    x: torch.Tensor,
+    reduced_logits: torch.Tensor,
+    reduced_sqr_sum: torch.Tensor,
     mixes: torch.Tensor,
-    pre: torch.Tensor,
     post: torch.Tensor,
     sinkhorn_in: torch.Tensor,
     hc_fn: torch.Tensor,
@@ -466,12 +514,11 @@ def _tilelang_mhc_pre_v41_bwd_fake(
     hc_base: torch.Tensor,
     pre_mix: torch.Tensor,
     eps: float,
+    norm_eps: float,
     sinkhorn_iters: int,
 ) -> tuple[torch.Tensor, ...]:
-    B, S, nD = x_float.shape
-    N = pre.shape[-2]
     return (
-        torch.empty((B, S, N, nD // N), dtype=x_float.dtype, device=x_float.device),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
         torch.empty_like(pre_mix, dtype=torch.float32),
         torch.empty_like(hc_fn, dtype=torch.float32),
         torch.empty_like(hc_scale, dtype=torch.float32),
@@ -480,22 +527,17 @@ def _tilelang_mhc_pre_v41_bwd_fake(
 
 
 def _tilelang_mhc_pre_v41_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, ...]) -> None:
-    x, pre_mix, hc_fn, hc_scale, hc_base, _hc_mult, sinkhorn_iters, eps, _norm_eps = inputs
-    (
-        _layer_input,
-        _pre3d,
-        _post3d,
-        _comb,
-        sinkhorn_in,
-        x_float,
-        rsqrt,
-        mixes,
-        pre,
-        post,
-    ) = output
-    ctx.save_for_backward(x_float, rsqrt, mixes, pre, post, sinkhorn_in, hc_fn, hc_scale, hc_base, pre_mix)
-    ctx.input_dtype = x.dtype
+    x, pre_mix, hc_fn, hc_scale, hc_base, _hc_mult, sinkhorn_iters, eps, norm_eps = inputs
+    saved_outputs = output[4:]
+    sinkhorn_in, reduced_logits, reduced_sqr_sum, mixes, post = saved_outputs
+    ctx.save_for_backward(
+        x, reduced_logits, reduced_sqr_sum, mixes, post, sinkhorn_in, hc_fn, hc_scale, hc_base, pre_mix
+    )
+    # Avoid allocating zero gradients for the backward-only outputs.
+    ctx.set_materialize_grads(False)
+    ctx.mark_non_differentiable(*saved_outputs)
     ctx.eps = eps
+    ctx.norm_eps = norm_eps
     ctx.sinkhorn_iters = sinkhorn_iters
 
 
@@ -505,13 +547,13 @@ def _tilelang_mhc_pre_v41_backward(
     grad_pre: torch.Tensor | None,
     grad_post: torch.Tensor | None,
     grad_comb: torch.Tensor | None,
-    *_saved_output_grads: torch.Tensor,
+    *_saved_output_grads: torch.Tensor | None,
 ) -> tuple[torch.Tensor | None, ...]:
     (
-        x_float,
-        rsqrt,
+        x,
+        reduced_logits,
+        reduced_sqr_sum,
         mixes,
-        pre,
         post,
         sinkhorn_in,
         hc_fn,
@@ -519,33 +561,23 @@ def _tilelang_mhc_pre_v41_backward(
         hc_base,
         pre_mix,
     ) = ctx.saved_tensors
-    hc_mult = pre.shape[-2]
-    B, S, nD = x_float.shape
     if grad_y is None:
-        grad_y = torch.zeros(
-            (B, S, nD // hc_mult),
-            dtype=x_float.dtype,
-            device=x_float.device,
-        )
+        grad_y = x.new_zeros((*x.shape[:2], x.shape[-1]))
     if grad_pre is None:
-        grad_pre = torch.zeros_like(pre)
+        grad_pre = torch.zeros_like(pre_mix)
     if grad_post is None:
-        grad_post = torch.zeros_like(post)
+        grad_post = torch.zeros_like(pre_mix)
     if grad_comb is None:
-        grad_comb = torch.zeros(
-            (B, S, hc_mult, hc_mult),
-            dtype=pre.dtype,
-            device=pre.device,
-        )
+        grad_comb = torch.zeros_like(sinkhorn_in)
     grad_x, grad_pre_mix, grad_hc_fn, grad_scale, grad_base = tilelang_mhc_pre_v41_bwd_op(
         grad_y,
         grad_pre,
         grad_post,
         grad_comb,
-        x_float,
-        rsqrt,
+        x,
+        reduced_logits,
+        reduced_sqr_sum,
         mixes,
-        pre,
         post,
         sinkhorn_in,
         hc_fn,
@@ -553,10 +585,11 @@ def _tilelang_mhc_pre_v41_backward(
         hc_base,
         pre_mix,
         ctx.eps,
+        ctx.norm_eps,
         ctx.sinkhorn_iters,
     )
     return (
-        grad_x.to(ctx.input_dtype),
+        grad_x,
         grad_pre_mix,
         grad_hc_fn,
         grad_scale,
@@ -568,16 +601,9 @@ def _tilelang_mhc_pre_v41_backward(
     )
 
 
-def _tilelang_mhc_pre_v41_fwd_setup_context(
-    ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, ...]
-) -> None:
-    _tilelang_mhc_pre_v41_setup_context(ctx, inputs, output)
-    ctx.mark_non_differentiable(*output[4:])
-
-
 tilelang_mhc_pre_v41_fwd_op.register_autograd(
     _tilelang_mhc_pre_v41_backward,
-    setup_context=_tilelang_mhc_pre_v41_fwd_setup_context,
+    setup_context=_tilelang_mhc_pre_v41_setup_context,
 )
 
 
