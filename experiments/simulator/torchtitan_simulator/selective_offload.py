@@ -45,6 +45,13 @@ def normalize_op_type(value: Any) -> str:
 def parse_activation_policy(value: Mapping[str, Any] | None) -> tuple[ActivationPolicyRule, ...]:
     if value is None:
         return ()
+    if not isinstance(value, Mapping):
+        raise ValueError("Expected an activation policy object")
+    for flag in ("profile", "strict"):
+        if flag in value and type(value[flag]) is not bool:
+            raise ValueError(f"Expected a boolean {flag}")
+    if (value.get("profile") or value.get("strict")) and set(value) - {"profile", "strict", "actions"}:
+        raise ValueError("Unknown strict activation policy field")
     actions = value.get("actions")
     if actions is None:
         raise ValueError("activation policy must contain an 'actions' list")
@@ -54,11 +61,13 @@ def parse_activation_policy(value: Mapping[str, Any] | None) -> tuple[Activation
     for index, item in enumerate(actions):
         if not isinstance(item, Mapping):
             raise ValueError(f"activation policy action {index} must be a mapping")
+        if value.get("strict") and set(item) != {"action", "layer", "op", "occurrences"}:
+            raise ValueError("Strict rules require action, layer, op and occurrences")
         action = item.get("action")
         if action not in _ACTIONS:
             raise ValueError(f"activation policy action {index} must be one of {sorted(_ACTIONS)}")
-        op = normalize_op_type(item.get("op"))
-        if not op:
+        op = item.get("op")
+        if not isinstance(op, str) or not op:
             raise ValueError(f"activation policy action {index} requires an op")
         layer = item.get("layer")
         if layer is not None and not isinstance(layer, str):
@@ -113,3 +122,20 @@ def activation_action(
         if rule.matches(layer, op, occurrence):
             return rule.action
     return None
+
+
+def strict_actions(value: Mapping[str, Any]) -> dict[tuple[str, str, int], str] | None:
+    if not value.get("strict"):
+        return None
+    result = {}
+    for rule in parse_activation_policy(value):
+        if not rule.layer or rule.op == "*" or not rule.occurrences:
+            raise ValueError("Strict SAC requires explicit layer, operator and occurrences")
+        for index in rule.occurrences:
+            key = (rule.layer, rule.op, index)
+            if key in result:
+                raise ValueError(f"Duplicate SAC rule: {key}")
+            result[key] = rule.action
+    if not result:
+        raise ValueError("Strict SAC requires a nonempty plan")
+    return result

@@ -1,5 +1,7 @@
 # 当前能力与验证入口
 
+[原生 SAC 严格核对与整组卸载](activation-offload-design.md#严格实例策略与实测证据) 已覆盖 Kimi K3 小配置的 Meta 捕获。CPU 数值对照见 `tests/capture/test_native_groups.py`。梯度独立选择只在模拟器中建模。
+
 本表描述当前标准 `simulate()` 路径及对应回归入口，不将历史全规模验收、主包设备能力或低层结构单测视为所有组合均已支持。首次使用先读[整体方案](architecture.md)；新增模型按[模型接入工作流](model-integration.md)提供新的证据。
 
 ## 模型与训练配置

@@ -85,3 +85,34 @@ annotations["modeling_source"] = "activation_offload_neighbor_v1"
 - 现有 `tests/memory/test_interleaved_loss_offload.py`：DeepSeek/Kimi 的 none/full/selective AC 原生 head/loss 驻留；跨仓系统验证另外检查 DES、导出、MBU 分子和快照回放。
 
 Meta 捕获与 synthetic 计算耗时仅验证结构和流水线，不证明真实 NPU 数值或传输性能。跨阶段异步执行、按 storage ready 拆批和动态显存回放尚未实现；优化器状态卸载见独立专题。
+
+## 严格实例策略与实测证据
+
+在 `SimulationConfig` 中同时设置 `activation_checkpoint_mode="selective"` 和 `memory_offload_ac_saved_tensors=True`。先用 `activation_policy={"profile": True, "actions": []}` 捕获画像。返回的 `iteration.schedule.annotations["sac_execution"]` 列出正式前向的全部 SAC 实例，预热不计入。实例键由层名、原始算子名和该层内从 1 开始的出现次序组成。每个键的全部输出共用一个动作。独立输出的存储必须完整且不重叠。检查点边界的固定载荷单独计费。
+
+验证阶段将 `strict` 设为 true，`actions` 覆盖画像中所有键。例如同一层中第一次矩阵乘法保留，第二次卸载，可以写成下面两条规则，其他实例也要显式列出。
+
+```json
+[
+  {"layer":"layers.0","op":"aten.mm.default","occurrences":[1],"action":"retain"},
+  {"layer":"layers.0","op":"aten.mm.default","occurrences":[2],"action":"offload"}
+]
+```
+
+`retain` 和 `offload` 都由 SAC 实际缓存，保存钩子给出存储身份。卸载决策进入邻层传输与缓冲预算。重算使用 `recompute`，核对反向实际调度事件。重复键、缺键、额外键、未命中缓存或实际传输与决策不符都会使验证失败。包含多次调用同一检查点块的模型需要额外调用身份，当前拒绝重复键。动态形状变化还需调用侧核对输出描述。
+
+### 参数、梯度和优化器的整组选择
+
+`stream_policy` 的三个列表表示选择卸载的整组编号，空列表保留全部，字符串 `"all"` 卸载全部。参数和梯度用 FSDP 注册顺序，优化器用实际参数组顺序，编号均从 0 开始。以下设置演示三种状态各自部分卸载。
+
+```python
+config.memory_offload_params = True
+config.memory_offload_optimizer_states = True
+config.stream_policy = {"param": [0, 3], "grad": [1, 4], "optimizer": [1], "parts": 2}
+```
+
+`parts=1` 沿用现有参数组。大于 1 时需要尚未初始化状态、只有一组的 AdamW。拆组保持参数顺序和组超参数，在学习率调度器创建和预热以前完成。参数或梯度任一列表非空就必须开启 FSDP 卸载开关。显式组号不能与比例范围叠加。只有真的发生了对应的 all-gather 或 reduce-scatter 才能按组计费。主机容量按参数名去重，传输流量计入重复调用。原始状态清单保持完整，设备稳态预算只扣除所选组匹配的存储。
+
+设备端优化器在更新前读回已卸载的参数与梯度，并在更新后写回参数。参数分片在 O 计入设备容量，梯度持续到最后一个 B 使用者并在 O 恢复。无法匹配的存储仍计入设备。沿用优化器流水近似，未计算拷贝在途和状态暂存区。独立梯度搬运属于 Meta 模拟器对真实 FSDP 通信点的建模，PyTorch 的通用 CPUOffloadPolicy 仍耦合参数和梯度。没有实现物理 NPU 异步搬运或 CPU optimizer。
+
+在 `experiments/simulator` 下运行 `python -m pytest tests/capture/test_native_groups.py tests/capture/test_param_transfers.py tests/capture/test_optimizer_transfers.py`。CPU 两步对照检查 SAC 和拆组后的张量值及 AdamW 状态。Meta 验证检查身份、依赖和容量，无法给出 NPU 数值精度或链路实测值。

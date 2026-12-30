@@ -220,6 +220,8 @@ class MemoryPlan:
     parameter_storage_dtype: str = ""
     offload_ac_saved_tensors: bool = False
     offload_optimizer_states: bool = False
+    host_state_keys: frozenset[str] | None = None
+    grouped_lifetimes: list[TensorLifetime] | None = None
     persistent_param_bytes: int = 0
     persistent_param_bytes_by_layer: dict[str, int] = field(default_factory=dict)
     persistent_buffer_bytes: int = 0
@@ -257,12 +259,16 @@ class MemoryPlan:
 
     def device_budget_lifetimes(self) -> list[TensorLifetime]:
         """Project device residency without modifying captured storage observations."""
-        lifetimes = [*self.tensor_lifetimes, *self.activation_buffer_lifetimes]
+        lifetimes = [
+            *(self.grouped_lifetimes if self.grouped_lifetimes is not None else self.tensor_lifetimes),
+            *self.activation_buffer_lifetimes,
+        ]
         if not self.offload_optimizer_states:
             return lifetimes
         return [
             replace(item, modeled_num_bytes=0, residency_policy="optimizer_offloaded")
             if item.kind == "optimizer_state"
+            and (self.host_state_keys is None or item.storage_key.split(":")[0] in self.host_state_keys)
             else item
             for item in lifetimes
         ]

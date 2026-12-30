@@ -54,8 +54,7 @@ def _policy_offloaded(fsdp_params) -> list:
     return [
         fsdp_param
         for fsdp_param in fsdp_params
-        if getattr(fsdp_param, "_simulator_policy_offload", False)
-        or getattr(fsdp_param, "offload_to_cpu", False)
+        if getattr(fsdp_param, "_simulator_policy_offload", False) or getattr(fsdp_param, "offload_to_cpu", False)
     ]
 
 
@@ -82,12 +81,12 @@ def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
                 "kind": "param_ag",
                 "phase": phase_provider(),
                 "async_op": bool(async_op),
+                "group": getattr(fsdp_params[0], "_simulator_group_index", None),
                 "offloaded": bool(offloaded),
                 "params": [
                     {
                         "fqn": fsdp_param._param_fqn,
-                        "bytes": fsdp_param._sharded_param_data.numel()
-                        * fsdp_param._sharded_param_data.element_size(),
+                        "bytes": fsdp_param._sharded_param_data.numel() * fsdp_param._sharded_param_data.element_size(),
                     }
                     for fsdp_param in offloaded
                 ],
@@ -105,10 +104,13 @@ def observe_param_offload(phase_provider) -> Iterator[list[dict]]:
     @wraps(original_reduce)
     def observe_reduce(fsdp_params, *args):
         offloaded = _policy_offloaded(fsdp_params)
+        if fsdp_params and hasattr(fsdp_params[0], "_simulator_grad_offload"):
+            offloaded = [p for p in fsdp_params if p._simulator_grad_offload]
         events.append(
             {
                 "kind": "grad_rs",
                 "phase": phase_provider(),
+                "group": getattr(fsdp_params[0], "_simulator_group_index", None),
                 "offloaded": bool(offloaded),
                 "params": [
                     {
@@ -319,6 +321,12 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         )
         grad_ids.append(key)
         grad_ids_by_step.setdefault(owner[rs.op_id], []).append(key)
+    copies = {}
+    if annotations.get("stream_policy"):
+        from torchtitan_simulator.capture.stream_groups import inventory, optimizer_copies
+
+        step, added = optimizer_copies(nodes, owner, inventory(facts), first_id + len(modeled_ids) + len(grad_ids))
+        copies[step] = added
     for node in nodes.values():
         for parent in node.predecessors:
             nodes[parent].successors.append(node.op_id)
@@ -331,6 +339,7 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
                     *step.nodes,
                     *modeled_ids_by_step.get(key, []),
                     *grad_ids_by_step.get(key, []),
+                    *copies.get(key, []),
                 )
             },
             entry_nodes=[],
@@ -341,11 +350,15 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     }
     step_modes = sorted(modeled_ids_by_step)
     grad_modes = sorted(grad_ids_by_step)
+
+    def reloads(purpose):
+        return [k for ids in copies.values() for k in ids if purpose + "_transfer" in nodes[k].attrs]
+
     updated = {
         **annotations,
         "param_transfer_plan": {
             "policy": "cpu_policy_anchored_v1",
-            "modeled_op_ids": modeled_ids,
+            "modeled_op_ids": modeled_ids + reloads("param"),
             "all_gather_op_ids": sorted(ag_key for _, ag_key, fact in bindings if fact["offloaded"]),
             "templates": step_modes,
             "approximation": "one modeled H2D per captured all-gather at the native issue position; "
@@ -356,7 +369,7 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         },
         "grad_transfer_plan": {
             "policy": "cpu_policy_anchored_v1",
-            "modeled_op_ids": grad_ids,
+            "modeled_op_ids": grad_ids + reloads("grad"),
             "reduce_scatter_op_ids": [rs.op_id for rs, fact in grad_bindings if fact["offloaded"]],
             "templates": grad_modes,
             "approximation": "one modeled D2H per offloaded group's captured reduce-scatter on the "
@@ -367,6 +380,15 @@ def insert_param_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             "transfer_bytes": grad_bytes_total,
         },
     }
+    if copies:
+        for purpose in ("param", "grad"):
+            plan = updated[purpose + "_transfer_plan"]
+            plan["policy"] = "fsdp_group_device_optimizer_v1"
+            plan["memory_policy"] = "Selected shards in O, selected gradients through last B use plus O."
+            plan["update_transfer_ids"] = reloads(purpose)
+            plan["update_transfer_bytes"] = sum(
+                nodes[k].attrs[purpose + "_transfer"]["bytes"] for k in reloads(purpose)
+            )
     if workload.schedule_plan is None:
         raise ValueError("Param transfers require a SchedulePlan")
     logging.getLogger(__name__).info(

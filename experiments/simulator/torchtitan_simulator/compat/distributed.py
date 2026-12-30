@@ -10,6 +10,7 @@ import math
 from contextlib import contextmanager
 from datetime import timedelta
 from importlib import import_module
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -195,20 +196,20 @@ def reset_param_offload_registry() -> None:
     _PARAM_OFFLOAD_GROUPS.clear()
 
 
-def apply_param_offload_scope(scope: str | float) -> dict[str, Any]:
+def apply_param_offload_scope(scope: str | float, policy=None) -> dict[str, Any]:
     """Deselect CPUOffloadPolicy streaming for groups outside the requested scope.
 
     Groups arrive through the ``_init_param_group`` registry (selective AC
     wrapping hides them from ``Module.modules()``) and are ordered by their
-    first parameter's fqn; a float scope keeps the earliest
+    registration order; a float scope keeps the earliest
     ``ceil(ratio * groups)`` and flips the rest back to device residency (the
     same behavioral flip the capture-time suppression uses, so Meta captures
     stay valid).
     """
-    if scope == "all":
+    if scope == "all" and policy is None:
         _PARAM_OFFLOAD_GROUPS.clear()
         return {"param_offload_scope": "all"}
-    ratio = float(scope)
+    ratio = 1.0 if scope == "all" else float(scope)
     groups = list(_PARAM_OFFLOAD_GROUPS)
     _PARAM_OFFLOAD_GROUPS.clear()
     if not groups:
@@ -218,8 +219,16 @@ def apply_param_offload_scope(scope: str | float) -> dict[str, Any]:
     # assigned until later init stages.
     keep = math.ceil(ratio * len(groups))
     deselected = 0
-    for group in groups[keep:]:
+    from torchtitan_simulator.capture.stream_groups import selected
+
+    params = selected(policy["param"], len(groups)) if policy else set(range(keep))
+    grads = selected(policy["grad"], len(groups)) if policy else params
+    for i, group in enumerate(groups):
         for fsdp_param in group.fsdp_params:
+            fsdp_param._simulator_group_index = i
+            fsdp_param._simulator_grad_offload = i in grads
+            if i in params:
+                continue
             if getattr(fsdp_param, "offload_to_cpu", False):
                 fsdp_param.offload_to_cpu = False
                 fsdp_param.pin_memory = False

@@ -15,13 +15,23 @@ if TYPE_CHECKING:
     from torchtitan_simulator.memory.records import MemoryPlan
 
 
-def apply_optimizer_offload_budget(memory: MemoryPlan) -> MemoryPlan:
+def apply_optimizer_offload_budget(memory: MemoryPlan, keys: frozenset[str] | None = None) -> MemoryPlan:
     """Ignore transient state buffers by policy; captured lifetimes remain untouched."""
     if memory.optimizer_state_bytes is None:
         raise ValueError("Optimizer offload requires an observed optimizer state inventory")
     if memory.offload_optimizer_states:
         raise ValueError("Optimizer offload budget has already been applied")
-    result = replace(memory, offload_optimizer_states=True, notes=[*memory.notes])
+    result = replace(memory, offload_optimizer_states=True, host_state_keys=keys, notes=[*memory.notes])
+    result.notes.append(
+        "Selected optimizer states are host-resident. State staging buffers are omitted under "
+        "the ideal pipeline approximation. optimizer_state_bytes is the total observed inventory."
+    )
+    return refresh_budget(result)
+
+
+def refresh_budget(result: MemoryPlan) -> MemoryPlan:
+    """Rebuild measured and steady peaks from the same projected storage inventory."""
+    memory = result
     phase_at = {event.seq_idx: event.phase for event in memory.raw_events}
     timeline = _build_timeline(result.device_budget_lifetimes(), phase_at)
     peaks = _phase_peak_active_bytes(timeline, memory.raw_events)
@@ -34,16 +44,14 @@ def apply_optimizer_offload_budget(memory: MemoryPlan) -> MemoryPlan:
     result.forward_peak_active_bytes = peaks["forward"]
     result.backward_peak_active_bytes = peaks["backward"]
     result.optimizer_peak_active_bytes = peaks["optimizer"]
-    # Optimizer state is the only steady-state projection. Once offloaded,
-    # the remaining observed lifetimes and activation buffers define all peaks.
+    lifetimes = result.device_budget_lifetimes()
+    end = max((item.death_seq for item in lifetimes), default=0)
+    steady = [
+        replace(item, birth_seq=-1, death_seq=end) if item.kind == "optimizer_state" else item for item in lifetimes
+    ]
+    peaks = _phase_peak_active_bytes(_build_timeline(steady, phase_at), memory.raw_events)
     result.steady_state_forward_peak_active_bytes = peaks["forward"]
     result.steady_state_backward_peak_active_bytes = peaks["backward"]
     result.steady_state_optimizer_peak_active_bytes = peaks["optimizer"]
     result.steady_state_peak_active_bytes = max(peaks.values())
-    result.notes.append(
-        "Optimizer states are host-resident in F/B/O; aggregate full-duplex transfers overlap "
-        "the native optimizer window under an ideal pipeline approximation. State staging buffers "
-        "are omitted; native persistent workspace and compute temporaries remain resident. "
-        "optimizer_state_bytes remains the observed per-direction payload inventory."
-    )
     return result

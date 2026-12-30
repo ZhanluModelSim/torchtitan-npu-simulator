@@ -62,6 +62,8 @@ class SimulationConfig:
     expert_parallel_degree: int = 1
     activation_checkpoint_mode: str = "none"
     selective_ac_save_ops: list[SelectiveACSaveOp] | None = None
+    # Group IDs are in native FSDP registration or optimizer manifest order.
+    stream_policy: dict[str, Any] | None = None
     # Explicit SAC placement: {"actions": [{"action":"offload","op":"aten.mm.default",
     # "layer":"layers.0","occurrences":[1,3]}, ...]}. Missing occurrences match all.
     activation_policy: dict[str, Any] | None = None
@@ -74,7 +76,8 @@ class SimulationConfig:
     # unchanged. The static memory plan is not modified by this flag.
     memory_offload_params: bool = False
     # Fraction of FSDP groups that stream parameters/gradients under
-    # CPUOffloadPolicy. Groups are ordered by their first parameter's FQN.
+    # CPUOffloadPolicy: "all" or a float in (0, 1]. Groups are ordered by
+    # registration order, so a fraction selects whole groups.
     memory_offload_params_scope: str | float = "all"
     # Opt-in virtual BSA attention fusion for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
@@ -113,6 +116,16 @@ class SimulationConfig:
             raise ValueError("memory_offload_optimizer_states must be boolean")
         if type(self.memory_offload_params) is not bool:
             raise ValueError("memory_offload_params must be boolean")
+        if self.stream_policy is not None:
+            from torchtitan_simulator.capture.stream_groups import validate_groups
+
+            validate_groups(self.stream_policy)
+            if self.memory_offload_params != bool(
+                self.stream_policy["param"] or self.stream_policy["grad"]
+            ) or self.memory_offload_optimizer_states != bool(self.stream_policy["optimizer"]):
+                raise ValueError("Group choices disagree with offload flags")
+            if self.memory_offload_params_scope != "all":
+                raise ValueError("Explicit groups cannot be combined with fractional scope")
         scope = self.memory_offload_params_scope
         if scope == "all":
             pass
@@ -175,6 +188,12 @@ class SimulationConfig:
             if not self.memory_offload_ac_saved_tensors:
                 raise ValueError("activation_policy requires memory_offload_ac_saved_tensors")
             parse_activation_policy(self.activation_policy)
+            if self.activation_policy.get("profile") and (
+                self.activation_policy.get("strict") or self.activation_policy["actions"]
+            ):
+                raise ValueError("Profiling uses an empty SAC rule list")
+            if self.selective_ac_save_ops is not None:
+                raise ValueError("Use either activation_policy or selective_ac_save_ops")
         for name in (
             "world_size",
             "logical_rank",
@@ -411,14 +430,20 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
     selected = _optimizer_selection(simulation, trainer)
     optimizer = trainer.optimizer
     if selected != "Muon":
-        for field in ("muon_ns_steps", "muon_bucket_count"):
-            if getattr(simulation, field) is not None:
-                raise ValueError(f"{field} requires optimizer_name=Muon or a native Muon recipe")
+        for option in ("muon_ns_steps", "muon_bucket_count"):
+            if getattr(simulation, option) is not None:
+                raise ValueError(f"{option} requires optimizer_name=Muon or a native Muon recipe")
         if materialize and simulation.optimizer_name is not None and hasattr(optimizer, "name"):
             optimizer.name = simulation.optimizer_name
         return
-    if getattr(optimizer, "_muon_profile", None) is None:
-        raise ValueError("Muon simulation requires a recipe with a native Muon profile")
+    if (
+        trainer.model_spec.name
+        not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3", "qwen3_5", "multi_head_moe", "sys2mot", "system3"}
+        or getattr(optimizer, "_muon_profile", None) is None
+    ):
+        raise ValueError(
+            "Muon simulation requires a DeepSeek-V4, DeepSeek-V4.1 or Kimi-K3 recipe with a native Muon profile"
+        )
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:

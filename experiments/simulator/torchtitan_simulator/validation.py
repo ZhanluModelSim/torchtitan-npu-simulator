@@ -57,8 +57,16 @@ def validate_workload(workload: WorkloadGraph) -> dict:
                     "param": "param_offload_cpu_policy_v1",
                     "grad": "grad_offload_cpu_policy_v1",
                 }
+                reload_copy = node.annotations.get("modeling_source") == "device_optimizer_group_reload"
+                if reload_copy:
+                    _require(
+                        family in {"param", "grad"}
+                        and node.annotations.get("phase") == "optimizer"
+                        and "stream_policy" in workload.iteration.schedule.annotations,
+                        "unrecognized optimizer reload",
+                    )
                 _require(
-                    node.annotations.get("modeling_source") == expected_sources[family],
+                    reload_copy or node.annotations.get("modeling_source") == expected_sources[family],
                     "unrecognized modeled transfer node",
                 )
                 raw_name = node.annotations.get("raw_op_type")
@@ -77,7 +85,7 @@ def validate_workload(workload: WorkloadGraph) -> dict:
                         type(transfer.get("bytes")) is int and transfer["bytes"] > 0,
                         "transfer byte count must be positive",
                     )
-                    if family == "optimizer":
+                    if family == "optimizer" or reload_copy:
                         expected_comp = "OPTIMIZER"
                     elif family == "param":
                         phase_by_comp = {"F": "forward", "B": "backward"}

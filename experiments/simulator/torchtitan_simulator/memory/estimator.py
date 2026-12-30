@@ -605,7 +605,9 @@ def estimate_static_memory(
 
     retain_saved_storages(plugin_context)
     ActivationOffloadPlugin().apply(plugin_context)
-    if plugin_context.activation_policy:
+    from torchtitan_simulator.capture.sac_trace import active_trace
+
+    if plugin_context.activation_policy and active_trace.get() is None:
         ExplicitActivationOffloadPlugin().apply(plugin_context)
     observed_storages = list(storage_lifetimes or [])
     capture_end = max(

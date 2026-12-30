@@ -23,7 +23,7 @@ def _nodes(workload):
     ],
     ids=["local-scratch", "redistributed-double-buffer"],
 )
-def test_muon_aggregate_offload_retains_workspace_and_native_dependencies(monkeypatch, world, ep, workspace_sizes):
+def test_muon_group_offload_retains_workspace_and_native_dependencies(monkeypatch, world, ep, workspace_sizes):
     original_insert = optimizer_transfers.insert_optimizer_transfers
     inputs = []
 
@@ -99,14 +99,30 @@ def test_muon_aggregate_offload_retains_workspace_and_native_dependencies(monkey
         group["state_bytes"] == expected_group_bytes[index] for index, group in enumerate(grouped)
     )
     assert len(copies) == 2 * len(grouped)
-    entry = nodes[copies[0].predecessors[0]]
-    join = next(node for node in nodes.values() if {copy.op_id for copy in copies} <= set(node.predecessors))
+    loads = {n.attrs["optimizer_transfer"]["group"]: n for n in copies if n.op_type == "optimizer_h2d"}
+    stores = {n.attrs["optimizer_transfer"]["group"]: n for n in copies if n.op_type == "optimizer_d2h"}
+    assert set(loads) == set(stores) == set(expected_group_bytes)
+    entry = nodes[loads[0].predecessors[0]]
+    join = next(node for node in nodes.values() if {copy.op_id for copy in stores.values()} <= set(node.predecessors))
     assert {node.attrs["optimizer_transfer"]["direction"] for node in copies} == {"h2d", "d2h"}
     assert {node.attrs["optimizer_transfer"]["group"] for node in copies} == set(range(len(grouped)))
     for node in copies:
         transfer = node.attrs["optimizer_transfer"]
         assert transfer["bytes"] == expected_group_bytes[transfer["group"]]
-    assert all(node.predecessors == [entry.op_id] for node in copies)
+    assert all(node.predecessors == [entry.op_id] for node in loads.values())
+    # Every state update consumes its group's loaded state before writeback.
+    # When an update has no matching parameter name it must gate every store.
+    updated_by_group = {group: set() for group in loads}
+    waits = {key: {entry.op_id} for key in window}
+    for key in plan["update_op_ids"]:
+        names = set(source[key].annotations.get("optimizer_updated_parameter_names", ()))
+        touched = {i for i, g in enumerate(grouped) if names.intersection(g["parameter_names"])}
+        for group in touched or set(loads):
+            waits[key].add(loads[group].op_id)
+            updated_by_group[group].add(key)
+    for group, store in stores.items():
+        assert set(store.predecessors) == (updated_by_group[group] or {loads[group].op_id})
+    assert set(join.predecessors) == window | {store.op_id for store in stores.values()}
     assert len({node.annotations["stream_id"] for node in copies}) == 2 * len(grouped)
     assert not {node.annotations["stream_id"] for node in copies} & {
         source[key].annotations.get("stream_id", 0) for key in window
@@ -114,14 +130,13 @@ def test_muon_aggregate_offload_retains_workspace_and_native_dependencies(monkey
     assert window <= set(join.predecessors)
     assert any(source[key].annotations["raw_op_type"] == "aten.lerp_.Scalar" for key in window)
     assert all("gradient_clip" not in source[key].annotations.get("framework_scopes", ()) for key in window)
-    # Adding only a shared entry and exit leaves the entire native partial order
-    # unchanged, including no transfer -> native or native -> transfer edge.
+    # Group transfer edges leave the original compute partial order intact.
     for key, original in source.items():
         assert nodes[key].attrs == original.attrs
         assert nodes[key].annotations == original.annotations
         assert set(nodes[key].predecessors) & source.keys() == set(original.predecessors)
         if key in window:
-            assert set(nodes[key].predecessors) - set(original.predecessors) == {entry.op_id}
+            assert set(nodes[key].predecessors) - set(original.predecessors) == waits[key]
     assert set(entry.predecessors) == {
         parent for key in window for parent in source[key].predecessors if parent not in window
     }

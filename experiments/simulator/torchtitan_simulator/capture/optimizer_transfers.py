@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from torchtitan_simulator.ir.workload_graph import WorkloadGraph
 
 
-def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
+def insert_optimizer_transfers(workload: WorkloadGraph, keys: frozenset[str] | None = None) -> WorkloadGraph:
     """Join load, update and writeback paths without changing native compute costs.
 
     The copies represent an ideal per-tensor pipeline, not a dependency claim
@@ -26,9 +26,14 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     annotations = workload.iteration.schedule.annotations
     if "optimizer_transfer_plan" in annotations:
         raise ValueError("Optimizer transfers have already been inserted")
-    memory = apply_optimizer_offload_budget(annotations["memory_plan"])
+    memory = apply_optimizer_offload_budget(annotations["memory_plan"], keys)
     state_bytes = memory.optimizer_state_bytes
     assert state_bytes is not None
+    selected_ids = annotations.get("stream_policy", {}).get("optimizer", "all")
+    if selected_ids != "all":
+        if keys is None:
+            raise ValueError("Selected optimizer groups need verified storage keys")
+        state_bytes = sum(annotations["optimizer_parameter_groups"][i]["state_bytes"] for i in selected_ids)
     source = {key: node for step in workload.step_templates.values() for key, node in step.nodes.items()}
     updates = {
         key
@@ -44,7 +49,8 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
     template_id = next(iter(template_ids))
     has_muon = any(group["algorithm"] == "DistMuon" for group in annotations.get("optimizer_parameter_groups", ()))
     window = updates
-    if has_muon:
+    native_window = has_muon or keys is not None
+    if native_window:
         window = {
             key
             for key, node in source.items()
@@ -139,7 +145,11 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
         entry = add_node("stream_wait", external_parents)
         for key in window:
             nodes[key].predecessors = sorted(set(nodes[key].predecessors) | {entry})
-        active_groups = [index for index, group in enumerate(group_inventory) if group["state_bytes"] > 0]
+        active_groups = [
+            index
+            for index, group in enumerate(group_inventory)
+            if group["state_bytes"] > 0 and (selected_ids == "all" or index in selected_ids)
+        ]
         # Route each update to its parameter groups through the captured names so
         # group i's writeback only claims group i's update, letting independent
         # groups pipeline their load/store transfers.
@@ -154,10 +164,9 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
                 index
                 for name in source[key].annotations.get("optimizer_updated_parameter_names", ())
                 for index in name_to_groups.get(name, ())
-                if index in group_updates
             }
             if mapped:
-                for index in mapped:
+                for index in mapped.intersection(group_updates):
                     group_updates[index].add(key)
             else:
                 unmapped_updates.add(key)
@@ -237,7 +246,7 @@ def insert_optimizer_transfers(workload: WorkloadGraph) -> WorkloadGraph:
             "modeled_op_ids": modeled_ids,
             "update_op_ids": sorted(updates),
             "window_op_ids": sorted(window),
-            "window_scope": "native_optimizer_step" if has_muon else "actual_updated_parameters",
+            "window_scope": "native_optimizer_step" if native_window else "actual_updated_parameters",
             "group_count": len(group_inventory) if per_group else None,
             "approximation": (
                 "per-group load-before-update and update-before-writeback dependencies; "

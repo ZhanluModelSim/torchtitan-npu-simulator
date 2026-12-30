@@ -1277,6 +1277,9 @@ class OpDispatchCapture(TorchDispatchMode):
                 event.raw_group_name = comm.raw_group_name
                 event.group_key = comm.group_key
 
+    def sac_position(self):
+        return len(self._memory_events), self._memory_events[-1] if self._memory_events else None
+
     def memory_events(self) -> list[RawMemoryEvent]:
         """Return the captured operator events used by static memory planning."""
         return list(self._memory_events)

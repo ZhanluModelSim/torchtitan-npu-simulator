@@ -167,6 +167,11 @@ class SimulatorSelectiveAC(SelectiveAC):
             return super()._wrap_block(module, base_fqn=base_fqn)
         rules = parse_activation_policy(policy_config)
         layer = base_fqn or ""
+        from torchtitan_simulator.capture.dispatch_capture import get_active_capture
+        from torchtitan_simulator.capture.sac_trace import active_trace
+        from torchtitan_simulator.selective_offload import strict_actions
+
+        lookup = strict_actions(policy_config)
         counters: dict[tuple[str, str], int] = {}
 
         def wrapped_policy(ctx: Any, func: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
@@ -182,19 +187,28 @@ class SimulatorSelectiveAC(SelectiveAC):
             mode = "recompute" if ctx.is_recompute else "forward"
             key = (mode, raw_op)
             counters[key] = counters.get(key, 0) + 1
-            action = activation_action(
-                rules,
-                layer=layer,
-                op=raw_op,
-                occurrence=counters[key],
-            )
+            identity = (layer, raw_op, counters[key])
+            if lookup is not None:
+                if identity not in lookup:
+                    raise ValueError(f"Missing SAC rule: {identity}")
+                action = lookup[identity]
+            else:
+                action = activation_action(rules, layer=layer, op=raw_op, occurrence=counters[key]) or "recompute"
+            trace = active_trace.get()
+            capture = get_active_capture()
+            if trace is not None and capture is not None and not ctx.is_recompute:
+                trace.dispatch(identity, action, capture.sac_position()[1])
             if action in {"offload", "retain"}:
                 return CheckpointPolicy.MUST_SAVE
             return CheckpointPolicy.PREFER_RECOMPUTE
 
+        def contexts():
+            counters.clear()
+            return create_selective_checkpoint_contexts(wrapped_policy)
+
         return ptd_checkpoint_wrapper(
             module,
-            context_fn=lambda: create_selective_checkpoint_contexts(wrapped_policy),
+            context_fn=contexts,
             preserve_rng_state=config.preserve_rng_state,
             determinism_check=config.determinism_check,
             early_stop=False,

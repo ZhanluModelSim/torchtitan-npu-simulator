@@ -230,6 +230,7 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
 
             if (
                 not context.offload_ac_saved_tensors
+                or not should_offload
                 or id(lifetime) in recorded
                 or lifetime.tensor_id in checkpoint_recorded_ids
             ):
@@ -301,6 +302,11 @@ class ActivationOffloadPlugin(MemoryModelPlugin):
     ) -> bool:
         if not context.offload_ac_saved_tensors:
             return False
+        from torchtitan_simulator.capture.sac_trace import active_trace
+
+        trace = active_trace.get()
+        if trace is not None:
+            return trace.placement.get(lifetime.storage_key, "offload") == "offload"
         if not rules:
             return True
         event_by_seq = {event.seq_idx: event for event in context.events}
