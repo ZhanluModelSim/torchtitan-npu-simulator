@@ -96,3 +96,19 @@ def test_native_sac_and_partitioned_adamw_match_uncheckpointed_two_steps():
         DefaultDeviceType.set_device_type(previous)
     for value, expected in zip(actual, reference, strict=True):
         torch.testing.assert_close(value, expected, atol=0, rtol=0)
+
+
+def test_warmup_only_dispatch_does_not_relax_measured_rules():
+    from torchtitan_simulator.capture.sac_trace import sac_warmup_scope, warming_up
+
+    policy = rules()
+    policy["actions"].pop()
+    block = SimulatorSelectiveAC(SimulatorSelectiveAC.Config(activation_policy=policy))._wrap_block(
+        _Block(), base_fqn="layers.0"
+    )
+    x = torch.ones((2, 3), requires_grad=True)
+    with sac_warmup_scope():
+        block(x)
+    assert not warming_up.get()
+    with pytest.raises(ValueError, match="Missing SAC rule"):
+        block(x)

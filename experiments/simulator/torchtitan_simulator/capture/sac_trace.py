@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -102,3 +103,15 @@ class SacTrace:
 
 
 active_trace: ContextVar[SacTrace | None] = ContextVar("native_sac_trace", default=None)
+
+warming_up: ContextVar[bool] = ContextVar("native_sac_warmup", default=False)
+
+
+@contextmanager
+def sac_warmup_scope():
+    """Lazy initialization may dispatch extra ops before the measured step."""
+    token = warming_up.set(True)
+    try:
+        yield
+    finally:
+        warming_up.reset(token)

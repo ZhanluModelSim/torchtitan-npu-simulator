@@ -545,7 +545,9 @@ def _simulate(simulation, timings: HostTimings):
             logging.getLogger(__name__).info("Warming training state with %d microbatches", gradient_accumulation)
             if token_count is not None:
                 aux_loss.set_step_denominator(token_count)
-            with timings.measure("warmup"):
+            from torchtitan_simulator.capture.sac_trace import sac_warmup_scope
+
+            with timings.measure("warmup"), sac_warmup_scope():
                 warmup_training_iteration(
                     gradient_accumulation=gradient_accumulation,
                     forward_backward=warmup_microbatch,

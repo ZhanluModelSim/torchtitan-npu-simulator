@@ -168,7 +168,7 @@ class SimulatorSelectiveAC(SelectiveAC):
         rules = parse_activation_policy(policy_config)
         layer = base_fqn or ""
         from torchtitan_simulator.capture.dispatch_capture import get_active_capture
-        from torchtitan_simulator.capture.sac_trace import active_trace
+        from torchtitan_simulator.capture.sac_trace import active_trace, warming_up
         from torchtitan_simulator.selective_offload import strict_actions
 
         lookup = strict_actions(policy_config)
@@ -189,6 +189,10 @@ class SimulatorSelectiveAC(SelectiveAC):
             counters[key] = counters.get(key, 0) + 1
             identity = (layer, raw_op, counters[key])
             if lookup is not None:
+                # Lazy initialization changes ordinal positions during a cold warmup.
+                # Use the same warmup as the profiling pass, before consuming the plan.
+                if warming_up.get():
+                    return CheckpointPolicy.PREFER_RECOMPUTE
                 if identity not in lookup:
                     raise ValueError(f"Missing SAC rule: {identity}")
                 action = lookup[identity]
