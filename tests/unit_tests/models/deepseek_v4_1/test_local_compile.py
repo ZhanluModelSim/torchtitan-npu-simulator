@@ -81,6 +81,7 @@ def test_local_recipe_runs_qkv_weighting_and_collapse(cpu_compile):
     assert set(config.model.local_compile_regions) == {
         "deepseek_v41_engram",
         "deepseek_v41_qkv_projection",
+        "deepseek_v41_output_projection",
         "sparse_indexer_aux_kl",
         "moe_pre_w2_weighting",
         "deepseek_v41_final_collapse",
@@ -93,19 +94,22 @@ def test_local_recipe_runs_qkv_weighting_and_collapse(cpu_compile):
     scores = torch.randn(3, requires_grad=True)
     residual = torch.randn(3, 4, 8, dtype=torch.bfloat16, requires_grad=True)
     mix = torch.randn(3, 4, requires_grad=True)
+    positions = torch.tensor([2, 0, 1])
     qr = attention.q_norm(attention.wq_a(x))
+    q = attention.wq_b(qr).view(3, -1, attention.head_dim)
+    swa_k = attention.kv_norm(attention.wkv(x))
     expected = (
         qr,
-        attention.wq_b(qr).view(3, -1, attention.head_dim),
-        attention.kv_norm(attention.wkv(x)),
+        attention.rope(q, positions=positions),
+        attention.rope(swa_k.unsqueeze(1), positions=positions).squeeze(1),
         (hidden.float() * scores[:, None]).bfloat16(),
         (residual.float() * mix[:, :, None]).sum(1).bfloat16(),
     )
     apply_local_compile(config.model.local_compile_regions)
-    actual = (*attention._project_qkv(x), _weight_before_w2(hidden, scores), _final_collapse(residual, mix))
+    actual = (*attention._project_qkv(x, positions), _weight_before_w2(hidden, scores), _final_collapse(residual, mix))
     assert cpu_compile == [None, None, None]
     torch.testing.assert_close(actual, expected)
-    inputs = (x, hidden, scores, residual, mix)
+    inputs = (x, hidden, scores, residual, mix, attention.wq_a.weight, attention.wq_b.weight, attention.wkv.weight)
     grads = tuple(torch.randn_like(y) for y in expected)
     torch.testing.assert_close(torch.autograd.grad(actual, inputs, grads), torch.autograd.grad(expected, inputs, grads))
 
@@ -153,3 +157,28 @@ def test_compiled_indexer_kl_masks_and_accumulates(cpu_compile):
         torch.testing.assert_close(scaled, torch.tensor([[0.25, 0.0], [0.125, 0.0], [0.0, 0.0]]))
         torch.testing.assert_close(aux.instance_acc, torch.tensor(step * math.log(2.0)))
     assert cpu_compile == [{"max_fusion_size": 1}] * 2
+
+
+def test_local_projections_leave_window_attention_and_wo_b_eager(cpu_compile):
+    spec = build_model_config("deepseek_v4_1_debugmodel").layers[0].attention
+    attention = spec.build()
+    attention.init_states(buffer_device=torch.device("cpu"))
+    positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4])
+    metadata = spec.inner_attention.build_attention_metadata(positions)
+    x = torch.randn(positions.numel(), attention.wq_a.weight.shape[1], requires_grad=True)
+    expected = attention(x, positions, metadata)[0]
+
+    def check_eager(module, args):
+        assert not torch.compiler.is_compiling()
+
+    apply_local_compile(["deepseek_v41_qkv_projection", "deepseek_v41_output_projection"])
+    with (
+        attention.inner_attention.register_forward_pre_hook(check_eager),
+        attention.wo_b.register_forward_pre_hook(check_eager),
+    ):
+        actual = attention(x, positions, metadata)[0]
+    assert cpu_compile == [None, None]
+    torch.testing.assert_close(actual, expected)
+    inputs = (x, attention.wo_a.weight, attention.wo_b.weight)
+    grad = torch.randn_like(expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad), torch.autograd.grad(expected, inputs, grad))

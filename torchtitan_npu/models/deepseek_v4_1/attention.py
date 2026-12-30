@@ -282,10 +282,27 @@ class Attention(BaseAttention):
         self.inner_attention = cfg.inner_attention.build()
 
     @local_compile("deepseek_v41_qkv_projection", batch_invariant=False)
-    def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _project_qkv(self, x: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         qr = self.q_norm(self.wq_a(x))
         q = self.wq_b(qr).view(x.size(0), -1, self.head_dim)
-        return qr, q, self.kv_norm(self.wkv(x))
+        swa_k = self.kv_norm(self.wkv(x))
+        q = self.rope(q, positions=positions)
+        swa_k = self.rope(swa_k.unsqueeze(1), positions=positions).squeeze(1)
+        return qr, q, swa_k
+
+    @local_compile("deepseek_v41_output_projection", batch_invariant=False)
+    def _project_output(self, o: torch.Tensor, positions: torch.Tensor, *, in_block: bool) -> torch.Tensor:
+        num_tokens, num_groups = o.size(0), self.wo_a.n_batches
+        # Only an isolated compiled region needs a private buffer for the attention output.
+        if in_block or not torch.compiler.is_compiling():
+            rotated = self.rope(o, positions=positions, inverse=True)
+            return self.wo_a(rotated.reshape(num_tokens, num_groups, -1))
+
+        # Pack once in wo_a's group order so Inductor can rotate the private buffer in place.
+        grouped = torch.stack(o.reshape(num_tokens, num_groups, -1).unbind(1), dim=0)
+        grouped = grouped.view(num_groups * num_tokens, -1, self.head_dim)
+        rotated = self.rope(grouped, positions=positions.repeat(num_groups), inverse=True)
+        return self.wo_a(rotated.view(num_groups, num_tokens, -1).transpose(0, 1))
 
     def forward(
         self,
@@ -313,9 +330,8 @@ class Attention(BaseAttention):
         The returned shared tensors are this layer's contribution to the chain: freshly
         computed where the layer is a source, otherwise the inputs unchanged.
         """
-        num_tokens = x.size(0)
         position_k = attention_metadata.position_k
-        qr, q, swa_k = self._project_qkv(x)
+        qr, q, swa_k = self._project_qkv(x, positions)
 
         # A source layer publishes new tensors. A reusing layer passes its inputs through.
         cmp_k, latent = self.compressor(x, position_k, cmp_k, attention_metadata=attention_metadata)
@@ -335,10 +351,6 @@ class Attention(BaseAttention):
             candidates=candidates,
         )
 
-        # The query and the per-token key projection rotate at the input's positions.
-        q = self.rope(q, positions=positions)
-        swa_k = self.rope(swa_k.unsqueeze(1), positions=positions).squeeze(1)
-
         uses_cmp = self.compress_ratio > 0
         o = self.inner_attention(
             q,
@@ -351,15 +363,7 @@ class Attention(BaseAttention):
             aux_loss_denominator=aux_loss_denominator,
             padding_mask_T=padding_mask_T,
         )
-        # Rotate back and project while the rows are still this rank's chunks: every step here is
-        # per token, so it commutes with the movement, and ``wo_b``'s output is an order of
-        # magnitude narrower than the attention's -- so that is what takes the collective.
-        o = self.rope(o, positions=positions, inverse=True)
-
-        # The output projection is grouped: wo_a projects each query-head group on its
-        # own, wo_b mixes the per-group results back to the model dimension.  The group
-        # count comes from the module so a group-wise sharding can narrow it later.
-        o = self.wo_a(o.reshape(num_tokens, self.wo_a.n_batches, -1))
+        o = self._project_output(o, positions, in_block=torch.compiler.is_compiling())
         o = self.wo_b(o.flatten(-2))
         # The rows stay this rank's chunks: the window the layer was handed is the window the
         # layer above is handed, so nothing is un-permuted on the way out.

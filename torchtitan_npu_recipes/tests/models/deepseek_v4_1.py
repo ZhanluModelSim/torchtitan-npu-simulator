@@ -777,6 +777,7 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile() 
     config.model.local_compile_regions = [
         "deepseek_v41_engram",
         "deepseek_v41_qkv_projection",
+        "deepseek_v41_output_projection",
         "sparse_indexer_aux_kl",
         "moe_pre_w2_weighting",
         "deepseek_v41_final_collapse",
