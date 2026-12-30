@@ -596,7 +596,9 @@ class MoE(Module):
         # channel prefix per expert. Storage and FSDP retain all channels.
         active = c.expert_ff
         if tokens.is_meta:
-            active = max(1, round(c.expert_groups * c.expert_width_avg)) * (c.expert_ff // c.expert_groups)
+            # Model the expectation across routes, not a single rounded
+            # number of channel groups for every token (3.6 groups at 45%).
+            active = max(1, round(c.expert_ff * c.expert_width_avg))
         widths = payload[:, c.d_model :] * (c.expert_ff // c.expert_groups)
         offsets = counts.cumsum(0, dtype=torch.int32)
 

@@ -413,3 +413,29 @@ def test_batched_block_frontiers_match_independent_contraction(entry):
             if not any(contracted[parent] for parent in peers):
                 expected.update(anchors[key])
         assert actual[block] == expected
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_recurrent_restore_matches_activation_reader_not_forward_order(ambiguous):
+    raw = _workload()
+    nodes = _nodes(raw)
+    for key in (5, 8, 9):
+        nodes[key].annotations["module_path"] = "layers.0"
+    memory = raw.iteration.schedule.annotations["memory_plan"]
+    memory.activation_offload_tensors[2] = replace(
+        memory.activation_offload_tensors[2], checkpoint_id="part0:layers.0"
+    )
+    if ambiguous:
+        memory.tensor_lifetimes[-1].consumer_seqs[:] = [11]
+        with pytest.raises(ValueError, match="Ambiguous backward activation readers"):
+            insert_activation_transfers(project_fsdp_communication_view(raw))
+        return
+    result = insert_activation_transfers(project_fsdp_communication_view(raw))
+    copies = _copies(result)
+    for label, size in (("layers.0", 10), ("layers.0#2", 30)):
+        for direction in ("d2h", "h2d"):
+            node = copies[direction, label]
+            assert node.attrs["activation_transfer"]["bytes"] == size
+            assert node.annotations["module_path"] == "layers.0"
+    assert copies["h2d", "layers.0#2"].seq_idx < copies["h2d", "layers.0"].seq_idx
+    assert copies["d2h", "layers.0#2"].seq_idx > copies["d2h", "layers.0"].seq_idx

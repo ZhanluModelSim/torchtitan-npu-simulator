@@ -76,3 +76,17 @@ def test_debug_geometry_is_not_a_ordinary_dense_transformer():
     assert DEBUG_GEOMETRY.dsa_heads != DEBUG_GEOMETRY.heads
     assert DEBUG_GEOMETRY.top_k < DEBUG_GEOMETRY.num_experts
     assert DEBUG_GEOMETRY.engram_layers[0] < DEBUG_GEOMETRY.think_layers
+
+
+def test_chunk_rule_differentiates_only_the_six_continuous_inputs():
+    import torch
+    from torchtitan_simulator.compat.etd import gdr_chunk_delta
+
+    with torch.device("meta"):
+        vectors = [torch.empty(1, 8, 2, 4, requires_grad=True) for _ in range(4)]
+        gates = [torch.empty(1, 8, 2, requires_grad=True) for _ in range(2)]
+        mask = torch.ones(1, 8, requires_grad=True)
+        output = gdr_chunk_delta(*vectors, *gates, mask, -5.0)
+        output.sum().backward()
+    assert mask.grad is None
+    assert all(t.grad is not None for t in vectors + gates)

@@ -36,7 +36,7 @@
 | `virt.situ_glu.default`、`situ_glu_backward.default` | 仅末轴 `feature` 在边界明确；前轴保持 `None`，兼容 dense、共享专家和 routed expert 输入 |
 | `virt.omni_fast_weights.default`、`omni_fast_weights_backward.default` | Omni DSA 整文档单头 Delta Rule。FP32 Q/K/V 为 B/S/1/D，零对数衰减与更新门为 B/S/1。显式传入块长，Q 不缩放，仅 K 在边界外归一化。最终状态按 B/1/K/V 输出后转为 Omni 的 B/V/K。反向保存五个真实输入，接收序列输出梯度，不支持跨文档缓存梯度。 |
 | `virt.gated_delta_rule.default`、`gated_delta_rule_grad.default` | 生产 Triton-Ascend GDN 边界为 B/S/H/D（`torchtitan_npu.ops.triton.gdn`）；g、beta 为 B/S/H；`reset` 为可选 B/S bool 掩码，固定长度文本捕获由 cu_seqlens 物化，直接调用可为 None |
-| `virt.gdr_chunk_delta.default`、`gdr_chunk_delta_grad.default` | 数据相关 decay、write gate 和 sequence mask 的分块 delta rule。Q/K/V/decay 为 B/S/H/D，beta/write 为 B/S/H，mask 为 B/S；边界只声明数学族，不按具体模型命名 |
+| `virt.gdr_chunk_delta.default`、`gdr_chunk_delta_grad.default` | 数据相关 decay、write gate 和 sequence mask 的分块 delta rule。Q/K/V/decay 为 B/S/H/D，beta/write 为 B/S/H，mask 为 B/S。反向读取 mask 和上游梯度，返回 Q/K/V/decay/beta/write 的六个梯度。掩码和下界固定 |
 | `torchtitan_npu.npu_moe_re_routing.default` | rank-major rows 转为 expert-major rows；计数矩阵为 EP rank × local expert；恢复索引为逆置换，缺 scales 时第二个输出仍为真实空张量 |
 | `torchtitan_npu.npu_moe_token_permute.default`、`npu_moe_token_permute_backward.default` | tokens 为 token × feature；indices 的公开包装契约支持 token 向量或 token × topk；输出为 routed rows |
 | `torchtitan_npu.npu_moe_token_unpermute.default`、`npu_moe_token_unpermute_grad_unweighted.default` | probs 存在时按 token/topk 合并；probs 为 None 时只恢复 routed rows，空 probs 仍属于前者；feature 也可为标量尺度展开后的大小 1 |

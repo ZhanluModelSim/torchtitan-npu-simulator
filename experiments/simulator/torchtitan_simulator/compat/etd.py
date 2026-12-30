@@ -62,7 +62,6 @@ def _gdr_chunk_delta_grad_meta(q, k, v, decay_logit, beta, write, attention_mask
     return [torch.empty_like(t) for t in (q, k, v, decay_logit)] + [
         torch.empty_like(beta),
         torch.empty_like(write),
-        torch.empty_like(attention_masks),
     ]
 
 
@@ -72,7 +71,8 @@ def _gdr_chunk_delta_setup(ctx, inputs, output):
 
 
 def _gdr_chunk_delta_backward(ctx, dy):
-    return (*gdr_chunk_delta_grad(*ctx.saved_tensors, dy, ctx.lower_bound), None)
+    # The validity mask and lower bound are fixed inputs.
+    return (*gdr_chunk_delta_grad(*ctx.saved_tensors, dy, ctx.lower_bound), None, None)
 
 
 gdr_chunk_delta.register_autograd(_gdr_chunk_delta_backward, setup_context=_gdr_chunk_delta_setup)
@@ -102,7 +102,8 @@ def _register_fusion_semantics(
     register_tensor_semantics(str(forward._opoverload), OperatorTensorSemantics(inputs, (output,)))
     output_gradient = TensorMeaning("output_gradient", output.axes, output.unknown_leading_axes)
     gradients = tuple(
-        TensorMeaning(f"{meaning.role}_gradient", meaning.axes, meaning.unknown_leading_axes) for _, meaning in inputs
+        TensorMeaning(f"{meaning.role}_gradient", meaning.axes, meaning.unknown_leading_axes)
+        for _, meaning in inputs[:-1]
     )
     register_tensor_semantics(
         str(backward._opoverload), OperatorTensorSemantics((*inputs, ("dy", output_gradient)), gradients)

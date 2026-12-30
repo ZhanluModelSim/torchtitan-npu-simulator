@@ -100,11 +100,15 @@ def test_etd100t_supports_multimodal_projectors_and_spans():
     assert hidden.shape == (1, 8, registry.DEBUG_GEOMETRY.vocab_size)
     assert set(model.modality_projectors) == set(registry.DEBUG_GEOMETRY.modality_dims)
     hidden.square().mean().backward()
-    assert all(
-        parameter.grad is not None
-        for name, parameter in model.named_parameters()
-        if ".modality_projectors." in name
-    )
+    projectors = dict(model.modality_projectors.named_parameters())
+    assert {name.split(".")[0] for name in projectors} == set(features)
+    assert all(parameter.grad is not None for parameter in projectors.values())
+
+    model.zero_grad(set_to_none=True)
+    model(tokens, modality_features=features, modality_spans={"image": spans["image"]}).sum().backward()
+    inactive = model.inactive_gradient_parameters(8)
+    assert inactive == {f"modality_projectors.{n}" for n in projectors if not n.startswith("image.")}
+    assert all((p.grad is not None) == n.startswith("image.") for n, p in projectors.items())
 
 
 def test_etd100t_rejects_overlapping_modality_spans():
@@ -214,3 +218,63 @@ def test_etd100t_multiple_engram_layers_share_one_table():
         if getattr(layer, "block", layer).engram is not None
     }
     assert len(tables) == 1
+
+
+def test_full_model_shares_table_and_uses_local_think_ids():
+    module, registry = _load_etd100t()
+    with torch.device("meta"):
+        model = module.ETD100TModel(registry._model_config(registry.Geometry()))
+    assert sum(p.numel() for p in model.parameters()) == 55_114_809_884_753
+    tables = [layer.block.engram for layer in model.layers if hasattr(layer, "block") and layer.block.engram]
+    assert [e.layer_id for e in tables] == [1, 27, 54, 80]
+    assert len({id(e.table) for e in tables}) == 1
+
+
+def test_think_consumes_previous_state_and_hashes_before_selection():
+    module, registry = _load_etd100t()
+    model = module.ETD100TModel(registry._model_config(registry.DEBUG_GEOMETRY))
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.uniform_(-0.1, 0.1)
+    tokens = torch.arange(8).view(1, 8)
+    first, last = model.layers[2], model.layers[5]
+    inputs, keys, outputs = [], [], []
+
+    def inject(layer, args, state):
+        value = state + 1 if not outputs else state
+        outputs.append(value)
+        return value
+
+    first.register_forward_pre_hook(lambda layer, args: inputs.append(args[0]))
+    first.block.engram.register_forward_pre_hook(lambda layer, args: keys.append(args[1]))
+    last.register_forward_hook(inject)
+    model(tokens)
+    assert len(inputs) == len(outputs) == len(keys) == 3
+    assert all(torch.equal(key, tokens) for key in keys)
+    for loop in (1, 2):
+        torch.testing.assert_close(inputs[loop], outputs[loop - 1] + model.loop_embedding.weight[loop])
+    grad = torch.autograd.grad(inputs[1].sum(), outputs[0])[0]
+    torch.testing.assert_close(grad, torch.ones_like(grad))
+
+
+def test_kda_batched_padding_and_unbalanced_cpu_routing():
+    module, registry = _load_etd100t()
+    model = module.ETD100TModel(registry._model_config(registry.DEBUG_GEOMETRY))
+    layer = model.layers[0]
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.uniform_(-0.1, 0.1)
+    x = torch.randn(2, 8, 64, requires_grad=True)
+    valid = torch.zeros(2, 8, dtype=torch.bool)
+    valid[0, :4] = True
+    y = layer.attention(x, valid)
+    assert torch.count_nonzero(y[~valid]) == 0
+    y.sum().backward()
+    assert torch.count_nonzero(x.grad[~valid]) == 0
+    torch.testing.assert_close(layer.attention(x[:1, :4]), y[:1, :4])
+    router = layer.moe.router
+    with torch.no_grad():
+        router.gate.weight.zero_()
+        router.gate.bias.copy_(torch.arange(router.num_experts))
+        _, ids, scores = router(x.detach())
+    assert torch.equal(ids.sort().values, scores.topk(router.top_k).indices.sort().values)

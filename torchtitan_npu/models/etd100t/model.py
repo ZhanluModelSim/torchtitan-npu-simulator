@@ -26,7 +26,7 @@ MODALITY_ORDER = ("text", "image", "audio", "video", "3d", "physics")
 
 
 class EtdEngramHostTable(OmniHostTable):
-    """Shared A8 Engram table with host rows and owner-local sparse grads.
+    """Shared A8 Engram table with device rows and owner-local sparse grads.
 
     Row sharding comes from ``shard_meta_rows`` over the sparse mesh, so the
     inherited EP-shard ``parallelize`` path is intentionally inert: running
@@ -37,18 +37,19 @@ class EtdEngramHostTable(OmniHostTable):
         del parallel_dims
 
     def shard_meta_rows(self, dims) -> None:
-        """spmd_types variant: row ownership and lookup routing use EP only."""
+        """spmd_types variant: the storage mesh is dp_shard, not fsdp."""
         if not self.weight.is_meta:
             raise ValueError("ETD distributed host tables require Meta capture")
-        # Match DSV4.1's host-table ownership. Rows are physically sharded on
-        # EP only. Replica synchronization is handled by the sparse optimizer
-        # protocol, so Engram A2A never uses the dense FSDP/efsdp stream.
-        self._ep_mesh = dims.get_mesh("ep")
-        self.routing_meshes = (self._ep_mesh,) if self._ep_mesh.size() > 1 else ()
-        # Owner = id % EP world, local row = id // EP world. The first
-        # remainder ranks own one extra row.
+        self._ep_mesh = dims.get_mesh("dp_shard")
+        axes = ["ep", "efsdp"]
+        if dims.dp_replicate_enabled:
+            axes.append("dp_replicate")
+        self.routing_meshes = tuple(mesh for name in axes if (mesh := dims.get_mesh(name)).size() > 1)
+        # Sparse mesh order is [dp_replicate, efsdp, ep]. Owner = id % world,
+        # local row = id // world. The first remainder ranks own one extra row.
         self._ep_size = self._ep_mesh.size()
         self._ep_rank = self._ep_mesh.get_local_rank()
+        on_device = getattr(self.weight, "_engram_device_sparse", False)
         rows, width = self.weight.shape
         quotient, remainder = divmod(rows, self._ep_size)
         local_rows = quotient + int(self._ep_rank < remainder)
@@ -56,6 +57,8 @@ class EtdEngramHostTable(OmniHostTable):
             self.weight.new_empty((local_rows, width)), requires_grad=self.weight.requires_grad
         )
         self._mark_host_weight()
+        if on_device:
+            self.use_device_rows()
 
 
 class RMSNorm(Module):
@@ -97,7 +100,7 @@ class ETDMoERouter(TokenChoiceTopKRouter):
             scores_for_choice_BLE, k=self.top_k, dim=-1, sorted=False
         )
         topk_scores_BLK = scores_BLE.gather(dim=-1, index=topk_expert_ids_BLK)
-        if self._debug_force_load_balance:
+        if x_BLD.is_meta and self._debug_force_load_balance:
             topk_expert_ids_BLK, topk_scores_BLK = self._debug_force_load_balance_routing(
                 scores_BLE
             )
@@ -173,7 +176,11 @@ class KDAAttention(Module):
         beta = torch.sigmoid(self.beta(x))
         write = torch.sigmoid(self.write(x))
         gate = torch.sigmoid(self.out_gate(x))
-        mask = torch.ones_like(x[..., :1], dtype=x.dtype) if attention_masks is None else attention_masks.to(x.dtype)
+        mask = (
+            torch.ones((bsz, seq), dtype=x.dtype, device=x.device)
+            if attention_masks is None
+            else attention_masks.to(x.dtype)
+        )
         recurrent = self._recurrent(q, k, v, decay_logit, beta, write, mask)
         return self.o_proj(gate * recurrent)
 
@@ -197,7 +204,7 @@ class KDAAttention(Module):
             updated = decayed + (beta_t * write_t).unsqueeze(-1) * key_t.unsqueeze(-1) * delta.unsqueeze(-2)
             state = torch.where(valid, updated, state)
             out = torch.einsum("bhk,bhkv->bhv", query_t, state)
-            outputs.append(out.reshape(bsz, dim) * mask[:, step])
+            outputs.append(out.reshape(bsz, dim) * mask[:, step, None])
         return torch.stack(outputs, dim=1)
 
 
@@ -216,6 +223,7 @@ class DSAAttention(Module):
         super().__init__()
         inner = config.num_heads * config.head_dim
         self.inner_dim = inner
+        self.index_dim = config.index_dim
         self.num_heads = config.num_heads
         self.head_dim = config.head_dim
         self.top_k = config.top_k
@@ -239,28 +247,21 @@ class DSAAttention(Module):
         k = self.k_proj(x).view(bsz, seq, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(bsz, seq, self.num_heads, self.head_dim).transpose(1, 2)
         index_scores = torch.einsum("bsi,bti->bst", self.index_q(x), self.index_k(x))
-        index_scores = index_scores / math.sqrt(index_scores.shape[-1])
+        index_scores = index_scores / math.sqrt(self.index_dim)
         valid_pair = torch.ones_like(index_scores, dtype=torch.bool)
         if attention_masks is not None:
             valid_pair = attention_masks[:, :, None].bool() & attention_masks[:, None, :].bool()
         causal = positions[:, :, None] >= positions[:, None, :]
         base_mask = causal & valid_pair
         masked_index = index_scores.masked_fill(~base_mask, torch.finfo(index_scores.dtype).min)
-        # Keep the selector as a named event.  This is the structural boundary
-        # that must precede sparse attention in both eager traces and Meta
-        # capture.  The index projections remain outside the fusion.
-        from torch.profiler import record_function
-
-        with record_function("inference::lightning_indexer"):
-            selected = masked_index.topk(min(self.top_k, seq), dim=-1).indices
+        selected = masked_index.topk(min(self.top_k, seq), dim=-1).indices
         allowed = torch.zeros_like(base_mask).scatter_(-1, selected, True)
         allowed = (allowed & base_mask) | torch.eye(seq, dtype=torch.bool, device=x.device).unsqueeze(0)
 
         scores = torch.einsum("bhsd,bhtd->bhst", q, k) / math.sqrt(self.head_dim)
         scores = scores.masked_fill(~allowed.unsqueeze(1), torch.finfo(scores.dtype).min)
-        with record_function("npu.npu_sparse_flash_attention"):
-            probs = F.softmax(scores.float(), dim=-1).to(x.dtype)
-            attended = torch.einsum("bhst,bhtd->bhsd", probs, v)
+        probs = F.softmax(scores.float(), dim=-1).to(x.dtype)
+        attended = torch.einsum("bhst,bhtd->bhsd", probs, v)
         attended = attended.transpose(1, 2).reshape(bsz, seq, self.inner_dim)
         if attention_masks is not None:
             attended = attended * attention_masks[:, :, None].to(x.dtype)
@@ -391,8 +392,10 @@ class ETDBlock(Module):
         attention_masks: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         loop_scale: float = 1.0,
+        *,
+        apply_engram: bool = True,
     ) -> torch.Tensor:
-        if self.engram is not None:
+        if apply_engram and self.engram is not None:
             if token_ids is None:
                 raise ValueError(f"Engram layer {self.layer_id} requires token_ids")
             x = self.engram(x, token_ids, attention_masks, loop_scale)
@@ -424,33 +427,30 @@ class MoDLayer(Module):
         positions: torch.Tensor | None = None,
         loop_scale: float = 1.0,
     ) -> torch.Tensor:
+        # Hash contiguous n-grams before top-C changes sequence adjacency.
+        if self.block.engram is not None:
+            x = self.block.engram(x, token_ids, attention_masks, loop_scale)
         scores = torch.sigmoid(self.scorer(x).squeeze(-1))
         if positions is None:
             positions = torch.arange(x.shape[1], device=x.device).unsqueeze(0).expand(x.shape[0], -1)
         if attention_masks is not None:
             scores = scores.masked_fill(~attention_masks.bool(), 0.0)
-        if x.device.type == "meta":
-            # Meta capture does not read validity counts or selected scores. Keep a
-            # shape-visible capacity token sample so the block graph is preserved.
-            selected_width = max(1, math.ceil(seq_len * self.capacity)) if (seq_len := x.shape[1]) else 1
-            from torch.profiler import record_function
-
-            with record_function("virt::mod_token_select"):
-                selected = torch.arange(selected_width, device=x.device).expand(x.shape[0], -1)
-                gathered = self.block(
-                    torch.gather(x, 1, selected.unsqueeze(-1).expand(-1, -1, x.shape[-1])),
-                    torch.gather(token_ids, 1, selected),
-                    None,
-                    torch.gather(positions, 1, selected) if positions is not None else None,
-                    loop_scale,
-                )
-            outputs = torch.zeros_like(x)
-            outputs.index_add_(
-                1,
-                torch.arange(selected_width, device=x.device),
-                gathered * scores[:, :selected_width].unsqueeze(-1),
+        if x.is_meta:
+            # The standard text capture supplies a fully valid sequence. Preserve
+            # score-dependent selection and restore token order without .item().
+            width = max(1, math.ceil(x.size(1) * self.capacity))
+            selected = scores.topk(width, dim=1).indices.sort(dim=1).values
+            rows = selected.unsqueeze(-1).expand(-1, -1, x.size(-1))
+            processed = self.block(
+                x.gather(1, rows),
+                None,
+                None,
+                positions.gather(1, selected),
+                loop_scale,
+                apply_engram=False,
             )
-            return x + outputs
+            updates = processed * scores.gather(1, selected).unsqueeze(-1)
+            return x + torch.zeros_like(x).scatter_add_(1, rows, updates)
         outputs = torch.zeros_like(x)
         batch_size = x.shape[0]
         for batch in range(batch_size):
@@ -461,16 +461,14 @@ class MoDLayer(Module):
             scores_b = scores[batch].clone()
             if attention_masks is not None:
                 scores_b = scores_b.masked_fill(~attention_masks[batch].bool(), -1.0)
-            from torch.profiler import record_function
-
-            with record_function("virt::mod_token_select"):
-                indices = scores_b.topk(width).indices.sort().values
+            indices = scores_b.topk(width).indices.sort().values
             processed = self.block(
                 x[batch : batch + 1, indices],
-                token_ids[batch : batch + 1, indices],
+                None,
                 None,
                 positions[batch : batch + 1, indices] if positions is not None else None,
                 loop_scale,
+                apply_engram=False,
             )
             processed = processed.squeeze(0) * scores[batch, indices].unsqueeze(-1)
             outputs[batch].index_add_(0, indices, processed)
@@ -524,13 +522,14 @@ class ETD100TModel(BaseModel):
     def __init__(self, config: Config):
         super().__init__()
         self.config = config
-        self._modality_active = False
+        self._active_modalities: set[str] = set()
         self.tok_embeddings = config.tok_embeddings.build()
         self.layers = ModuleList(layer.build() for layer in config.layers)
         self.norm = config.norm.build()
         self.lm_head = config.lm_head.build()
         self.lm_head.weight = self.tok_embeddings.weight
         self.loop_embedding = Embedding.Config(num_embeddings=config.max_loops, embedding_dim=config.dim).build()
+        self.halt_head = Linear.Config(in_features=config.dim, out_features=1, bias=True).build()
         modality_dims = config.modality_dims or {}
         self.modality_dims = dict(modality_dims)
         self.modality_projectors = ModuleDict(
@@ -576,11 +575,10 @@ class ETD100TModel(BaseModel):
         # are real parameters, but they only receive gradients when the caller
         # supplies modality features and spans.
         del seq_len
-        if self._modality_active:
-            return set()
         return {
             f"modality_projectors.{name}"
             for name, _ in self.modality_projectors.named_parameters()
+            if name.partition(".")[0] not in self._active_modalities
         }
 
     def build_attention_masks(self, tokens, labels, extra_kwargs, *, cp_mesh=None, load_balancer_type=None):
@@ -639,18 +637,21 @@ class ETD100TModel(BaseModel):
         **kwargs,
     ):
         del kwargs
-        self._modality_active = bool(modality_features and modality_spans)
+        self._active_modalities = {name for name, span in (modality_spans or {}).items() if span is not None}
         batch, seq = tokens.shape
         if positions is None:
             positions = torch.arange(seq, device=tokens.device).expand(batch, -1)
         if attention_masks is None:
             attention_masks = torch.ones_like(tokens, dtype=torch.bool)
         x = self._embed_modalities(self.tok_embeddings(tokens), modality_features, modality_spans)
+        mask = attention_masks.unsqueeze(-1).to(x.dtype)
+        x = x * mask
         x = self._run_stage(self.layers[: self.config.think_start], x, tokens, attention_masks, positions)
         think_layers = self.layers[self.config.think_start : self.config.think_end]
         states = []
+        halt_probabilities = []
         for loop in range(self.config.max_loops):
-            loop_x = x + self.loop_embedding.weight[loop].view(1, 1, -1)
+            loop_x = (x + self.loop_embedding.weight[loop].view(1, 1, -1)) * mask
             loop_x = self._run_stage(
                 think_layers,
                 loop_x,
@@ -659,15 +660,22 @@ class ETD100TModel(BaseModel):
                 positions,
                 1.0 / math.sqrt(loop + 1),
             )
+            x = loop_x  # The next pass consumes this state, not the encoder output.
             states.append(loop_x)
-        # Think-loop count is a capture/training hyperparameter.  Every sample
-        # executes exactly max_loops and contributes with a fixed coefficient.
-        weights = torch.full(
-            (batch, self.config.max_loops),
-            1.0 / self.config.max_loops,
-            device=x.device,
-            dtype=x.dtype,
-        )
+            if loop < self.config.max_loops - 1:
+                pooled = (loop_x * attention_masks[:, :, None]).sum(1)
+                pooled = pooled / attention_masks.sum(1, keepdim=True).clamp_min(1)
+                halt_probabilities.append(torch.sigmoid(self.halt_head(pooled).squeeze(-1)))
+        weights = torch.ones(batch, self.config.max_loops, device=x.device, dtype=x.dtype)
+        if halt_probabilities:
+            h1 = halt_probabilities[0]
+            weights[:, 0] = h1
+            if len(halt_probabilities) >= 2:
+                h2 = halt_probabilities[1]
+                weights[:, 1] = (1 - h1) * h2
+                weights[:, 2] = (1 - h1) * (1 - h2)
+            else:
+                weights[:, 1] = 1 - h1
         output = sum(state * weights[:, index].view(batch, 1, 1) for index, state in enumerate(states))
         x = self._run_stage(self.layers[self.config.think_end :], output, tokens, attention_masks, positions)
         hidden = self.norm(x)

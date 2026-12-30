@@ -45,3 +45,24 @@ def test_omni100t_reference_matches_a8_model_b_workload_mix():
     assert geometry.swa_window == 49152
     assert geometry.dsa_top_k == 8192
     assert geometry.expert_width_avg == 0.45
+
+
+def test_distributed_meta_experts_charge_expected_width_and_keep_full_weights(monkeypatch):
+    import torch
+
+    layers = _load_omni_layers()
+    cfg = layers.Omni100TDsaGeometry.reference()
+    shapes = []
+
+    def grouped_mm(tokens, matrices, *, offs):
+        shapes.append(tuple(matrices.shape))
+        assert tokens.shape[-1] == matrices.shape[1]
+        return tokens.new_empty(tokens.shape[0], matrices.shape[-1])
+
+    monkeypatch.setattr(torch, "_grouped_mm", grouped_mm)
+    with torch.device("meta"):
+        moe = layers.MoE(cfg)
+        payload = torch.empty(8, cfg.d_model + 1)
+        moe._grouped_experts(payload, torch.ones(cfg.n_experts, dtype=torch.long))
+    assert moe.w_gate.shape == (cfg.n_experts, 5120, cfg.d_model)
+    assert shapes == [(cfg.n_experts, cfg.d_model, 2304)] * 2 + [(cfg.n_experts, 2304, cfg.d_model)]

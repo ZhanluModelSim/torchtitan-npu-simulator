@@ -172,7 +172,7 @@ def _block_config(g: Geometry, layer_id: int) -> ETDBlock.Config:
             output_dim=g.dim,
             heads=g.engram_heads,
             orders=g.engram_orders,
-            layer_id=layer_id,
+            layer_id=layer_id - g.encoder_layers + 1,
         )
     return ETDBlock.Config(
         layer_id=layer_id,
