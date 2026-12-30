@@ -218,7 +218,7 @@ def insert_optimizer_transfers(workload: WorkloadGraph, keys: frozenset[str] | N
         for key in window:
             nodes[key].predecessors = sorted(set(nodes[key].predecessors) | {load})
         store = add_node("optimizer_d2h", set(window), direction="d2h")
-        exit_id = add_node("stream_wait", window | {store}, exit_node=True)
+        exit_id = add_node("stream_wait", window | {load, store}, exit_node=True)
         for key in window:
             for successor in source[key].successors:
                 if successor not in window and successor not in upstream:
