@@ -440,6 +440,7 @@ PRESET_FACTORIES = {
     "omni100t_dsa": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa",
     "omni100t_dsa_tiny_host": "torchtitan_simulator.presets.omni100t_dsa_tiny_host",
     "omni100t_dsa_host": "torchtitan_simulator.presets.omni100t_dsa_host",
+    "modelb_omni100t_dsa": "torchtitan_simulator.presets.modelb_omni100t_dsa",
     "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",

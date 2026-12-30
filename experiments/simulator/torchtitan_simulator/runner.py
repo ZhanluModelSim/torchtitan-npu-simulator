@@ -639,6 +639,14 @@ def _simulate(simulation, timings: HostTimings):
                 ),
                 "num_mtp_layers": len(getattr(config.model_spec.model, "mtp_layers", ())),
             }
+            if config.model_spec.name in {"omni100t", "etd100t"}:
+                from torchtitan_simulator.static_features.a8 import check_a8_model
+
+                annotations["static_features_check"] = check_a8_model(
+                    config.model_spec.model, model_name=config.model_spec.name
+                )
+                if annotations["static_features_check"]["status"] == "fail":
+                    raise RuntimeError(f"A8 static feature check failed: {annotations['static_features_check']}")
             if config.model_spec.name in {"deepseek_v3_2", "glm5_2", "deepseek_v4_1"}:
                 from torchtitan_simulator.model_overrides import describe_model_override_defaults
 

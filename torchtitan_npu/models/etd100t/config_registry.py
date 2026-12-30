@@ -248,10 +248,10 @@ def parallelize_etd100t(model, *, parallel_dims, training, parallelism, compile_
             seen_tables.add(id(module))
             engram_tables.append(module)
     for table in engram_tables:
-        # A8 device-resident table with the sparse-gradient protocol; the
-        # rows shard over the sparse (efsdp x ep) mesh like Omni's device
-        # variant, and FSDP never manages the weight.
-        table.use_device_rows()
+        # A8 follows the DSV4.1 host-table recipe.  Keep the complete table
+        # off device and move only owner-local rows for each lookup.  Calling
+        # use_device_rows() here silently removed the host transfers from the
+        # trace and duplicated the intended memory residency contract.
         table.shard_meta_rows(parallel_dims)
 
     tie_layout = dense_param_placement(tp=spmd.R)

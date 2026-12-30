@@ -23,7 +23,7 @@ from torchtitan_simulator.capture.tensor_semantics import (
 from torchtitan_simulator.compat.system3_fusions import engram_hash
 
 
-@torch.library.custom_op("virt::gdr_chunk_delta", mutates_args=())
+@torch.library.custom_op("virt::gated_delta_rule", mutates_args=())
 def gdr_chunk_delta(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -42,7 +42,7 @@ def _gdr_chunk_delta_meta(q, k, v, decay_logit, beta, write, attention_masks, lo
     return torch.empty_like(q)
 
 
-@torch.library.custom_op("virt::gdr_chunk_delta_grad", mutates_args=())
+@torch.library.custom_op("virt::gated_delta_rule_grad", mutates_args=())
 def gdr_chunk_delta_grad(
     q: torch.Tensor,
     k: torch.Tensor,
