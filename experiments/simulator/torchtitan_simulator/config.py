@@ -703,7 +703,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 )
             elif trainer.model_spec.flavor != "20t_tiny" or ep != 1:
                 raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP or DSA with EP")
-        if simulation.enable_quantized_training:
+        if simulation.enable_quantized_training and trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
             raise ValueError("Omni Tiny supports unquantized training only")
         if trainer.model_spec.flavor == "20t_tiny":
             adaptations.append("Omni20T Meta uses two passes with balanced expert and channel-group assignments")
