@@ -112,6 +112,8 @@ python -m torchtitan_simulator --config etd100t_full --training.seq-len 8 --buil
 
 debug preset 支持 Meta F/B/O 结构捕获；full preset 当前用于几何与参数核算。KDA/DSA 保留 A8 参考边界，尚未接入真实 NPU fused kernel；真实多模态端到端捕获、AC、分布式捕获、checkpoint 适配和量化未覆盖。
 
+ETD100T 与 Omni100T DSA 支持模拟器原生 MXFP8 训练量化（`--extension.quantization.enable-quantized-training`，recipe 默认 `all_mxfp8`）。该路径在 Meta 初始化后包装 FP32 master 权重，用 E4M3 code 与 E8M0 scale 捕获线性/grouped GEMM；router、LM head 与 Engram 表保持高精度，暂不启用 FSDP 预量化或 EP 通信量化。
+
 DeepSeek V4、V4.1 文本模型、V3.2 和 GLM-5.2 支持从原生训练配置估算有效及执行矩阵 FLOPs、主要向量操作、各卡峰值显存组成和分项跨卡通信量。静态分析可在 Meta 设备上遍历模型结构，全程无需执行训练步或抓图。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
 
 推荐 shell 入口为 `python -m torchtitan_simulator`。`--build-only` 仅构建模型，不能替代 F/B/O、梯度、通信或内存验收。Python 调用示例见[同进程接入](docs/upstream-integration.md)。

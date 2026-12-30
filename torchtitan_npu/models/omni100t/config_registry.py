@@ -244,6 +244,16 @@ def omni100t_dsa(*, num_mtp_layers: int = 0) -> Trainer.Config:
     return _tiny_trainer(Omni100TDsaGeometry.reference(), flavor="dsa", num_mtp_layers=num_mtp_layers)
 
 
+def omni100t_modelb(*, num_mtp_layers: int = 0) -> Trainer.Config:
+    """A8 ModelB config using the accepted Omni100T DSA block tree.
+
+    ModelB differs at the workload/config boundary only.  Keeping a named
+    factory gives it a stable config entry while all block, Engram, DSA and
+    FP8 adaptation code remains the already reviewed Omni implementation.
+    """
+    return _tiny_trainer(Omni100TDsaGeometry.reference(), flavor="dsa", num_mtp_layers=num_mtp_layers)
+
+
 def _tiny_trainer(geometry: TinyGeometry, *, flavor: str, num_mtp_layers: int) -> Trainer.Config:
     if num_mtp_layers not in (0, 2):
         raise ValueError("Omni Tiny includes the reference model's two MTP heads")
