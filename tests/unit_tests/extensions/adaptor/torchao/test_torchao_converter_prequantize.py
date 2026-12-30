@@ -246,7 +246,7 @@ def test_bert_int8_without_prequantize_scope_keeps_compute_recipe(caplog):
 
     from torchtitan_npu.models.bert import model_registry
 
-    spec = model_registry("debugmodel", task="classification")
+    spec = model_registry("debugmodel", task="question_answering")
     config = QuantizationExtensionConfig(
         enable_quantized_training=True, recipe="W8A8_INT", enable_fsdp_prequantize=True
     )

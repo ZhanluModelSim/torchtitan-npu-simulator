@@ -55,8 +55,21 @@ SOURCE_FEATURES = {
     "torchtitan_npu/ops/tilelang/": {"tilelang"},
     "torchtitan_npu/extensions/distributed/__init__.py": {"grad_clip", "grad_accum"},
     "torchtitan_npu/models/bert/": {"bert"},
+    "torchtitan_npu_recipes/models/bert.py": {"bert"},
+    "torchtitan_npu/override/bert/": {"bert"},
+    "tests/integration_tests/bert.py": {"bert"},
+    "tests/integration_tests/bert_train.sh": {"bert"},
+    "examples/bert/bert_train.sh": {"bert", "launchers"},
+    "examples/bert/bert_1p_squad.sh": {"bert", "launchers"},
+    **{
+        f"examples/bert/bert_base_squad_{version}{precision}.sh": {"bert", "launchers"}
+        for version in ("v1", "v2")
+        for precision in ("", "_w8a8")
+    },
     f"torchtitan_npu/{TORCHAO_ADAPTOR}/configs/bert.py": {"bert"},
-    f"{TORCHAO}/wrapper_tensors/int8_wrapper_tensor.py": {"bert"},
+    f"{TORCHAO}/wrapper_tensors/int8_wrapper_tensor.py": {"bert_int8"},
+    f"{TORCHAO}/quantization/quant_primitives/int8.py": {"bert_int8"},
+    f"{TORCHAO}/ops/int8_ops.py": {"bert_int8"},
     "torchtitan_npu/ops/ascendc/mhc.py": {"v4", "v41"},
     "torchtitan_npu/ops/triton/mhc/": {"mhc_triton"},
     "torchtitan_npu/override/common/swiglu_group/ascendc.py": {"swiglu_group"},
@@ -193,7 +206,8 @@ CASES = {
         "tooling/training_log_visualization/": {"log_parser"},
         f"{TORCHAO_ADAPTOR}/": TORCHAO_COMMON,
         f"{TORCHAO_ADAPTOR}/test_mx_quantize.py": TORCHAO_COMMON | {"mx_quant"},
-        f"{TORCHAO_ADAPTOR}/test_torchao_converter_prequantize.py": TORCHAO_COMMON | {"rms_norm", "torchao_converter"},
+        f"{TORCHAO_ADAPTOR}/test_torchao_converter_prequantize.py": TORCHAO_COMMON
+        | {"bert", "rms_norm", "torchao_converter"},
         f"{TORCHAO_ADAPTOR}/test_standard_mxfp8_permutation.py": {"mxfp8_alltoall", "mx_tensor"},
         f"{TORCHAO_ADAPTOR}/test_deepep_mxfp8_converter.py": DISPATCH
         | {"mxfp8_alltoall", "deepep_mxfp8", "torchao_converter"},
@@ -285,6 +299,7 @@ CASES = {
         f"{COMMON_PATCHES}/test_hash_moe_counts.py": MODEL_PATCHES | {"dispatcher_patch", "moe_patch"},
         f"{COMMON_PATCHES}/test_token_dispatcher_ep_mesh.py": MODEL_PATCHES | {"dispatcher_patch"},
         "recipes/test_qwen_examples.py": {"qwen", "qwen_adapter", "hf_export", "qwen_sft", "qwen_sft_launcher"},
+        "recipes/test_bert_examples.py": {"bert"},
         "recipes/test_deepseek_v4_examples.py": V4_QUANT
         | {"dispatcher_patch", "graph", "mega_moe", "muon", "v4", "c4"},
         "recipes/test_deepseek_v4_1_examples.py": V41_RECIPE | {"moonep", "rope_override", "tokenizer"},
@@ -302,6 +317,7 @@ CASES = {
             "fsdp",
             "block_fp8",
         },
+        "ops/test_bert_training_ops.py": {"bert", "bert_int8", "quant_config"},
         "ops/test_block_mx_scale_reconstruction.py": {"block_fp8"},
         "ops/test_mhc_meta_registration.py": {"v4", "v41", "dependencies", "device"},
         "ops/test_pypto_compressed_sparse_attention.py": {"pypto_csa"},
@@ -346,6 +362,8 @@ CASES = {
         "dsv41_cp2_pypto": {"v41", "pypto_csa", "a3_workaround"},
         "qwen3_5_debugmodel_1rank": {"qwen"},
         "qwen3_5_packed_sft_cp2": {"qwen"},
+        "bert_base_squad_v1": {"bert"},
+        "bert_base_squad_v2_w8a8": {"bert", "bert_int8", "quant_config"},
     },
     "a5": {
         "dsv4_prequantize_fallback_fsdp4": {"v4", "block_fp8", "quant_config", "torchao_converter", "fsdp", "trainer"},
@@ -591,10 +609,12 @@ _unit("extensions/experiment/moe_offload/", "novaswap", MOE_OFFLOAD)
 _unit("extensions/mx_storage_reader/", "mx_loading", {"v4", "v41"})
 _unit("extensions/torchtitan/experiments/graph_trainer/", "graph", GRAPH_TRAINER)
 _unit("extensions/torchtitan/experiments/torchft/", "torchft", {"v4", "v41", "cpu_offload", "checkpoint"})
+_unit("models/bert/", "bert")
 _unit("models/deepseek_v4/", "v4")
 _unit("models/deepseek_v4_1/", "v41")
 _unit("models/qwen3_5/", "qwen", {"cpu_offload"})
 _unit("ops/triton/gdn/", "qwen")
+_unit("override/bert/", "bert")
 _unit("override/deepseek_v4/", "v4", V4_OVERRIDES)
 _unit("override/deepseek_v4_1/", "v41", V41_OVERRIDES)
 _unit("override/qwen3_5/", "qwen")

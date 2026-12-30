@@ -81,6 +81,7 @@ python -m tests.integration_tests.run_tests ./test_reports/integration-no-golden
 * **`torchft_last_words`**：单机四卡组成两个 FSDP2/EP2 的 TorchFT 副本，使用 DeepSeek-V4 小模型、MTP 和共享 checkpoint 目录。`dsv4_torchft_last_words_emergency_save_2x2` 在第 3 步开始前退出一个故障 rank，核对健康副本两个 rank 完成保存后正常退出，外部重启从第 2 步的临终 checkpoint 续训至第 6 步。`dsv4_torchft_last_words_numerical_2x2` 使用共同初态与逐 microbatch 输入，对比当前关闭和开启遗言时逐步的 loss、grad norm。要同时验证独立历史基线，需将 `LAST_WORDS_BASELINE_REPO` 指向 `71f3a5d47e0b004fc085a7ccb42d7479430f0e3e` 的完整干净源码。运行前安装 TorchFT 0.2.0，准备仓内 C4、DeepSeek tokenizer 测试资产及至少 96 GiB 可用磁盘。
 * **`deepseek_v4_checkpoint`**：DeepSeek-V4 分布式断点续训两阶段比对；
 * **`deepseek_v4_quantized`**：DeepSeek-V4 Block-FP8 量化（需 Ascend 950 芯片）；
+* **`bert`** 使用本地生成的标准 Transformers 权重，在单卡运行两个 BERT-Base eager 用例。SQuAD v1 BF16 从 `BertModel` 启动，对比连续训练和断点恢复后第 2 步的 loss、梯度范数和模型权重。SQuAD v2 W8A8 从 `BertForQuestionAnswering` 启动，检查第 1 步的 FFN 权重更新以及可答题和不可答题的评分。两项均检查 TensorBoard 中的 loss、问题数、EM 和 F1，并纳入 `models`。运行 BERT 套件可使用 `python -m tests.integration_tests.run_tests ./test_reports/bert --test_suite bert --ngpu 1`。
 * **`deepseek_v4_1`**：DeepSeek-V4.1 文本和图像 LoRA 训练与 PEFT 导出；同时纳入默认 `models` suite；
 * **`deepseek_v4_1_checkpoint`**：单独运行 DeepSeek-V4.1 AdamW 断点续训验证，Muon 用例暂缓；
 * **`deepseek_v4_1_quantized`**：DeepSeek-V4.1 Block-FP8 LoRA 专项验证，需支持的设备和运行时；

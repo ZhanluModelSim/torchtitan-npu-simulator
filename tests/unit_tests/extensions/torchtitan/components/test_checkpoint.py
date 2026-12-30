@@ -129,7 +129,7 @@ def test_save_skips_manifest_operations_when_disabled():
 def test_load_checkpoint_verifies_manifest_before_upstream_load():
     manager = object.__new__(product_checkpoint.CheckpointManager)
     manager.verify_hash_manifest = True
-    manager._metadata_pg = object()
+    manager._metadata_pg = None
     events = []
 
     with (
