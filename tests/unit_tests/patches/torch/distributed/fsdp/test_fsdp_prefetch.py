@@ -12,7 +12,10 @@ import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
-from torchtitan_npu.extensions.torchtitan.distributed.fsdp import _forward_prefetch_targets
+from torchtitan_npu.extensions.torchtitan.distributed.fsdp import (
+    _backward_prefetch_targets,
+    _forward_prefetch_targets,
+)
 from torchtitan_npu.patches.torch.distributed.fsdp import suppress_fsdp_forward_prefetch
 
 
@@ -115,6 +118,22 @@ def test_forward_prefetch_targets_includes_nested_router(_cpu_mesh):
     block = _Block()
     fully_shard(block.moe.router, mesh=_cpu_mesh, reshard_after_forward=True)
     assert _forward_prefetch_targets(block) == [block, block.moe.router]
+    assert _backward_prefetch_targets(block) == [block, block.moe.router]
 
     plain = nn.Linear(8, 8, bias=False)
     assert _forward_prefetch_targets(plain) == [plain]
+
+
+def test_prefetch_targets_unwrap_checkpoint_wrapper(_cpu_mesh):
+    class _Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.moe = nn.Module()
+            self.moe.router = nn.Linear(8, 8, bias=False)
+
+    block = _Block()
+    fully_shard(block.moe.router, mesh=_cpu_mesh, reshard_after_forward=True)
+    wrapper = nn.Module()
+    wrapper._checkpoint_wrapped_module = block
+    assert _forward_prefetch_targets(wrapper) == [wrapper, block.moe.router]
+    assert _backward_prefetch_targets(wrapper) == [wrapper, block.moe.router]

@@ -73,10 +73,35 @@ def _build_replicated_mesh_info(
 def _forward_prefetch_targets(transformer_block: nn.Module) -> list[nn.Module]:
     """Include nested FSDP units, such as a separately sharded MoE router."""
     targets = [transformer_block]
-    router = getattr(getattr(transformer_block, "moe", None), "router", None)
+    router = None
+    candidates = [transformer_block]
+    seen: set[int] = set()
+    while candidates:
+        candidate = candidates.pop()
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        router = getattr(getattr(candidate, "moe", None), "router", None)
+        if router is not None:
+            break
+        for wrapper_name in ("_checkpoint_wrapped_module", "_orig_module"):
+            wrapped = getattr(candidate, wrapper_name, None)
+            if isinstance(wrapped, nn.Module):
+                candidates.append(wrapped)
     if isinstance(router, FSDPModule):
         targets.append(router)
     return targets
+
+
+def _backward_prefetch_targets(transformer_block: nn.Module) -> list[nn.Module]:
+    """Include every FSDP unit consumed by a backward layer prefetch.
+
+    MoE routers are sharded independently from their enclosing block. Forward
+    prefetch already handles that nested unit. Backward must use the same target
+    expansion or the router all-gather is launched only at its consumer and is
+    fully exposed on the critical path.
+    """
+    return _forward_prefetch_targets(transformer_block)
 
 
 def apply_fsdp_to_vision_encoder(
@@ -394,12 +419,12 @@ def apply_fsdp_to_decoder(
     prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
 
     if model.norm is not None and model.lm_head is not None and len(model.layers) > 0:
-        model.lm_head.set_modules_to_backward_prefetch([reversed_transformer_blocks[0]])
+        model.lm_head.set_modules_to_backward_prefetch(_backward_prefetch_targets(reversed_transformer_blocks[0]))
 
     for transformer_block, prev_transformer_block in zip(reversed_transformer_blocks, prev_transformer_blocks):
         if prev_transformer_block is not None:
             # pyrefly: ignore [missing-attribute]
-            transformer_block.set_modules_to_backward_prefetch([prev_transformer_block])
+            transformer_block.set_modules_to_backward_prefetch(_backward_prefetch_targets(prev_transformer_block))
         elif model.tok_embeddings is not None:
             # pyrefly: ignore [missing-attribute]
             transformer_block.set_modules_to_backward_prefetch([model.tok_embeddings])
