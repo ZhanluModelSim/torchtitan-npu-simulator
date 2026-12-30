@@ -13,7 +13,9 @@ from torchtitan_simulator.configuration_metadata import describe_configuration
 from torchtitan_simulator.runner import simulate
 
 from torchtitan_npu.models.a8.model_a import DSA, KDA
+from torchtitan_npu.models.omni100t import layers as omni_layers
 from torchtitan_npu.models.omni100t.host_engram import OmniHostTable
+from torchtitan_npu.models.system3 import model as system3_model
 
 
 def test_a8_catalog_exposes_both_sizes_and_text_execution_limits():
@@ -56,6 +58,7 @@ def test_etd_full_geometry_keeps_physical_parameters_and_cross_stage_kv_slots():
 @pytest.mark.parametrize("preset", ["a8_100t_model_a_tiny", "a8_20t_etd_tiny"])
 @pytest.mark.parametrize("world", [1, 4], ids=["single", "tail-ep2-ac"])
 def test_a8_tiny_trains_tied_vocabulary_and_sparse_rows(preset, world):
+    shared, routed = omni_layers.gated_activation, system3_model.swiglu
     distributed = world > 1
     workload = simulate(
         SimulationConfig(
@@ -70,6 +73,8 @@ def test_a8_tiny_trains_tied_vocabulary_and_sparse_rows(preset, world):
             memory_offload_optimizer_states=distributed,
         )
     )
+    assert omni_layers.gated_activation is shared
+    assert system3_model.swiglu is routed
     ann = workload.iteration.schedule.annotations
     assert ann["capture_validation"]["graph_acyclic"] and ann["capture_validation"]["peak_storage_unique"]
     assert ann["batch_configuration"]["global_valid_tokens"] == 16 * world
@@ -102,6 +107,19 @@ def test_a8_tiny_trains_tied_vocabulary_and_sparse_rows(preset, world):
         assert rows == {"engram_table.weight"}
         for projection in ("index_q", "index_k", "index_weight"):
             assert f"layers.3.attn.{projection}.weight" in grads
+        # The two shared experts each see 17 tokens. Of the 34 top-2 assignments
+        # per source, the last EP rank owns experts 4-7 and gets 16 from each source.
+        activations = [n for n in nodes if n.annotations["raw_op_type"] == "virt.swiglu_clamp.default"]
+        gradients = [n for n in nodes if n.annotations["raw_op_type"] == "virt.swiglu_clamp_backward.default"]
+        routed_rows = 32 if distributed else 34
+        expected = Counter({(17, 24): 8, (routed_rows, 24): 4})
+        assert Counter(n.inputs[0].shape for n in gradients) == expected
+        for kind in ("original_forward", "recompute"):
+            shapes = Counter(n.inputs[0].shape for n in activations if n.annotations["execution_kind"] == kind)
+            assert shapes == (expected if distributed or kind == "original_forward" else Counter())
+        assert all(n.attrs["clamp_val"] is None for n in activations + gradients)
+        # Only the three KDA short convolutions per attention layer keep a standalone SiLU.
+        assert raw["aten.silu.default"] == 9 * (2 if distributed else 1)
         assert raw["virt.chunk_kda_grad.default"] == 3
         assert raw["virt.dsa_attention_grad.default"] == 1
         assert raw["virt.chunk_kda.default"] == (6 if distributed else 3)
