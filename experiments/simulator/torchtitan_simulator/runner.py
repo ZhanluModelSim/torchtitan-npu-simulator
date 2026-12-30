@@ -227,13 +227,9 @@ def _simulate(simulation, timings: HostTimings):
                 model = build_meta_model(prepared)
             quantized_parameters = []
             if simulation.enable_quantized_training:
-                from torchao_npu.wrapper_tensors.mx_wrapper_tensor import MXTrainingWeightWrapperTensor
+                from torchtitan_simulator.mxfp8 import apply_simulator_mxfp8
 
-                quantized_parameters = [
-                    name
-                    for name, parameter in logical_named_parameters(model)
-                    if isinstance(parameter, MXTrainingWeightWrapperTensor)
-                ]
+                quantized_parameters = apply_simulator_mxfp8(model)
                 if not quantized_parameters:
                     raise RuntimeError("Native all_mxfp8 recipe selected no MX training weights")
             original_shapes = {name: tuple(parameter.shape) for name, parameter in logical_named_parameters(model)}
