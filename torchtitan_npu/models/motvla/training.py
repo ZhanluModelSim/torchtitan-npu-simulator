@@ -261,8 +261,12 @@ def _set_motvla_prefetch_chain(root: torch.nn.Module, modules: tuple[torch.nn.Mo
     root.set_modules_to_backward_prefetch([modules[-1]])
     for current, following in pairwise(modules):
         current.set_modules_to_forward_prefetch(_nested_prefetch_targets(following))
-    for current, previous in pairwise(reversed(modules)):
-        current.set_modules_to_backward_prefetch(_nested_prefetch_targets(previous))
+    reverse_modules = tuple(reversed(modules))
+    for index, (current, previous) in enumerate(pairwise(reverse_modules)):
+        targets = _nested_prefetch_targets(previous)
+        if index + 2 < len(reverse_modules):
+            targets.extend(_nested_prefetch_targets(reverse_modules[index + 2]))
+        current.set_modules_to_backward_prefetch(targets)
 
 
 def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_config, ac_config, dump_folder):

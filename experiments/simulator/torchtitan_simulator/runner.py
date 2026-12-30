@@ -329,16 +329,22 @@ def _simulate(simulation, timings: HostTimings):
             from torchtitan_simulator.compat.routing import install_head_parallel_facts
 
             runtime.capabilities.update(install_head_parallel_facts(runtime.patches, model))
-            loss_fn = config.loss.build(compile_config=config.compile)
-            from torchtitan.components.loss import ChunkedLossWrapper
+            prepare_model_inputs = getattr(model, "prepare_simulation_inputs", None)
+            if prepare_model_inputs is None:
+                loss_fn = config.loss.build(compile_config=config.compile)
+                from torchtitan.components.loss import ChunkedLossWrapper
 
-            chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
-            # Upstream chunked wrappers and our model-family losses (e.g.
-            # sys2mot, whose forward drops "hidden" unless _skip_lm_head) both
-            # require the wired head; other upstream losses must stay unwired.
-            if chunked_head or hasattr(loss_fn, "set_lm_head"):
-                loss_fn.set_lm_head(model.lm_head)
-                model._skip_lm_head = True
+                chunked_head = isinstance(loss_fn, ChunkedLossWrapper)
+                # Upstream chunked wrappers and our model-family losses (e.g.
+                # sys2mot, whose forward drops "hidden" unless _skip_lm_head) both
+                # require the wired head. MotVLA owns its scalar objective in
+                # prepare_simulation_inputs and does not build a BaseLoss.
+                if chunked_head or hasattr(loss_fn, "set_lm_head"):
+                    loss_fn.set_lm_head(model.lm_head)
+                    model._skip_lm_head = True
+            else:
+                loss_fn = None
+                chunked_head = False
             if teacher is not None:
                 loss_fn.set_teacher(teacher)
                 model._distill_capture = True
@@ -366,54 +372,57 @@ def _simulate(simulation, timings: HostTimings):
             source = torch.arange(batch_size * (seq_len + 1)).reshape(batch_size, seq_len + 1)
             source %= config.model_spec.model.vocab_size
             tokens, labels = source[:, :-1].contiguous(), source[:, 1:].contiguous()
-            closed_document = config.model_spec.name == "omni100t" and config.loss.closed_document
-            if closed_document:
-                from torchtitan_simulator.compat.omni100t import document_labels
-
-                labels = document_labels(tokens)
-            valid_tokens = int((labels != -100).sum().item())
-            positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
-            cp_mesh = dims.get_optional_mesh("cp")
             family = config.model_spec.name
-            if family in {"deepseek_v3_2", "deepseek_v4", "deepseek_v4_1", "glm5_2"} or (
-                family == "qwen3" and cp_mesh is not None
-            ):
-                # The native backend builds metadata from concrete positions.
-                # Capture uses plain Meta tensors after host preprocessing.
-                host_parallelism = (
-                    config.parallelism
-                    if family == "qwen3"
-                    else replace(config.parallelism, spmd_backend="partial_dtensor")
-                )
-                tokens, labels, kwargs = model.preprocess_inputs(
-                    {"input": tokens, "positions": positions},
-                    labels,
-                    parallel_dims=dims,
-                    device=tokens.device,
-                    parallelism=host_parallelism,
-                )
-                if cp_mesh is not None and family in {"deepseek_v4", "deepseek_v4_1"}:
-                    permutation = getattr(model, "_cp_permutation", None)
-                    if permutation is None:
-                        raise RuntimeError("Native CP preprocessing did not retain its token permutation")
-                    assert bind_cp_permutation is not None
-                    bind_cp_permutation(permutation)
+            cp_mesh = dims.get_optional_mesh("cp")
+            closed_document = family == "omni100t" and config.loss.closed_document
+            if prepare_model_inputs is not None:
+                inputs, labels, valid_tokens = prepare_model_inputs(tokens, labels)
             else:
-                if cp_mesh is not None:
-                    from torch.distributed.device_mesh import DeviceMesh
+                if closed_document:
+                    from torchtitan_simulator.compat.omni100t import document_labels
 
-                    cp_mesh = DeviceMesh.from_group(
-                        cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                    labels = document_labels(tokens)
+                valid_tokens = int((labels != -100).sum().item())
+                positions = torch.arange(seq_len).expand(batch_size, -1).contiguous()
+                if family in {"deepseek_v3_2", "deepseek_v4", "deepseek_v4_1", "glm5_2"} or (
+                    family == "qwen3" and cp_mesh is not None
+                ):
+                    # The native backend builds metadata from concrete positions.
+                    # Capture uses plain Meta tensors after host preprocessing.
+                    host_parallelism = (
+                        config.parallelism
+                        if family == "qwen3"
+                        else replace(config.parallelism, spmd_backend="partial_dtensor")
                     )
-                tokens, labels, kwargs = model.build_attention_masks(
-                    tokens,
-                    labels,
-                    {"positions": positions},
-                    cp_mesh=cp_mesh,
-                    load_balancer_type=config.parallelism.context_parallel_load_balancer,
-                )
-            inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs)}
-            labels = labels.to("meta")
+                    tokens, labels, kwargs = model.preprocess_inputs(
+                        {"input": tokens, "positions": positions},
+                        labels,
+                        parallel_dims=dims,
+                        device=tokens.device,
+                        parallelism=host_parallelism,
+                    )
+                    if cp_mesh is not None and family in {"deepseek_v4", "deepseek_v4_1"}:
+                        permutation = getattr(model, "_cp_permutation", None)
+                        if permutation is None:
+                            raise RuntimeError("Native CP preprocessing did not retain its token permutation")
+                        assert bind_cp_permutation is not None
+                        bind_cp_permutation(permutation)
+                else:
+                    if cp_mesh is not None:
+                        from torch.distributed.device_mesh import DeviceMesh
+
+                        cp_mesh = DeviceMesh.from_group(
+                            cp_mesh.get_group(), "cpu", mesh=cp_mesh.mesh, mesh_dim_names=cp_mesh.mesh_dim_names
+                        )
+                    tokens, labels, kwargs = model.build_attention_masks(
+                        tokens,
+                        labels,
+                        {"positions": positions},
+                        cp_mesh=cp_mesh,
+                        load_balancer_type=config.parallelism.context_parallel_load_balancer,
+                    )
+                inputs = {"tokens": tokens.to("meta"), **to_meta_metadata(kwargs)}
+                labels = labels.to("meta")
             # Offline distillation consumes the teacher's precomputed outputs as
             # explicit loss inputs. The runner supplies deterministic stand-ins
             # shaped to the student side; building them HERE keeps the
@@ -452,13 +461,16 @@ def _simulate(simulation, timings: HostTimings):
                             )
                         else:
                             predictions = model(**input_dict)
-                        loss, _ = loss_fn(
-                            predictions,
-                            labels,
-                            global_valid_tokens,
-                            positions=input_dict["positions"],
-                            **teacher_loss_inputs,
-                        )
+                        if prepare_model_inputs is None:
+                            loss, _ = loss_fn(
+                                predictions,
+                                labels,
+                                global_valid_tokens,
+                                positions=input_dict["positions"],
+                                **teacher_loss_inputs,
+                            )
+                        else:
+                            loss = predictions
                     with timings.measure(f"{execution}.backward"), compute_block("B"):
                         loss.backward()
                 manifest, exemptions = _gradient_manifest(model, inactive_parameters)

@@ -26,7 +26,7 @@ def test_motvla_prefetch_chain_follows_forward_and_reverse_order():
     assert root.backward_targets == [third]
     assert first.forward_targets == [second]
     assert second.forward_targets == [third]
-    assert third.backward_targets == [second]
+    assert third.backward_targets == [second, first]
     assert second.backward_targets == [first]
 
 
