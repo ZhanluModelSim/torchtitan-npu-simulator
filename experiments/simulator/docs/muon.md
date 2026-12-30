@@ -62,6 +62,10 @@ GMM 对应的 routed-expert `w1_EFD / w2_EDF / w3_EFD` 归 DistMuon；更新时�
 
 ## All-to-all 与计算重叠
 
+每个跨 rank 重分布的 bucket 有一次入站和一次回传。分桶键由原生参数的存储 mesh 轴名和有序 rank 组成。指定更多桶时，模拟器优先拆分每桶平均参数张量数最多的组，再按参数顺序均分。桶内各卡的矩阵计算分配由原生 DistMuon 单独规划。
+
+例如 DeepSeek-V4 smoketest 在 8 个逻辑 rank、DP shard 8、EP 2、默认桶数下，rank 0 参与两个重分布桶。普通分片组覆盖 0 至 7，路由专家的分片组覆盖 0、2、4、6。四次 all-to-all 的 `comm_dim` 均为 `fsdp`，可用 `native_spmd_axis` 区分 `dp_shard` 和 `efsdp`。前后向路由 token 的 all-to-all 仍属于 `ep`。原始组号和有序成员的核对见[捕获契约](capture-runtime.md)与[回归测试](../tests/test_muon_capture.py)。
+
 FlexShard 对需要重分布的 bucket 执行：
 
 1. transfer stream 准备输入，执行 storage→compute all-to-all，记录 `compute_input_ready`。

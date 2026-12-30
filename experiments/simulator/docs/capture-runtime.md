@@ -102,6 +102,8 @@ Multi-Head-MoE 头并行在 token 与头之间转置归属。dispatch 按每个 
 
 Muon 原生 FlexShard 为每个需要跨 rank 传输的分桶保留双向区域路由。正式捕获按原生的源 rank 选择规则累计每个收发 rank 对的扁平元素数，核对本 rank 收发列表和实际进程组顺序，再把矩阵与各 rank 的缓冲区形状写入对应的 `c10d.alltoall_base_.default` 节点，来源为 `torchtitan_muon_packed_routes_v1`。实现见 [muon_exchange.py](../torchtitan_simulator/compat/muon_exchange.py)，训练入口回归见 [test_muon_capture.py](../tests/test_muon_capture.py)。
 
+上述核对通过后，入站和回传节点的 `attrs["native_spmd_axis"]` 记录同一原生分桶的存储轴。复用 WORLD 时仍保留 `raw_group_name`，调用角色由存储轴提供。组解析器将 `dp_shard` 和 `efsdp` 统一为 `comm_dim="fsdp"`，并按有序成员关联 `group_key`。若调度中的成员顺序与进程组不符，保留本地 split，省略该计划的轴与全组矩阵。
+
 缺实际组、归约或完整 split 通过 `unresolved_fields` 表示，下游据此保留预测缺口。实现见 [collective_facts.py](../torchtitan_simulator/capture/collective_facts.py)，native FakeProcessGroup／Meta 回归见 [test_collective_facts.py](../tests/capture/test_collective_facts.py)。这些测试验证捕获契约，设备数值与通信性能需在真实硬件上独立验证。
 
 ### 上下文并行
