@@ -105,6 +105,21 @@ def test_a8_tiny_trains_tied_vocabulary_and_sparse_rows(preset, world):
         assert raw["virt.chunk_kda_grad.default"] == 3
         assert raw["virt.dsa_attention_grad.default"] == 1
         assert raw["virt.chunk_kda.default"] == (6 if distributed else 3)
+        # Kimi K3 computes beta in FP32 and keeps the projections, short
+        # convolutions, chunk recurrence and output normalization distinct.
+        calls = 6 if distributed else 3
+        dtype = "bfloat16" if distributed else "float32"
+        chunks = [n for n in nodes if n.annotations["raw_op_type"] == "virt.chunk_kda.default"]
+        for chunk in chunks:
+            assert [t.dtype for t in chunk.inputs] == [dtype] * 4 + ["float32", dtype, dtype]
+            assert chunk.inputs[0].shape == (1, 17, 8, 16)
+            assert chunk.attrs["lower_bound"] is None
+        assert raw["npu.npu_rms_norm.default"] == calls
+        assert raw["npu.npu_rms_norm_backward.default"] == 3
+        assert "layers.0.attn.o_norm.weight" in grads
+        convs = [n for n in nodes if n.annotations["raw_op_type"] == "aten.convolution.default"]
+        assert len(convs) == 3 * calls
+        assert all(n.inputs[0].shape == (1, 128, 17) and n.inputs[0].dtype == dtype for n in convs)
     else:
         assert "mod_scorer.weight" not in grads and "mod_norm.weight" not in grads
         assert len([name for name in grads if name.endswith("ffn.w_gate")]) == 9

@@ -13,6 +13,7 @@ from torch import nn
 from torch.distributed import DeviceMesh
 from torch.nn import functional as F
 from torchtitan.models.common.nn_modules import Conv1d
+from torchtitan.models.common.nn_modules import RMSNorm as KdaRMSNorm
 from torchtitan.protocols.module import Module, ModuleList, Sequential
 
 from torchtitan_npu.models.kimi_k3_1.dsa import selected_key_attention
@@ -124,25 +125,31 @@ class KDA(Module):
         self.g_proj = Sequential(Linear(cfg.dim, rank), _BiasedLinear(rank, inner))
         self.o_proj = Linear(inner, cfg.dim)
         conv = Conv1d.Config(
-            in_channels=inner, out_channels=inner, kernel_size=cfg.kda_conv_kernel, groups=inner, bias=False
+            in_channels=inner,
+            out_channels=inner,
+            kernel_size=cfg.kda_conv_kernel,
+            groups=inner,
+            padding=cfg.kda_conv_kernel - 1,
+            bias=False,
         )
         self.q_conv, self.k_conv, self.v_conv = conv.build(), conv.build(), conv.build()
         self.A_log = nn.Parameter(torch.empty(self.heads).uniform_(1, 16).log())
         dt = torch.empty(inner).uniform_(math.log(0.001), math.log(0.1)).exp()
         self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
-        self.o_norm = RMSNorm(cfg, self.width)
+        self.o_norm = KdaRMSNorm.Config(normalized_shape=self.width, eps=cfg.norm_eps).build()
 
     def _convolve(self, conv: Conv1d, x: torch.Tensor) -> torch.Tensor:
         if self.cp_mesh is not None:
             # Exchange before the causal convolution. A recurrence or convolution
             # restarted at each CP boundary would discard the previous tokens.
             x = sequence_to_heads(x.unflatten(-1, (self.heads, self.width)), self.cp_mesh).flatten(2)
-        padded = F.pad(x.transpose(1, 2).to(conv.weight.dtype), (conv.kernel_size[0] - 1, 0))
-        if self.cp_mesh is None:
-            out = conv(padded)
-        else:
-            weight = local_heads(conv.weight.unflatten(0, (self.heads, self.width)), self.cp_mesh)
-            out = F.conv1d(padded, weight.flatten(0, 1), groups=x.size(-1))
+        # Kimi K3 ShortConvolution pads inside conv1d and keeps the causal prefix.
+        weight = conv.weight
+        if self.cp_mesh is not None:
+            weight = local_heads(weight.unflatten(0, (self.heads, self.width)), self.cp_mesh).flatten(0, 1)
+        out = F.conv1d(x.transpose(1, 2).to(weight.dtype), weight, padding=conv.padding, groups=x.size(-1))[
+            ..., : x.size(1)
+        ]
         return F.silu(out.transpose(1, 2)).to(x.dtype).unflatten(-1, (-1, self.width))
 
     def _decay_parameters(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -172,25 +179,30 @@ class KDA(Module):
             key = k[:, :, t]
             state = state * decay[:, :, t, :, None]
             correction = v[:, t] - torch.einsum("bhdv,bhd->bhv", state, key)
-            update = beta[:, t, :, None] * correction
+            update = (beta[:, t, :, None] * correction).to(v.dtype)
             state = state + key.unsqueeze(-1) * update.unsqueeze(-2)
             outputs.append(torch.einsum("bhdv,bhd->bhv", state, q[:, :, t]))
         return torch.stack(outputs, dim=2).transpose(1, 2)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x = gather(x, self.tp_mesh)
-        q = self._convolve(self.q_conv, self.q_proj(x))
-        k = self._convolve(self.k_conv, self.k_proj(x))
-        v = self._convolve(self.v_conv, self.v_proj(x))
+        # Keep KDA in the projection dtype, as in Kimi K3. The residual stays in A8's dtype.
+        residual = x
+        x = gather(x, self.tp_mesh).to(self.q_proj.mm_dtype or x.dtype)
+        q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = self._convolve(self.q_conv, q)
+        k = self._convolve(self.k_conv, k)
+        v = self._convolve(self.v_conv, v)
         g = self._gate(self.f_proj, x)
-        beta = self.beta_proj(x).sigmoid()
+        beta = self.beta_proj(x).float().sigmoid()
         if self.cp_mesh is not None:
             g = sequence_to_heads(g.unflatten(-1, (self.heads, self.width)), self.cp_mesh)
             beta = sequence_to_heads(beta.unsqueeze(-1), self.cp_mesh).squeeze(-1)
         y = self._chunk_kda(q, k, v, g.view_as(q), beta)
         y = heads_to_sequence(y, self.cp_mesh, self.heads)
-        y = self.o_norm(y) * self._gate(self.g_proj, x).sigmoid().view_as(y)
-        return reduce_scatter(self.o_proj(y.flatten(2)), self.tp_mesh), x.new_zeros(())
+        gate = self._gate(self.g_proj, x).view_as(y)
+        y = self.o_norm(y) * torch.sigmoid(gate.float()).to(y.dtype)
+        output = self.o_proj(y.flatten(2)).to(residual.dtype)
+        return reduce_scatter(output, self.tp_mesh), residual.new_zeros(())
 
 
 def _with_local_window(
