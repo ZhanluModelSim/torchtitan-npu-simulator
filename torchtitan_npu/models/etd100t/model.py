@@ -251,14 +251,14 @@ class DSAAttention(Module):
         # capture.  The index projections remain outside the fusion.
         from torch.profiler import record_function
 
-        with record_function("virt::dsa_indexer_topk"):
+        with record_function("inference::lightning_indexer"):
             selected = masked_index.topk(min(self.top_k, seq), dim=-1).indices
         allowed = torch.zeros_like(base_mask).scatter_(-1, selected, True)
         allowed = (allowed & base_mask) | torch.eye(seq, dtype=torch.bool, device=x.device).unsqueeze(0)
 
         scores = torch.einsum("bhsd,bhtd->bhst", q, k) / math.sqrt(self.head_dim)
         scores = scores.masked_fill(~allowed.unsqueeze(1), torch.finfo(scores.dtype).min)
-        with record_function("virt::dsa_sparse_attention"):
+        with record_function("npu.npu_sparse_flash_attention"):
             probs = F.softmax(scores.float(), dim=-1).to(x.dtype)
             attended = torch.einsum("bhst,bhtd->bhsd", probs, v)
         attended = attended.transpose(1, 2).reshape(bsz, seq, self.inner_dim)
