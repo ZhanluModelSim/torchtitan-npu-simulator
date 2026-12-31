@@ -265,6 +265,7 @@ Checkpoint manager 的 NPU 替换与文件级 SHA-256 manifest 校验不再是 o
 | `optimizer.cpu_offload` | `OptimizersContainer.Config` | `CpuOffloadOptimizersContainer.Config` | optimizer 规范状态保留在 CPU，更新在 NPU 上执行；要求 `--training.enable-cpu-offload` |
 | `optimizer.swap_optimizer` | `OptimizersContainer.Config` | `OptimizerStateSwapContainer.Config` | 统一 offload 策略入口：已设 `--training.enable-cpu-offload` 时转发 `cpu_offload`，否则将 optimizer state 放入 NPU swap memory |
 | `rms_norm.asc` | `RMSNorm.Config` | `AscRMSNorm.Config` | 使用 `torch_npu.npu_rms_norm` |
+| `rms_norm.tilelang` | `RMSNorm.Config` | `TilelangRMSNorm.Config` | 使用 TileKernels `norm_forward` / `norm_backward`；编译模式只支持 ND 输入，详见 [RMSNorm](#rmsnorm) |
 | `rope.workaround` | `ComplexRoPE.Config` | `WorkaroundComplexRoPE.Config` | 预展开 cos/sin cache，并使用 PyTorch 小算子计算 interleaved RoPE；仅精确匹配 `ComplexRoPE.Config` |
 | `rope.asc_complex` | `ComplexRoPE.Config` | `AscComplexRoPE.Config` | 使用 interleave 模式的 `torch_npu.npu_rotary_mul`；仅精确匹配 |
 | `rope.asc_cossin` | `CosSinRoPE.Config` | `AscCosSinRoPE.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul` |
@@ -286,6 +287,18 @@ target，可以在同一 recipe 中并用（V4.1 A3 脚本即视觉 `asc_half_ro
 `AscCosSinRoPE` 当前要求同一 batch 内各行的位置布局一致，并使用第一行位置构造 batch 共享的 cosine/sine 表。
 
 `token_dispatcher.asc` / `token_dispatcher.asc_deepep` 不能同时启用；DeepEP 路径的 dispatch/combine见[DeepEP 特性说明](../../docs/feature_guides/deepep.md)。
+
+#### RMSNorm
+
+`rms_norm.asc` 和 `rms_norm.tilelang` 声明同一 `RMSNorm.Config` 节点，只能启用其一。
+`rms_norm.tilelang` 使用可选依赖 TileKernels 2.2.0（`tile_kernels`）。激活须为本地非空 NPU 2D/3D 张量
+（非 `DTensor`），末维满足 `0 < hidden <= 7168` 且 `hidden % 128 == 0`。
+激活和权重可以分别使用 `bfloat16` 或 `float32`；权重为 `DTensor` 时取本地视图。
+
+**`torch.compile` 模式只支持 ND 格式输入。** 编译时不检查物理格式，调用方须保证输入为 ND，
+不能依赖非 ND 输入自动回退。eager 模式检测到非 ND 输入时会回退到 AscendC（`torch_npu.npu_rms_norm`）。
+其他输入检查未通过，或无法导入 TileKernels 前反向入口及其 Ascend 后端时，也会回退到 AscendC。
+每个进程对每种回退原因只告警一次。
 
 ### Common SwiGLU
 

@@ -111,7 +111,38 @@ def build_deepseek_v4_1_test_list() -> list[OverrideDefinitions]:
         check_grad_norm=True, timeout=1800,
         disabled=not _tile_kernels_available(),
     )
-    return [text, multimodal, zigzag, tilelang_hc_pre]
+    # Skip only if tile_kernels is absent. TilelangRMSNorm falls back to
+    # AscendC per call for inputs outside the kernel constraints, so the case
+    # still exercises the override entry and model training.
+    tilelang_rms_norm = OverrideDefinitions(
+        test_name="dsv41_tilelang_rms_norm_ep2_fsdp2",
+        test_descr="DeepSeek-V4.1 TileKernels RMSNorm override forward/backward on NPU",
+        env_vars={
+            "MODULE": "torchtitan_npu.models.deepseek_v4_1",
+            "CONFIG": "deepseek_v4_1_debugmodel_text",
+        },
+        override_args=[(
+            "--override.imports",
+            "torchtitan_npu.override.common.rms_norm.tilelang",
+            "torchtitan_npu.override.common.rope.workaround",
+            "--hf-assets-path=tests/assets/deepseek_v3",
+            "--training.steps=2", "--training.local-batch-size=1",
+            "--training.global-batch-size=2", "--training.seq-len=128",
+            "--parallelism.spmd-backend=spmd_types",
+            "--parallelism.data-parallel-shard-degree=2",
+            "--parallelism.data-parallel-replicate-degree=1",
+            "--parallelism.expert-parallel-degree=2",
+            "--parallelism.tensor-parallel-degree=1",
+            "--parallelism.context-parallel-degree=1",
+            "--parallelism.pipeline-parallel-degree=1",
+            "--optimizer.name=AdamW", "--checkpoint.no-enable",
+            "--debug.seed=42",
+        )],
+        expected_steps=((1, 2),), ngpu=2, use_golden=False, check_loss=False,
+        check_grad_norm=True, timeout=1800,
+        disabled=not _tile_kernels_available(),
+    )
+    return [text, multimodal, zigzag, tilelang_hc_pre, tilelang_rms_norm]
 
 
 def build_deepseek_v4_1_checkpoint_test_list(

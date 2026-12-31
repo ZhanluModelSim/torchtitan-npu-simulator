@@ -12,6 +12,7 @@ the optional TileLang runtime package.  The tilelang entries also need
 """
 
 __all__ = [
+    "can_use_tilelang_rms_norm",
     "mhc_head_compute_mix_tilelang",
     "tilelang_expand_to_mhc",
     "tilelang_mhc_head_compute_mix_a5",
@@ -19,6 +20,7 @@ __all__ = [
     "tilelang_mhc_pre",
     "tilelang_mhc_pre_v41",
     "tilelang_moe_topk_gate",
+    "tilelang_rms_norm",
     "tilelang_swiglu",
     "tilelang_topk_gate",
 ]
@@ -30,5 +32,6 @@ from .mhc_post import tilelang_mhc_post
 from .mhc_pre import tilelang_mhc_pre
 from .mhc_pre_v41 import tilelang_mhc_pre_v41
 from .moe_topk_gate import tilelang_moe_topk_gate
+from .rms_norm import can_use_tilelang_rms_norm, tilelang_rms_norm
 from .swiglu import tilelang_swiglu
 from .topk_gate import tilelang_topk_gate

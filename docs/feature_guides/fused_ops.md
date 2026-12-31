@@ -86,6 +86,11 @@ torchtitan_npu/override/<scope>/<target>/
 
 当前实现示例：
 
+- `torchtitan_npu.override.common.rms_norm.tilelang` 通过 `TilelangRMSNorm` 调用 TileKernels 2.2.0
+  的 `norm_forward` / `norm_backward`，与 `rms_norm.asc` 互斥。激活和权重可以分别使用 BF16 或 FP32。
+  **`torch.compile` 模式只支持 ND 格式输入**，编译时不检查物理格式，不能依赖非 ND 输入自动回退。
+  eager 模式检测到非 ND 输入，或任一模式下无法导入 Ascend 前反向后端时，回退到 `AscRMSNorm`。
+  完整输入约束见 [RMSNorm](../../torchtitan_npu/override/README.md#rmsnorm)。
 - DeepSeek-V3.2 的 `AscSparseInnerAttention.Config.build_attention_metadata` 把公共的 varlen
   layout 包成 `AscVarlenMetadata` 并读出 TND 需要的 host 序列长度；`sparse_attn.asc` 调用
   `torch_npu.npu_lightning_indexer` 和 `torch_npu.npu_sparse_flash_attention`。
