@@ -38,3 +38,17 @@ def test_omni_mxfp8_tiny_capture_registers_wrapper_parameters():
     assert annotations["capture_validation"]["graph_acyclic"]
     assert annotations["quantization_configuration"]["recipe"] == "all_mxfp8"
     assert len(annotations["quantization_configuration"]["quantized_parameters"]) > 0
+
+
+def test_etd_mxfp8_debug_capture_registers_wrapper_parameters():
+    workload = simulate(
+        SimulationConfig(
+            config="etd100t_debugmodel",
+            seq_len=8,
+            enable_quantized_training=True,
+        )
+    )
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert annotations["static_features_check"]["status"] == "pass"
+    assert len(annotations["quantization_configuration"]["quantized_parameters"]) > 0
