@@ -6,7 +6,6 @@
 """A8 simulator-native MXFP8 parameter selection checks."""
 
 import torch
-
 from torchtitan_simulator.mxfp8 import _is_mxfp8_parameter
 
 

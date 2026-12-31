@@ -41,7 +41,7 @@ def check_a8_model(model, *, model_name: str) -> dict[str, object]:
             engram_layers.append(index)
             tables.append(engram.table)
         if hasattr(layer, "capacity"):
-            mod_capacities.append(getattr(layer, "capacity"))
+            mod_capacities.append(layer.capacity)
         attention = getattr(block, "attention", None)
         if attention is not None and hasattr(attention, "top_k"):
             dsa_topks.append(attention.top_k)

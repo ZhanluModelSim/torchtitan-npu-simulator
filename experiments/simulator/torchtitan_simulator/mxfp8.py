@@ -15,7 +15,10 @@ the production MXFP8 compute path while preserving FP32 master weights.
 
 from __future__ import annotations
 
-import torch
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 _SKIP_WEIGHT_TOKENS = (
     ".router.",
@@ -59,6 +62,7 @@ def apply_simulator_mxfp8(model: torch.nn.Module) -> list[str]:
     E8M0 scales.
     """
     from torchao_npu.wrapper_tensors.mx_wrapper_tensor import MXTrainingWeightWrapperTensor
+
     from torchtitan_npu.extensions.adaptor.torchao.param_swaps import mxfp8_param_swap
 
     swap = mxfp8_param_swap()
