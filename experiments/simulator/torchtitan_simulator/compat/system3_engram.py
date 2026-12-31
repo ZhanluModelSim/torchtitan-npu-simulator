@@ -434,7 +434,11 @@ def _meta_host_lookup_execute(ctx, weight, flat_ids, table, lookup_rows, lookup_
         # rows transfer visible with its real byte count.
         head_dim = weight.shape[1]
         rows_host = torch.empty((flat_ids.numel(), head_dim), dtype=weight.dtype, device="cpu")
-        rows = engram_h2d(rows_host, str(flat_ids.device), layer=layer).view(*flat_ids.shape, head_dim)
+        # Keep the DSV4.1 chain explicit in profiler traces. The transfer is
+        # still the producer of the rows, while this named scope classifies
+        # the host lookup without introducing a second memory copy.
+        with record_function("virt::engram_lookup"):
+            rows = engram_h2d(rows_host, str(flat_ids.device), layer=layer).view(*flat_ids.shape, head_dim)
         ctx.save_for_backward(flat_ids)
         ctx.distributed = False
     ctx.table = table
@@ -620,7 +624,9 @@ def _balanced_omni_lookup(ctx, weight, row_ids, table):
         with host_only_work():
             rows_host = torch.empty((ids.numel(), weight.shape[1]), dtype=weight.dtype, device="cpu")
         record_host_boundary((local_ids,), rows_host)
-        rows = _engram_transfer(rows_host, "h2d", ctx.layer)
+    with record_function("virt::engram_lookup"):
+        if not ctx.device_rows:
+            rows = _engram_transfer(rows_host, "h2d", ctx.layer)
     for (mesh, requests, replies), order in zip(reversed(routes), reversed(permutations), strict=True):
         received = _exchange_omni_rows(rows, mesh, replies, requests)
         rows = received.index_select(0, torch.argsort(order))

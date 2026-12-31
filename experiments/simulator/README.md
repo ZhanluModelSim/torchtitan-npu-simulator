@@ -1,6 +1,6 @@
 # TorchTitan simulator
 
-独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V3.2、DeepSeek-V4、DeepSeek-V4.1、GLM-5.2、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
+独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V3.2、DeepSeek-V4、DeepSeek-V4.1、GLM-5.2、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA、Omni20T Tiny 与 ETD100T；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
 关于激活逐实例保留、卸载、重算以及 FSDP 和 AdamW 分组选项，见[严格实例策略与实测证据](docs/activation-offload-design.md#严格实例策略与实测证据)。
 
@@ -56,7 +56,7 @@ python -m torchtitan_simulator --config omni20t_tiny --training.seq-len 8 \
   --simulation.output-dir ./omni20t-tiny-fsdp
 ```
 
-2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。支持单 rank FP32 文本训练捕获，也可用 FSDP 和 EP 捕获一个逻辑 rank 的训练图。
+2030 版 Omni100T 使用独立配置，旧版 Omni100T v3 和 Omni20T 配置不变。新配置默认静态深度，A8 ModelB 负载配比版使用 SWA 48K、DSA Top-8192 和 45% 专家平均通道。DSA 在 KV 共享组内复用 token 选择，检索层不执行 FFN。支持单 rank FP32 文本训练捕获，也可用 FSDP 和 EP 捕获一个逻辑 rank 的训练图。
 
 ```bash
 # Tiny 捕获，序列长度超过 Tiny 的 DSA top-k 阈值
@@ -102,6 +102,19 @@ Fast Weights 虚拟融合与 Engram 预取可以独立配置。在上面的训�
 主机方案保留 Omni 的哈希、掩码、门控及 fast weights，查表使用全局行号。普通 FSDP 跳过表权重。每行仅有一个 owner，先在 EP 组内路由，再沿专家 FSDP 维度路由。主机表使用 SparseAdam 更新命中行，其余参数沿用 AdamW。此时表的优化器语义和参数名发生变化，不能按稠密 AdamW 的更新轨迹或检查点直接续训。CPU 单进程支持数值对照。分布式路径仅支持 Meta 捕获，假设请求均衡且不去重，详见[行路由与传输](docs/capture-runtime.md#omni100t-主机记忆表)。下游需支持训练 Engram 的双向传输并配置主机链路。
 
 动态阈值控制器保留原计算。分布式 Meta 按平均激活数轮转分配专家，沿用[EP 交换](docs/ep-single-transport.md)的全组 split 规则。每条派发行携带一个通道组数，返回时只传专家输出。普通参数和专家存储均为 FP32，专家 gate、up、down 使用 BF16 全宽 GMM，激活按每条路由的通道前缀掩码处理。该方案包含未激活通道的矩阵计算。均衡路由仅供模拟，无法反映数据相关的专家倾斜。序列很短时各 rank 从相同的首个专家开始分配，可能造成空收包。捕获成功仅表示生成了训练负载，实际性能和可部署性还需要下游验证。
+
+### ETD100T A8 ModelC
+
+ETD100T 是 A8 ModelC 的训练负载接入：Encoder/Think/Decoder 按 8/80/8 组织，每段内部 4 层 macro-block 保持 3 KDA + 1 DSA。Think 80 层权重在 1/2/3 Loop 间共享，Think 内按 token 容量 50% 做 MoD，4 个注入点共享同一 Engram 大表，三段使用同形 4096/Top-18/2 独立共享专家 MoE。词嵌入与 LM head 按 A8 参考绑定；模型同时包含六模态类型嵌入与轻量投影，当前捕获入口默认文本路径。
+
+```bash
+python -m torchtitan_simulator --config etd100t_debugmodel --training.seq-len 8
+python -m torchtitan_simulator --config etd100t_full --training.seq-len 8 --build-only
+```
+
+debug preset 支持 Meta F/B/O 结构捕获；full preset 当前用于几何与参数核算。KDA/DSA 保留 A8 参考边界，尚未接入真实 NPU fused kernel；真实多模态端到端捕获、AC、分布式捕获、checkpoint 适配和量化未覆盖。
+
+ETD100T 与 Omni100T DSA 支持模拟器原生 MXFP8 训练量化（`--extension.quantization.enable-quantized-training`，recipe 默认 `all_mxfp8`）。该路径在 Meta 初始化后包装 FP32 master 权重，用 E4M3 code 与 E8M0 scale 捕获线性/grouped GEMM；router、LM head 与 Engram 表保持高精度，暂不启用 FSDP 预量化或 EP 通信量化。
 
 DeepSeek V4、V4.1 文本模型、V3.2 和 GLM-5.2 支持从原生训练配置估算有效及执行矩阵 FLOPs、主要向量操作、各卡峰值显存组成和分项跨卡通信量。静态分析可在 Meta 设备上遍历模型结构，全程无需执行训练步或抓图。使用方式见[无图静态分析](docs/steady-state-memory.md#无图静态分析)。
 

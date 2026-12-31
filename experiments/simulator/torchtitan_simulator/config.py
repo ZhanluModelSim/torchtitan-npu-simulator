@@ -468,7 +468,9 @@ PRESET_FACTORIES = {
     "deepseek_v3_2_full": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_671b",
     "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
     "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
-    "block_diffusion_hybrid_10t_batched": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched",
+    "block_diffusion_hybrid_10t_batched": (
+        "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched"
+    ),
     "motvla_tiny": "torchtitan_npu.models.motvla.training.motvla_tiny",
     "motvla_tiny_grouped": "torchtitan_npu.models.motvla.training.motvla_tiny_grouped",
     "motvla_student30b": "torchtitan_npu.models.motvla.training.motvla_student30b",
@@ -493,6 +495,9 @@ PRESET_FACTORIES = {
     "omni100t_dsa": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa",
     "omni100t_dsa_tiny_host": "torchtitan_simulator.presets.omni100t_dsa_tiny_host",
     "omni100t_dsa_host": "torchtitan_simulator.presets.omni100t_dsa_host",
+    # ModelB is the accepted Omni host-table recipe. Keep the alias for
+    # existing launch commands while maintaining one implementation.
+    "modelb_omni100t_dsa": "torchtitan_simulator.presets.omni100t_dsa_host",
     "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",
@@ -505,6 +510,8 @@ PRESET_FACTORIES = {
         "torchtitan_npu.models.system3.config_registry.system3_preview40t_l20_multimodal"
     ),
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
+    "etd100t_debugmodel": "torchtitan_npu.models.etd100t.config_registry.etd100t_debugmodel",
+    "etd100t_full": "torchtitan_npu.models.etd100t.config_registry.etd100t_full",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
@@ -601,14 +608,21 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         "glm5_2",
         "omni100t",
         "motvla",
+        "etd100t",
     }:
         raise ValueError(
             "Supported model families are deepseek_v3_2, deepseek_v4, deepseek_v4_1, kimi_k3, "
             "kimi_k3_1, qwen3, qwen3_5, multi_head_moe, block_diffusion, system3, sys2mot, "
-            "glm5_next, glm5_2, omni100t and motvla"
+            "glm5_next, glm5_2, omni100t, motvla and etd100t"
         )
     if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
+    if (
+        trainer.model_spec.name in {"omni100t", "etd100t"}
+        and simulation.enable_quantized_training
+        and simulation.quantization_recipe != "all_mxfp8"
+    ):
+        raise ValueError("Omni/ETD A8 quantized training supports only the all_mxfp8 recipe")
     adaptations = []
     if trainer.model_spec.name == "glm5_2":
         adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")
@@ -764,7 +778,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 )
             elif trainer.model_spec.flavor != "20t_tiny" or ep != 1:
                 raise ValueError("Omni Tiny multi-rank supports only Omni20T with pure FSDP or DSA with EP")
-        if simulation.enable_quantized_training:
+        if simulation.enable_quantized_training and trainer.model_spec.flavor not in {"dsa", "dsa_tiny"}:
             raise ValueError("Omni Tiny supports unquantized training only")
         if trainer.model_spec.flavor == "20t_tiny":
             adaptations.append("Omni20T Meta uses two passes with balanced expert and channel-group assignments")
@@ -807,6 +821,7 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
                 "glm5_2": [*_COMMON_OVERRIDES, _GLM52_SPARSE_OVERRIDE],
                 "omni100t": [],
                 "motvla": [],
+                "etd100t": [],
             }[trainer.model_spec.name]
         )
         if simulation.override_imports is None
@@ -835,7 +850,15 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
         assert quantization is not None
-        if trainer.model_spec.name == "kimi_k3":
+        if trainer.model_spec.name in {"omni100t", "etd100t"}:
+            # These A8 models use hand-built module trees rather than
+            # TorchTitan Config nodes.  Their production MXFP8 path is applied
+            # directly to the built Meta model in runner._simulate, where the
+            # Omni/ETD projection names and grouped expert tensors are visible.
+            # Calling the generic TorchAO config-tree converter here would
+            # either reject Omni's model name or report no matching nodes.
+            adaptations.append("simulator-native A8 MXFP8 parameter selection")
+        elif trainer.model_spec.name == "kimi_k3":
             from torchtitan_simulator.compat.kimi_quantization import apply_kimi_mxfp8
 
             trainer.model_spec = apply_kimi_mxfp8(trainer.model_spec)

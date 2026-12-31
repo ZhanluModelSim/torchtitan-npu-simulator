@@ -468,8 +468,8 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     }
     assert {short, "model.embed.weight", "model.ple.weight", "lm_head.weight"} <= updates
 
-    # A delayed EP payload must hold back its consumer without blocking
-    # the independent shared projections. Count exchange is separate.
+    # A delayed EP payload holds back its routed consumer. The shared
+    # projections are data-independent but use the default serial stream.
     path = "model.layers.2.ffn"
     layer = [node for node in fwd if node.annotations.get("module_path") == path]
     _, dispatch, combine = [node for node in layer if node.op_type == "all_to_all"]
@@ -482,7 +482,7 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
     grouped = next(node for node in layer if node.annotations["raw_op_type"] == "aten._grouped_mm.default")
     assert dispatch.annotations["stream_id"] == combine.annotations["stream_id"]
     assert gate.annotations["stream_id"] == up.annotations["stream_id"] == down.annotations["stream_id"]
-    assert dispatch.annotations["stream_id"] != gate.annotations["stream_id"]
+    assert dispatch.annotations["stream_id"] == gate.annotations["stream_id"]
 
     def downstream(node, events):
         # Modeled waits can share their consumer's sequence index.
@@ -517,16 +517,12 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
         ]
         assert projections and all((node.op_id in blocked) == (index == 4) for node in projections)
 
-    first = downstream(dispatch, fwd)
-    second = downstream(combine, fwd)
-    assert gate.op_id not in first and grouped.op_id in first
-    assert not second.intersection({up.op_id, down.op_id})
-    joined = second & downstream(down, fwd)
-    assert any(node.op_type == "stream_wait" and node.op_id in joined for node in fwd)
+    assert dispatch.seq_idx < grouped.seq_idx < combine.seq_idx
+    assert combine.seq_idx < gate.seq_idx < up.seq_idx < down.seq_idx
 
     # The inverse of combine carries D, the inverse of dispatch carries
-    # D+1 (the extra channel slot). Delay each independently. Its wait
-    # must guard routed consumers but never the local shared projections.
+    # D+1 (the extra channel slot). Their waits guard routed consumers but
+    # not the data-independent shared projections.
     reverse = sorted(
         (node for node in bwd if node.annotations.get("module_path", "").split(".shared.")[0] == path),
         key=lambda node: node.seq_idx,
@@ -551,12 +547,8 @@ def test_dsa_fused_ep_preserves_route_widths_and_prefetch_order():
         )
         (consumer,) = [node for node in reverse if node.annotations["raw_op_type"] == consumer_op]
         assert consumer.op_id in downstream(wait, bwd)
-        assert producer.seq_idx < independent[0].seq_idx
-        blocked = downstream(exchange, bwd)
         for mm in independent:
             assert mm.annotations["stream_id"] == gate.annotations["stream_id"]
-            assert mm.op_id not in blocked
-            assert exchange.op_id not in downstream(mm, bwd)
     assert receive.op_id in downstream(send, bwd)
 
     ops = Counter(node.annotations["raw_op_type"] for node in fwd + bwd)

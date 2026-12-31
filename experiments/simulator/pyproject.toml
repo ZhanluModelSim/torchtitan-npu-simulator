@@ -24,6 +24,9 @@ include = ["torchtitan_simulator*"]
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
+markers = [
+    "production: production-geometry simulator end-to-end test; opt-in because it is long-running",
+]
 
 [tool.pyrefly]
 project-includes = ["torchtitan_simulator"]

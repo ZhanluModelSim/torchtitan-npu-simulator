@@ -103,58 +103,6 @@ def install_omni_fusions(scope) -> dict[str, str]:
             ordered, _ = super()._permute_input(widths.detach().reshape(-1, 1), expert_ids.reshape(-1, 1))
             return torch.cat((rows, ordered), dim=1), restore
 
-    sequential_ep = layers.MoE._ep_experts
-
-    exchange_stream = None
-
-    def ep_experts(self, x, packed, weights, ids, counts):
-        nonlocal exchange_stream
-        dispatcher = self.token_dispatcher
-        if len(self.shared) != 1 or dispatcher.ep_mesh is None:
-            return sequential_ep(self, x, packed, weights, ids, counts)
-
-        # Both shared projections depend only on local tokens. Feed EP
-        # from the main stream, then join before consuming each result.
-        # One exchange stream per capture prevents cross-layer reordering.
-        device = torch.get_device_module(x.device)
-        if exchange_stream is None:
-            exchange_stream = device.Stream()
-        main = device.current_stream()
-        shared = self.shared[0]
-        gate = shared_output = None
-
-        # Order the two independent submissions around the EP launches.
-        # In reverse, unpermute_grad can then issue before the shared
-        # down/up gradients, and dispatch's inverse before the gate gradient.
-        def project_gate():
-            nonlocal gate
-            with device.stream(main):
-                gate = shared.w1(x)
-
-        def finish_shared():
-            nonlocal shared_output
-            with device.stream(main):
-                shared_output = shared.w2(layers.gated_activation(shared.w3(x), gate))
-
-        exchange_stream.wait_stream(main)
-        with device.stream(exchange_stream):
-            payload, local_counts, metadata = dispatcher.dispatch(
-                packed, weights, ids, counts, before_dispatch=project_gate
-            )
-            device.retain_backward_stream(payload, packed, weights)
-            if metadata.routed_scores_R is not None:
-                device.retain_backward_stream(metadata.routed_scores_R, packed, weights)
-        main.wait_stream(exchange_stream)
-        routed = self._grouped_experts(payload, local_counts, routed_scores=metadata.routed_scores_R)
-        exchange_stream.wait_stream(main)
-        with device.stream(exchange_stream):
-            output = dispatcher.combine(routed, metadata, x, after_combine_launch=finish_shared)
-            device.retain_backward_stream(output, routed, weights, x)
-        main.wait_stream(exchange_stream)
-        if shared_output is None:
-            raise RuntimeError("Omni EP did not execute its shared expert")
-        return output, shared_output
-
     def expand(stream, matrix, post, y):
         # The shared expansion takes [source, destination]. Omni stores
         # [destination, source]. A transpose preserves both gradient paths.
@@ -180,7 +128,6 @@ def install_omni_fusions(scope) -> dict[str, str]:
     status = install_meta_norm_autograd(scope)
     permute = install_meta_permute_autograd(scope)
     scope.replace(layers, "ChannelDispatcher", AscChannelDispatcher)
-    scope.replace(layers.MoE, "_ep_experts", ep_experts)
     scope.replace(layers, "gated_activation", activation)
     scope.replace(layers.StreamMix, "_pre", fused_pre)
     scope.replace(layers, "expand_streams", expand)
@@ -192,7 +139,6 @@ def install_omni_fusions(scope) -> dict[str, str]:
         "omni100t_masked_attention": "npu_fusion_attention_v3 BNSD full exclusion mask",
         "omni100t_causal_attention": "npu_fusion_attention_v3 BNSD",
         "rms_norm_meta_autograd": status,
-        "omni100t_ep_schedule": "native forward and backward EP streams with shared expert overlap",
         "omni100t_rotary": "npu_rotary_mul half-mode",
         "token_permute_meta_autograd": permute,
         "omni100t_fast_weights": "virtual chunked delta rule for complete chunks with fresh state",

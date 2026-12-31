@@ -108,6 +108,16 @@ class RuntimeSession:
 
             install_kimi_dsa_native_capture(self.patches, short_sparse=prepared.simulation.kimi_k31_short_sparse)
             self.capabilities["kimi_dsa_native_capture"] = "absorbed SFA with shared latent KV and native gradients"
+        if prepared.trainer.model_spec.name == "etd100t":
+            from torchtitan_simulator.compat.etd import install_etd_virtual_fusions
+
+            install_etd_virtual_fusions(self.patches)
+            self.capabilities["etd_virtual_fusions"] = (
+                "chunked KDA dispatcher Meta/autograd boundary over the A8 delta-rule recurrence"
+            )
+            from torchtitan_simulator.compat.system3_engram import install_system3_engram_meta_support
+
+            self.capabilities["etd_engram_sparse_table"] = install_system3_engram_meta_support(self.patches)
         if prepared.trainer.model_spec.name == "omni100t" and prepared.trainer.activation_checkpoint is not None:
             from torchtitan.distributed import activation_checkpoint
 
