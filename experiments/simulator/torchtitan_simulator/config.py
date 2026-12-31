@@ -62,9 +62,23 @@ class SimulationConfig:
     expert_parallel_degree: int = 1
     activation_checkpoint_mode: str = "none"
     selective_ac_save_ops: list[SelectiveACSaveOp] | None = None
+    # Group IDs are in native FSDP registration or optimizer manifest order.
+    stream_policy: dict[str, Any] | None = None
+    # Explicit SAC placement: {"actions": [{"action":"offload","op":"aten.mm.default",
+    # "layer":"layers.0","occurrences":[1,3]}, ...]}. Missing occurrences match all.
+    activation_policy: dict[str, Any] | None = None
     memory_parameter_storage_dtype: str = ""
     memory_offload_ac_saved_tensors: bool = False
     memory_offload_optimizer_states: bool = False
+    # Capture native FSDP2 CPUOffloadPolicy parameter streaming (sharded
+    # parameters host-resident with H2D before all-gather, native prefetch
+    # structure). Gradient D2H and optimizer-state capture semantics stay
+    # unchanged. The static memory plan is not modified by this flag.
+    memory_offload_params: bool = False
+    # Fraction of FSDP groups that stream parameters/gradients under
+    # CPUOffloadPolicy: "all" or a float in (0, 1]. Groups are ordered by
+    # registration order, so a fraction selects whole groups.
+    memory_offload_params_scope: str | float = "all"
     # Opt-in virtual BSA attention fusion for multi_head_moe capture. Default
     # off: the model runs the reference's own eager operators.
     enable_bsa_fusion: bool = False
@@ -100,6 +114,25 @@ class SimulationConfig:
         # the final optimizer selection (optimizer_name or a native Muon recipe).
         if type(self.memory_offload_optimizer_states) is not bool:
             raise ValueError("memory_offload_optimizer_states must be boolean")
+        if type(self.memory_offload_params) is not bool:
+            raise ValueError("memory_offload_params must be boolean")
+        if self.stream_policy is not None:
+            from torchtitan_simulator.capture.stream_groups import validate_groups
+
+            validate_groups(self.stream_policy)
+            if self.memory_offload_params != bool(
+                self.stream_policy["param"] or self.stream_policy["grad"]
+            ) or self.memory_offload_optimizer_states != bool(self.stream_policy["optimizer"]):
+                raise ValueError("Group choices disagree with offload flags")
+            if self.memory_offload_params_scope != "all":
+                raise ValueError("Explicit groups cannot be combined with fractional scope")
+        scope = self.memory_offload_params_scope
+        if scope == "all":
+            pass
+        elif isinstance(scope, (int, float)) and not isinstance(scope, bool) and 0 < float(scope) <= 1:
+            self.memory_offload_params_scope = float(scope)
+        else:
+            raise ValueError("memory_offload_params_scope must be 'all' or a float in (0, 1]")
         if type(self.kimi_k31_short_sparse) is not bool:
             raise ValueError("kimi_k31_short_sparse must be boolean")
         if type(self.enable_bsa_fusion) is not bool:
@@ -147,6 +180,20 @@ class SimulationConfig:
             if self.activation_checkpoint_mode != "selective":
                 raise ValueError("selective_ac_save_ops requires selective activation checkpointing")
             _validate_selection(self.selective_ac_save_ops)
+        if self.activation_policy is not None:
+            from torchtitan_simulator.selective_offload import parse_activation_policy
+
+            if self.activation_checkpoint_mode != "selective":
+                raise ValueError("activation_policy requires selective activation checkpointing")
+            if not self.memory_offload_ac_saved_tensors:
+                raise ValueError("activation_policy requires memory_offload_ac_saved_tensors")
+            parse_activation_policy(self.activation_policy)
+            if self.activation_policy.get("profile") and (
+                self.activation_policy.get("strict") or self.activation_policy["actions"]
+            ):
+                raise ValueError("Profiling uses an empty SAC rule list")
+            if self.selective_ac_save_ops is not None:
+                raise ValueError("Use either activation_policy or selective_ac_save_ops")
         for name in (
             "world_size",
             "logical_rank",
@@ -383,14 +430,20 @@ def _prepare_optimizer(simulation: SimulationConfig, trainer: Any, *, materializ
     selected = _optimizer_selection(simulation, trainer)
     optimizer = trainer.optimizer
     if selected != "Muon":
-        for field in ("muon_ns_steps", "muon_bucket_count"):
-            if getattr(simulation, field) is not None:
-                raise ValueError(f"{field} requires optimizer_name=Muon or a native Muon recipe")
+        for option in ("muon_ns_steps", "muon_bucket_count"):
+            if getattr(simulation, option) is not None:
+                raise ValueError(f"{option} requires optimizer_name=Muon or a native Muon recipe")
         if materialize and simulation.optimizer_name is not None and hasattr(optimizer, "name"):
             optimizer.name = simulation.optimizer_name
         return
-    if getattr(optimizer, "_muon_profile", None) is None:
-        raise ValueError("Muon simulation requires a recipe with a native Muon profile")
+    if (
+        trainer.model_spec.name
+        not in {"deepseek_v4", "deepseek_v4_1", "kimi_k3", "qwen3_5", "multi_head_moe", "sys2mot", "system3"}
+        or getattr(optimizer, "_muon_profile", None) is None
+    ):
+        raise ValueError(
+            "Muon simulation requires a DeepSeek-V4, DeepSeek-V4.1 or Kimi-K3 recipe with a native Muon profile"
+        )
     if simulation.tensor_parallel_degree != 1 or simulation.context_parallel_degree != 1:
         raise ValueError("Muon simulation currently requires TP=1 and CP=1")
     if simulation.enable_quantized_training:
@@ -455,6 +508,7 @@ PRESET_FACTORIES = {
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
+    "qwen3_5_397b_a17b": "torchtitan_simulator.presets.qwen3_5_397b_a17b",
     "deepseek_v4_1_debugmodel_text": "torchtitan_simulator.presets.deepseek_v4_1_debugmodel_text",
     "deepseek_v4_1_flash_text": "torchtitan_simulator.presets.deepseek_v4_1_flash_text",
     "multi_head_moe_debugmodel": "torchtitan_simulator.presets.multi_head_moe_debugmodel",
@@ -574,6 +628,14 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     if not hasattr(trainer.training, "disable_cuda_graphs"):
         raise RuntimeError("Training configuration has no explicit CUDA graph control; capability review required")
     trainer.training.disable_cuda_graphs = True
+    if simulation.memory_offload_params and not hasattr(trainer.training, "enable_cpu_offload"):
+        raise RuntimeError("Training configuration has no cpu_offload field; capability review required")
+    trainer.training.enable_cpu_offload = simulation.memory_offload_params
+    if simulation.memory_offload_params:
+        adaptations.append(
+            "native FSDP2 CPUOffloadPolicy parameter streaming captured on Meta; "
+            "gradient D2H and optimizer-state capture semantics stay unchanged"
+        )
     trainer.training.seq_len = simulation.seq_len
     if simulation.local_batch_size is not None:
         trainer.training.local_batch_size = simulation.local_batch_size
@@ -636,7 +698,10 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
     policy = policies[simulation.activation_checkpoint_mode]
     trainer.activation_checkpoint = policy() if policy is not None else None
     if simulation.activation_checkpoint_mode == "selective":
-        trainer.activation_checkpoint = SimulatorSelectiveAC.Config(save_ops=simulation.selective_ac_save_ops)
+        trainer.activation_checkpoint = SimulatorSelectiveAC.Config(
+            save_ops=simulation.selective_ac_save_ops,
+            activation_policy=simulation.activation_policy,
+        )
     adaptations.append(f"native activation checkpoint policy: {simulation.activation_checkpoint_mode}")
     if simulation.omni_absorb_router_scores:
         if (
