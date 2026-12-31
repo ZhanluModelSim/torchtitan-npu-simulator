@@ -171,8 +171,27 @@ def simulate(simulation):
     timings = HostTimings()
     status: Literal["completed", "failed"] = "failed"
     try:
-        with timings.measure("total"):
-            workload = _simulate(simulation, timings)
+        from torchtitan_simulator.capture.sac_trace import SacTrace, active_trace
+        from torchtitan_simulator.selective_offload import strict_actions
+
+        policy = simulation.activation_policy or {}
+        if not isinstance(policy, dict):
+            raise ValueError("Expected an activation policy object")
+        trace = SacTrace() if policy.get("profile") or policy.get("strict") else None
+        token = active_trace.set(trace)
+        try:
+            with timings.measure("total"):
+                workload = _simulate(simulation, timings)
+            if trace is not None:
+                annotations = workload.iteration.schedule.annotations
+                rules = strict_actions(policy)
+                annotations["sac_execution"] = trace.finish(annotations["memory_plan"], set(rules) if rules else None)
+        finally:
+            active_trace.reset(token)
+            if simulation.memory_offload_params:
+                from torchtitan_simulator.compat.distributed import reset_param_offload_registry
+
+                reset_param_offload_registry()
         status = "completed"
         workload.iteration.schedule.annotations["host_timings"] = timings.summary(status)
         return workload
@@ -287,6 +306,15 @@ def _simulate(simulation, timings: HostTimings):
                 # vision conv weight a DTensor inside aten.convolution.
                 teacher.forward = teacher.backbone_forward
 
+            if simulation.memory_offload_params:
+                from torchtitan_simulator.compat.distributed import (
+                    apply_param_offload_scope,
+                    install_param_offload_registry,
+                    reset_param_offload_registry,
+                )
+
+                runtime.capabilities.update(install_param_offload_registry(runtime.patches))
+                reset_param_offload_registry()
             with timings.measure("parallelize"), meta_initialization():
                 model = config.model_spec.parallelize_fn(
                     model,
@@ -302,6 +330,12 @@ def _simulate(simulation, timings: HostTimings):
 
                 fp8_fsdp_modules = install_fsdp_fp8_comm(model)
                 runtime.capabilities["fsdp_fp8_comm_modules"] = fp8_fsdp_modules
+            if simulation.memory_offload_params:
+                from torchtitan_simulator.compat.distributed import apply_param_offload_scope
+
+                runtime.capabilities.update(
+                    apply_param_offload_scope(simulation.memory_offload_params_scope, simulation.stream_policy)
+                )
             parameter_layouts = {}
             for name, parameter in logical_named_parameters(model):
                 local = getattr(parameter, "_local_tensor", parameter)
@@ -363,6 +397,10 @@ def _simulate(simulation, timings: HostTimings):
                             measurement.wall_seconds,
                             calls=measurement.calls,
                         )
+            if simulation.stream_policy:
+                from torchtitan_simulator.capture.stream_groups import partition_adamw
+
+                partition_adamw(optimizers.step, simulation.stream_policy["parts"])
             scheduler = config.lr_scheduler.build(optimizers=optimizers, training_steps=config.training.steps)
 
             seq_len = simulation.seq_len
@@ -519,7 +557,9 @@ def _simulate(simulation, timings: HostTimings):
             logging.getLogger(__name__).info("Warming training state with %d microbatches", gradient_accumulation)
             if token_count is not None:
                 aux_loss.set_step_denominator(token_count)
-            with timings.measure("warmup"):
+            from torchtitan_simulator.capture.sac_trace import sac_warmup_scope
+
+            with timings.measure("warmup"), sac_warmup_scope():
                 warmup_training_iteration(
                     gradient_accumulation=gradient_accumulation,
                     forward_backward=warmup_microbatch,
@@ -576,6 +616,7 @@ def _simulate(simulation, timings: HostTimings):
                     memory_parameter_storage_dtype=simulation.memory_parameter_storage_dtype,
                     memory_device_type="meta",
                     memory_offload_ac_saved_tensors=simulation.memory_offload_ac_saved_tensors,
+                    activation_policy=simulation.activation_policy,
                     print_memory_summary=False,
                     scoped_backward_phases=True,
                     rank=simulation.logical_rank,
@@ -635,9 +676,41 @@ def _simulate(simulation, timings: HostTimings):
                 "metadata_planning_device": "cpu",
             }
             annotations["parameter_layouts"] = parameter_layouts
-            from torchtitan_simulator.capture.optimizer import optimizer_parameter_manifest
+            from torchtitan_simulator.capture.optimizer import (
+                optimizer_group_state_bytes,
+                optimizer_parameter_manifest,
+            )
 
-            annotations["optimizer_parameter_groups"] = optimizer_parameter_manifest(optimizers.step)
+            manifest = optimizer_parameter_manifest(optimizers.step)
+            for group, state_bytes in zip(manifest, optimizer_group_state_bytes(optimizers.step), strict=True):
+                group["state_bytes"] = state_bytes
+            annotations["optimizer_parameter_groups"] = manifest
+            if simulation.stream_policy:
+                from torchtitan_simulator.capture.stream_groups import selected_states, storage_id
+
+                selected_keys = selected_states(
+                    optimizers.step, simulation.stream_policy["optimizer"], manifest, annotations["memory_plan"]
+                )
+                grad_keys = {
+                    name: storage_id(param.grad) for name, param in model.named_parameters() if param.grad is not None
+                }
+
+                annotations["stream_policy"] = simulation.stream_policy
+                from torchtitan_simulator.capture.stream_groups import inventory
+
+                groups = inventory(annotations.get("param_offload_facts", ()))
+                for purpose, entries in groups.items():
+                    ids = simulation.stream_policy[purpose]
+                    if ids != "all" and set(ids) != set(entries):
+                        raise ValueError(f"{purpose} group execution differs from policy")
+                annotations["host_inventory"] = {
+                    name: sum(sum(g.values()) for g in entries.values()) for name, entries in groups.items()
+                }
+                annotations["host_inventory"]["optimizer"] = sum(
+                    g["state_bytes"]
+                    for i, g in enumerate(manifest)
+                    if simulation.stream_policy["optimizer"] == "all" or i in simulation.stream_policy["optimizer"]
+                )
             from dataclasses import asdict
 
             annotations["model_configuration"] = {
@@ -713,11 +786,27 @@ def _simulate(simulation, timings: HostTimings):
         from torchtitan_simulator.capture.optimizer_transfers import insert_optimizer_transfers
 
         with timings.measure("optimizer_transfers"):
-            workload = insert_optimizer_transfers(workload)
+            workload = (
+                insert_optimizer_transfers(workload, selected_keys)
+                if simulation.stream_policy
+                else insert_optimizer_transfers(workload)
+            )
+    if simulation.memory_offload_params:
+        from torchtitan_simulator.capture.param_transfers import insert_param_transfers
+
+        with timings.measure("param_transfers"):
+            workload = insert_param_transfers(workload)
+            if simulation.stream_policy:
+                from torchtitan_simulator.capture.stream_groups import project_shards
+
+                meta = workload.iteration.schedule.annotations
+                meta["memory_plan"] = project_shards(meta["memory_plan"], groups, grad_keys)
+                meta["memory_summary"] = meta["memory_plan"].to_summary_dict()
     memory = workload.iteration.schedule.annotations["memory_plan"]
     workload.iteration.schedule.annotations["memory_configuration"] = {
         "offload_activations": memory.offload_ac_saved_tensors,
         "offload_optimizer_states": memory.offload_optimizer_states,
+        "offload_params": simulation.memory_offload_params,
     }
     with timings.measure("workload_validation"):
         workload.iteration.schedule.annotations["capture_validation"] = validate_workload(workload)

@@ -1,5 +1,7 @@
 # 当前能力与验证入口
 
+[原生 SAC 严格核对与整组卸载](activation-offload-design.md#严格实例策略与实测证据) 已覆盖 Kimi K3 小配置的 Meta 捕获。CPU 数值对照见 `tests/capture/test_native_groups.py`。梯度独立选择只在模拟器中建模。
+
 本表描述当前标准 `simulate()` 路径及对应回归入口，不将历史全规模验收、主包设备能力或低层结构单测视为所有组合均已支持。首次使用先读[整体方案](architecture.md)；新增模型按[模型接入工作流](model-integration.md)提供新的证据。
 
 ## 模型与训练配置
@@ -56,6 +58,7 @@
 | 稳态状态预算 | 实际本地 optimizer state 去重；四个峰值、权重与状态独立大小；预热后初始状态与 Muon runtime 常驻工作缓冲均计入 | [稳态内存](steady-state-memory.md)、[test_optimizer_state.py](../tests/memory/test_optimizer_state.py) |
 | 激活卸载 | 独立开关；逐层 payload、H2D/D2H/等待和派生静态驻留；head/层外值保留，晚 producer 保守处理；不执行真实 copy | [激活卸载](activation-offload-design.md)、[test_activation_transfers.py](../tests/capture/test_activation_transfers.py) |
 | 优化器卸载 | AdamW 保留更新窗口；DSV4／DSV4.1 Muon 覆盖整个混合 optimizer step，H2D/D2H 与原生 DAG 并行；按本卡真实设备状态量传输（host Engram SparseAdam 状态留在主机预算），忽略状态 staging buffer；Muon 常驻工作缓冲保留 | [优化器卸载](optimizer-offload.md)、[test_optimizer_transfers.py](../tests/capture/test_optimizer_transfers.py)、[Muon 卸载测试](../tests/test_muon_offload.py) |
+| 参数/梯度卸载事实 | `memory_offload_params` 开启时捕获 CPUOffloadPolicy 的逐参数 H2D（F/B）与逐参数梯度 D2H（post-reduce 流），插入 modeled 传输并记录逐参数字节清单；`memory_offload_params_scope` 支持 `all` 或 `(0,1]` 比例（其余参数组保持驻留）；meta 同设备拷贝不派发，算子为合成插入 | [test_param_transfers.py](../tests/capture/test_param_transfers.py) |
 | shard dtype 投影 | `memory_parameter_storage_dtype` 只改常驻权重字节投影，不修改计算、梯度、状态和通信 dtype | [test_memory_delivery.py](../tests/test_memory_delivery.py)、[test_precision.py](../tests/test_precision.py) |
 
 ## 未支持或不由本仓证明的范围
@@ -72,7 +75,7 @@
 ## MotVLA v4
 
 [MotVLA 训练捕获](motvla-integration.md)支持完整 patch、多模态联合训练的 tiny 配置，以及原生 30B／300B 学生几何。基础 preset 覆盖单 rank 和 FSDP。可选 grouped preset 复用 GroupedMatmul 和 TorchTitan EP，tiny 已验证 FSDP 4 rank、EP 2 的 Meta 全流程。完整蒸馏依赖额外 teacher checkpoint，真实 NPU 执行仍待验证。
-## Block Diffusion
+### Block Diffusion
 
 `block_diffusion_debugmodel` and `block_diffusion_hybrid_10t` use the
 downloaded 2030 Block 10T hybrid model. They capture its doubled clean/noisy

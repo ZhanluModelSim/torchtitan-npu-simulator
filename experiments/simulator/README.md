@@ -2,6 +2,8 @@
 
 独立训练负载发生器：在 Meta 上复用原生模型、并行化、loss 和 optimizer，返回算子图、通信与控制依赖，以及静态显存预算。当前接入 DeepSeek-V3.2、DeepSeek-V4、DeepSeek-V4.1、GLM-5.2、Kimi K3／K3.1、Qwen3-32B（dense）、Qwen3.5、Multi-Head-MoE（BSA）、system3、Omni100T v3 Tiny、Omni100T DSA 与 Omni20T Tiny；性能预测、硬件配置及 DES 归下游平台。本包仅在显式调用时激活，不修改上游安装源码，生产主包不依赖 simulator。
 
+关于激活逐实例保留、卸载、重算以及 FSDP 和 AdamW 分组选项，见[严格实例策略与实测证据](docs/activation-offload-design.md#严格实例策略与实测证据)。
+
 ## 从哪里开始
 
 | 目标 | 阅读入口 |
