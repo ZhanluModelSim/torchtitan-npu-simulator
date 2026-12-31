@@ -625,7 +625,8 @@ def _balanced_omni_lookup(ctx, weight, row_ids, table):
             rows_host = torch.empty((ids.numel(), weight.shape[1]), dtype=weight.dtype, device="cpu")
         record_host_boundary((local_ids,), rows_host)
     with record_function("virt::engram_lookup"):
-        rows = _engram_transfer(rows_host, "h2d", ctx.layer)
+        if not ctx.device_rows:
+            rows = _engram_transfer(rows_host, "h2d", ctx.layer)
     for (mesh, requests, replies), order in zip(reversed(routes), reversed(permutations), strict=True):
         received = _exchange_omni_rows(rows, mesh, replies, requests)
         rows = received.index_select(0, torch.argsort(order))

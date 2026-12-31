@@ -379,8 +379,10 @@ class ETDBlock(Module):
         attention_masks: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         loop_scale: float = 1.0,
+        *,
+        apply_engram: bool = True,
     ) -> torch.Tensor:
-        if self.engram is not None:
+        if apply_engram and self.engram is not None:
             if token_ids is None:
                 raise ValueError(f"Engram layer {self.layer_id} requires token_ids")
             x = self.engram(x, token_ids, attention_masks, loop_scale)
@@ -412,6 +414,11 @@ class MoDLayer(Module):
         positions: torch.Tensor | None = None,
         loop_scale: float = 1.0,
     ) -> torch.Tensor:
+        # Engram is evaluated once on the full sequence before token-level MoD
+        # selection.  This is the established ETD/DSV4.1 layout and prevents
+        # the host table lookup from being repeated for each selected subset.
+        if self.block.engram is not None:
+            x = self.block.engram(x, token_ids, attention_masks, loop_scale)
         scores = torch.sigmoid(self.scorer(x).squeeze(-1))
         if positions is None:
             positions = torch.arange(x.shape[1], device=x.device).unsqueeze(0).expand(x.shape[0], -1)
@@ -427,10 +434,11 @@ class MoDLayer(Module):
                 selected = torch.arange(selected_width, device=x.device).expand(x.shape[0], -1)
                 gathered = self.block(
                     torch.gather(x, 1, selected.unsqueeze(-1).expand(-1, -1, x.shape[-1])),
-                    torch.gather(token_ids, 1, selected),
+                    None,
                     None,
                     torch.gather(positions, 1, selected) if positions is not None else None,
                     loop_scale,
+                    apply_engram=False,
                 )
             outputs = torch.zeros_like(x)
             outputs.index_add_(
@@ -455,10 +463,11 @@ class MoDLayer(Module):
                 indices = scores_b.topk(width).indices.sort().values
             processed = self.block(
                 x[batch : batch + 1, indices],
-                token_ids[batch : batch + 1, indices],
+                None,
                 None,
                 positions[batch : batch + 1, indices] if positions is not None else None,
                 loop_scale,
+                apply_engram=False,
             )
             processed = processed.squeeze(0) * scores[batch, indices].unsqueeze(-1)
             outputs[batch].index_add_(0, indices, processed)

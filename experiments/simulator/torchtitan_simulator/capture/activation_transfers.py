@@ -43,6 +43,11 @@ class ActivationTransferPlan:
     backward: ExecutionBlock
     backward_window: ExecutionBlock | None
     backward_start_seq: int
+    invocation: int = 1
+
+    @property
+    def transfer_label(self) -> str:
+        return self.layer if self.invocation == 1 else f"{self.layer}#{self.invocation}"
 
 
 def _is_host_metadata(node: OpNode) -> bool:
@@ -107,6 +112,7 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
     payloads: dict[str, dict[str, int]] = {}
     producers: dict[str, set[int]] = {}
     storage_producer: dict[str, dict[str, int]] = {}
+    readers: dict[str, set[int]] = {}
     for record in memory._activation_prefetch_records():
         scope = record.checkpoint_id.partition(":")[2] or record.checkpoint_id
         layer = activation_layer_scope(scope)
@@ -116,6 +122,12 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
         if lifetime.num_bytes == 0:
             continue
         storage = lifetime.storage_key or record.tensor_id
+        if storage not in readers:
+            readers[storage] = {
+                seq
+                for seq, phase in zip(lifetime.consumer_seqs, lifetime.consumer_phases, strict=True)
+                if phase == "backward"
+            }
         sizes = payloads.setdefault(layer, {})
         sizes[storage] = max(sizes.get(storage, 0), lifetime.num_bytes)
         if lifetime.producer_op > 0 and lifetime.producer_op not in nodes:
@@ -154,33 +166,49 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
             )
         layer_storage_producer = storage_producer.get(layer, {})
 
-        def invocation_position(seq: int) -> int:
-            # The invocation whose forward window contains seq, or the next
-            # one when seq falls between windows (boundary inputs produced
-            # between invocations feed the following one); before the first
-            # window they feed the first invocation.
-            for position, fb_i in enumerate(fmatches):
-                if seq <= forward[fb_i].end_seq:
-                    return position
-            return len(fmatches) - 1
-
         payloads_by_invocation: dict[int, dict[str, int]] = {}
         for storage, size in sizes.items():
             producer = layer_storage_producer.get(storage)
-            if producer is not None and producer in nodes:
-                seq = nodes[producer].seq_idx
-            else:
-                seq = -1
-            target = invocation_position(seq)
+            seq = nodes[producer].seq_idx if producer is not None and producer in nodes else -1
+            # Inputs between windows feed the next call.
+            target = next((pos for pos, fi in enumerate(fmatches) if seq <= forward[fi].end_seq), len(fmatches) - 1)
             bucket = payloads_by_invocation.setdefault(target, {})
             bucket[storage] = max(bucket.get(storage, 0), size)
-        for position, (fi, bi) in enumerate(zip(fmatches, bmatches)):
+        if len(fmatches) > 1:
+            # Recurrent calls can execute in a different order in backward.
+            # Match each saved activation to the block actually reading it.
+            # Common inputs (tokens, positions, mask) have no local producer.
+            # Restore those once per layer at its earliest backward call.
+            matched: dict[int, int] = {}
+            shared = {}
+            for position, bucket in payloads_by_invocation.items():
+                candidates = set()
+                for key in list(bucket):
+                    if key not in layer_storage_producer:
+                        shared[key] = bucket.pop(key)
+                        continue
+                    hits = {
+                        index
+                        for index in bmatches
+                        if any(backward[index].start_seq <= seq <= backward[index].end_seq for seq in readers[key])
+                    }
+                    if len(hits) == 1:
+                        candidates.update(hits)
+                    elif len(hits) > 1:
+                        shared[key] = bucket.pop(key)
+                if len(candidates) != 1:
+                    raise ValueError(f"Cannot identify backward activation reader for {layer} call {position + 1}")
+                matched[position] = candidates.pop()
+            if set(matched.values()) != set(bmatches) or len(matched) != len(bmatches):
+                raise ValueError(f"Ambiguous backward activation readers for {layer}")
+            first_reader = next(pos for pos, idx in matched.items() if idx == bmatches[0])
+            payloads_by_invocation[first_reader].update(shared)
+            bmatches = [matched[pos] for pos in range(len(fmatches))]
+        for position, (fi, bi) in enumerate(zip(fmatches, bmatches, strict=True)):
             fblock, bblock = forward[fi], backward[bi]
             inv_sizes = payloads_by_invocation.get(position, {})
             inv_producers = {
-                layer_storage_producer[storage]
-                for storage in inv_sizes
-                if storage in layer_storage_producer
+                layer_storage_producer[storage] for storage in inv_sizes if storage in layer_storage_producer
             }
             if not sum(inv_sizes.values()):
                 continue
@@ -209,6 +237,7 @@ def _neighbor_plans(workload: WorkloadGraph) -> list[ActivationTransferPlan]:
                     backward[bi - 1].start_seq
                     if bi
                     else min(node.seq_idx for node in nodes.values() if node.annotations.get("comp_type") == "B"),
+                    invocation=position + 1,
                 )
             )
     return sorted(plans, key=lambda plan: plan.forward.start_seq)
@@ -360,7 +389,7 @@ def insert_activation_transfers(workload: WorkloadGraph) -> WorkloadGraph:
                 "activation_transfer": {
                     "direction": direction,
                     "bytes": sum(size for _, size in plan.storage_bytes),
-                    "layer": plan.layer,
+                    "layer": plan.transfer_label,
                 }
             },
             sorted(parents),
