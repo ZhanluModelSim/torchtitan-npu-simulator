@@ -12,7 +12,11 @@ from __future__ import annotations
 def check_a8_model(model, *, model_name: str) -> dict[str, object]:
     """Validate A8 invariants and return a JSON-serializable evidence record."""
     if model_name == "omni100t":
-        geometry = model.geometry
+        # Omni100TTrainingModel owns its geometry on the Config object.  Keep
+        # this check independent of the concrete model wrapper so ModelB's
+        # reused Omni recipe is checked at the same boundary as ModelC.
+        config = getattr(model, "config", None)
+        geometry = getattr(config, "geometry", None) or model.geometry
         return {
             "status": "pass",
             "family": "modelb_omni_reuse",
