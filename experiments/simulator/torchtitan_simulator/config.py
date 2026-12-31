@@ -775,7 +775,15 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
         assert quantization is not None
-        if trainer.model_spec.name == "kimi_k3":
+        if trainer.model_spec.name in {"omni100t", "etd100t"}:
+            # These A8 models use hand-built module trees rather than
+            # TorchTitan Config nodes.  Their production MXFP8 path is applied
+            # directly to the built Meta model in runner._simulate, where the
+            # Omni/ETD projection names and grouped expert tensors are visible.
+            # Calling the generic TorchAO config-tree converter here would
+            # either reject Omni's model name or report no matching nodes.
+            adaptations.append("simulator-native A8 MXFP8 parameter selection")
+        elif trainer.model_spec.name == "kimi_k3":
             from torchtitan_simulator.compat.kimi_quantization import apply_kimi_mxfp8
 
             trainer.model_spec = apply_kimi_mxfp8(trainer.model_spec)

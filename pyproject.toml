@@ -37,6 +37,7 @@ markers = [
     "triton_ascend: NPU smoke case requiring the Triton-Ascend Torch launcher",
     "static: source and declaration contract test",
     "tooling: repository tooling or skill self-test; excluded from product UT coverage",
+    "production: production-geometry simulator end-to-end test; opt-in because it is long-running",
 ]
 
 [tool.pyrefly]
