@@ -455,6 +455,10 @@ PRESET_FACTORIES = {
     "system3_unit_text": "torchtitan_npu.models.system3.config_registry.system3_unit_text",
     "etd100t_debugmodel": "torchtitan_npu.models.etd100t.config_registry.etd100t_debugmodel",
     "etd100t_full": "torchtitan_npu.models.etd100t.config_registry.etd100t_full",
+    "a8_100t_model_a": "torchtitan_npu.models.a8.config_registry.a8_100t_model_a",
+    "a8_100t_model_a_tiny": "torchtitan_npu.models.a8.config_registry.a8_100t_model_a_tiny",
+    "a8_20t_etd": "torchtitan_npu.models.a8.config_registry.a8_20t_etd",
+    "a8_20t_etd_tiny": "torchtitan_npu.models.a8.config_registry.a8_20t_etd_tiny",
     "qwen3_5_debugmodel": "torchtitan_simulator.presets.qwen3_5_debugmodel",
     "qwen3_5_debugmodel_moe": "torchtitan_simulator.presets.qwen3_5_debugmodel_moe",
     "qwen3_5_397b_full": "torchtitan_simulator.presets.qwen3_5_397b_full",
@@ -562,12 +566,25 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
     adaptations = []
     if trainer.model_spec.name == "a8":
+        from torchtitan_simulator.presets import _host_table_trainer
+
         if simulation.enable_quantized_training:
             if simulation.quantization_recipe != "all_mxfp8":
                 raise ValueError("A8 supports only the all_mxfp8 training recipe")
             model.mxfp8 = True
         if simulation.world_size > 1 and simulation.expert_parallel_degree <= 1:
             raise ValueError("Distributed A8 capture requires EP > 1")
+        trainer = _host_table_trainer(
+            trainer, pattern=r"(?:engram_table|.*\.engram\.hash_tables\.\d+\.table)\.weight$"
+        )
+        model.fsdp_capture_layout = simulation.world_size > 1
+        adaptations.append("A8 text: tied vocabulary, grouped experts, host Engram with SparseAdam")
+        if model.fsdp_capture_layout:
+            adaptations.append("A8 distributed: balanced row routing, streamed vocabulary loss and EP/FSDP")
+        if simulation.tensor_parallel_degree > 1 or simulation.context_parallel_degree > 1:
+            adaptations.append("A8: contiguous CP/TP sequence shards, TP attention partitions, CP Ulysses with head padding")
+        if trainer.model_spec.flavor.startswith("20t_etd"):
+            adaptations.append("ETD executes full sequences in both Think passes with hard per-layer MoD bypass")
     if trainer.model_spec.name == "glm5_2":
         adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")
         adaptations.append("GLM-5.2 projects indexer weights in FP32 and casts them to the native indexer input dtype")
