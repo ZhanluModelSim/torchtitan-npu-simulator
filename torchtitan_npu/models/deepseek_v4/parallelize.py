@@ -42,7 +42,6 @@ def _apply_compile_v4(model: DeepSeekV4Model, *, compile_config: ModelCompileCon
     import logging
 
     from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter
-    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
     from torchtitan_npu.override.common.token_dispatcher import configure_dispatchers_for_compile
     from torchtitan_npu.override.deepseek_v4.compressor.ascendc import configure_compressors_for_compile
@@ -62,15 +61,13 @@ def _apply_compile_v4(model: DeepSeekV4Model, *, compile_config: ModelCompileCon
     force_balanced_moe = bool(routers) and all(
         isinstance(router, (RoundRobinDeepSeekV4Router, RoundRobinTokenChoiceTopKRouter)) for router in routers
     )
-    # Only EP>1 AllToAllTokenDispatcher passes data-dependent host split sizes to
-    # all_to_all_single; DeepEP custom ops and EP=1 local dispatch keep fullgraph=True.
-    has_ep_all_to_all = any(
-        isinstance(module, AllToAllTokenDispatcher) and module.ep_mesh is not None
-        for block in blocks
-        for module in block.modules()
+    all_use_own_dispatcher = bool(blocks) and all(
+        getattr(getattr(block, "feed_forward", None), "owns_token_dispatch", False) for block in blocks
     )
-    eager_all_to_all = compile_config.backend == "inductor" and not force_balanced_moe and has_ep_all_to_all
-    fullgraph = (not eager_all_to_all) and compile_config.fullgraph
+    eager_all_to_all = compile_config.backend == "inductor" and not force_balanced_moe and not all_use_own_dispatcher
+    fullgraph = (
+        compile_config.backend != "inductor" or force_balanced_moe or all_use_own_dispatcher
+    ) and compile_config.fullgraph
     configure_dispatchers_for_compile(model, eager_all_to_all=eager_all_to_all)
 
     for block in blocks:

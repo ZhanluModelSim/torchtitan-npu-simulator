@@ -52,6 +52,7 @@ def _load(name, *, recipe_module=None):
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
         "deepseek_v4_flash_43layers_16experts_eager_fp8_qat",
         "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
+        "deepseek_v4_flash_43layers_16experts_mega_moe_block_fp8_compile",
         "deepseek_v4_flash_1p_2k",
     }:
         return ConfigLoader().load(["--module", "torchtitan_npu_recipes.tests.models.deepseek_v4", "--config", name])
@@ -74,6 +75,7 @@ def test_reduced_dsv4_recipe_surface_contains_only_verified_entries():
         "deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5",
         "deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5_hmc_megamoe",
         "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
+        "deepseek_v4_flash_43layers_16experts_mega_moe_block_fp8_compile",
         "deepseek_v4_flash_1p_2k",
     }
 

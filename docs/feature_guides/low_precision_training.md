@@ -43,7 +43,7 @@ Block FP8 的二维 block 路径中，两组 scale 分别覆盖最后一维和�
 | `mix` | MXFP8 | Block FP8 |
 | `all_block_fp8` | Block FP8 | Block FP8 |
 
-recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（`mtp_layers.N`）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 `e_proj` / `h_proj` 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 `all_block_fp8` 同时启用 `mega_moe.hmc`（`precision="block_fp8"`） 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。
+recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（`mtp_layers.N`）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 `e_proj` / `h_proj` 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 `all_block_fp8` 同时启用 `mega_moe.hmc`（`precision="block_fp8"`） 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 [HyperMulticore MegaMoE](hmc_megamoe.md)）。A5 低精度训练还可通过 `torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc` 使用 CANN MegaMoE 的 A8W8/MXFP8 融合正反向路径：routed/shared experts 需使用 E4M3 MX 或 Block MX 权重配置（`block_size=32`）及 `MXQuantizeConfig` 激活配置（E4M3、`block_size=32`、`round_mode="rint"`、`scale_alg` 为 0 或 1、`dst_type_max=0.0`），routed/shared 对应配置须一致，且入口与 `token_dispatcher.*`、`swiglu_group.*` 互斥。具体要求、显存提醒与参考配方见 [CANN MegaMoE](../../torchtitan_npu/override/README.md#cann-megamoe)。
 
 ## MXFP4 QAT
 

@@ -6,7 +6,7 @@
 import torch
 import torch_npu
 
-from torchao_npu.quantization.quant_configs import MXQuantizeConfig, _same_mx_quant_config
+from torchao_npu.quantization.quant_configs import MXQuantizeConfig
 from torchao_npu.quantization.quant_primitives.mx import mxfp4_dequantize
 from torchao_npu.quantized_tensors import DualAxisMXTensor, GroupedMXTensor, MXTensor
 from torchao_npu.quantized_tensors.base_quantized_tensor import BaseQuantizedTensor
@@ -150,7 +150,7 @@ def _maybe_quantize_activation_operand(
         TypeError: If ``A`` is pre-quantized but neither an ``MXTensor`` nor a
             ``DualAxisMXTensor``.
     """
-    if isinstance(a, (MXTensor, DualAxisMXTensor)) and not _same_mx_quant_config(a.quant_config, config_a):
+    if isinstance(a, (MXTensor, DualAxisMXTensor)) and a.quant_config != config_a:
         raise ValueError(
             "The quantization configuration of the pre-quantized ``A`` is not consistent with ``config_A``, "
             f"``A.quant_config`` is {a.quant_config}, "
@@ -223,7 +223,7 @@ def _maybe_quantize_weight_operand(
         TypeError: If ``B`` is pre-quantized but neither an ``MXTensor`` nor a
             ``DualAxisMXTensor``.
     """
-    if isinstance(b, (MXTensor, DualAxisMXTensor)) and not _same_mx_quant_config(b.quant_config, config_b):
+    if isinstance(b, (MXTensor, DualAxisMXTensor)) and b.quant_config != config_b:
         raise ValueError(
             "The quantization configuration of the pre-quantized ``B`` is not consistent with ``config_B``, "
             f"``B.quant_config`` is {b.quant_config}, "
@@ -430,7 +430,7 @@ def to_mx_then_mm(
 def _grouped_mx_rows(tensor: torch.Tensor, config: MXQuantizeConfig, *, name: str) -> MXTensor:
     """Reuse a matching row-wise activation or gradient received from the dispatcher."""
     if isinstance(tensor, MXTensor):
-        if not _same_mx_quant_config(tensor.quant_config, config):
+        if tensor.quant_config != config:
             raise ValueError(
                 f"The quantization configuration of the pre-quantized ``{name}`` is not consistent with ``config_A``, "
                 f"``{name}.quant_config`` is {tensor.quant_config}, ``config_A`` is {config}."

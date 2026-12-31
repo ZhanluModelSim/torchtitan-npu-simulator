@@ -86,6 +86,15 @@ _KNOWN_UNMATCHED_OVERRIDES: dict[tuple[str, str], frozenset[str]] = {
             "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post",
         }
     ),
+    (
+        "torchtitan_npu_recipes.tests.models.deepseek_v4",
+        "deepseek_v4_flash_43layers_16experts_mega_moe_block_fp8_compile",
+    ): frozenset(
+        {
+            "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
+            "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
+        }
+    ),
 }
 
 _PREMIX_SCHEMA = (
@@ -193,6 +202,13 @@ def test_deepseek_recipe_overrides_apply_cleanly(premix_capable_cann_ops, module
     assert len(entry_names) == len(set(entry_names)), (
         f"duplicate override.imports in {module_name}.{recipe_name}: {entry_names}"
     )
+
+    if "torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc" in entry_names:
+        # MX MegaMoE validates converted projection configs at override time;
+        # mirror TrainerEx by converting the model config first.
+        from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
+
+        cfg.model = apply_quantization_converter(cfg.model, cfg.extension.quantization, override_config=cfg.override)
 
     replacements = apply_overrides(cfg.override, cfg)
     replaced_targets = _replaced_override_targets(replacements)

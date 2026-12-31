@@ -27,7 +27,8 @@
     {"source": "torchtitan_npu/override/common/token_dispatcher.py", "target_module": "torchtitan_npu.extensions.adaptor.torchao.moonep_weights"},
     {"source": "torchtitan_npu/override/common/token_dispatcher.py", "target_module": "torchtitan_npu.extensions.torchtitan.ep_process_group"},
     {"source": "torchtitan_npu/override/deepseek_v4/compressor/__init__.py", "target_module": "torchtitan_npu.extensions.adaptor.torchao.components.deepseek_v4"},
-    {"source": "torchtitan_npu/extensions/torchtitan/trainer.py", "target_module": "torchtitan_npu.override.common.optimizer"}
+    {"source": "torchtitan_npu/extensions/torchtitan/trainer.py", "target_module": "torchtitan_npu.override.common.optimizer"},
+    {"source": "torchtitan_npu/extensions/adaptor/torchao/mx_mega_moe.py", "target_module": "torchtitan_npu.override.common.mega_moe"}
   ],
   "activation_order": {
     "torchtitan_npu/extensions/__init__.py": [

@@ -43,14 +43,14 @@ class MXQuantizeConfig(FakeQuantizeConfigBase):
     # How to cast to elem_dtype
     # −	for float4_e2m1fn_x2、float4_e1m2fn_x2, support "rint"、"floor"、"round"
     # −	for float8_e5m2、float8_e4m3fn，support "rint"
-    round_mode: str = field(default="rint", compare=False)
+    round_mode: str = "rint"
 
     # Scale calculation algorithm.
     # - 0: standard max-abs scaling
     # - 1: CuBALS scaling (FP8 only)
     # - 2: DynamicDtypeRange implementation, fp4 only
     # When None, inferred from elem_dtype: 1 for FP8, 2 for FP4.
-    scale_alg: int | None = field(default=None, compare=False)
+    scale_alg: int | None = None
 
     # Maximum value of the target dtype. 0.0 means auto-inferred from elem_dtype.
     # Required by NPU ops like npu_dynamic_mx_quant for FP4 quantization.
@@ -94,11 +94,6 @@ class MXQuantizeConfig(FakeQuantizeConfigBase):
             assert self.scale_alg in (0, 2), (
                 f"{type(self).__name__} only supports scale_alg=0 or 2 for FP4, got {self.scale_alg}"
             )
-
-
-def _same_mx_quant_config(actual: MXQuantizeConfig, expected: MXQuantizeConfig) -> bool:
-    """Compare MX configs including the rounding and scale settings excluded from dataclass equality."""
-    return actual == expected and actual.round_mode == expected.round_mode and actual.scale_alg == expected.scale_alg
 
 
 @dataclass

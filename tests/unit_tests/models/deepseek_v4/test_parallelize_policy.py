@@ -322,7 +322,7 @@ def test_v4_block_compile_respects_cp_avoids_double_compile_and_selects_fullgrap
     for router_cls, ep_all_to_all, exp_fullgraph, exp_eager_a2a in (
         (RoundRobinDeepSeekV4Router, True, True, False),
         (DeepSeekV4Router, True, False, True),
-        (DeepSeekV4Router, False, True, False),
+        (DeepSeekV4Router, False, False, True),
     ):
         seen_compile.clear()
         seen_preload.clear()

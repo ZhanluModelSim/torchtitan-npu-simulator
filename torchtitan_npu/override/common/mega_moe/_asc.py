@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -28,6 +28,8 @@ from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch.distributed import ProcessGroup
     from torchtitan.distributed.parallelism_context import ParallelismContext
 
@@ -43,10 +45,8 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-def _swiglu_limit(activation) -> float | None:
+def _swiglu_limit(activation: SwiGLU.Config) -> float | None:
     """Return the SwiGLU clamp the fused op must apply to the experts."""
-    if not isinstance(activation, SwiGLU.Config):
-        raise ValueError(f"MegaMoE fuses the experts with SwiGLU; got {type(activation).__qualname__}.")
     limit = getattr(activation, "swiglu_limit", None)
     if limit is None:
         return None
@@ -294,6 +294,10 @@ class MegaMoECompute(Module):
 class MegaMoE(MoE):
     """MoE whose routed and shared experts run in one fused op; the router is unchanged."""
 
+    # The fused compute owns dispatch/combine; the stock token dispatcher config
+    # remains only for its dedicated EP mesh and is never called in forward.
+    owns_token_dispatch: bool = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(MoE.Config):
         # Per-rank input-token bound (local_batch_size * seq_len / cp / tp) that
@@ -373,6 +377,15 @@ class MegaMoE(MoE):
             aux_loss_denominator=aux_loss_denominator,
             **router_kwargs,
         )
+        return self._forward_experts(x_TD, topk_scores_TK, topk_expert_ids_TK)
+
+    def _forward_experts(
+        self,
+        x_TD: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        topk_expert_ids_TK: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run the fused expert compute region for the router outputs."""
         return self.expert_compute(x_TD, topk_scores_TK, topk_expert_ids_TK)
 
 
@@ -441,35 +454,82 @@ _STOCK_ROUTED_PROJECTIONS = (GroupedLinear.Config,)
 _STOCK_SHARED_PROJECTIONS = (Linear.Config, ColumnParallelLinear.Config, RowParallelLinear.Config)
 
 
+def _is_stock_routed_projection(projection: object) -> bool:
+    return type(projection) in _STOCK_ROUTED_PROJECTIONS
+
+
+def _is_stock_shared_projection(projection: object) -> bool:
+    return type(projection) in _STOCK_SHARED_PROJECTIONS
+
+
+def _validate_activation(activation) -> None:
+    if not isinstance(activation, SwiGLU.Config):
+        raise ValueError(f"MegaMoE fuses the experts with SwiGLU; got {type(activation).__qualname__}.")
+
+
+def _validate_mega_moe_capacity(num_max_tokens_per_rank: int) -> None:
+    if num_max_tokens_per_rank <= 0:
+        raise ValueError(f"num_max_tokens_per_rank must be positive, got {num_max_tokens_per_rank}.")
+
+
 def _validate_stock_expert_projections(
     routed: RoutedExperts.Config,
     shared: DenseFeedForward.Config | None,
+    *,
+    is_routed_projection_cls: Callable[[object], bool] = _is_stock_routed_projection,
+    is_shared_projection_cls: Callable[[object], bool] = _is_stock_shared_projection,
 ) -> None:
-    """Reject expert projections whose forward-side state the fused op would skip."""
+    """Validate the MegaMoE ``asc`` contract.
+
+    The projection type predicates default to the exact stock storage classes
+    used by the BF16 path; a quantizing adaptor supplies its own predicates.
+    This module stays unaware of quantization.  Callers compute the activation
+    clamp and the fused-compute sharding after validation.
+    """
     for name, projection in (("w13", routed.w13), ("w2", routed.w2)):
-        if type(projection) not in _STOCK_ROUTED_PROJECTIONS:
+        if not is_routed_projection_cls(projection):
             raise ValueError(
-                f"MegaMoE requires the stock routed-expert {name} (GroupedLinear); got {type(projection).__qualname__}."
+                f"MegaMoE requires the stock routed-expert {name} (GroupedLinear) or an enabled adaptor; "
+                f"got {type(projection).__qualname__}."
             )
-    if shared is None:
-        return
-    if type(shared) is not DenseFeedForward.Config:
-        raise ValueError(f"MegaMoE fuses a DenseFeedForward shared expert; got {type(shared).__qualname__}.")
-    for name in ("w13", "w2"):
-        projection = getattr(shared, name)
-        if type(projection) not in _STOCK_SHARED_PROJECTIONS:
-            raise ValueError(
-                f"MegaMoE requires the stock shared-expert {name} "
-                f"(Linear, ColumnParallelLinear or RowParallelLinear); got {type(projection).__qualname__}."
-            )
-        if projection.bias:
-            raise ValueError(f"MegaMoE does not support a bias on shared_experts.{name}; got bias=True.")
+
     if routed.w2.in_features != routed.w13.out_features or routed.w2.out_features != routed.w13.in_features:
         raise ValueError(
             "MegaMoE requires routed w13/w2 to have compatible dimensions; got "
             f"w13.in_features={routed.w13.in_features}, w13.out_features={routed.w13.out_features}, "
             f"w2.in_features={routed.w2.in_features}, w2.out_features={routed.w2.out_features}."
         )
+
+    if routed.output_postprocess is not None:
+        raise ValueError("MegaMoE fuses the full expert FFN and does not support routed_experts.output_postprocess.")
+    if not isinstance(routed.token_dispatcher, AllToAllTokenDispatcher.Config):
+        # The fused op does its own dispatch; a static-buffer backend would only
+        # allocate an unused communication buffer.
+        raise ValueError(
+            "MegaMoE requires the standard all-to-all token dispatcher, "
+            f"got {type(routed.token_dispatcher).__qualname__}."
+        )
+
+    _validate_activation(routed.activation_fn)
+
+    if routed.sharding_config is None:
+        raise ValueError("MegaMoE requires the routed-expert shardings set by the model builder.")
+
+    if shared is None:
+        return
+
+    if type(shared) is not DenseFeedForward.Config:
+        raise ValueError(f"MegaMoE requires a DenseFeedForward shared expert; got {type(shared).__qualname__}.")
+    for name in ("w13", "w2"):
+        projection = getattr(shared, name)
+        if not is_shared_projection_cls(projection):
+            raise ValueError(
+                f"MegaMoE requires the stock shared-expert {name} "
+                f"(Linear, ColumnParallelLinear or RowParallelLinear) or an enabled adaptor; "
+                f"got {type(projection).__qualname__}."
+            )
+        if projection.bias:
+            raise ValueError(f"MegaMoE does not support a bias on shared_experts.{name}.")
     if shared.w13.in_features != routed.w13.in_features or shared.w13.out_features != routed.w13.out_features:
         raise ValueError(
             "MegaMoE supports a single shared expert with the same model shape and intermediate "
@@ -488,32 +548,22 @@ def _validate_stock_expert_projections(
             f"routed w2.out_features={routed.w2.out_features}."
         )
 
+    _validate_activation(shared.activation_fn)
+
+    routed_limit = getattr(routed.activation_fn, "swiglu_limit", None)
+    shared_limit = getattr(shared.activation_fn, "swiglu_limit", None)
+    if shared_limit != routed_limit:
+        raise ValueError(
+            "MegaMoE requires a consistent activation clamp value; "
+            f"got routed swiglu_limit={routed_limit} and shared swiglu_limit={shared_limit}."
+        )
+
 
 def build_compute_config(cfg: MoE.Config) -> MegaMoECompute.Config:
     routed = cfg.routed_experts
     shared = cfg.shared_experts
-    if routed.output_postprocess is not None:
-        raise ValueError("MegaMoE fuses the full expert FFN and does not support routed_experts.output_postprocess.")
-    if not isinstance(routed.token_dispatcher, AllToAllTokenDispatcher.Config):
-        # The fused op does its own dispatch; a static-buffer backend would only
-        # allocate an unused communication buffer.
-        raise ValueError(
-            "MegaMoE requires the standard all-to-all token dispatcher, "
-            f"got {type(routed.token_dispatcher).__qualname__}."
-        )
     _validate_stock_expert_projections(routed, shared)
-
-    routed_limit = _swiglu_limit(routed.activation_fn)
-    if shared is not None:
-        shared_limit = _swiglu_limit(shared.activation_fn)
-        if shared_limit != routed_limit:
-            raise ValueError(
-                "MegaMoE fuses routed and shared experts with one activation clamp; "
-                f"got routed swiglu_limit={routed_limit} and shared swiglu_limit={shared_limit}."
-            )
-
-    if routed.sharding_config is None:
-        raise ValueError("MegaMoE requires the routed-expert shardings set by the model builder.")
-    compute_sharding = _compute_sharding_config(routed.sharding_config)
+    routed_limit = _swiglu_limit(cast("SwiGLU.Config", routed.activation_fn))
+    compute_sharding = _compute_sharding_config(cast("ShardingConfig", routed.sharding_config))
     _validate_shared_sharding_consistency(routed, shared)
     return MegaMoECompute.Config(sharding_config=compute_sharding, swiglu_limit=routed_limit)

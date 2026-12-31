@@ -238,13 +238,13 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
     V4.1-specific pieces beyond the shared semantics:
     - dynamic=False: shapes are static for a fixed seq_len; dynamic
       re-tracing is neither expected nor supported.
-    - MoE routing branch: with force-load-balanced routing the all_to_all
-      split sizes are constant, so inductor keeps the whole graph
-      (fullgraph=True, communication included); with data-dependent routing
-      the sizes vary per step while inductor bakes the traced values as
-      constants (the Eq(sum, T*K) guard and the split-size runtime
-      failure), so the dispatcher's dispatch/combine run eagerly outside
-      the graph (fullgraph=False) instead.
+    - MoE routing branch: with force-load-balanced routing or when every block
+      uses its own token dispatcher (fused MegaMoE), inductor keeps the whole
+      graph (fullgraph=True, communication included); with data-dependent
+      routing the sizes vary per step while inductor bakes the traced values
+      as constants (the Eq(sum, T*K) guard and the split-size runtime
+      failure), so the dispatcher's dispatch/combine run eagerly outside the
+      graph (fullgraph=False) instead.
     - The dispatcher reorder opt-in: aten argsort does not survive dynamo
       fake-eval under the spmd_types patch stack, so the traceable exact
       stable formulation is swapped in for the compiled run only (eager
@@ -261,7 +261,9 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
     # Traceable reorder opt-in for the compiled run (see the override module).
     # Force-load-balanced MoE routing (round-robin) keeps the all_to_all split
     # sizes constant (T*K/E per rank on every step), so inductor can trace the
-    # whole dispatcher inline with fullgraph=True. With data-dependent routing
+    # whole dispatcher inline with fullgraph=True. The same applies when every
+    # block uses its own token dispatcher (fused MegaMoE) and never calls the
+    # stock dispatcher. With data-dependent routing and a stock dispatcher,
     # those sizes vary per step while inductor bakes the traced values as
     # constants (the Eq(sum, T*K) guard and the split-size runtime failure), so
     # the dispatcher's dispatch/combine must instead run eagerly outside the
@@ -284,10 +286,14 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
     force_balanced_moe = bool(routers) and all(
         isinstance(router, (RoundRobinDeepSeekV41Router, RoundRobinTokenChoiceTopKRouter)) for router in routers
     )
-    fullgraph = (compile_config.backend != "inductor" or force_balanced_moe) and compile_config.fullgraph
-    configure_dispatchers_for_compile(
-        model, eager_all_to_all=compile_config.backend == "inductor" and not force_balanced_moe
+    all_use_own_dispatcher = bool(blocks) and all(
+        getattr(getattr(block, "feed_forward", None), "owns_token_dispatch", False) for block in blocks
     )
+    eager_all_to_all = compile_config.backend == "inductor" and not force_balanced_moe and not all_use_own_dispatcher
+    fullgraph = (
+        compile_config.backend != "inductor" or force_balanced_moe or all_use_own_dispatcher
+    ) and compile_config.fullgraph
+    configure_dispatchers_for_compile(model, eager_all_to_all=eager_all_to_all)
     if compile_config.backend == "inductor":
         import torch._inductor.config
 

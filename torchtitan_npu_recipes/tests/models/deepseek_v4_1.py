@@ -26,6 +26,7 @@ from torchtitan.distributed.activation_remat import ActivationRematConfig, FullA
 from torchtitan.distributed.flex_shard import BlockShard, BucketConfig, ComputeLayout
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.observability.metrics import MetricsProcessor
 
 from torchtitan_npu.config import (
@@ -548,6 +549,59 @@ def deepseek_v4_1_flash_40layers_16experts_text_mega_moe() -> TrainerEx.Config:
 def deepseek_v4_1_flash_40layers_16experts_text_hmc_megamoe() -> TrainerEx.Config:
     """Use HyperMulticore routed experts in the eight-rank A3 Flash text eager recipe."""
     return with_hmc_megamoe(deepseek_v4_1_flash_40layers_16experts_text())
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_mega_moe_block_fp8(
+    *,
+    steps: int | None = None,
+    compile_model: bool = True,
+) -> TrainerEx.Config:
+    """Build the 8-rank A5 multimodal block-FP8 recipe with the fused A8W8 training pair."""
+    config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8()
+    model = config.model
+    assert isinstance(model, DeepSeekV41Model.Config)
+    if compile_model:
+        model.block_compile = ModelCompileConfig()
+    config.activation_remat = ActivationRematConfig(save_regions=list(_A5_BLOCK_FP8_SELECTIVE_SAVE_REGIONS))
+    config.training.enable_activation_offload = True
+    config.training.activation_offload_block_input = True
+    config.training.activation_offload_regions = []
+    config.training.activation_offload_keep_last_n_blocks = 1
+    tokens = 2 * config.training.max_context_length
+    config.training.num_tokens_per_microbatch_per_dp_rank = tokens
+    config.training.steps = 40 if steps is None else steps
+    config.optim.lr_scheduler.total_steps = config.training.steps
+    config.optim.lr_scheduler.warmup_steps = 2
+    config.optim.lr_scheduler.decay_ratio = 1.0
+    # MegaMoE owns the expert FFN and its fused SwiGLU, so the token-dispatcher
+    # and swiglu_group overrides (which claim nested config nodes) must go.
+    config.override.imports = [
+        entry
+        for entry in config.override.imports
+        if not (isinstance(entry, str) and ("token_dispatcher" in entry or "swiglu_group" in entry))
+    ]
+    # The base installs the DeepEP dispatcher; the fused op does its own dispatch
+    # and only borrows the dispatcher's dedicated EP mesh.
+    from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import (
+        AllToAllTokenDispatcher,
+        DeepEPTokenDispatcher,
+    )
+
+    for _, experts, _, _ in config.model.traverse(RoutedExperts.Config):
+        if isinstance(experts.token_dispatcher, DeepEPTokenDispatcher.Config):
+            experts.token_dispatcher = AllToAllTokenDispatcher.Config(
+                num_experts=experts.token_dispatcher.num_experts,
+                top_k=experts.token_dispatcher.top_k,
+                absorb_router_scores=experts.token_dispatcher.absorb_router_scores,
+            )
+    capacity = dispatcher_capacity(
+        num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
+        parallelism=config.parallelism,
+    )
+    config.override.imports.append(
+        ("torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc", {"num_max_tokens_per_rank": capacity})
+    )
+    return config
 
 
 def deepseek_v4_1_flash_40layers_16experts_multimodal(

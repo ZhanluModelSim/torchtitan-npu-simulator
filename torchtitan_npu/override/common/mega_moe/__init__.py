@@ -33,7 +33,19 @@ from torchtitan.models.common.moe import MoE, RoutedExperts
 
 from torchtitan_npu.models.common.activation import LimitedSwiGLU
 
-from ._asc import MegaMoE, MegaMoECompute, build_compute_config, destroy_mega_moe_context, init_mega_moe_context
+from ._asc import (
+    MegaMoE,
+    MegaMoECompute,
+    _compute_sharding_config,  # noqa: F401 - shared with the torchao adaptor
+    _local,  # noqa: F401 - shared with the torchao adaptor
+    _swiglu_limit,  # noqa: F401 - shared with the torchao adaptor
+    _validate_mega_moe_capacity,
+    _validate_shared_sharding_consistency,  # noqa: F401 - shared with the torchao adaptor
+    _validate_stock_expert_projections,  # noqa: F401 - shared with the torchao adaptor
+    build_compute_config,
+    destroy_mega_moe_context,
+    init_mega_moe_context,
+)
 from ._hmc import MegaMoeRoutedExperts
 
 
@@ -43,8 +55,7 @@ from ._hmc import MegaMoeRoutedExperts
 )
 def asc(cfg: MoE.Config, num_max_tokens_per_rank: int) -> MegaMoE.Config:
     """Replace the MoE expert computation with the fused MegaMoE implementation."""
-    if num_max_tokens_per_rank <= 0:
-        raise ValueError(f"num_max_tokens_per_rank must be positive, got {num_max_tokens_per_rank}.")
+    _validate_mega_moe_capacity(num_max_tokens_per_rank)
     return derive(
         cfg,
         MegaMoE.Config,

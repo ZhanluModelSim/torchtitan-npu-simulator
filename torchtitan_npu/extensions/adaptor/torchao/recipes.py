@@ -412,13 +412,10 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
             activation_config = self._expert_activation_config(w13_swap, f"{expert_path}.w13", moonep=moonep)
             if w2_swap is not w13_swap:
                 w2_activation_config = self._expert_activation_config(w2_swap, f"{expert_path}.w2", moonep=moonep)
-                # Dataclass equality excludes rounding and the scale algorithm.
                 if w2_activation_config is not activation_config and (
                     w2_activation_config is None
                     or activation_config is None
                     or w2_activation_config != activation_config
-                    or w2_activation_config.round_mode != activation_config.round_mode
-                    or w2_activation_config.scale_alg != activation_config.scale_alg
                 ):
                     raise ValueError(f"{expert_path}.w2 must use the same MXFP8 activation quantizer as w13")
 

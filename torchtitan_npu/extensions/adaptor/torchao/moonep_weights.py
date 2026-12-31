@@ -41,8 +41,6 @@ def _weight_payload(name: str, weight: MXWeight) -> tuple[torch.Tensor, torch.Te
             if (
                 expected is None
                 or actual != expected
-                or actual.scale_alg != expected.scale_alg
-                or actual.round_mode != expected.round_mode
                 or data.quant_axis != data.ndim - 1
                 or (block_mx and data.pack_axis != data.quant_axis)
             ):

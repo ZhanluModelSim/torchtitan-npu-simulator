@@ -28,7 +28,6 @@ import torch
 from torchao_npu.quantization.quant_configs import (
     BlockMXQuantizeConfig,
     MXQuantizeConfig,
-    _same_mx_quant_config,
 )
 from torchao_npu.quantized_tensors import BlockMXTensor, DualAxisMXTensor, GroupedMXTensor, MXTensor
 from torchao_npu.quantized_tensors.base_quantized_tensor import BaseQuantizedTensor
@@ -142,7 +141,7 @@ def _maybe_quantize_operands_then_save_for_backward(
         ValueError: If a pre-quantized ``A`` carries a different ``quant_config``,
             or an ``MXTensor`` ``A`` is not quantized along its last dim.
     """
-    if isinstance(A, (MXTensor, DualAxisMXTensor)) and not _same_mx_quant_config(A.quant_config, config_A):
+    if isinstance(A, (MXTensor, DualAxisMXTensor)) and A.quant_config != config_A:
         raise ValueError(
             "The quantization configuration of the pre-quantized ``A`` is not consistent with ``config_A``, "
             f"``A.quant_config`` is {A.quant_config}, "

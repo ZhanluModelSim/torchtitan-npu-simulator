@@ -274,6 +274,12 @@ config.checkpointer.extensions.verify_hash_manifest = True
 | `swiglu_group.asc` | `SwiGLU.Config`（`fqns=["*.feed_forward.routed_experts.activation_fn"]`） | `AscSwiGLU.Config` | 使用 `cann_ops_nn.swiglu_group` 完成路由专家的 SwiGLU 激活 |
 | `swiglu_group.asc_shared_experts` | `SwiGLU.Config`（`fqns=["*.feed_forward.shared_experts.activation_fn"]`） | `AscSwiGLU.Config` | 使用 `cann_ops_nn.swiglu_group` 完成共享专家的 SwiGLU 激活 |
 
+扩展层（extensions）入口，完整包路径如下：
+
+| 入口 | Target | Replacement | 说明 |
+| --- | --- | --- | --- |
+| `torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc` | `MoE.Config` | `MXMegaMoE.Config` | A8W8/MXFP8 量化专家入口（`mega_moe_fwd`/`mega_moe_bwd`）；要求已启用 `enable_quantized_training` 并使用 E4M3 MX/Block MX 专家权重；需要 `num_max_tokens_per_rank`、`expert_parallel_degree > 1` 且 `tensor_parallel_degree == 1`；与 `token_dispatcher.*`、`swiglu_group.*` 及 BF16 `mega_moe.asc` 互斥；依赖单独安装的 `torchao_npu`；见 [CANN MegaMoE](#cann-megamoe) |
+
 `rope.workaround` 与 `rope.asc_complex` 会声明同一 target，不能同时启用。
 `rope.asc_partial` 精确匹配 split-aware 的 `SplitComplexRoPEConfig`，与其他 rope
 入口作用于同一组件，同一站点只能启用其一；其 `cann_ops_transformer` 依赖在首次调用时
@@ -367,10 +373,106 @@ config.override.imports.append(
   权重副本和融合调用整体在重算时跳过（重算会重放 dispatch all-to-all），其 saved
   tensors 在 backward 保留。
 
-参考配方：`torchtitan_npu_recipes/tests/models/deepseek_v4.py` 的
-`deepseek_v4_flash_43layers_16experts_mega_moe_bf16`，以及
-`torchtitan_npu_recipes/tests/models/deepseek_v4_1.py` 的
-`deepseek_v4_1_flash_40layers_16experts_text_mega_moe`。
+#### A8W8 / MXFP8 路径
+
+A5 低精度训练可使用独立入口
+`torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc`（target 仍为
+`MoE.Config`）。它保留相同权重命名和 checkpoint 布局，把量化后的 routed/shared
+experts 交给 `mega_moe_fwd`/`mega_moe_bwd` 融合训练正反向；正向保存的设备 Plan 供
+同一微批次的反向消费。实现位于
+`torchtitan_npu/extensions/adaptor/torchao/mx_mega_moe.py`，算子包装见
+`experiments/torchao-npu/torchao_npu/ops/mx_mega_moe.py`。
+
+前置条件与限制：
+
+- 需要按安装说明准备可导入的 `torchao_npu`（仓内 `experiments/torchao-npu`）；仅在启用该入口时需要。
+- 必须启用低精度训练（`config.extension.quantization.enable_quantized_training = True`）
+  并经 TorchAO-NPU converter 生成量化专家投影；权重须使用 E4M3 MX 或 Block MX 配置
+  （`elem_dtype=torch.float8_e4m3fn`，`block_size=32`），activation 须使用
+  `MXQuantizeConfig`（E4M3、`block_size=32`、`round_mode="rint"`、`scale_alg` 为 0 或 1、
+  `dst_type_max=0.0`）。routed `w13`/`w2` 须共享同一 activation 配置，shared 投影的
+  weight/activation 配置须分别匹配对应的 routed 投影。
+- 与 `token_dispatcher.*`、`swiglu_group.*` 互斥：融合算子自行完成 dispatch 和
+  SwiGLU。启用前需要从 `config.override.imports` 移除这些入口；也不能与 BF16
+  `mega_moe.asc` 同时启用。
+- 沿用 `mega_moe.asc` 的基本约束：要求 `expert_parallel_degree > 1`、
+  `tensor_parallel_degree == 1`；shared experts 可选，启用时须与 routed experts
+  使用兼容的维度、分片布局和量化配置。
+- 通过 `num_max_tokens_per_rank` 指定每个 rank 单次 forward 的容量。
+- 通信缓冲区是进程级单例：首个执行 `_parallelize` 的 `MXMegaMoE` 模块根据 EP group、几何、
+  `num_max_tokens_per_rank` 和 shared experts 数量创建（并行化遍历顺序不保证按层号）；同一进程
+  内后续模块只有在签名一致时复用；同进程多模型或不同几何/容量的重新配置不属于支持范围。常规
+  训练不显式释放缓冲区，由进程退出回收。`destroy_mx_mega_moe_context()` 仅作为测试和直接调用方
+  的底层集合关闭接口，须由所有相关 EP rank 在销毁借用的 EP group 之前共同调用，且不会销毁该
+  EP group。
+- 显存提醒：`quantize_payload()` 在 `recompute=False` 区域外运行。若 FSDP 未提供可直接复用的
+  预量化 payload（未开启预量化、未命中 `fsdp_prequantize_fqns` 或预量化回退）、将 MXFP4
+  `MXTensor` 转为 Block MX，或把高精度 MX 权重转为 `DualAxisMXTensor`，会新分配量化 payload；
+  `_MXMegaMoE` 将该权重包装保存到反向，因此 FSDP reshard 无法回收这部分新增的每层专家量化
+  权重显存，直到反向完成。通过 FSDP 预量化直接提供且无需上述转换的 `BaseQuantizedTensor`
+  payload 会原地复用，不产生这部分额外常驻。该行为只影响显存生命周期，不改变数值结果。
+
+`MXMegaMoECompute.Config` 还定义以下字段；当前 override 工厂只接收
+`num_max_tokens_per_rank`，这些字段使用默认值，其中部分字段仅支持单一有效取值：
+
+- `enable_deterministic_algorithm`：预留接口，默认 `None`；为 `None` 时读取
+  `torch.are_deterministic_algorithms_enabled()`，即跟随 TorchTitan 的
+  `--debug.deterministic`（由 `torch.use_deterministic_algorithms` 设置）；当前
+  kernel 实现始终使用确定性算法。
+- `save_quantized_activations`：默认 `False`。
+- `recompute_l1`：默认 `True`；当前 vendor 训练接口仅支持 `True`。
+- `recompute_shared_l1`：默认 `None`，跟随 `recompute_l1`；启用 shared experts 时
+  仅支持 `True` 或 `None`（均为重算）。
+
+参考配方：
+
+- A16W16 BF16：`torchtitan_npu_recipes/tests/models/deepseek_v4.py` 的
+  `deepseek_v4_flash_43layers_16experts_mega_moe_bf16`，以及
+  `torchtitan_npu_recipes/tests/models/deepseek_v4_1.py` 的
+  `deepseek_v4_1_flash_40layers_16experts_text_mega_moe`。
+- A8W8 MXFP8：`torchtitan_npu_recipes/tests/models/deepseek_v4.py` 的
+  `deepseek_v4_flash_43layers_16experts_mega_moe_block_fp8_compile`，以及
+  `torchtitan_npu_recipes/tests/models/deepseek_v4_1.py` 的
+  `deepseek_v4_1_flash_40layers_24experts_multimodal_mega_moe_block_fp8`。
+
+推荐直接使用上述参考配方；它们已包含量化、标准 AllToAll dispatcher、remat/offload 与
+override 配置。
+
+若要从基础配方手动启用，必须先保持标准 `AllToAllTokenDispatcher.Config`：融合算子自行
+dispatch，DeepEP/MoonEP 等 dispatcher 配置会被 `asc` 拒绝，且只从
+`config.override.imports` 删除 `token_dispatcher.*` 不会撤销配方构建阶段已经完成的
+dispatcher 转换。下面的 V4 示例通过 `use_deepep=False` 从标准 AllToAll 配置开始：
+
+```python
+from torchtitan_npu.models.common.moe import dispatcher_capacity
+from torchtitan_npu_recipes.tests.models.deepseek_v4 import (
+    deepseek_v4_flash_43layers_16experts_eager_fp8,
+)
+
+config = deepseek_v4_flash_43layers_16experts_eager_fp8(use_deepep=False)
+config.override.imports = [
+    entry
+    for entry in config.override.imports
+    if not (isinstance(entry, str) and ("token_dispatcher" in entry or "swiglu_group" in entry))
+]
+config.override.imports.append(
+    (
+        "torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc",
+        {
+            "num_max_tokens_per_rank": dispatcher_capacity(
+                num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
+                parallelism=config.parallelism,
+            )
+        },
+    )
+)
+```
+
+V4.1 基础配方默认安装 DeepEP dispatcher；手动启用时需先像
+`deepseek_v4_1_flash_40layers_24experts_multimodal_mega_moe_block_fp8` 一样将
+`DeepEPTokenDispatcher.Config` 替换为 `AllToAllTokenDispatcher.Config`，保留
+`absorb_router_scores=True`（`asc` 要求 pre-W2 路由分数吸收，默认的 `False` 会被拒绝），
+再执行上述 override 替换。
 
 ### Virtual Optimizer 与 checkpoint
 

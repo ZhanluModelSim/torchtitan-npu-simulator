@@ -191,6 +191,62 @@ def deepseek_v4_flash_43layers_16experts_eager_bf16_hmc_megamoe(
     return with_hmc_megamoe(config)
 
 
+def deepseek_v4_flash_43layers_16experts_mega_moe_block_fp8_compile(
+    *,
+    num_mtp_layers: int = 0,
+    parallelism: ParallelismConfig | None = None,
+    seq_len: int = 4096,
+    hf_assets_path: str | None = None,
+    data_files: str = "tests/assets/c4_test/data.json",
+    per_doc_alignment: int | None = None,
+    steps: int | None = None,
+    compile_model: bool = True,
+) -> TrainerEx.Config:
+    """Build the 8-rank A5 FP8 Flash recipe with the fused A8W8 training pair."""
+    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
+        num_mtp_layers=num_mtp_layers,
+        parallelism=parallelism,
+        seq_len=seq_len,
+        hf_assets_path=hf_assets_path or os.environ.get("HF_ASSETS_PATH"),
+        data_files=data_files,
+        per_doc_alignment=per_doc_alignment,
+        # The fused op does its own dispatch and requires the stock dispatcher.
+        use_deepep=False,
+    )
+    model = config.model
+    assert isinstance(model, DeepSeekV4Model.Config)
+    if compile_model:
+        model.block_compile = ModelCompileConfig()
+    # Save small dense Linears and routed_experts.w2 while recomputing the
+    # three largest activation projections (wq_b, wo_a, routed_experts.w13).
+    config.activation_remat = ActivationRematConfig(
+        save_regions=["*"],
+        recompute_regions=[
+            "*attention.wq_b*",
+            "*attention.wo_a*",
+            "*routed_experts.w13*",
+        ],
+    )
+    if steps is not None:
+        config.training.steps = steps
+
+    # MegaMoE replaces the token dispatcher and the expert FFN (including its
+    # SwiGLU), so the overrides claiming those nested config nodes must go.
+    config.override.imports = [
+        entry
+        for entry in config.override.imports
+        if not (isinstance(entry, str) and ("token_dispatcher" in entry or "swiglu_group" in entry))
+    ]
+    capacity = dispatcher_capacity(
+        num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
+        parallelism=config.parallelism,
+    )
+    config.override.imports.append(
+        ("torchtitan_npu.extensions.adaptor.torchao.mx_mega_moe.asc", {"num_max_tokens_per_rank": capacity})
+    )
+    return config
+
+
 def deepseek_v4_flash_43layers_16experts_eager_fp8(
     *,
     num_mtp_layers: int = 0,
@@ -199,6 +255,7 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8(
     hf_assets_path: str | None = None,
     data_files: str = "tests/assets/c4_test/data.json",
     per_doc_alignment: int | None = None,
+    use_deepep: bool | None = None,
 ) -> TrainerEx.Config:
     """Build 8-rank Flash eager block-FP8 configuration on A5."""
     config = deepseek_v4_flash_43layers_16experts_eager_bf16(
@@ -211,8 +268,11 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8(
     )
     assert config.model is not None
     assert config.parallelism is not None
-    use_deepep = config.parallelism.expert_parallel_degree > 1
+    if use_deepep is None:
+        use_deepep = config.parallelism.expert_parallel_degree > 1
     if use_deepep:
+        if config.parallelism.expert_parallel_degree <= 1:
+            raise ValueError("DeepEP requires expert_parallel_degree > 1.")
         from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import DeepEPTokenDispatcher
 
         for _, experts, _, _ in config.model.traverse(RoutedExperts.Config):

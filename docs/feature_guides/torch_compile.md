@@ -38,7 +38,7 @@ NGPU=8 HF_ASSETS_PATH=/path/to/DeepSeekV4_tokenizer \
   bash scripts/run_train.sh
 ```
 
-- `inductor` 后端下，仅在非 Round-Robin 路由且存在 `EP > 1` 的 `AllToAllTokenDispatcher` 时降为 `fullgraph=False`，并将 `AllToAll` 的 `dispatch` 和 `combine` 保留在 eager；`RoundRobinDeepSeekV4Router`、`DeepEP`（`AscDeepEPTokenDispatcher`）与 `EP = 1` 保持 `fullgraph=True`。
+- `inductor` 后端下，Round-Robin 路由或所有 block 都自带 token dispatcher（`owns_token_dispatch=True`，如 `MegaMoE`、`MXMegaMoE`）时保持 `fullgraph=True`；其他非 Round-Robin 路由模型降为 `fullgraph=False`，并将 stock `AllToAllTokenDispatcher` 的 `dispatch` 和 `combine` 保留在 eager。
 - 在 arch22 上启用 `CP > 1` 时，`compiles_under_cp` 返回 `False`，模型跳过 `block_compile`、输出告警并回退 eager。
 - 普通 `TrainerEx` 仍要求 `config.compile` 为 `None`；`model.block_compile` 配方默认将 `model.local_compile_regions` 置空，与 GraphTrainer 整步编译分属独立路径。
 
@@ -307,7 +307,7 @@ Dynamo 的 `use_recursive_dict_tags_for_guards`，加快已匹配子树的 guard
 | 能力 | 激活方式 | 当前状态与边界 |
 | --- | --- | --- |
 | 原生局部编译 | `model.local_compile_regions` 选择已注册的名称 | 空列表使用 eager。选择 `loss` 编译已注册的 loss 函数。选择 `rope` 或 `fp32_to_bf16_split` 后，在实际调用对应函数时捕获图 |
-| DeepSeek-V4 按 Block 编译 | `model.block_compile = ModelCompileConfig()` | 在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 `TrainerEx` 仍要求 `config.compile` 为 `None`，配方默认将 `model.local_compile_regions` 置空。`inductor` 下仅非 Round-Robin 路由且使用 `EP > 1` 的 `AllToAllTokenDispatcher` 时降为 `fullgraph=False`；`DeepEP` 与 `EP = 1` 保持 `fullgraph=True`；arch22 上 `CP > 1` 自动跳过编译并告警回退 eager |
+| DeepSeek-V4 按 Block 编译 | `model.block_compile = ModelCompileConfig()` | 在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 `TrainerEx` 仍要求 `config.compile` 为 `None`，配方默认将 `model.local_compile_regions` 置空。`inductor` 下 Round-Robin 路由或所有 block 自带 token dispatcher 时保持 `fullgraph=True`；其他非 Round-Robin 路由模型降为 `fullgraph=False`，并将 stock `AllToAllTokenDispatcher` 的 dispatch/combine 保留在 eager；arch22 上 `CP > 1` 自动跳过编译并告警回退 eager |
 | DeepSeek-V4.1 FP8 局部编译 | [配方及编译区域](#deepseek-v41-fp8-localcompile) | 默认编译 Engram、含 RoPE 的 QKV 投影、分组输出投影、索引器辅助 KL 损失、W2 前的路由分数加权、最终 mHC 合并和分块交叉熵 |
 | AscendC AutoFuse | 使用 Inductor 并设置 `TORCHINDUCTOR_NPU_BACKEND=ascendc` | 融合范围由 `torch_npu`、CANN、SoC、dtype、shape 和 layout 决定 |
 | `aot_eager` 诊断 | PyTorch 调试程序在绑定区域前设置 `torch.compiler.set_default_backend("aot_eager")` | 区域列表只选择函数。该诊断仅用于排查 Dynamo 和 AOTAutograd 的图捕获与正反向执行 |
