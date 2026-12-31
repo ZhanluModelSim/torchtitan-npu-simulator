@@ -11,10 +11,8 @@ from __future__ import annotations
 import os
 
 import pytest
-
 from torchtitan_simulator.config import SimulationConfig, prepare_config
 from torchtitan_simulator.runner import simulate
-
 
 pytestmark = pytest.mark.production
 
@@ -83,3 +81,15 @@ def test_a8_modelb_production_mxfp8_configuration_is_selectable():
     assert prepared.simulation.quantization_recipe == "all_mxfp8"
     assert prepared.trainer.model_spec.name == "omni100t"
     assert "simulator-native A8 MXFP8 parameter selection" in prepared.adaptations
+
+
+def test_a8_rejects_unsupported_quantization_recipe():
+    with pytest.raises(ValueError, match="only the all_mxfp8 recipe"):
+        prepare_config(
+            SimulationConfig(
+                config="modelb_omni100t_dsa",
+                seq_len=8,
+                enable_quantized_training=True,
+                quantization_recipe="W8A8_MXFP8",
+            )
+        )

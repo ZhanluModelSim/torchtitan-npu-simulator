@@ -59,6 +59,7 @@ def apply_simulator_mxfp8(model: torch.nn.Module) -> list[str]:
     E8M0 scales.
     """
     from torchao_npu.wrapper_tensors.mx_wrapper_tensor import MXTrainingWeightWrapperTensor
+
     from torchtitan_npu.extensions.adaptor.torchao.param_swaps import mxfp8_param_swap
 
     swap = mxfp8_param_swap()
@@ -85,9 +86,7 @@ def apply_simulator_mxfp8(model: torch.nn.Module) -> list[str]:
         # wrapper's __torch_dispatch__ path to intercept the projection.
         owner_name, parameter_name = name.rsplit(".", 1) if "." in name else ("", name)
         owner = model.get_submodule(owner_name) if owner_name else model
-        owner._parameters[parameter_name] = torch.nn.Parameter(
-            wrapped, requires_grad=parameter.requires_grad
-        )
+        owner._parameters[parameter_name] = torch.nn.Parameter(wrapped, requires_grad=parameter.requires_grad)
         quantized.append(name)
     if not quantized:
         raise ValueError("MXFP8 quantization selected no compute weights")

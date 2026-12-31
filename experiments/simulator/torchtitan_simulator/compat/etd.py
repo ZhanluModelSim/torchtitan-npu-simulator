@@ -39,7 +39,7 @@ def gdr_chunk_delta(
 
 @gdr_chunk_delta.register_fake
 def _gdr_chunk_delta_meta(q, k, v, decay_logit, beta, write, attention_masks, lower_bound):
-    return torch.empty_like(q)
+    return torch.empty_like(v)
 
 
 @torch.library.custom_op("virt::gated_delta_rule_grad", mutates_args=())
@@ -50,7 +50,6 @@ def gdr_chunk_delta_grad(
     decay_logit: torch.Tensor,
     beta: torch.Tensor,
     write: torch.Tensor,
-    attention_masks: torch.Tensor,
     dy: torch.Tensor,
     lower_bound: float,
 ) -> list[torch.Tensor]:
@@ -58,21 +57,17 @@ def gdr_chunk_delta_grad(
 
 
 @gdr_chunk_delta_grad.register_fake
-def _gdr_chunk_delta_grad_meta(q, k, v, decay_logit, beta, write, attention_masks, dy, lower_bound):
-    return [torch.empty_like(t) for t in (q, k, v, decay_logit)] + [
-        torch.empty_like(beta),
-        torch.empty_like(write),
-        torch.empty_like(attention_masks),
-    ]
+def _gdr_chunk_delta_grad_meta(q, k, v, decay_logit, beta, write, dy, lower_bound):
+    return [torch.empty_like(t) for t in (q, k, v, decay_logit, beta, write)]
 
 
 def _gdr_chunk_delta_setup(ctx, inputs, output):
-    ctx.save_for_backward(*inputs[:7])
+    ctx.save_for_backward(*inputs[:6])
     ctx.lower_bound = inputs[7]
 
 
 def _gdr_chunk_delta_backward(ctx, dy):
-    return (*gdr_chunk_delta_grad(*ctx.saved_tensors, dy, ctx.lower_bound), None)
+    return (*gdr_chunk_delta_grad(*ctx.saved_tensors, dy, ctx.lower_bound), None, None)
 
 
 gdr_chunk_delta.register_autograd(_gdr_chunk_delta_backward, setup_context=_gdr_chunk_delta_setup)
@@ -101,11 +96,14 @@ def _register_fusion_semantics(
 ) -> None:
     register_tensor_semantics(str(forward._opoverload), OperatorTensorSemantics(inputs, (output,)))
     output_gradient = TensorMeaning("output_gradient", output.axes, output.unknown_leading_axes)
+    differentiable_inputs = inputs[:-1]
     gradients = tuple(
-        TensorMeaning(f"{meaning.role}_gradient", meaning.axes, meaning.unknown_leading_axes) for _, meaning in inputs
+        TensorMeaning(f"{meaning.role}_gradient", meaning.axes, meaning.unknown_leading_axes)
+        for _, meaning in differentiable_inputs
     )
     register_tensor_semantics(
-        str(backward._opoverload), OperatorTensorSemantics((*inputs, ("dy", output_gradient)), gradients)
+        str(backward._opoverload),
+        OperatorTensorSemantics((*differentiable_inputs, ("dy", output_gradient)), gradients),
     )
 
 
@@ -135,10 +133,7 @@ def install_etd_virtual_fusions(scope):
         keys = []
         for oi, order in enumerate(module.orders):
             primes = torch.tensor(
-                [
-                    1_000_003 + 2_114 * (head + 1) + 97 * order + 31 * module.layer_id
-                    for head in range(module.heads)
-                ],
+                [1_000_003 + 2_114 * (head + 1) + 97 * order + 31 * module.layer_id for head in range(module.heads)],
                 dtype=torch.int64,
                 device=token_ids.device,
             )
