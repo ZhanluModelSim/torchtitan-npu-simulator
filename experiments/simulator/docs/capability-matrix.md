@@ -30,7 +30,7 @@
 | MXFP8 | 显式 `enable_quantized_training` 和原生 `all_mxfp8` recipe；需要配套 TorchAO-NPU，不能从 preset 名称推断；保留实际 code/scale 与原生参数选择 | [test_s4_mxfp8.py](../tests/test_s4_mxfp8.py)、[test_kimi_quantization.py](../tests/test_kimi_quantization.py) |
 | AC 与 selective save-set | none/full/selective；选择项以 `selective_ac.py` 为准；未命中实际 comm cache 时 warning，不伪造命中 | [test_s3_native_lifetimes.py](../tests/test_s3_native_lifetimes.py)、[test_s4_mxfp8.py](../tests/test_s4_mxfp8.py) |
 | GBS／GA 与稳态捕获 | 原生配置准备按有效 DP 和本地微批校验 GBS、推导 GA。预热复用该 GA，再捕获单 microbatch F/B 与一次 O；scheduler 不参与预热；GA 时间展开由下游处理 | [批次与草稿预检](upstream-integration.md#按草稿查询一个字段)、[结构预热](steady-state-capture.md) |
-| Muon 混合优化器 | DeepSeek-V4、DeepSeek-V4.1、Kimi K3、Qwen3.5、Multi-Head-MoE、Sys2Mot、System3（各模型 DistMuon＋AdamW fallback；V4.1 保留 `HostSparseOptimizersContainer` 的 `SparseAdam` 组），TP=CP=PP=1；原生 DistMuon＋AdamW、DP/HSDP/EP、矩阵计算和双向 all-to-all；EP=1 支持三维专家权重在单个分片轴上的 Shard(1)→Shard(0) 转换；不执行真实 peer 计划哈希比较；拒绝量化、replica dedup、native swap/virtual；支持整段聚合状态卸载 | [Muon 捕获](muon.md)、[捕获测试](../tests/test_muon_capture.py)、[V4.1 捕获测试](../tests/test_deepseek_v4_1_capture.py)、[预取依赖测试](../tests/test_muon_dependencies.py) |
+| Muon 混合优化器 | DeepSeek-V4、DeepSeek-V4.1、Kimi K3、Qwen3.5、Multi-Head-MoE、Block Diffusion、MotVLA、Sys2Mot、System3（各模型 DistMuon＋AdamW fallback；V4.1 保留 `HostSparseOptimizersContainer` 的 `SparseAdam` 组），TP=CP=PP=1；原生 DistMuon＋AdamW、DP/HSDP/EP、矩阵计算和双向 all-to-all；EP=1 支持三维专家权重在单个分片轴上的 Shard(1)→Shard(0) 转换；不执行真实 peer 计划哈希比较；拒绝量化、replica dedup、native swap/virtual；支持整段聚合状态卸载 | [Muon 捕获](muon.md)、[捕获测试](../tests/test_muon_capture.py)、[V4.1 捕获测试](../tests/test_deepseek_v4_1_capture.py)、[预取依赖测试](../tests/test_muon_dependencies.py) |
 
 ## 并行、捕获与交付
 
