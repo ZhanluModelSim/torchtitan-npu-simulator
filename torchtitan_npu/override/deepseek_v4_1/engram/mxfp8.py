@@ -113,13 +113,19 @@ class MXFP8HostOffloadEngramTable(HostOffloadEngramTable):
         storage, scale = self._require_quantized_storage()
         if row_ids is not None:
             row_ids = row_ids.reshape(-1).to(device="cpu", dtype=torch.int64)
-            if row_ids.numel() == 0:
+            n = row_ids.numel()
+            if n == 0:
                 return
-            quantized, row_scale = _quantize_mxfp8_rows(self.weight.index_select(0, row_ids))
             # CPU index_copy does not dispatch for float8 yet. Both formats use
             # one byte per element, so update their storage through byte views.
-            storage.view(torch.uint8).index_copy_(0, row_ids, quantized.view(torch.uint8))
-            scale.view(torch.uint8).index_copy_(0, row_ids, row_scale.view(torch.uint8))
+            storage_u8 = storage.view(torch.uint8)
+            scale_u8 = scale.view(torch.uint8)
+            for start in range(0, n, self.quantization_chunk_rows):
+                end = min(start + self.quantization_chunk_rows, n)
+                chunk_ids = row_ids[start:end]
+                quantized, row_scale = _quantize_mxfp8_rows(self.weight.index_select(0, chunk_ids))
+                storage_u8.index_copy_(0, chunk_ids, quantized.view(torch.uint8))
+                scale_u8.index_copy_(0, chunk_ids, row_scale.view(torch.uint8))
             return
 
         for start in range(0, self.weight.shape[0], self.quantization_chunk_rows):

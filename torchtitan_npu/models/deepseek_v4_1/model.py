@@ -861,24 +861,19 @@ class _GraphTrainerDeepSeekV41Model(GraphTrainerModel):
     def named_buffers(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
         # Sparse optimizer accumulation stays registered for SDC, but is not
         # a graph input: None becomes a sparse tensor after the first backward.
-        seen = set()
-        for name, buffer in super().named_buffers(  # pyrefly: ignore [missing-attribute]
-            prefix=prefix, recurse=recurse, remove_duplicate=False
-        ):
-            if name.rpartition(".")[2] == "_pending_sparse_grad":
-                prefix_length = len(prefix) + 1
-                relative_name = name[prefix_length:] if prefix else name
-                owner = self.get_submodule(  # pyrefly: ignore [missing-attribute]
-                    relative_name.rpartition(".")[0]
-                )
-                if isinstance(owner, HostEngramTable):
-                    continue
-            if remove_duplicate:
-                identity = id(buffer)
-                if identity in seen:
-                    continue
-                seen.add(identity)
-            yield name, buffer
+        # Skip the entry before reading its value so GraphTrainer microbatches
+        # never trigger lazy COO materialization on HostEngramTable.
+        def _module_buffers(module: torch.nn.Module):
+            if isinstance(module, HostEngramTable):
+                return ((key, module._buffers[key]) for key in module._buffers if key != "_pending_sparse_grad")
+            return module._buffers.items()
+
+        return self._named_members(  # pyrefly: ignore [missing-attribute]
+            _module_buffers,
+            prefix=prefix,
+            recurse=recurse,
+            remove_duplicate=remove_duplicate,
+        )
 
     def parallelize(self, **kwargs):
         from .parallelize import parallelize_graph_trainer_deepseek_v4_1

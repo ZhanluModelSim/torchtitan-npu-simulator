@@ -745,3 +745,29 @@ def test_variable_input_sizes_reclaim_stale_and_reuse_bounded_slack(monkeypatch:
     assert offloader._host_buffers.allocated_bytes == step_offload_bytes[-1]
     policy.manager.close()
     assert shared_pool.stats()["active_bytes"] == 0
+
+
+def test_storage_scan_skips_lazy_host_grad_and_protects_ordinary_buffers():
+    from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
+
+    block = nn.Module()
+    block.table = HostEngramTable.Config(
+        vocab_size=16,
+        layer_id=0,
+        ngram_orders=(2,),
+        num_heads=1,
+        head_vocab_sizes=(11,),
+        embedding_dim=4,
+        num_embeddings=12,
+        require_token_id_map=False,
+    ).build()
+    block.register_buffer("_pending_sparse_grad", torch.ones(1))
+    block.table.register_buffer("metadata_buffer", torch.ones(2), persistent=False)
+    for row in (1, 3):
+        block.table.accumulate_sparse_gradient(torch.tensor([row]), torch.ones(1, 4))
+    storages = _parameter_storages(block)
+    assert block.table.weight.data_ptr() in storages
+    assert block._pending_sparse_grad.data_ptr() in storages
+    assert block.table.metadata_buffer.data_ptr() in storages
+    assert block.table._host_buffers()._raw_get("_pending_sparse_grad") is None
+    torch.testing.assert_close(block.table.pending_sparse_grad().indices(), torch.tensor([[1, 3]]))

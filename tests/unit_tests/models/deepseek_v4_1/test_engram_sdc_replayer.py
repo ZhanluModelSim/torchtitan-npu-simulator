@@ -83,6 +83,32 @@ def test_sdc_replayer_restores_host_engram_sparse_grad(num_replays: int) -> None
     assert torch.equal(after_apply.values(), ref_sparse.values())
 
 
+def test_sdc_snapshot_interleaved_blocks_without_concatenating_values(monkeypatch):
+    model = _ToyEngramModel()
+    table = model.table
+    replayer = SDCReplayer.Config(num_steps=1, num_replays=1).build(modules=[model], device=torch.device("cpu"))
+    for rows in ([3, 7], [1, 3, 9], [2, 7]):
+        ids = torch.tensor(rows)
+        table.accumulate_sparse_gradient(ids, ids.float().unsqueeze(1).expand(-1, 4))
+    original_cat = torch.cat
+
+    def check_cat(tensors, *args, **kwargs):
+        assert all(t.ndim == 1 for t in tensors), "SDC must not concatenate full gradient values"
+        return original_cat(tensors, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "cat", check_cat)
+        snapshot = replayer._state_provider.capture()
+    table.scale_pending_sparse_grad(0.5)
+    replayer._state_provider.restore(snapshot)
+    pending = table.pending_sparse_grad()
+    assert pending is not None and pending.is_coalesced()
+    assert torch.equal(pending.indices(), torch.tensor([[1, 2, 3, 7, 9]]))
+    expected = torch.tensor([1.0, 2.0, 6.0, 14.0, 9.0]).unsqueeze(1).expand(-1, 4)
+    assert torch.equal(pending.values(), expected)
+    assert table.pending_sparse_grad_squared_norm() == expected.square().sum()
+
+
 def test_sdc_replayer_detects_corrupted_host_engram_sparse_grad() -> None:
     torch.manual_seed(0)
     model = _ToyEngramModel()
@@ -166,5 +192,6 @@ def test_graph_root_sdc_preserves_registered_sparse_accumulation_across_microbat
     torch.testing.assert_close(
         sparse.values(),
         torch.tensor([[1.25, 2.5, 3.75, 5.0], [2.5, 2.5, 3.0, 3.75], [3.0, 2.0, 1.0, 0.5]]),
-        rtol=0, atol=0,
+        rtol=0,
+        atol=0,
     )

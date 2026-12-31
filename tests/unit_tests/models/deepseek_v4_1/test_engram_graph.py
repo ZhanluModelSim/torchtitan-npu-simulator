@@ -225,3 +225,16 @@ def test_graph_root_calibration_restores_sparse_state_hidden_from_graph_inputs(m
     assert table._buffers["_pending_sparse_grad"] is pending
     torch.testing.assert_close(pending.indices(), torch.tensor([[1]]), rtol=0, atol=0)
     torch.testing.assert_close(pending.values(), torch.tensor([[1.0, 2.0, 3.0, 4.0]]), rtol=0, atol=0)
+
+
+def test_graph_root_named_buffers_skips_lazy_coo_materialization(monkeypatch):
+    model = tiny_graph_v41_model(monkeypatch)
+    table = model.layers["1"].engram.table
+    table.enable_graph_training()
+    table.accumulate_sparse_gradient(torch.tensor([1]), torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
+    table.accumulate_sparse_gradient(torch.tensor([2]), torch.tensor([[4.0, 3.0, 2.0, 1.0]]))
+
+    buffers = dict(model.named_buffers())
+
+    assert "layers.1.engram.table._pending_sparse_grad" not in buffers
+    assert table._host_buffers()._raw_get("_pending_sparse_grad") is None

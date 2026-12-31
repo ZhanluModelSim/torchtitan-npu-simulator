@@ -142,7 +142,7 @@ class _NpuBackend:
         return True, ""
 
     def resolve_device(self, model_part: nn.Module) -> torch.device:
-        for t in (*model_part.parameters(), *model_part.buffers()):
+        for t in _iter_storage_tensors(model_part):
             if t.device.type == "npu":
                 return t.device
         return torch.device("npu", self._mod().current_device())
@@ -874,9 +874,21 @@ def _collect_tensor_storages(tree: Any) -> set[int]:
     return storages
 
 
+def _iter_storage_tensors(module: nn.Module) -> Iterator[torch.Tensor]:
+    yield from module.parameters()
+    for child in module.modules():
+        # Skip transient data before reading a lazy buffer, retaining ordinary alias protection.
+        excluded = getattr(child, "_offload_excluded_buffers", ())
+        for name in child._buffers:
+            if name not in excluded:
+                tensor = child._buffers[name]
+                if tensor is not None:
+                    yield tensor
+
+
 def _parameter_storages(module: nn.Module) -> set[int]:
     storages: set[int] = set()
-    for t in (*module.parameters(), *module.buffers()):
+    for t in _iter_storage_tensors(module):
         with contextlib.suppress(RuntimeError):
             storages.update(_storages(t))
     return storages

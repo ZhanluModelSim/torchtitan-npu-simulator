@@ -10,6 +10,7 @@ from __future__ import annotations
 
 __all__ = ["HostSparseOptim", "HostSparseOptimizersContainer", "clip_grad_norm_with_host_sparse_tables"]
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, overload
 
@@ -27,6 +28,24 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 
+_MAX_CHUNK_ROWS = 32768
+# Five FP32 row buffers (two moments, two deltas and the parameter rows).
+# Budget these temporaries separately from incoming gradients and allocator overhead.
+_SPARSE_ADAM_TEMP_BYTES = 160 * 1024 * 1024
+
+
+def _sparse_adam_chunk_rows(param: torch.Tensor) -> int:
+    row_bytes = param.shape[1] * max(param.element_size(), 4)
+    return max(1, min(_MAX_CHUNK_ROWS, _SPARSE_ADAM_TEMP_BYTES // (5 * row_bytes)))
+
+
+def _table_has_pending_grad(table: Any) -> bool:
+    has_pending = getattr(table, "has_pending_sparse_grad", None)
+    if has_pending is not None:
+        return bool(has_pending())
+    return table.pending_sparse_grad() is not None
+
+
 def _sparse_grad_squared_norm(table: Any) -> torch.Tensor:
     """Owner-local sum of squares of one table's pending sparse gradient.
 
@@ -34,9 +53,92 @@ def _sparse_grad_squared_norm(table: Any) -> torch.Tensor:
     counts every table row exactly once. The caller only passes tables that
     have a pending gradient.
     """
+    chunked_norm = getattr(table, "pending_sparse_grad_squared_norm", None)
+    if chunked_norm is not None:
+        return chunked_norm()
     pending = table.pending_sparse_grad()
     assert pending is not None
-    return pending.values().detach().float().pow(2).sum()
+    values = pending.values().detach()
+    total = torch.zeros((), dtype=torch.float32)
+    for start in range(0, values.shape[0], _MAX_CHUNK_ROWS):
+        end = min(start + _MAX_CHUNK_ROWS, values.shape[0])
+        total = total + values[start:end].float().pow(2).sum()
+    return total
+
+
+def _update_sparse_adam_row_chunk(
+    param: torch.Tensor,
+    exp_avg: torch.Tensor,
+    exp_avg_sq: torch.Tensor,
+    c_ids: torch.Tensor,
+    c_grad: torch.Tensor,
+    *,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    step_size: float,
+    maximize: bool,
+) -> None:
+    if c_ids.numel() == 0:
+        return
+    if c_grad.dtype != param.dtype:
+        c_grad = c_grad.to(dtype=param.dtype)
+    if maximize:
+        c_grad = -c_grad
+
+    old_m = exp_avg.index_select(0, c_ids)
+    m_delta = c_grad.sub(old_m).mul_(1.0 - beta1)
+    new_m = old_m.add_(m_delta)
+    exp_avg.index_copy_(0, c_ids, new_m)
+
+    old_v = exp_avg_sq.index_select(0, c_ids)
+    v_delta = c_grad.pow(2).sub_(old_v).mul_(1.0 - beta2)
+    new_v = old_v.add_(v_delta)
+    exp_avg_sq.index_copy_(0, c_ids, new_v)
+
+    denom = new_v.sqrt_().add_(eps)
+    delta = new_m.div_(denom).mul_(-step_size)
+    p_rows = param.index_select(0, c_ids).add_(delta)
+    param.index_copy_(0, c_ids, p_rows)
+
+
+def _init_sparse_adam_state(state: dict[str, Any], param: torch.Tensor) -> None:
+    state["step"] = 0
+    state["exp_avg"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+    state["exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+
+
+def _update_host_table(param: torch.Tensor, table: Any, state: dict[str, Any], group: dict[str, Any]) -> None:
+    """Consume each disjoint row once, advancing the optimizer clock once per table."""
+    chunk_rows = _sparse_adam_chunk_rows(param)
+    if not state:
+        _init_sparse_adam_state(state, param)
+    state["step"] += 1
+    step = int(state["step"])
+    beta1, beta2 = group["betas"]
+    step_size = float(group["lr"]) * math.sqrt(1.0 - beta2**step) / (1.0 - beta1**step)
+    blocks = table.consume_pending_grad_blocks()
+    blocks.reverse()
+    while blocks:
+        ids, values = blocks.pop()
+        for start in range(0, ids.numel(), chunk_rows):
+            rows = slice(start, start + chunk_rows)
+            _update_sparse_adam_row_chunk(
+                param,
+                state["exp_avg"],
+                state["exp_avg_sq"],
+                ids[rows],
+                values[rows],
+                beta1=beta1,
+                beta2=beta2,
+                eps=float(group["eps"]),
+                step_size=step_size,
+                maximize=group.get("maximize", False),
+            )
+            with record_function("engram::refresh_lookup_storage"):
+                table.refresh_lookup_storage(ids[rows])
+        # No slice view survives the call to hold the previous block's storage.
+        del ids, values
 
 
 @torch.no_grad()
@@ -74,7 +176,7 @@ def clip_grad_norm_with_host_sparse_tables(
     for table in registered_tables:
         table.reduce_sparse_gradient_across_replicas()
 
-    tables = [table for table in registered_tables if table.pending_sparse_grad() is not None]
+    tables = [table for table in registered_tables if _table_has_pending_grad(table)]
     if not tables:
         return dense_norm
     if norm_type != 2.0:
@@ -149,9 +251,7 @@ def _materialize_missing_adam_state(optimizer: torch.optim.Optimizer) -> None:
             if state:
                 continue
             if isinstance(optimizer, torch.optim.SparseAdam):
-                state["step"] = 0
-                state["exp_avg"] = torch.zeros_like(param, memory_format=torch.preserve_format)
-                state["exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                _init_sparse_adam_state(state, param)
                 continue
             step_device = param.device if state_device is not None else torch.device("cpu")
             state["step"] = torch.zeros((), dtype=torch.float32, device=step_device)
@@ -172,6 +272,41 @@ class SparseAdam(torch.optim.SparseAdam, BaseOptimizer):
 
     def __init__(self, config: Config, *, params) -> None:
         super().__init__(params, lr=config.lr, betas=config.betas, eps=config.eps)
+
+        self._bound_host_tables: dict[torch.nn.Parameter, Any] = {}
+
+    @overload
+    def step(self, closure: None = None) -> None: ...
+
+    @overload
+    def step(self, closure: Callable[[], float]) -> float: ...
+
+    @torch.no_grad()
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:
+        # PyTorch can wrap both classes if a plain SparseAdam was instantiated first.
+        # Only the outer step should dispatch optimizer hooks.
+        native_step: Any = torch.optim.SparseAdam.step
+        if getattr(native_step, "hooked", False):
+            native_step = getattr(native_step, "__wrapped__", native_step)
+        if not self._bound_host_tables:
+            return native_step(self, closure)
+
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        has_other_grads = False
+        for group in self.param_groups:
+            for param in group["params"]:
+                table = self._bound_host_tables.get(param)
+                if table is None:
+                    has_other_grads |= param.grad is not None
+                elif _table_has_pending_grad(table):
+                    _update_host_table(param, table, self.state[param], group)
+        if has_other_grads:
+            # Consumed tables have grad=None, so stock SparseAdam only sees the other parameters.
+            native_step(self)
+        return loss
 
 
 class HostSparseOptimizersContainer(OptimizersContainer):
@@ -228,15 +363,37 @@ class HostSparseOptimizersContainer(OptimizersContainer):
     def step(self, closure: Callable[[], float]) -> float: ...
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
-        with record_function("engram::sparse_grad_attach"):
-            for table in self._iter_host_tables():
-                table.prepare_sparse_optimizer_step()
-        result = super().step(closure=closure)
-        for table in self._iter_host_tables():
-            pending = table.pending_sparse_grad()
-            if pending is not None:
-                with record_function("engram::refresh_lookup_storage"):
-                    table.refresh_lookup_storage(pending.indices()[0])
+        tables = list(self._iter_host_tables())
+        table_by_param = {t.weight: t for t in tables if callable(getattr(t, "consume_pending_grad_blocks", None))}
+        # A custom subclass may implement its own step and require ordinary sparse gradients.
+        sparse_optimizers = [opt for opt in self.optimizers if type(opt) is SparseAdam]
+        chunked_params = set()
+        try:
+            with record_function("engram::sparse_grad_attach"):
+                for opt in sparse_optimizers:
+                    opt._bound_host_tables = {
+                        p: table_by_param[p]
+                        for group in opt.param_groups
+                        for p in group["params"]
+                        if p in table_by_param
+                    }
+                    chunked_params.update(opt._bound_host_tables)
+                for table in tables:
+                    if table.weight not in chunked_params:
+                        table.prepare_sparse_optimizer_step()
+            result = super().step(closure=closure)
+        finally:
+            # A failed step may have updated only some rows. Release bindings, but
+            # never mark unprocessed tables complete or retry a partial update.
+            for opt in sparse_optimizers:
+                opt._bound_host_tables.clear()
+
+        for table in tables:
+            if table.weight not in chunked_params:
+                pending = table.pending_sparse_grad()
+                if pending is not None:
+                    with record_function("engram::refresh_lookup_storage"):
+                        table.refresh_lookup_storage(pending.indices()[0])
             table.mark_sparse_step_complete()
         return result
 
