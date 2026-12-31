@@ -567,7 +567,6 @@ def _simulate(simulation, timings: HostTimings):
                     memory_offload_ac_saved_tensors=simulation.memory_offload_ac_saved_tensors,
                     print_memory_summary=False,
                     scoped_backward_phases=True,
-                    implicit_tp_collectives=family != "a8",
                     rank=simulation.logical_rank,
                     capture_process_rank=0,
                 )
