@@ -53,8 +53,8 @@ def test_etd100t_cpu_forward_backward_and_protocol():
 def test_etd100t_full_geometry_matches_a8_parameter_order():
     _, registry = _load_etd100t()
     report = registry.estimate_parameters(registry.Geometry())
-    assert report["static_parameters"] == 55_114_809_884_753
-    assert report["loop_2_equivalent"] == 101_959_443_937_569
+    assert report["static_parameters"] == 55_114_809_874_513
+    assert report["loop_2_equivalent"] == 101_959_443_927_329
     assert report["loop_3_equivalent"] > report["loop_2_equivalent"]
 
 
@@ -224,7 +224,7 @@ def test_full_model_shares_table_and_uses_local_think_ids():
     module, registry = _load_etd100t()
     with torch.device("meta"):
         model = module.ETD100TModel(registry._model_config(registry.Geometry()))
-    assert sum(p.numel() for p in model.parameters()) == 55_114_809_884_753
+    assert sum(p.numel() for p in model.parameters()) == 55_114_809_874_513
     tables = [layer.block.engram for layer in model.layers if hasattr(layer, "block") and layer.block.engram]
     assert [e.layer_id for e in tables] == [1, 27, 54, 80]
     assert len({id(e.table) for e in tables}) == 1
@@ -249,9 +249,9 @@ def test_think_consumes_previous_state_and_hashes_before_selection():
     first.block.engram.register_forward_pre_hook(lambda layer, args: keys.append(args[1]))
     last.register_forward_hook(inject)
     model(tokens)
-    assert len(inputs) == len(outputs) == len(keys) == 3
+    assert len(inputs) == len(outputs) == len(keys) == 2
     assert all(torch.equal(key, tokens) for key in keys)
-    for loop in (1, 2):
+    for loop in (1,):
         torch.testing.assert_close(inputs[loop], outputs[loop - 1] + model.loop_embedding.weight[loop])
     grad = torch.autograd.grad(inputs[1].sum(), outputs[0])[0]
     torch.testing.assert_close(grad, torch.ones_like(grad))

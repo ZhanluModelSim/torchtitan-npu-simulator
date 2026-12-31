@@ -55,7 +55,8 @@ class Geometry:
     engram_rows: int = 21_513_493_971
     engram_orders: tuple[int, ...] = (2, 3, 4)
     engram_layers: tuple[int, ...] = (1, 27, 54, 80)
-    max_loops: int = 3
+    # Production C uses two Think passes as its fixed training hyperparameter.
+    max_loops: int = 2
     mod_capacity: float = 0.5
     modality_dims: dict[str, int] = field(
         default_factory=lambda: {
@@ -91,6 +92,7 @@ DEBUG_GEOMETRY = Geometry(
     engram_rows=64,
     engram_orders=(2,),
     engram_layers=(1,),
+    max_loops=2,
     modality_dims={"image": 8, "audio": 8, "video": 8, "3d": 8, "physics": 8},
 )
 

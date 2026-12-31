@@ -489,7 +489,7 @@ class ETD100TModel(BaseModel):
         lm_head: Linear.Config
         think_start: int
         think_end: int
-        max_loops: int = 3
+        max_loops: int = 2
         mod_capacity: float = 0.5
         dim: int = 0
         vocab_size: int = 0

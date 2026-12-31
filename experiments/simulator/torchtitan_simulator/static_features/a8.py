@@ -59,7 +59,10 @@ def check_a8_model(model, *, model_name: str) -> dict[str, object]:
     )
     loop_count = int(model.config.max_loops)
     checks = {
-        "fixed_loop_count": loop_count >= 1 and not hasattr(model, "halt_head"),
+        # Model C has a fixed two-pass training budget.  The halt head remains
+        # part of the loss contract, but it does not change the captured loop
+        # count because the training graph always executes both passes.
+        "fixed_loop_count": loop_count == 2,
         "shared_engram_one_table": len(unique_tables) <= 1,
         "engram_host_resident": bool(host_markers) and all(host_markers),
         "engram_a2a_excludes_fsdp": all("efsdp" not in axis for axis in routing_axes),
