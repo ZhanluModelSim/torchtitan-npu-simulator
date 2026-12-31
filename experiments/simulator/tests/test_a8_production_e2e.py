@@ -11,10 +11,8 @@ from __future__ import annotations
 import os
 
 import pytest
-
 from torchtitan_simulator.config import SimulationConfig, prepare_config
 from torchtitan_simulator.runner import simulate
-
 
 pytestmark = pytest.mark.production
 

@@ -415,7 +415,9 @@ PRESET_FACTORIES = {
     "deepseek_v3_2_full": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_671b",
     "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
     "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
-    "block_diffusion_hybrid_10t_batched": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched",
+    "block_diffusion_hybrid_10t_batched": (
+        "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched"
+    ),
     "motvla_tiny": "torchtitan_npu.models.motvla.training.motvla_tiny",
     "motvla_tiny_grouped": "torchtitan_npu.models.motvla.training.motvla_tiny_grouped",
     "motvla_student30b": "torchtitan_npu.models.motvla.training.motvla_student30b",
@@ -582,7 +584,9 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         if model.fsdp_capture_layout:
             adaptations.append("A8 distributed: balanced row routing, streamed vocabulary loss and EP/FSDP")
         if simulation.tensor_parallel_degree > 1 or simulation.context_parallel_degree > 1:
-            adaptations.append("A8: contiguous CP/TP sequence shards, TP attention partitions, CP Ulysses with head padding")
+            adaptations.append(
+                "A8: contiguous CP/TP sequence shards, TP attention partitions, CP Ulysses with head padding"
+            )
         if trainer.model_spec.flavor.startswith("20t_etd"):
             adaptations.append("ETD executes full sequences in both Think passes with hard per-layer MoD bypass")
     if trainer.model_spec.name == "glm5_2":
