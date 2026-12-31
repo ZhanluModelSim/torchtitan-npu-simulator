@@ -9,9 +9,10 @@ from dataclasses import replace
 
 from torch.distributed.tensor import Shard
 from torchtitan.config import derive
-from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
 from torchtitan.distributed.parallel_dims import MeshAxisName
+
+from torchtitan_npu.config import MuonOptimizerProfile, OptimizerConfig
 
 
 def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
@@ -45,7 +46,6 @@ def _qwen3_5_trainer_config(factory_name: str, *, num_mtp_layers: int = 0):
     trainer = factory()
     assert trainer.model_spec is not None
     trainer.model_spec = replace(trainer.model_spec, parallelize_fn=_parallelize_text_capture)
-    from torchtitan.config import derive
 
     trainer.optimizer = derive(
         trainer.optimizer,
@@ -116,9 +116,7 @@ def _qwen35_muon_profile(model_config) -> MuonOptimizerProfile:
     def compute_shardings_for_layer(prefix: str, layer_config) -> dict[str, ComputeLayout]:
         attention = layer_config.attention
         projections = gdn_projections if hasattr(attention, "in_proj_q") else attn_projections
-        shardings = {
-            f"{prefix}.attention.{projection}.weight": owned for projection in projections
-        }
+        shardings = {f"{prefix}.attention.{projection}.weight": owned for projection in projections}
         for projection in expert_projections:
             shardings[f"{prefix}.moe.routed_experts.inner_experts.{projection}"] = expert_sharding
         shardings[f"{prefix}.moe.router.gate.weight"] = owned
@@ -395,15 +393,3 @@ def omni100t_dsa_host(*, num_mtp_layers: int = 0):
     from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa
 
     return _omni_host_trainer(omni100t_dsa(num_mtp_layers=num_mtp_layers))
-
-
-def modelb_omni100t_dsa(*, num_mtp_layers: int = 0):
-    """A8 ModelB config using the manually accepted Omni host-table recipe.
-
-    ModelB has no distinct block implementation. Keeping this alias at the
-    preset boundary makes that reuse explicit and prevents future drift from
-    the accepted Omni Engram, DSA and fusion configuration.
-    """
-    from torchtitan_npu.models.omni100t.config_registry import omni100t_modelb
-
-    return _omni_host_trainer(omni100t_modelb(num_mtp_layers=num_mtp_layers))

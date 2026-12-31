@@ -415,7 +415,9 @@ PRESET_FACTORIES = {
     "deepseek_v3_2_full": "torchtitan_npu.models.deepseek_v3_2.config_registry.deepseek_v3_2_671b",
     "block_diffusion_debugmodel": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_debugmodel",
     "block_diffusion_hybrid_10t": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t",
-    "block_diffusion_hybrid_10t_batched": "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched",
+    "block_diffusion_hybrid_10t_batched": (
+        "torchtitan_npu.models.block_diffusion.config_registry.block_diffusion_hybrid_10t_batched"
+    ),
     "motvla_tiny": "torchtitan_npu.models.motvla.training.motvla_tiny",
     "motvla_tiny_grouped": "torchtitan_npu.models.motvla.training.motvla_tiny_grouped",
     "motvla_student30b": "torchtitan_npu.models.motvla.training.motvla_student30b",
@@ -440,7 +442,9 @@ PRESET_FACTORIES = {
     "omni100t_dsa": "torchtitan_npu.models.omni100t.config_registry.omni100t_dsa",
     "omni100t_dsa_tiny_host": "torchtitan_simulator.presets.omni100t_dsa_tiny_host",
     "omni100t_dsa_host": "torchtitan_simulator.presets.omni100t_dsa_host",
-    "modelb_omni100t_dsa": "torchtitan_simulator.presets.modelb_omni100t_dsa",
+    # ModelB is the accepted Omni host-table recipe. Keep the alias for
+    # existing launch commands while maintaining one implementation.
+    "modelb_omni100t_dsa": "torchtitan_simulator.presets.omni100t_dsa_host",
     "omni100t_v3_tiny": "torchtitan_npu.models.omni100t.config_registry.omni100t_v3_tiny",
     "qwen3_32b": "torchtitan_npu.models.qwen3.config_registry.qwen3_32b",
     "system3_debugmodel_text": "torchtitan_npu.models.system3.config_registry.system3_debugmodel_text",
@@ -559,6 +563,12 @@ def prepare_config(simulation: SimulationConfig) -> PreparedConfig:
         )
     if trainer.model_spec.name == "block_diffusion" and simulation.enable_quantized_training:
         raise ValueError("Block Diffusion capture currently supports unquantized training only")
+    if (
+        trainer.model_spec.name in {"omni100t", "etd100t"}
+        and simulation.enable_quantized_training
+        and simulation.quantization_recipe != "all_mxfp8"
+    ):
+        raise ValueError("Omni/ETD A8 quantized training supports only the all_mxfp8 recipe")
     adaptations = []
     if trainer.model_spec.name == "glm5_2":
         adaptations.append("GLM-5.2 training assumes one DeepSeek-V3.2-style indexer auxiliary loss per full layer")

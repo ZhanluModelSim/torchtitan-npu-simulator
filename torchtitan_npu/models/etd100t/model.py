@@ -52,9 +52,7 @@ class EtdEngramHostTable(OmniHostTable):
         rows, width = self.weight.shape
         quotient, remainder = divmod(rows, self._ep_size)
         local_rows = quotient + int(self._ep_rank < remainder)
-        self.weight = nn.Parameter(
-            self.weight.new_empty((local_rows, width)), requires_grad=self.weight.requires_grad
-        )
+        self.weight = nn.Parameter(self.weight.new_empty((local_rows, width)), requires_grad=self.weight.requires_grad)
         self._mark_host_weight()
 
 
@@ -86,21 +84,13 @@ class ETDMoERouter(TokenChoiceTopKRouter):
     def forward(self, x_BLD, expert_bias_E=None, *, input_ids=None, image_mask=None):
         scores_BLE = self.gate(x_BLD).float()
         scores_BLE = torch.softmax(scores_BLE, dim=-1) if self.score_func == "softmax" else torch.sigmoid(scores_BLE)
-        scores_for_choice_BLE = (
-            scores_BLE if expert_bias_E is None else scores_BLE + expert_bias_E
-        )
+        scores_for_choice_BLE = scores_BLE if expert_bias_E is None else scores_BLE + expert_bias_E
         if self.num_expert_groups is not None:
-            scores_for_choice_BLE = self._get_node_limited_routing_scores(
-                scores_for_choice_BLE
-            )
-        _, topk_expert_ids_BLK = torch.topk(
-            scores_for_choice_BLE, k=self.top_k, dim=-1, sorted=False
-        )
+            scores_for_choice_BLE = self._get_node_limited_routing_scores(scores_for_choice_BLE)
+        _, topk_expert_ids_BLK = torch.topk(scores_for_choice_BLE, k=self.top_k, dim=-1, sorted=False)
         topk_scores_BLK = scores_BLE.gather(dim=-1, index=topk_expert_ids_BLK)
         if self._debug_force_load_balance:
-            topk_expert_ids_BLK, topk_scores_BLK = self._debug_force_load_balance_routing(
-                scores_BLE
-            )
+            topk_expert_ids_BLK, topk_scores_BLK = self._debug_force_load_balance_routing(scores_BLE)
         if self.route_norm:
             denominator = topk_scores_BLK.sum(dim=-1, keepdim=True) + 1e-20
             topk_scores_BLK = topk_scores_BLK / denominator
@@ -289,9 +279,7 @@ class EngramMemory(Module):
         # DeepSeek-V4.1/system3 host-table recipe); a dense embedding
         # backward would materialize a 21.5B-row gradient tensor.
         self.table = EtdEngramHostTable(
-            EtdEngramHostTable.Config(
-                capacity=config.rows, num_heads=1, head_dim=config.dim, layer_idx=config.layer_id
-            )
+            EtdEngramHostTable.Config(capacity=config.rows, num_heads=1, head_dim=config.dim, layer_idx=config.layer_id)
         )
         self.proj = Linear.Config(in_features=config.dim, out_features=config.output_dim, bias=True).build()
         self.gate = nn.Parameter(torch.full((config.output_dim,), -2.0))
@@ -539,9 +527,7 @@ class ETD100TModel(BaseModel):
                 for name, feature_dim in modality_dims.items()
             }
         )
-        self.modality_embedding = Embedding.Config(
-            num_embeddings=len(MODALITY_ORDER), embedding_dim=config.dim
-        ).build()
+        self.modality_embedding = Embedding.Config(num_embeddings=len(MODALITY_ORDER), embedding_dim=config.dim).build()
         if not 1 <= config.max_loops <= 3:
             raise ValueError("ETD100T supports 1/2/3 Think loops")
         if not 0 < config.mod_capacity <= 1:
@@ -578,10 +564,7 @@ class ETD100TModel(BaseModel):
         del seq_len
         if self._modality_active:
             return set()
-        return {
-            f"modality_projectors.{name}"
-            for name, _ in self.modality_projectors.named_parameters()
-        }
+        return {f"modality_projectors.{name}" for name, _ in self.modality_projectors.named_parameters()}
 
     def build_attention_masks(self, tokens, labels, extra_kwargs, *, cp_mesh=None, load_balancer_type=None):
         if cp_mesh is not None or load_balancer_type is not None:
