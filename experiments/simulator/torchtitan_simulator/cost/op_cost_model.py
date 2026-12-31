@@ -260,44 +260,6 @@ def _declared_cost(canonical: str, raw: str):
     return handler
 
 
-def _motvla_rms_cost(
-    inputs: list[TensorMeta],
-    outputs: list[TensorMeta],
-    hardware=None,
-    attrs: dict | None = None,
-) -> CostEstimate:
-    """Price the simulator RMSNorm boundary with the native RMSNorm family."""
-    epsilon = (attrs or {}).get("epsilon")
-    if type(epsilon) not in (float, int):
-        return CostEstimate.unknown_cost()
-    estimate = _routed_cost(
-        "NpuRmsNorm",
-        "npu.npu_rms_norm.default",
-        inputs,
-        outputs,
-        hardware,
-        {"epsilon": float(epsilon)},
-    )
-    return estimate if estimate is not None else CostEstimate.unknown_cost()
-
-
-def _motvla_rms_grad_cost(
-    inputs: list[TensorMeta],
-    outputs: list[TensorMeta],
-    hardware=None,
-    attrs: dict | None = None,
-) -> CostEstimate:
-    """Price the native RMSNorm backward contract."""
-    estimate = _routed_cost(
-        "NpuRmsNormBackward",
-        "npu.npu_rms_norm_backward.default",
-        inputs,
-        outputs,
-        hardware,
-    )
-    return estimate if estimate is not None else CostEstimate.unknown_cost()
-
-
 def _motvla_nonzero_cost(
     inputs: list[TensorMeta],
     outputs: list[TensorMeta],
@@ -546,8 +508,6 @@ _HANDLERS: dict[str, Callable[..., CostEstimate]] = {
     # operator-performance-models package (fwd/grad families); needs chip
     # capabilities, so nodes stay cost_unknown without a hardware profile.
     "bsa_attention": _bsa_attention_cost,
-    "fused_rms_norm": _motvla_rms_cost,
-    "fused_rms_norm_grad": _motvla_rms_grad_cost,
     "fused_gqa_sink_attention": _motvla_gqa_cost,
     "fused_gqa_sink_attention_grad": _motvla_gqa_cost,
     "nonzero": _motvla_nonzero_cost,

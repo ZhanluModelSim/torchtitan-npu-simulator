@@ -14,15 +14,15 @@ def _tensor(name: str, shape: tuple[int, ...], dtype: str = "float32") -> Tensor
     ("op_type", "raw_op_type", "inputs", "outputs", "attrs"),
     [
         (
-            "fused_rms_norm",
-            "fused.rms_norm.default",
+            "rms_norm",
+            "npu.npu_rms_norm.default",
             [_tensor("x", (1, 32, 64)), _tensor("weight", (64,))],
             [_tensor("y", (1, 32, 64)), _tensor("rstd", (1, 32, 1), "float32")],
             {"epsilon": 1e-6},
         ),
         (
-            "fused_rms_norm_grad",
-            "fused.rms_norm_grad.default",
+            "rms_norm_backward",
+            "npu.npu_rms_norm_backward.default",
             [
                 _tensor("dy", (1, 32, 64)),
                 _tensor("x", (1, 32, 64)),
@@ -30,7 +30,7 @@ def _tensor(name: str, shape: tuple[int, ...], dtype: str = "float32") -> Tensor
                 _tensor("rstd", (1, 32, 1), "float32"),
             ],
             [_tensor("dx", (1, 32, 64)), _tensor("dweight", (64,))],
-            {"epsilon": 1e-6},
+            {},
         ),
         (
             "fused_gqa_sink_attention",
@@ -86,7 +86,7 @@ def _tensor(name: str, shape: tuple[int, ...], dtype: str = "float32") -> Tensor
         ),
         (
             "nonzero",
-            "aten.nonzero_static.default",
+            "aten.nonzero.default",
             [_tensor("mask", (32, 32), "int32")],
             [_tensor("indices", (128, 2), "int64")],
             {},

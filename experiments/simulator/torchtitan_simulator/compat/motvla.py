@@ -32,11 +32,18 @@ def install_motvla_meta_routing(scope, *, image_tokens, prefix_tokens):
     native_select = MoE._select_expert
     native_count = MoE._count_selected
     native_valid_rows = MoE._valid_rows
+    from torchtitan_simulator.capture.collective_facts import op_attribute_scope
+
+    def nonzero_static(*args, **kwargs):
+        with op_attribute_scope(
+            {}, raw_name="aten.nonzero_static.default", reported_raw_name="aten.nonzero.default"
+        ):
+            return torch.nonzero_static(*args, **kwargs)
 
     def valid_rows(module, valid):
         if valid.device.type != "meta":
             return native_valid_rows(module, valid)
-        return torch.nonzero_static(valid.flatten(), size=valid.numel() - 7).flatten()
+        return nonzero_static(valid.flatten(), size=valid.numel() - 7).flatten()
 
     def select(module, ids, valid, expert):
         if ids.device.type != "meta":
@@ -44,7 +51,7 @@ def install_motvla_meta_routing(scope, *, image_tokens, prefix_tokens):
         valid_tokens = valid.numel() - 7
         quotient, remainder = divmod(valid_tokens * module.c.topk, module.c.experts)
         mask = (ids == expert) & valid.flatten()[:, None]
-        return torch.nonzero_static(mask, size=quotient + (expert < remainder)).unbind(1)
+        return nonzero_static(mask, size=quotient + (expert < remainder)).unbind(1)
 
     def count(module, ids, take, *, is_image):
         if ids.device.type != "meta":
@@ -52,7 +59,7 @@ def install_motvla_meta_routing(scope, *, image_tokens, prefix_tokens):
         # The input adapter supplies all visual tokens and seven text pads.
         visual_count = take.numel() // prefix_tokens * image_tokens
         num_tokens = visual_count if is_image else take.numel() - visual_count - 7
-        selected_rows = torch.nonzero_static(take, size=num_tokens).flatten()
+        selected_rows = nonzero_static(take, size=num_tokens).flatten()
         return _bincount_with_size(ids[selected_rows].flatten(), module.c.experts).float()
 
     scope.replace(MoE, "_valid_rows", valid_rows)
@@ -138,7 +145,9 @@ def _rms_norm_backward(ctx, dy, drstd):
     from torchtitan_simulator.capture.collective_facts import op_attribute_scope
 
     with op_attribute_scope(
-        {"epsilon": float(ctx.epsilon)}, raw_name="fused.rms_norm_grad.default"
+        {},
+        raw_name="fused.rms_norm_grad.default",
+        reported_raw_name="npu.npu_rms_norm_backward.default",
     ):
         dx, dweight = torch.ops.fused.rms_norm_grad.default(dy, x, weight, rstd)
     return dx, dweight, None
@@ -328,7 +337,9 @@ def install_motvla_fusions(scope):
         from torchtitan_simulator.capture.collective_facts import op_attribute_scope
 
         with op_attribute_scope(
-            {"epsilon": float(epsilon)}, raw_name="fused.rms_norm.default"
+            {"epsilon": float(epsilon)},
+            raw_name="fused.rms_norm.default",
+            reported_raw_name="npu.npu_rms_norm.default",
         ):
             return _fused_rms_norm(x, local, epsilon)[0]
 
