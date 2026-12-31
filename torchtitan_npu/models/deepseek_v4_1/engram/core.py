@@ -33,8 +33,10 @@ def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-def _image_window_alive(image_mask_T: torch.Tensor, history_size: int, *, functional=False) -> torch.Tensor:
-    """``(T, H)``: column ``d - 1`` is dead when an image token falls in ``[i - d, i]``.
+def _image_window_alive(
+    image_mask_T: torch.Tensor, history_size: int, *, functional: bool = False
+) -> tuple[torch.Tensor, ...]:
+    """Return one mask per distance d for the windows [i - d, i].
 
     A window may not cross an image token (including a multi-token image span) nor
     start before the sequence.
@@ -49,9 +51,7 @@ def _image_window_alive(image_mask_T: torch.Tensor, history_size: int, *, functi
             previous[distance:] = ~image_mask_T[:-distance]
         alive = alive & previous
         alive_history.append(alive)
-    if not alive_history:
-        return torch.empty((image_mask_T.shape[0], 0), dtype=torch.bool, device=image_mask_T.device)
-    return torch.stack(alive_history, dim=1)
+    return tuple(alive_history)
 
 
 class EngramTable(Module):
@@ -299,10 +299,11 @@ class EngramTable(Module):
         ]
         if image_mask is not None and token_history is None:
             dead = _local_tensor(self.compressed_pad_id)
+            # Stacking these masks inside a compiled block can lower to an unsupported AscendC bool UB copy.
             alive_windows = _image_window_alive(image_mask, len(shifts) - 1, functional=self.functional_shifts)
             shifts[0] = torch.where(~image_mask, shifts[0], dead)
-            for distance in range(1, len(shifts)):
-                shifts[distance] = torch.where(alive_windows[:, distance - 1], shifts[distance], dead)
+            for distance, alive in enumerate(alive_windows, start=1):
+                shifts[distance] = torch.where(alive, shifts[distance], dead)
         multipliers = _local_tensor(self.hash_multipliers)
         head_vocab_sizes = _local_tensor(self.head_vocab_sizes)
         offsets = _local_tensor(self.offsets)
@@ -332,9 +333,9 @@ class EngramTable(Module):
         rows = torch.arange(tokens_T.size(0), device=tokens_T.device)
         distances = torch.arange(1, history_size + 1, device=tokens_T.device)
         history = tokens_T[(rows[:, None] - distances).clamp_min(0)]
-        if image_mask_T is None:
+        if image_mask_T is None or history_size == 0:
             return history
-        alive = _image_window_alive(image_mask_T, history_size)
+        alive = torch.stack(_image_window_alive(image_mask_T, history_size), dim=1)
         return torch.where(alive, history, self.pad_id)
 
     def _distributed_lookup(

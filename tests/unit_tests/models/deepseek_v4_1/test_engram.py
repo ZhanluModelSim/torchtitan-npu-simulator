@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from torch._dynamo.testing import AotEagerAndRecordGraphs
 from torchtitan.components.optim import AdamW, DistMuon
 
 from torchtitan_npu.config import OptimizerConfig
@@ -156,6 +157,28 @@ def test_hash_with_compressed_tokens_matches_scalar_ngram_oracle(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     fetched = table(ids, positions, token_history=history, image_mask=image_mask)
     torch.testing.assert_close(fetched, F.embedding(expected, table.weight).flatten(1), rtol=0, atol=0)
+
+
+def test_compiled_multimodal_hash_avoids_bool_concat():
+    table = build_model_config("deepseek_v4_1_debugmodel").layers[1].engram.table.build()
+    table.init_states(buffer_device=torch.device("cpu"))
+    ids = torch.arange(4, 16)
+    positions = torch.arange(12) % 6
+    image_mask = (ids == 5) | (ids == 6)
+    expected = _numpy_hash_reference(table, ids, positions, image_mask=image_mask)
+
+    backend = AotEagerAndRecordGraphs()
+    try:
+        compiled = torch.compile(table.hash, backend=backend, fullgraph=True, dynamic=False)
+        actual = compiled(ids, positions, image_mask=image_mask)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        # AscendC can lower a boolean stack to an unsupported bool-to-bool UB copy.
+        assert len(backend.fw_graphs) == 1
+        for node in backend.fw_graphs[0].graph.nodes:
+            if node.target in (torch.ops.aten.stack.default, torch.ops.aten.cat.default):
+                assert node.meta["val"].dtype != torch.bool
+    finally:
+        torch._dynamo.reset()
 
 
 def test_token_history_requires_positions_and_per_token_mask():
