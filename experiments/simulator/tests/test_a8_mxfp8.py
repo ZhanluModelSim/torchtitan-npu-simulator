@@ -8,6 +8,8 @@
 import torch
 
 from torchtitan_simulator.mxfp8 import _is_mxfp8_parameter
+from torchtitan_simulator.config import SimulationConfig
+from torchtitan_simulator.runner import simulate
 
 
 def test_a8_mxfp8_selects_compute_weights_without_routers_or_tables():
@@ -21,3 +23,18 @@ def test_a8_mxfp8_selects_compute_weights_without_routers_or_tables():
     assert not _is_mxfp8_parameter("layers.0.ffn.router.weight", torch.nn.Parameter(torch.empty(2, 2)))
     assert not _is_mxfp8_parameter("layers.0.block.engram.table.weight", torch.nn.Parameter(torch.empty(2, 2)))
     assert not _is_mxfp8_parameter("layers.0.block.engram.gate", torch.nn.Parameter(torch.empty(2)))
+
+
+def test_omni_mxfp8_tiny_capture_registers_wrapper_parameters():
+    """Exercise the hand-built Omni path, including Meta parameter replacement."""
+    workload = simulate(
+        SimulationConfig(
+            config="omni100t_dsa_tiny_host",
+            seq_len=8,
+            enable_quantized_training=True,
+        )
+    )
+    annotations = workload.iteration.schedule.annotations
+    assert annotations["capture_validation"]["graph_acyclic"]
+    assert annotations["quantization_configuration"]["recipe"] == "all_mxfp8"
+    assert len(annotations["quantization_configuration"]["quantized_parameters"]) > 0
