@@ -25,6 +25,7 @@ from torchao_npu.wrapper_tensors import HiF8TrainingWeightWrapperTensor
         ("Float8FakeQuantizeConfig()", "None", "Float8TrainingWeightWrapperTensor"),
         ("MXQuantizeConfig()", "MXQuantizeConfig()", "MXTrainingWeightWrapperTensor"),
         ("BlockMXQuantizeConfig()", "MXQuantizeConfig()", "BlockMXTrainingWeightWrapperTensor"),
+        ("HiF4QuantizeConfig()", "HiF4QuantizeConfig()", "HiF4TrainingWeightWrapperTensor"),
         ("HiF8QuantizeConfig()", "HiF8QuantizeConfig()", "HiF8TrainingWeightWrapperTensor"),
         ("Int8QuantizeConfig(quant_mode='perchannel')", "Int8QuantizeConfig()", "Int8TrainingWeightWrapperTensor"),
     ],
@@ -39,6 +40,9 @@ def test_prepare_registers_swap_handlers_without_explicit_wrapper_import(
 
     script = textwrap.dedent(f"""
         import sys
+        hif4 = {expected_wrapper!r} == "HiF4TrainingWeightWrapperTensor"
+        if hif4:
+            sys.modules["torchtitan"] = sys.modules["torchtitan_npu"] = None
         import torch
         from torchao.quantization.qat.fake_quantize_config import Float8FakeQuantizeConfig
         from torchao.quantization.quant_api import quantize_
@@ -47,7 +51,9 @@ def test_prepare_registers_swap_handlers_without_explicit_wrapper_import(
             BlockMXQuantizeConfig, HiF8QuantizeConfig, Int8QuantizeConfig, MXQuantizeConfig,
         )
 
-        model = torch.nn.Linear(32, 32, bias=False)
+        from torchao_npu import HiF4QuantizeConfig
+        assert "torchao_npu.wrapper_tensors.hif4_wrapper_tensor" not in sys.modules
+        model = torch.nn.Linear(128, 64) if hif4 else torch.nn.Linear(32, 32, bias=False)
         config = ParamSwapConfig(weight_config={weight_config}, activation_config={activation_config})
         quantize_(model, config)
         from torchao_npu.wrapper_tensors import {expected_wrapper}

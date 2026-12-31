@@ -25,6 +25,7 @@ from torchao_npu.configs import (
     DeepSeekV41QuantCompressorConfig,
     DeepSeekV41QuantLightningIndexerConfig,
     DeepSeekV41QuantSparseAttentionConfig,
+    HiF4QuantizeConfig,
     ModuleSwapConfig,
     ParamSwapConfig,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "DeepSeekV41QuantCompressorConfig",
     "DeepSeekV41QuantLightningIndexerConfig",
     "DeepSeekV41QuantSparseAttentionConfig",
+    "HiF4QuantizeConfig",
     "ModuleSwapConfig",
     "ParamSwapConfig",
 ]

@@ -1,0 +1,5 @@
+IndentWidth: 4
+ColumnLimit: 120
+PointerAlignment: Left
+BreakBeforeBraces: Custom
+BraceWrapping: {AfterFunction: true}

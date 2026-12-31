@@ -18,6 +18,7 @@ __all__ = [
     "BaseTrainingWeightWrapperTensor",
     "BlockMXTrainingWeightWrapperTensor",
     "Float8TrainingWeightWrapperTensor",
+    "HiF4TrainingWeightWrapperTensor",
     "HiF8TrainingWeightWrapperTensor",
     "Int8TrainingWeightWrapperTensor",
     "MXTrainingWeightWrapperTensor",
@@ -31,6 +32,7 @@ from torchao_npu.wrapper_tensors.base_wrapper_tensor import BaseTrainingWeightWr
 if TYPE_CHECKING:
     from torchao_npu.wrapper_tensors.block_mx_wrapper_tensor import BlockMXTrainingWeightWrapperTensor
     from torchao_npu.wrapper_tensors.float8_wrapper_tensor import Float8TrainingWeightWrapperTensor
+    from torchao_npu.wrapper_tensors.hif4_wrapper_tensor import HiF4TrainingWeightWrapperTensor
     from torchao_npu.wrapper_tensors.hif8_wrapper_tensor import HiF8TrainingWeightWrapperTensor
     from torchao_npu.wrapper_tensors.int8_wrapper_tensor import Int8TrainingWeightWrapperTensor
     from torchao_npu.wrapper_tensors.mx_wrapper_tensor import MXTrainingWeightWrapperTensor
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
 _LAZY_WRAPPERS = {
     "BlockMXTrainingWeightWrapperTensor": ("block_mx_wrapper_tensor", "BlockMXTrainingWeightWrapperTensor"),
     "Float8TrainingWeightWrapperTensor": ("float8_wrapper_tensor", "Float8TrainingWeightWrapperTensor"),
+    "HiF4TrainingWeightWrapperTensor": ("hif4_wrapper_tensor", "HiF4TrainingWeightWrapperTensor"),
     "HiF8TrainingWeightWrapperTensor": ("hif8_wrapper_tensor", "HiF8TrainingWeightWrapperTensor"),
     "Int8TrainingWeightWrapperTensor": ("int8_wrapper_tensor", "Int8TrainingWeightWrapperTensor"),
     "MXTrainingWeightWrapperTensor": ("mx_wrapper_tensor", "MXTrainingWeightWrapperTensor"),

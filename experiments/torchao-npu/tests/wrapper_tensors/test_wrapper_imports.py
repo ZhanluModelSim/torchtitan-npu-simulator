@@ -17,6 +17,7 @@ import pytest
         ("float8_wrapper_tensor", "Float8TrainingWeightWrapperTensor"),
         ("mx_wrapper_tensor", "MXTrainingWeightWrapperTensor"),
         ("block_mx_wrapper_tensor", "BlockMXTrainingWeightWrapperTensor"),
+        ("hif4_wrapper_tensor", "HiF4TrainingWeightWrapperTensor"),
         ("hif8_wrapper_tensor", "HiF8TrainingWeightWrapperTensor"),
         ("int8_wrapper_tensor", "Int8TrainingWeightWrapperTensor"),
     ],

@@ -120,6 +120,17 @@ class FP8QuantizeConfig(FakeQuantizeConfigBase):
 
 
 @dataclass
+class HiF4QuantizeConfig(FakeQuantizeConfigBase):
+    """Dynamic HiFloat4 matmul over groups of 64 along the contraction axis."""
+
+    scale_alg: int = 0  # Standard thresholds (0) or relaxed thresholds (1).
+
+    def __post_init__(self):
+        if type(self.scale_alg) is not int or self.scale_alg not in (0, 1):
+            raise ValueError("HiF4QuantizeConfig scale_alg must be 0 or 1")
+
+
+@dataclass
 class HiF8QuantizeConfig(FakeQuantizeConfigBase):
     """HiFloat8 dynamic quantization configuration.
 
@@ -232,3 +243,4 @@ class BlockMXQuantizeConfig(MXQuantizeConfig):
 torch.serialization.add_safe_globals(
     [Int8QuantizeConfig, MXQuantizeConfig, BlockMXQuantizeConfig, HiF8QuantizeConfig, FP8QuantizeConfig]
 )
+torch.serialization.add_safe_globals([HiF4QuantizeConfig])

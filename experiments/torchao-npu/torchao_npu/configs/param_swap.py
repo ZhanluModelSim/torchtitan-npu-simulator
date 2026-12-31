@@ -18,6 +18,7 @@ from torchao.quantization.transform_module import register_quantize_module_handl
 from torchao_npu.quantization.filters import ParameterFilterFn, _is_parameter, _is_parameter_with_wrapped_data
 from torchao_npu.quantization.quant_configs import (
     BlockMXQuantizeConfig,
+    HiF4QuantizeConfig,
     HiF8QuantizeConfig,
     Int8QuantizeConfig,
     MXQuantizeConfig,
@@ -28,7 +29,13 @@ from torchao_npu.quantization.transform import (
     unwrap_param,
 )
 
-_ACTIVATION_CONFIG_TYPES = (Float8FakeQuantizeConfig, MXQuantizeConfig, HiF8QuantizeConfig, Int8QuantizeConfig)
+_ACTIVATION_CONFIG_TYPES = (
+    Float8FakeQuantizeConfig,
+    MXQuantizeConfig,
+    HiF4QuantizeConfig,
+    HiF8QuantizeConfig,
+    Int8QuantizeConfig,
+)
 _WEIGHT_CONFIG_TYPES = (*_ACTIVATION_CONFIG_TYPES, BlockMXQuantizeConfig)
 
 
@@ -58,7 +65,8 @@ class ParamSwapConfig(QATConfig):
     (:class:`~torchao_npu.quantization.quant_configs.MXQuantizeConfig`),
     NPU Block MX
     (:class:`~torchao_npu.quantization.quant_configs.BlockMXQuantizeConfig`),
-    and NPU HiF8 per-tensor
+    NPU HiF4 group-wise (:class:`~torchao_npu.quantization.quant_configs.HiF4QuantizeConfig`),
+    NPU HiF8 per-tensor
     (:class:`~torchao_npu.quantization.quant_configs.HiF8QuantizeConfig`), or
     W8A8 integer QAT
     (:class:`~torchao_npu.quantization.quant_configs.Int8QuantizeConfig`).
@@ -95,6 +103,9 @@ class ParamSwapConfig(QATConfig):
             )
         if self.weight_config is not None and type(self.weight_config) not in _WEIGHT_CONFIG_TYPES:
             raise ValueError(f"Unsupported weight_config for ParamSwapConfig: {type(self.weight_config).__name__}")
+
+        if isinstance(self.activation_config, HiF4QuantizeConfig) != isinstance(self.weight_config, HiF4QuantizeConfig):
+            raise ValueError("HiF4 requires both activation_config and weight_config to be HiF4QuantizeConfig.")
 
         super().__post_init__()
 

@@ -17,3 +17,6 @@ include = ["torchao_npu*"]
 pythonpath = [".", "tests"]
 testpaths = ["tests/unit_tests"]
 addopts = ["--import-mode=importlib"]
+
+[tool.setuptools.package-data]
+"torchao_npu.ops" = ["hif4_matmul.cpp", "hif4_gmm_loader.h"]

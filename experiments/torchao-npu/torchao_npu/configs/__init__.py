@@ -16,12 +16,14 @@ from torchao_npu.configs.module_swap_configs import (
     quant_mode_for_config,
 )
 from torchao_npu.configs.param_swap import ParamSwapConfig
+from torchao_npu.quantization.quant_configs import HiF4QuantizeConfig
 
 __all__ = [
     "DeepSeekV4QuantLightningIndexerConfig",
     "DeepSeekV41QuantCompressorConfig",
     "DeepSeekV41QuantLightningIndexerConfig",
     "DeepSeekV41QuantSparseAttentionConfig",
+    "HiF4QuantizeConfig",
     "ModuleSwapConfig",
     "ParamSwapConfig",
     "quant_mode_for_config",
