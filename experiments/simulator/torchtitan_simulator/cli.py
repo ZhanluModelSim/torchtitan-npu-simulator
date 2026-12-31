@@ -51,6 +51,13 @@ def main(argv=None):
     parser.add_argument(
         "--simulation.memory-offload-optimizer-states", dest="memory_offload_optimizer_states", action="store_true"
     )
+    parser.add_argument("--simulation.memory-offload-params", dest="memory_offload_params", action="store_true")
+    parser.add_argument(
+        "--simulation.memory-offload-params-scope",
+        dest="memory_offload_params_scope",
+        default="all",
+        help="FSDP group fraction that streams parameters/gradients: 'all' or a float in (0, 1]",
+    )
     parser.add_argument(
         "--simulation.omni-engram-residency",
         dest="omni_engram_residency",

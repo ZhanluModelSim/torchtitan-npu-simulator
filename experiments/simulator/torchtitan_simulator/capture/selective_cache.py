@@ -11,6 +11,7 @@ import torch
 from torch.utils._pytree import tree_leaves
 
 from torchtitan_simulator.capture.dispatch_capture import get_active_capture
+from torchtitan_simulator.capture.sac_trace import active_trace
 
 
 def _entry_tensors(entry):
@@ -24,9 +25,24 @@ class _ObservedEntries(dict):
         super().__init__()
         self.slots: dict[int, list[int | None]] = {}
 
+        self.instances = {}
+
+    def get(self, key, default=None):
+        trace = active_trace.get()
+        if trace is not None and key in self.instances:
+            trace.reads[self.instances[key]] = get_active_capture().sac_position()[0]
+        return super().get(key, default)
+
     def __setitem__(self, key, value):
         capture = get_active_capture()
-        previous = self.get(key)
+        previous = super().get(key)
+        trace = active_trace.get()
+        if trace is not None and capture is not None:
+            if key in self.instances:
+                trace.hits.add(self.instances[key])
+            elif trace.pending is not None:
+                self.instances[key] = trace.pending
+                trace.pending = None
         super().__setitem__(key, value)
         slots = self.slots.pop(key, ())
         if capture is None:
