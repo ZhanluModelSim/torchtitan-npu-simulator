@@ -260,6 +260,122 @@ def _declared_cost(canonical: str, raw: str):
     return handler
 
 
+def _motvla_nonzero_cost(
+    inputs: list[TensorMeta],
+    outputs: list[TensorMeta],
+    hardware=None,
+    attrs: dict | None = None,
+) -> CostEstimate:
+    estimate = _routed_cost("Nonzero", "aten.nonzero.default", inputs, outputs, hardware)
+    return estimate if estimate is not None else CostEstimate.unknown_cost()
+
+
+def _motvla_comparison_cost(
+    inputs: list[TensorMeta],
+    outputs: list[TensorMeta],
+    hardware=None,
+    attrs: dict | None = None,
+) -> CostEstimate:
+    # Fixed-shape route counting uses bincount and scalar comparisons. The
+    # declared comparison family supplies conservative vector work for both.
+    estimate = _routed_cost("Declared.Comparisons", "aten.eq.Scalar", inputs, outputs, hardware)
+    return estimate if estimate is not None else CostEstimate.unknown_cost()
+
+
+def _motvla_gqa_cost(
+    inputs: list[TensorMeta],
+    outputs: list[TensorMeta],
+    hardware=None,
+    attrs: dict | None = None,
+) -> CostEstimate:
+    """Price sink-GQA using the package FlashAttention roofline semantics."""
+    if hardware is None or len(inputs) not in (5, 6) or not outputs:
+        return CostEstimate.unknown_cost()
+    facts = attrs or {}
+    try:
+        from operator_performance_models.models.roofline.mix.flash_attention import (
+            FlashAttentionBackwardRoofline,
+            FlashAttentionForwardRoofline,
+        )
+        from operator_performance_models.roofline_config import VecOpConfig
+        from operator_performance_models.semantics.base.footprint import TensorFootprint
+        from operator_performance_models.semantics.mix.attention_work import AttentionPairs
+        from operator_performance_models.semantics.mix.flash_attention import (
+            FlashAttentionBackwardSemantics,
+            FlashAttentionForwardSemantics,
+        )
+
+        def footprint(tensor: TensorMeta) -> TensorFootprint:
+            bits = 32 if tensor.dtype in {"float32", "torch.float32"} else 16
+            elements = _numel(tensor.shape)
+            return TensorFootprint(elements, bits, tensor.dtype.removeprefix("torch."))
+
+        q, k, v = (footprint(tensor) for tensor in inputs[:3])
+        output = footprint(inputs[5] if len(inputs) == 6 else outputs[0])
+        batch = int(facts["batch"])
+        seq_q = int(facts["seq_q"])
+        seq_kv = int(facts["seq_kv"])
+        heads = int(facts["head_num_q"])
+        kv_heads = int(facts["head_num_kv"])
+        qk_dim = int(facts["head_dim_qk"])
+        value_dim = int(facts["head_dim_v"])
+        pairs = AttentionPairs(batch * seq_q * seq_kv, batch * seq_q * seq_kv, "dense")
+        common = dict(
+            batch=batch,
+            query_lens=(seq_q,) * batch,
+            kv_lens=(seq_kv,) * batch,
+            heads=heads,
+            kv_heads=kv_heads,
+            qk_dim=qk_dim,
+            value_dim=value_dim,
+            mask_ratio=1.0,
+            mask_ratio_source="captured_dense_mask",
+            compute_dtype=inputs[0].dtype.removeprefix("torch."),
+            vec_dtype="float32",
+            query=q,
+            key=k,
+            value=v,
+            output=output,
+            enable_gqa=heads != kv_heads,
+            pair_counts=pairs,
+        )
+        backward = len(inputs) == 6
+        if backward:
+            semantics = FlashAttentionBackwardSemantics(
+                **common,
+                auxiliary_reads=(footprint(inputs[3]), footprint(inputs[4])),
+                auxiliary_writes=tuple(footprint(tensor) for tensor in outputs),
+            )
+            estimate = FlashAttentionBackwardRoofline(
+                _OVERHEAD_US,
+                VecOpConfig(compute_bits=32, equivalent_ops=1.0, compute_dtype="float32"),
+                semantics=semantics,
+                hardware=hardware,
+            ).predict()
+        else:
+            semantics = FlashAttentionForwardSemantics(
+                **common,
+                extra_softmax_slots=int(facts.get("extra_softmax_slots", 0)),
+                auxiliary_reads=(footprint(inputs[3]), footprint(inputs[4])),
+            )
+            estimate = FlashAttentionForwardRoofline(
+                _OVERHEAD_US,
+                VecOpConfig(compute_bits=32, equivalent_ops=1.0, compute_dtype="float32"),
+                semantics=semantics,
+                hardware=hardware,
+            ).predict()
+        details = estimate.details
+        if details is None:
+            return CostEstimate.unknown_cost()
+        return CostEstimate(
+            flops=int((details.cube_flops or 0) + (details.vec_flops or 0)),
+            traffic_bytes=int((details.read_bytes or 0) + (details.write_bytes or 0)),
+            duration_us=estimate.duration_us,
+        )
+    except (KeyError, TypeError, ValueError, IndexError):
+        return CostEstimate.unknown_cost()
+
+
 # Simulator dispatch spellings for the virtual fusions and capture-side
 # families from upstream workspaces; the package's declared tables carry the
 # native aten spellings for the raw fallback path.
@@ -392,6 +508,11 @@ _HANDLERS: dict[str, Callable[..., CostEstimate]] = {
     # operator-performance-models package (fwd/grad families); needs chip
     # capabilities, so nodes stay cost_unknown without a hardware profile.
     "bsa_attention": _bsa_attention_cost,
+    "fused_gqa_sink_attention": _motvla_gqa_cost,
+    "fused_gqa_sink_attention_grad": _motvla_gqa_cost,
+    "nonzero": _motvla_nonzero_cost,
+    "routing_bincount": _motvla_comparison_cost,
+    "comparisons": _motvla_comparison_cost,
 }
 
 

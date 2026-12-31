@@ -40,6 +40,12 @@ OP_MAPPING: dict[str, str] = {
     "aten.native_layer_norm.default": "layer_norm",
     "npu.npu_rms_norm.default": "rms_norm",
     "npu.npu_rms_norm_backward.default": "rms_norm_backward",
+    "fused.gqa_sink_attention.default": "fused_gqa_sink_attention",
+    "fused.gqa_sink_attention_grad.default": "fused_gqa_sink_attention_grad",
+    "aten.nonzero.default": "nonzero",
+    "routing.bincount_with_size.default": "routing_bincount",
+    "aten.eq.Scalar": "comparisons",
+    "aten.eq.Tensor": "comparisons",
     # activation
     "aten.gelu.default": "gelu",
     "aten.silu.default": "silu",

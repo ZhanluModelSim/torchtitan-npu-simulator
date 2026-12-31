@@ -6,6 +6,7 @@
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 
 import torch
 import torch.nn.functional as F
@@ -18,9 +19,9 @@ from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
 from torchtitan.distributed.parallel_dims import MeshAxisName
 from torchtitan.protocols.model import BaseModel
 from torchtitan.protocols.model_spec import ModelSpec
-from torchtitan_npu.config.configs import MuonOptimizerProfile, OptimizerConfig
 from torchtitan.trainer import Trainer
 
+from torchtitan_npu.config.configs import MuonOptimizerProfile, OptimizerConfig
 from torchtitan_npu.models.motvla.model import VLA, Backbone, Config, Distiller, MoE, get_config
 
 
@@ -229,6 +230,45 @@ def apply_motvla_full_activation_checkpoint(student: VLA, config: FullAC.Config)
             blocks[i] = wrap(block)
 
 
+def _nested_prefetch_targets(module: torch.nn.Module) -> list[torch.nn.Module]:
+    """Return a block and any independently sharded expert child it consumes."""
+    targets = [module]
+    candidates = [module]
+    seen: set[int] = set()
+    experts = None
+    while candidates:
+        candidate = candidates.pop()
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        grouped = getattr(getattr(candidate, "ffn", None), "grouped", None)
+        experts = getattr(grouped, "experts", None)
+        if experts is not None:
+            break
+        wrapped = getattr(candidate, "_checkpoint_wrapped_module", None)
+        if isinstance(wrapped, torch.nn.Module):
+            candidates.append(wrapped)
+    if experts is not None and hasattr(experts, "_get_fsdp_state"):
+        targets.append(experts)
+    return targets
+
+
+def _set_motvla_prefetch_chain(root: torch.nn.Module, modules: tuple[torch.nn.Module, ...]) -> None:
+    """Connect the native forward order and its reverse FSDP prefetch order."""
+    if not modules:
+        return
+    root.set_modules_to_forward_prefetch([modules[0]])
+    root.set_modules_to_backward_prefetch([modules[-1]])
+    for current, following in pairwise(modules):
+        current.set_modules_to_forward_prefetch(_nested_prefetch_targets(following))
+    reverse_modules = tuple(reversed(modules))
+    for index, (current, previous) in enumerate(pairwise(reverse_modules)):
+        targets = _nested_prefetch_targets(previous)
+        if index + 2 < len(reverse_modules):
+            targets.extend(_nested_prefetch_targets(reverse_modules[index + 2]))
+        current.set_modules_to_backward_prefetch(targets)
+
+
 def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_config, ac_config, dump_folder):
     """Shard independently invoked Transformer blocks, then their owning training module."""
     if ac_config is not None:
@@ -256,9 +296,19 @@ def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_c
     for block in (*model.student.backbone.layers, *model.student.action.blocks, *model.student.backbone.vision.blocks):
         fully_shard(block, mesh=dp_mesh, mp_policy=policy).set_force_sum_reduction_for_comms(True)
     ignored_params = set(model.teacher.parameters()) if model.teacher is not None else None
-    fully_shard(model, mesh=dp_mesh, mp_policy=policy, ignored_params=ignored_params).set_force_sum_reduction_for_comms(
-        True
+    root = fully_shard(model, mesh=dp_mesh, mp_policy=policy, ignored_params=ignored_params)
+    root.set_force_sum_reduction_for_comms(True)
+    # FSDP's default single reduce-scatter input buffer forces the compute
+    # stream to wait for the previous collective before copying the next
+    # gradient bucket. Two buffers remove that recycle stall while bounding
+    # the extra resident staging memory.
+    root.set_reduce_scatter_max_input_buffers(2)
+    sequence = tuple(model.student.backbone.vision.blocks) + tuple(
+        module
+        for pair in zip(model.student.backbone.layers, model.student.action.blocks, strict=True)
+        for module in pair
     )
+    _set_motvla_prefetch_chain(root, sequence)
     return model
 
 

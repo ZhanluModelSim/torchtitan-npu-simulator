@@ -620,12 +620,27 @@ class OpDispatchCapture(TorchDispatchMode):
         from torchtitan_simulator.capture.collective_facts import active_op_attributes
 
         op_attribute_payload = active_op_attributes()
+        recorded_raw_name = str(func)
         if op_attribute_payload and op_attribute_payload.get("raw_name") == str(func):
             for key, value in op_attribute_payload["attributes"].items():
                 attrs.setdefault(key, value)
+            reported_raw_name = op_attribute_payload.get("reported_raw_name")
+            if isinstance(reported_raw_name, str):
+                recorded_raw_name = reported_raw_name
+        # ``aten.eq.Scalar`` accepts a Python bool, while the predictor's
+        # scalar contract is numeric.  0/1 preserves the comparison value and
+        # lets the existing Eq adaptor price the node.
+        if recorded_raw_name == "aten.eq.Scalar" and type(attrs.get("other")) is bool:
+            attrs["other"] = float(attrs["other"])
+        if recorded_raw_name == "aten.nonzero.default":
+            # ``nonzero_static`` exposes its fixed output contract as schema
+            # arguments.  The established aten.nonzero adaptor infers the
+            # count from the captured output shape and has no such attrs.
+            attrs.pop("size", None)
+            attrs.pop("fill_value", None)
         module_path = self.module_path_tracker.current_path() if self.module_path_tracker else ""
         op_id = self._record_event(
-            str(func),
+            recorded_raw_name,
             flat_inputs,
             flat_outputs,
             module_path,

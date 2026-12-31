@@ -16,11 +16,11 @@ python -m torchtitan_simulator --config motvla_tiny --training.seq-len 100 --tra
 
 ## 融合边界
 
-MotVLA 捕获固定启用两个融合边界：`fused::rms_norm`（含 `fused::rms_norm_grad`）与 `fused::gqa_sink_attention`（含 `fused::gqa_sink_attention_grad`），由 `install_motvla_fusions` 绑定到学生 RMSNorm 与逐层注意力接缝。选择依据是 950DT 原生算子覆盖：RMSNorm 对应 npu_rms_norm 融合核；注意力边界保持参考实现的逐块 GQA 数学——score 全网格计算加逐元素因果 mask，动作流 query 复用同层 VLM 的 K/V 并附加一个 learnable sink。
+MotVLA 捕获保留一个确实独有的融合边界 `fused::gqa_sink_attention`（含 `fused::gqa_sink_attention_grad`），由 `install_motvla_fusions` 绑定到逐层注意力接缝。RMSNorm 和静态 nonzero 使用已有的 `npu.npu_rms_norm[_backward].default` 与 `aten.nonzero.default` 身份，避免为已有算子重复创建名称。注意力边界保持参考实现的逐块 GQA 数学——score 全网格计算加逐元素因果 mask，动作流 query 复用同层 VLM 的 K/V 并附加一个 learnable sink。
 
-定价收益按执行语义记录：RMSNorm 由 `npu-rms-norm` vec 适配器（`fused.rms_norm.default` 源）按 RMSNorm 家族定价；注意力由 `fused-gqa-sink-attention` mix 适配器按 FlashAttention 语义定价——按稠密 score 对执行（mask 只删去可见对，不省略 score 计算），causal 可见比例作为上界记录在 `fused_structure`，每个 query 行和头额外计入一个 sink softmax 槽，score 数学保持 FP32。反向输出语义按前向张量输入绑定（`_gradient_meanings(_RMS_INPUTS)`），适配器按位置解析 npu_rms_norm_backward 的 dy-first 操作数顺序。
+定价收益按执行语义记录：RMSNorm 由 `npu-rms-norm` vec 适配器按原生 `npu.npu_rms_norm.default` 身份定价；注意力由 `fused-gqa-sink-attention` mix 适配器按 FlashAttention 语义定价——按稠密 score 对执行（mask 只删去可见对，不省略 score 计算），causal 可见比例作为上界记录在 `fused_structure`，每个 query 行和头额外计入一个 sink softmax 槽，score 数学保持 FP32。反向输出语义按前向张量输入绑定（`_gradient_meanings(_RMS_INPUTS)`），适配器按位置解析 npu_rms_norm_backward 的 dy-first 操作数顺序。
 
-配套注册：性能模型侧为 `operator_performance_models/adaptors/vec/normalization.py` 的 `npu-rms-norm` 与 `adaptors/mix/gqa_sink_attention.py` 的 `fused-gqa-sink-attention`（及梯度适配器）；平台侧为 `sim_platform.graph.operators` 审计表中的 `gqa_sink_attention gqa_sink_attention_grad` 两个 fused 身份。运行时能力记录在 `runtime.capabilities["motvla_fusions"]` 与 `["motvla_routing"]`。
+配套注册：性能模型侧复用 RMSNorm、nonzero 和 Eq 的既有适配器，GQA sink 保留为独立融合身份。运行时能力记录在 `runtime.capabilities["motvla_fusions"]` 与 `runtime.capabilities["motvla_routing"]`。
 
 通过 `training.activation_checkpoint_mode = "full"` 启用学生视觉、骨干和动作块的完整重计算。每次原始前向保存图像和文本路由偏置的副本，重算使用独立副本，退出后恢复原始前向完成后的偏置。冻结 teacher 仍在训练循环外预填充。选择性重计算和 AC 调试模式会拒绝该配置。
 

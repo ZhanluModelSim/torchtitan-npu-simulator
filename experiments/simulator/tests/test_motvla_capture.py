@@ -58,7 +58,14 @@ def test_motvla_captures_reference_objective_and_gradients(world, rank):
 
     nodes = [node for template in workload.step_templates.values() for node in template.nodes.values()]
     counts = Counter(node.annotations["raw_op_type"] for node in nodes)
-    assert counts["aten.nonzero_static.default"] == 8 * (4 + 2)
+    # Native nonzero operators elsewhere in the graph share this established
+    # raw name after static routing is normalized to aten.nonzero.default.
+    assert counts["aten.nonzero.default"] >= 8 * (4 + 2)
+    assert counts["npu.npu_rms_norm.default"]
+    assert counts["npu.npu_rms_norm_backward.default"]
+    assert not counts["fused.rms_norm.default"]
+    assert not counts["fused.rms_norm_grad.default"]
+    assert not counts["aten.nonzero_static.default"]
     assert counts["routing.bincount_with_size.default"] == 8 * 2
     assert counts["aten.mse_loss.default"] == counts["aten.mse_loss_backward.default"] == 1
     assert counts["aten.convolution.default"] == 1
@@ -115,7 +122,7 @@ def test_full_checkpoint_captures_student_recompute_and_activation_transfers():
     assert annotations["activation_transfer_plan"]
     events = annotations["memory_plan"].raw_events
     recomputed = [event for event in events if event.execution_kind == "recompute"]
-    assert sum(event.raw_op_type == "aten.nonzero_static.default" for event in recomputed) == 8 * (4 + 2)
+    assert sum(event.raw_op_type == "aten.nonzero.default" for event in recomputed) >= 8 * (4 + 2)
     assert sum(event.raw_op_type == "routing.bincount_with_size.default" for event in recomputed) == 8 * 2
     assert validate_workload(workload)["graph_acyclic"]
 

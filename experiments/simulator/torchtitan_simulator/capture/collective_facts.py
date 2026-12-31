@@ -161,7 +161,9 @@ _OP_ATTRIBUTES_METADATA_KEY = "torchtitan_simulator.op_attributes.v1"
 
 
 @contextmanager
-def op_attribute_scope(attributes: dict[str, Any], *, raw_name: str) -> Iterator[None]:
+def op_attribute_scope(
+    attributes: dict[str, Any], *, raw_name: str, reported_raw_name: str | None = None
+) -> Iterator[None]:
     """Attach producer-known scalar attributes to the next captured op.
 
     Ops whose schema cannot carry a value (a grouped-mm ``offs`` is a meta
@@ -173,7 +175,10 @@ def op_attribute_scope(attributes: dict[str, Any], *, raw_name: str) -> Iterator
     backward node. The raw-name guard keeps the mapping off the internal
     decomposition ops that run inside the wrapped call or its backward.
     """
-    token = _pending_op_attributes.set({"raw_name": raw_name, "attributes": dict(attributes)})
+    payload = {"raw_name": raw_name, "attributes": dict(attributes)}
+    if reported_raw_name is not None:
+        payload["reported_raw_name"] = reported_raw_name
+    token = _pending_op_attributes.set(payload)
     try:
         yield
     finally:
@@ -184,8 +189,9 @@ def active_op_attributes() -> dict[str, Any] | None:
     """Attributes for the op being recorded: scope-bound, else the autograd
     node's retained mapping (generated backward nodes).
 
-    Returns ``{"raw_name": str, "attributes": dict}`` or None; the recorder
-    decides whether the op being recorded matches ``raw_name``.
+    Returns a payload containing ``raw_name`` and ``attributes``.  An optional
+    ``reported_raw_name`` lets a compatibility implementation expose the
+    established identity of an equivalent native operator.
     """
     pending = _pending_op_attributes.get()
     if pending is not None:
