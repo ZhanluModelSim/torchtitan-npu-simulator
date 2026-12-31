@@ -298,6 +298,11 @@ def parallelize_motvla(model, *, parallel_dims, training, parallelism, compile_c
     ignored_params = set(model.teacher.parameters()) if model.teacher is not None else None
     root = fully_shard(model, mesh=dp_mesh, mp_policy=policy, ignored_params=ignored_params)
     root.set_force_sum_reduction_for_comms(True)
+    # FSDP's default single reduce-scatter input buffer forces the compute
+    # stream to wait for the previous collective before copying the next
+    # gradient bucket. Two buffers remove that recycle stall while bounding
+    # the extra resident staging memory.
+    root.set_reduce_scatter_max_input_buffers(2)
     sequence = tuple(model.student.backbone.vision.blocks) + tuple(
         module
         for pair in zip(model.student.backbone.layers, model.student.action.blocks, strict=True)

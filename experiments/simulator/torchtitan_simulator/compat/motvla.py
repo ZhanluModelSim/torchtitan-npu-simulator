@@ -135,7 +135,12 @@ def _rms_norm_setup_context(ctx, inputs, output):
 
 def _rms_norm_backward(ctx, dy, drstd):
     x, weight, rstd = ctx.saved_tensors
-    dx, dweight = torch.ops.fused.rms_norm_grad.default(dy, x, weight, rstd)
+    from torchtitan_simulator.capture.collective_facts import op_attribute_scope
+
+    with op_attribute_scope(
+        {"epsilon": float(ctx.epsilon)}, raw_name="fused.rms_norm_grad.default"
+    ):
+        dx, dweight = torch.ops.fused.rms_norm_grad.default(dy, x, weight, rstd)
     return dx, dweight, None
 
 
@@ -217,9 +222,25 @@ def _gqa_setup_context(ctx, inputs, output):
 
 def _gqa_backward(ctx, dy):
     q, k, v, allowed, sink = ctx.saved_tensors
-    dq, dk, dv, dsink = torch.ops.fused.gqa_sink_attention_grad.default(
-        q, k, v, allowed, sink, dy, ctx.query_chunk
-    )
+    from torchtitan_simulator.capture.collective_facts import op_attribute_scope
+
+    facts = {
+        "batch": int(q.shape[0]),
+        "seq_q": int(q.shape[1]),
+        "seq_kv": int(k.shape[1]),
+        "head_num_q": int(q.shape[2]),
+        "head_num_kv": int(k.shape[2]),
+        "head_dim_qk": int(q.shape[3]),
+        "head_dim_v": int(v.shape[3]),
+        "mask_type": "dense",
+        "extra_softmax_slots": 1,
+    }
+    with op_attribute_scope(
+        facts, raw_name="fused.gqa_sink_attention_grad.default"
+    ):
+        dq, dk, dv, dsink = torch.ops.fused.gqa_sink_attention_grad.default(
+            q, k, v, allowed, sink, dy, ctx.query_chunk
+        )
     return dq, dk, dv, None, dsink, None
 
 
@@ -304,13 +325,37 @@ def install_motvla_fusions(scope):
         if x.device.type != "meta":
             return native_rms_norm(x, weight, epsilon)
         local = weight.to_local() if isinstance(weight, DTensor) else weight
-        return _fused_rms_norm(x, local, epsilon)[0]
+        from torchtitan_simulator.capture.collective_facts import op_attribute_scope
+
+        with op_attribute_scope(
+            {"epsilon": float(epsilon)}, raw_name="fused.rms_norm.default"
+        ):
+            return _fused_rms_norm(x, local, epsilon)[0]
 
     def attention(q, k, v, allowed, sink, query_chunk):
         if q.device.type != "meta":
             return native_attention(q, k, v, allowed, sink, query_chunk)
         local = sink.to_local() if isinstance(sink, DTensor) else sink
-        return _gqa_sink_attention(q, k, v, allowed, local, query_chunk)
+        from torchtitan_simulator.capture.collective_facts import op_attribute_scope
+
+        facts = {
+            "batch": int(q.shape[0]),
+            "seq_q": int(q.shape[1]),
+            "seq_kv": int(k.shape[1]),
+            "head_num_q": int(q.shape[2]),
+            "head_num_kv": int(k.shape[2]),
+            "head_dim_qk": int(q.shape[3]),
+            "head_dim_v": int(v.shape[3]),
+            # The mask mixes visual prefix visibility with causal text rows.
+            # Dense pricing is conservative and avoids pretending the Meta
+            # mask contains data that is unavailable during capture.
+            "mask_type": "dense",
+            "extra_softmax_slots": 1,
+        }
+        with op_attribute_scope(
+            facts, raw_name="fused.gqa_sink_attention.default"
+        ):
+            return _gqa_sink_attention(q, k, v, allowed, local, query_chunk)
 
     scope.replace(motvla_model, "run_rms_norm", rms_norm)
     scope.replace(motvla_model, "run_grouped_attention", attention)
