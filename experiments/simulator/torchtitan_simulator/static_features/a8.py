@@ -36,7 +36,8 @@ def check_a8_model(model, *, model_name: str) -> dict[str, object]:
         if engram is not None:
             engram_layers.append(index)
             tables.append(engram.table)
-        mod_capacities.append(getattr(layer, "capacity", None))
+        if hasattr(layer, "capacity"):
+            mod_capacities.append(getattr(layer, "capacity"))
         attention = getattr(block, "attention", None)
         if attention is not None and hasattr(attention, "top_k"):
             dsa_topks.append(attention.top_k)
@@ -59,7 +60,9 @@ def check_a8_model(model, *, model_name: str) -> dict[str, object]:
         "engram_host_resident": bool(host_markers) and all(host_markers),
         "engram_a2a_excludes_fsdp": all("efsdp" not in axis for axis in routing_axes),
         "engram_present": bool(engram_layers),
-        "mod_capacity_hyperparameter": all(capacity is not None for capacity in mod_capacities),
+        "mod_capacity_hyperparameter": bool(mod_capacities) and all(
+            capacity is not None for capacity in mod_capacities
+        ),
         "sparse_attention_topk": all(topk > 0 for topk in dsa_topks) if dsa_topks else True,
     }
     return {
