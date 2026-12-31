@@ -73,10 +73,20 @@ def apply_simulator_mxfp8(model: torch.nn.Module) -> list[str]:
             raise ValueError(f"Parameter {name} is already quantized")
         if not parameter.requires_grad or not _is_mxfp8_parameter(name, parameter):
             continue
-        parameter.data = MXTrainingWeightWrapperTensor(
-            parameter.data,
+        wrapped = MXTrainingWeightWrapperTensor(
+            parameter.detach(),
             activation_config=swap.activation_config,
             weight_config=swap.weight_config,
+        )
+        # Assigning a wrapper subclass through ``Parameter.data`` is rejected
+        # for Meta tensors because the wrapper has a different tensor type.
+        # Re-register the parameter object instead.  This preserves the FQN,
+        # master-weight dtype and optimizer visibility while allowing the
+        # wrapper's __torch_dispatch__ path to intercept the projection.
+        owner_name, parameter_name = name.rsplit(".", 1) if "." in name else ("", name)
+        owner = model.get_submodule(owner_name) if owner_name else model
+        owner._parameters[parameter_name] = torch.nn.Parameter(
+            wrapped, requires_grad=parameter.requires_grad
         )
         quantized.append(name)
     if not quantized:
