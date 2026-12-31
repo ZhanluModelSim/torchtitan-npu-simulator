@@ -307,6 +307,7 @@ CASES = {
         "test_dsv4_muon.py": {"v4", "v41", "muon", "novaswap"},
     },
     "smoke": {
+        "test_remat_placeholder.py": {"remat_placeholder"},
         "anticipatory_routing/": {"anticipatory", "v4"},
         "checkpoint/": {"v4", "mx_loading", "checkpoint", "torch_checkpointing", "ema"},
         "cpu_offload/test_activation_offload_smoke.py": {"activation_offload"},
@@ -652,7 +653,11 @@ _unit("patches/torch_npu/device", "device")
 _unit("patches/torch_npu/device_copy", "device_copy")
 _unit("patches/torch_npu/ema_empty_shard", "ema", {"checkpoint", "optimizer"})
 _unit("patches/torch_npu/inductor_runtime_estimation", "inductor_estimate")
-_unit("patches/torch_npu/remat_placeholder", "remat_placeholder", npu=_V41_VISION | _QWEN)
+_unit(
+    "patches/torch_npu/remat_placeholder",
+    "remat_placeholder",
+    npu=_V41_VISION | _QWEN | _A5 | {"test_remat_placeholder.py"},
+)
 _unit("patches/torchtitan/config/format", "config_format", {"config", "trainer", "v4"})
 _unit("patches/torchtitan/config/override", "config_override", {"config", "v4"})
 _unit(
