@@ -16,9 +16,11 @@ from typing import NamedTuple
 
 import pytest
 import torch
+import torch_remat as remat
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.utils.checkpoint import DefaultDeviceType
 
 
 class _FakeMoonepPlan(NamedTuple):
@@ -68,7 +70,7 @@ def cpu_moonep_kernels(moonep_ops):
         num_permuted_tokens_src,
     ):
         calls.append(("combine", hidden_nvsh, dispatch_handle, num_permuted_tokens_src))
-        return hidden_nvsh[:num_tokens]
+        return hidden_nvsh[:num_tokens].clone()
 
     def dispatch_backward(
         grad_hidden,
@@ -323,6 +325,10 @@ class _WeightBuffer:
         self.plan = None
         self.window = None
 
+    def _dispatch_cached(self, hidden_sh, *, plan, handle, do_cpu_sync):
+        # Rows are already in replica order, so combine backward is an identity.
+        return hidden_sh.clone(), None, None, None
+
     def prefetch_weight(self, *, plan, local_gate_up_weight, local_down_weight):
         self.plan = plan
         self.window = tuple(
@@ -391,7 +397,8 @@ def test_moonep_requires_paired_expert_transform_and_dispatcher():
         AscMoonEPTokenDispatcher.Config(num_experts=2, top_k=1, num_max_tokens_per_rank=2).build()
 
 
-def test_routed_experts_use_fused_replica_weights(moonep_ops, cpu_moonep_kernels, monkeypatch):
+@pytest.mark.parametrize("absorb", [False, True])
+def test_routed_experts_use_fused_replica_weights(moonep_ops, cpu_moonep_kernels, monkeypatch, absorb):
     from torchtitan.models.common.linear import GroupedLinear
 
     from torchtitan_npu.override.common.moonep import MoonEPRoutedExperts
@@ -401,7 +408,9 @@ def test_routed_experts_use_fused_replica_weights(moonep_ops, cpu_moonep_kernels
         MoonEPRoutedExperts.Config(
             w13=GroupedLinear.Config(group_size=2, in_features=1, out_features=1, num_linears=2),
             w2=GroupedLinear.Config(group_size=2, in_features=1, out_features=1),
-            token_dispatcher=AscMoonEPTokenDispatcher.Config(num_experts=2, top_k=1, num_max_tokens_per_rank=2),
+            token_dispatcher=AscMoonEPTokenDispatcher.Config(
+                num_experts=2, top_k=1, num_max_tokens_per_rank=2, absorb_router_scores=absorb
+            ),
         )
         .build()
         .bfloat16()
@@ -425,33 +434,53 @@ def test_routed_experts_use_fused_replica_weights(moonep_ops, cpu_moonep_kernels
     monkeypatch.setattr(AscMoonEPTokenDispatcher, "ep_mesh", property(unexpected_mesh_access))
 
     # Tokens are already ordered by replica slot. Only the two replicas receive rows.
+    expert_ids = torch.tensor([[1], [0]])
+    cu = torch.tensor([0, 0, 1, 2], dtype=torch.int32)
+    copies = torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)
+    state = _FakeMoonepPlan(expert_ids, cu, copies, expert_ids, expert_ids)
+
     def plan(counts, ids, num_ranks, buffer):
         assert num_ranks == 2 and buffer is handle
-        cu = torch.tensor([0, 0, 1, 2], dtype=torch.int32)
-        copies = torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)
-        state = _FakeMoonepPlan(ids, cu, copies, ids, ids)
+        torch.testing.assert_close(ids, expert_ids)
         return ids, cu, copies, moonep_ops.MoonEPPlanHandle(state)
 
     def grouped_mm(self, *, input_RI, weight_EOI, offsets_E):
         assert offsets_E.tolist() == [0, 0, 1, 2]
         return torch.bmm(weight_EOI[2:], input_RI.unsqueeze(-1)).squeeze(-1)
 
+    def dispatch(x, scores, *_):
+        return x, scores.flatten(), moonep_ops.MoonEPDispatchHandle(object())
+
+    calls, _ = cpu_moonep_kernels
     monkeypatch.setattr(moonep_ops, "plan", plan)
-    monkeypatch.setattr(moonep_ops, "dispatch", lambda x, scores, *args: (x, scores.flatten(), None))
-    monkeypatch.setattr(moonep_ops, "combine", lambda x, *args: x)
+    monkeypatch.setattr(moonep_ops, "dispatch", dispatch)
     monkeypatch.setattr(GroupedLinear, "_grouped_mm", grouped_mm)
+    monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
 
     x = torch.tensor([[0.5], [1.0]], dtype=torch.bfloat16)
-    actual = experts(x, torch.ones(2, 1), torch.tensor([[1], [0]]), torch.tensor([1, 1]))
-    w13 = experts.w13.weight.detach().clone().requires_grad_()
-    w2 = experts.w2.weight.detach().clone().requires_grad_()
+    experts.configure_remat_regions(["w2.grouped_mm"])
+    scores = torch.tensor([[0.5], [0.25]], requires_grad=True)
+    routing = {t.data_ptr() for t in (cu, copies, expert_ids, scores)}
+
+    def pack(tensor):
+        if remat.current_saved_tensor_info().kind is remat.SavedTensorKind.BACKWARD:
+            assert tensor.data_ptr() not in routing
+        return tensor.detach()
+
+    actual = remat.checkpoint(saved_tensors_hooks=(pack, lambda t: t))(experts)(
+        x, scores, expert_ids, torch.tensor([1, 1])
+    )
+    w13, w2 = experts.w13.weight, experts.w2.weight
     gate, up = w13[[1, 0], :, 0, :].unbind(1)
-    expected = torch.nn.functional.silu(x * gate) * (x * up) * w2[[1, 0], 0, :]
+    hidden = torch.nn.functional.silu(x * gate) * (x * up)
+    down = w2[[1, 0], 0, :]
+    expected = (hidden.float() * scores).bfloat16() * down if absorb else (hidden * down) * scores.bfloat16()
+    inputs = (scores, w13, w2)
     torch.testing.assert_close(actual, expected)
-    actual.sum().backward()
-    expected.sum().backward()
-    torch.testing.assert_close(experts.w13.weight.grad, w13.grad)
-    torch.testing.assert_close(experts.w2.weight.grad, w2.grad)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs))
+    assert sum(call[0] == "combine" for call in calls) == (1 if absorb else 2)
+    backward_handles = [call[2] for call in calls if call[0] == "combine_backward"]
+    assert backward_handles == [calls[0][2]]
 
 
 def test_combine_backward_accepts_none_grad(moonep_ops):

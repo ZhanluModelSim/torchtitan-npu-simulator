@@ -9,12 +9,15 @@ import os
 import tempfile
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+import torch_remat as remat
+from torch.utils.checkpoint import DefaultDeviceType
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.spmd_types import set_spmd_meshes
 from torchtitan.models.common.linear import GroupedLinear
@@ -242,10 +245,10 @@ def test_ep_dispatch_transports_scores_in_router_dtype(monkeypatch):
     torch.testing.assert_close(result[2].routed_scores_R, expected_scores)
 
 
-def _build_routed_experts(*, absorb: bool):
+def _build_routed_experts(*, absorb: bool, dim: int = 4):
     cfg = moe_patch._RouterScoreAbsorbingRoutedExperts.Config(
-        w13=GroupedLinear.Config(group_size=2, in_features=4, out_features=4, num_linears=2),
-        w2=GroupedLinear.Config(group_size=2, in_features=4, out_features=4),
+        w13=GroupedLinear.Config(group_size=2, in_features=dim, out_features=dim, num_linears=2),
+        w2=GroupedLinear.Config(group_size=2, in_features=dim, out_features=dim),
         activation_fn=moe_patch.LimitedSwiGLU.Config(swiglu_limit=7.0),
         token_dispatcher=LocalTokenDispatcher.Config(num_experts=2, top_k=1, absorb_router_scores=absorb),
     )
@@ -275,6 +278,74 @@ def test_routed_experts_applies_scores_at_expected_boundary(absorb):
     expected = (hidden.float() * scores[[0, 2, 1, 3]]).bfloat16() if absorb else hidden
     torch.testing.assert_close(inputs[0], expected)
     assert out.shape == x.shape
+
+
+class _IdentityDeepEPCombine(torch.autograd.Function):
+    """Keep DeepEP's saved row-count input while replacing only the transport."""
+
+    @staticmethod
+    def forward(ctx, x, handle, num_tokens, recv_scores, buffer):
+        ctx.save_for_backward(recv_scores)
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        (recv_scores,) = ctx.saved_tensors
+        return grad.reshape(recv_scores.shape[0], -1), None, None, None, None
+
+
+@pytest.mark.parametrize("case", ["replay_w2", "save_w2", "cast", "postprocess", "score_after", "local"])
+def test_routed_combine_replay(monkeypatch, case):
+    monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
+    experts = _build_routed_experts(absorb=True, dim=16).bfloat16()
+    if case != "local":
+        dispatcher = npu_token_dispatcher.AscDeepEPTokenDispatcher.Config(
+            num_experts=2, top_k=1, num_max_tokens_per_rank=4, hidden_dim=16, absorb_router_scores=case != "score_after"
+        ).build()
+        dispatcher._deepep_world_size = 1
+        dispatcher._deepep_buffer_handle = None
+        experts.token_dispatcher = dispatcher
+        # Rows are already in expert order, so the transport is an identity.
+        monkeypatch.setattr(
+            torch.ops.deepep, "dispatch", lambda x, ids, scores, *_: (x, scores.flatten(), torch.tensor([2, 2]), None)
+        )
+        monkeypatch.setattr(torch.ops.deepep, "combine", _IdentityDeepEPCombine.apply)
+    experts.configure_remat_regions([] if case == "replay_w2" else ["w2.grouped_mm"])
+    if case == "postprocess":
+        experts.output_postprocess = torch.tanh
+    rng = torch.Generator().manual_seed(42)
+    with torch.no_grad():
+        for weight in experts.parameters():
+            weight.uniform_(-0.25, 0.25, generator=rng)
+    dtype = torch.float32 if case == "cast" else torch.bfloat16
+    x = torch.randn(4, 16, generator=rng, dtype=dtype, requires_grad=True)
+    scores = torch.tensor([[0.25], [0.5], [0.75], [1.0]], requires_grad=True)
+    saved_outputs = []
+
+    def pack(tensor):
+        kind = remat.current_saved_tensor_info().kind
+        if kind is remat.SavedTensorKind.BACKWARD:
+            assert tensor.data_ptr() != scores.data_ptr()
+        if kind is remat.SavedTensorKind.SAVE_OUTPUT:
+            saved_outputs.append(tensor.shape)
+        return tensor.detach()
+
+    def run(fn):
+        out = fn(x, scores, torch.tensor([[0], [0], [1], [1]]), torch.tensor([2, 2]))
+        return out, torch.autograd.grad(out.float().square().sum(), (x, scores, *experts.parameters()))
+
+    expected = run(experts)
+    dispatcher = experts.token_dispatcher
+    exchange = "combine" if case == "local" else "combine_activation_exchange"
+    with (
+        patch.object(experts.w2, "_grouped_mm", wraps=experts.w2._grouped_mm) as w2,
+        patch.object(dispatcher, exchange, wraps=getattr(dispatcher, exchange)) as combine,
+    ):
+        actual = run(remat.checkpoint(saved_tensors_hooks=(pack, lambda t: t))(experts))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert combine.call_count == (2 if case in ("score_after", "local") else 1)
+    assert w2.call_count == (2 if case == "replay_w2" else 1)
+    assert saved_outputs == ([x.shape] if case in ("cast", "postprocess", "score_after", "local") else [])
 
 
 # The tests above cover the patched interfaces and control flow with small

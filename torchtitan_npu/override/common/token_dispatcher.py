@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 import spmd_types as spmd
 import torch
 import torch_npu
+import torch_remat as remat
 from torchtitan.config import derive, override
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 from torchtitan.models.common.moe import MoE
@@ -539,23 +540,28 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
         # weighting outside combine so autograd first computes grad(recv_scores);
         # dispatch_backward then passes it to ElasticBuffer.combine(..., topk_weights=...)
         # to recover grad(topk_weights).
-        weighted_states = routed_output_RD
-        if not self.absorb_router_scores:
-            weighted_states = routed_output_RD * metadata.recv_scores.to(routed_output_RD.dtype).reshape(-1, 1)
-        return self.combine_activation_exchange(weighted_states, metadata, x_TD.shape[0], self._deepep_buffer_handle)
+        combine = self.combine_activation_exchange
+        if self.absorb_router_scores:
+            combine = remat.region(combine, self.remat_region_name("combine"), recompute=False)
+        else:
+            remat.recompute_needs_tensor(routed_output_RD)
+            routed_output_RD = routed_output_RD * metadata.recv_scores.to(routed_output_RD.dtype).reshape(-1, 1)
+
+        # Pass the row-count source directly so remat can reconstruct it for combine backward.
+        return combine(
+            routed_output_RD, metadata.recv_scores, metadata.handle, x_TD.shape[0], self._deepep_buffer_handle
+        )
 
     def combine_activation_exchange(
-        self, routed_output_rd: torch.Tensor, metadata: DispatchState, num_tokens: int, buffer: "ElasticBufferHandle"
+        self,
+        routed_output_rd: torch.Tensor,
+        recv_scores: torch.Tensor,
+        handle: "DispatchHandle",
+        num_tokens: int,
+        buffer: "ElasticBufferHandle",
     ) -> torch.Tensor:
         """Combine routed activations after any router score weighting."""
-        return torch.ops.deepep.combine(
-            routed_output_rd,
-            metadata.handle,
-            num_tokens,
-            # Preserve the dispatch row-count source for compiled backward.
-            metadata.recv_scores,
-            buffer,
-        )
+        return torch.ops.deepep.combine(routed_output_rd, handle, num_tokens, recv_scores, buffer)
 
 
 @dataclass(slots=True)
@@ -716,23 +722,33 @@ class AscMoonEPTokenDispatcher(DeepEPTokenDispatcher):
         """Gather expert outputs through MoonEP's own combine."""
         assert self._moonep_buffer is not None
         weighted_states = routed_output_RD
-        if not self.absorb_router_scores:
+        combine = self.combine_activation_exchange
+        if self.absorb_router_scores:
+            combine = remat.region(combine, self.remat_region_name("combine"), recompute=False)
+        else:
+            remat.recompute_needs_tensor(routed_output_RD)
             weighted_states = routed_output_RD * metadata.recv_scores.to(routed_output_RD.dtype).reshape(-1, 1)
 
-        return self.combine_activation_exchange(weighted_states, metadata, x_TD.shape[0], self._moonep_buffer)
-
-    def combine_activation_exchange(self, routed_output_rd, metadata: MoonEPDispatchState, num_tokens, buffer):
-        from torchtitan_npu.ops.ascendc import moonep
-
-        return moonep.combine(
-            routed_output_rd,
+        # Pass the plan tensors and row-count source directly so replay can
+        # reconstruct all four inputs saved by combine backward.
+        return combine(
+            weighted_states,
+            metadata.recv_scores,
             metadata.cu_seqlens,
             metadata.experts_to_copy,
             metadata.vtopk,
             metadata.handle,
-            buffer,
-            num_tokens,
-            metadata.recv_scores,
+            x_TD.shape[0],
+            self._moonep_buffer,
+        )
+
+    def combine_activation_exchange(
+        self, routed_output_rd, recv_scores, cu_seqlens, experts_to_copy, vtopk, handle, num_tokens, buffer
+    ):
+        from torchtitan_npu.ops.ascendc import moonep
+
+        return moonep.combine(
+            routed_output_rd, cu_seqlens, experts_to_copy, vtopk, handle, buffer, num_tokens, recv_scores
         )
 
     @staticmethod

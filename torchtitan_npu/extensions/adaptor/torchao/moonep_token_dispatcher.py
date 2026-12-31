@@ -162,16 +162,18 @@ def get_mxfp8_moonep_dispatcher_cls(parent_cls: type[DeepEPTokenDispatcher]) -> 
             )
             return routed, recv_scores, handle
 
-        def combine_activation_exchange(self, routed_output_rd, metadata, num_tokens, buffer):
+        def combine_activation_exchange(
+            self, routed_output_rd, recv_scores, cu_seqlens, experts_to_copy, vtopk, handle, num_tokens, buffer
+        ):
             if not self.absorb_router_scores:  # pyrefly: ignore [missing-attribute]
                 routed_output_rd = DequantizeGradient.apply(routed_output_rd)
             return _MXFP8MoonEPCombine.apply(
                 routed_output_rd,
-                metadata.recv_scores,
-                metadata.cu_seqlens,
-                metadata.experts_to_copy,
-                metadata.vtopk,
-                metadata.handle,
+                recv_scores,
+                cu_seqlens,
+                experts_to_copy,
+                vtopk,
+                handle,
                 buffer,
                 num_tokens,
                 self.activation_quant_params,

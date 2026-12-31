@@ -73,3 +73,28 @@ def test_folded_backbone_outputs_and_gradients_match_reference(supplied_embeddin
         assert (value is None) == (reference is None)
         if value is not None:
             torch.testing.assert_close(value, reference.float(), rtol=5e-4, atol=3e-6)
+
+
+def test_remat_skips_only_terminal_post_and_rebuilds_its_inputs(monkeypatch):
+    import torch_remat as remat
+
+    monkeypatch.setattr(torch.utils.checkpoint.DefaultDeviceType, "_default_device_type", "cpu")
+    layer = build_mhc_boundary_model().layers["0"]
+    x = torch.arange(48).reshape(3, 4, 4).float().requires_grad_()
+    mix = torch.full((3, 4), 0.25, requires_grad=True)
+    inputs = (x, mix, *layer.parameters())
+    layer.configure_remat_regions([])
+
+    def run(x, mix):
+        return layer(x, torch.arange(3), None, pre_mix=mix)[0]
+
+    expected = run(x, mix)
+    expected_grads = torch.autograd.grad(expected.square().sum(), inputs, allow_unused=True)
+    calls = []
+    with layer.hc_post.register_forward_hook(lambda *_: calls.append(remat.is_recomputing())):
+        actual = remat.checkpoint()(run)(x, mix)
+        grads = torch.autograd.grad(actual.square().sum(), inputs, allow_unused=True)
+
+    assert calls == [False, False, True]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(grads, expected_grads, rtol=0, atol=0)

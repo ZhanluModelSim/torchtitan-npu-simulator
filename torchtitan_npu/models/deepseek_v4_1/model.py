@@ -288,8 +288,15 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
-        remat.recompute_needs_tensor(x)
-        x = self.hc_post(x, residual, post, comb)
+        if torch.compiler.is_compiling():
+            remat.recompute_needs_tensor(x)
+            x = self.hc_post(x, residual, post, comb)
+        else:
+            # The block ends here. Post backward needs its four inputs, and
+            # nothing in this block reads the post result during replay.
+            x = remat.region(self.hc_post, self.remat_region_name("moe_hc_post"), recompute=False)(
+                x, residual, post, comb
+            )
         outputs = (x, ffn_pre, cmp_k, idx_k, topk_indices, topk_scores, candidates)
         if self._remat_encode_optional_outputs:
             # torch_remat's checkpoint boundary only accepts tensors. Attention

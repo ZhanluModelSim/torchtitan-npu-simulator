@@ -15,6 +15,7 @@ import torch
 import torch_remat as remat
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
 
 from torchtitan_npu.models.common.activation import LimitedSwiGLU
 from torchtitan_npu.models.common.moe import _weight_before_w2
@@ -50,7 +51,13 @@ class _RouterScoreAbsorbingRoutedExperts(RoutedExperts):
             if routed_scores_r is not None:
                 hidden_rf = _weight_before_w2(hidden_rf, routed_scores_r)
             routed_output_rd = self.w2(hidden_rf, offsets_e)
-            remat.recompute_needs_tensor(routed_output_rd)
+            # Local and all-to-all combine still read W2 during replay.
+            if (
+                not isinstance(self.token_dispatcher, DeepEPTokenDispatcher)
+                or routed_output_rd.dtype != routed_input_rd.dtype
+                or self.output_postprocess is not None
+            ):
+                remat.recompute_needs_tensor(routed_output_rd)
             routed_output_rd = routed_output_rd.type_as(routed_input_rd)
             if self.output_postprocess is not None:
                 routed_output_rd = self.output_postprocess(routed_output_rd)

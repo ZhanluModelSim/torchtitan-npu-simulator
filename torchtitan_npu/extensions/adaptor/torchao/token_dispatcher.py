@@ -198,7 +198,7 @@ def get_mxfp8_deepep_dispatcher_cls(parent_cls: type[DeepEPTokenDispatcher]) -> 
             )
             return routed, recv_scores, counts, handle
 
-        def combine_activation_exchange(self, routed_output_rd, metadata, num_tokens, buffer):
+        def combine_activation_exchange(self, routed_output_rd, recv_scores, handle, num_tokens, buffer):
             # The parent combine already applied scores using ordinary autograd.
             # MulBackward needs a plain tensor; experts with pre-W2 absorption
             # can consume the MXTensor gradient directly and reuse its FP8 data.
@@ -206,8 +206,8 @@ def get_mxfp8_deepep_dispatcher_cls(parent_cls: type[DeepEPTokenDispatcher]) -> 
                 routed_output_rd = DequantizeGradient.apply(routed_output_rd)
             return _MXFP8DeepEPCombine.apply(
                 routed_output_rd,
-                metadata.recv_scores,
-                metadata.handle,
+                recv_scores,
+                handle,
                 num_tokens,
                 buffer,
                 self.activation_quant_config,
