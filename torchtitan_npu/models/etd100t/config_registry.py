@@ -55,8 +55,8 @@ class Geometry:
     engram_rows: int = 21_513_493_971
     engram_orders: tuple[int, ...] = (2, 3, 4)
     engram_layers: tuple[int, ...] = (1, 27, 54, 80)
-    # Production C uses two Think passes as its fixed training hyperparameter.
-    max_loops: int = 2
+    # Production C always executes exactly two Think passes.
+    think_loops: int = 2
     mod_capacity: float = 0.5
     modality_dims: dict[str, int] = field(
         default_factory=lambda: {
@@ -92,7 +92,7 @@ DEBUG_GEOMETRY = Geometry(
     engram_rows=64,
     engram_orders=(2,),
     engram_layers=(1,),
-    max_loops=2,
+    think_loops=2,
     modality_dims={"image": 8, "audio": 8, "video": 8, "3d": 8, "physics": 8},
 )
 
@@ -203,7 +203,7 @@ def _model_config(g: Geometry) -> ETD100TModel.Config:
         lm_head=_linear(g.dim, g.vocab_size),
         think_start=g.encoder_layers,
         think_end=g.encoder_layers + g.think_layers,
-        max_loops=g.max_loops,
+        think_loops=g.think_loops,
         mod_capacity=g.mod_capacity,
         dim=g.dim,
         vocab_size=g.vocab_size,
@@ -423,7 +423,7 @@ def estimate_parameters(geometry: Geometry = Geometry()) -> dict[str, int]:
     engram_table = geometry.engram_rows * geometry.engram_dim
     engram_projection = len(geometry.engram_layers) * (geometry.engram_dim * d + d + d)
     embedding = geometry.vocab_size * d
-    other = d + geometry.max_loops * d + d + 1
+    other = d + geometry.think_loops * d
     other += len(MODALITY_ORDER) * d
     other += sum((feature_dim + 1) * d for feature_dim in geometry.modality_dims.values())
     static = encoder + decoder + think_core + engram_table + engram_projection + embedding + other
@@ -431,7 +431,5 @@ def estimate_parameters(geometry: Geometry = Geometry()) -> dict[str, int]:
     return {
         "static_parameters": static,
         "think_parameters": think_total,
-        "loop_1_equivalent": static,
         "loop_2_equivalent": static + think_total,
-        "loop_3_equivalent": static + 2 * think_total,
     }

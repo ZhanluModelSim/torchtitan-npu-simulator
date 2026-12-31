@@ -33,7 +33,7 @@ def test_etd100t_full_geometry_parameters_match_a8_scale():
     report = estimate_parameters(Geometry())
     assert report["static_parameters"] > 55_000_000_000_000
     assert report["loop_2_equivalent"] > 100_000_000_000_000
-    assert report["loop_3_equivalent"] > report["loop_2_equivalent"]
+    assert report["loop_2_equivalent"] > report["static_parameters"]
 
 
 def test_etd100t_debugmodel_capture_preserves_think_loop_and_mod():

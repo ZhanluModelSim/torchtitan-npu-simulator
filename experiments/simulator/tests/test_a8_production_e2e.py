@@ -57,7 +57,7 @@ def test_a8_production_forward_backward_capture(model_name, preset, expected_lay
         assert all(checks.values())
         assert static["engram_table_instances"] == 1
         assert all(static["engram_host_markers"])
-        assert static["max_loops"] == 2
+        assert static["think_loops"] == 2
         assert static["dsa_topks"]
         assert static["mod_capacities"]
     else:

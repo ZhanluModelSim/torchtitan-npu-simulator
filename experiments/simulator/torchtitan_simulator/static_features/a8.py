@@ -57,11 +57,9 @@ def check_a8_model(model, *, model_name: str) -> dict[str, object]:
             for mesh in getattr(table, "routing_meshes", ())
         }
     )
-    loop_count = int(model.config.max_loops)
+    loop_count = int(model.config.think_loops)
     checks = {
-        # Model C has a fixed two-pass training budget.  The halt head remains
-        # part of the loss contract, but it does not change the captured loop
-        # count because the training graph always executes both passes.
+        # Model C has one fixed two-pass training hyperparameter.
         "fixed_loop_count": loop_count == 2,
         "shared_engram_one_table": len(unique_tables) <= 1,
         "engram_host_resident": bool(host_markers) and all(host_markers),
@@ -81,7 +79,7 @@ def check_a8_model(model, *, model_name: str) -> dict[str, object]:
         "engram_table_instances": len(unique_tables),
         "engram_host_markers": host_markers,
         "engram_routing_axes": routing_axes,
-        "max_loops": loop_count,
+        "think_loops": loop_count,
         "mod_capacities": sorted({capacity for capacity in mod_capacities if capacity is not None}),
         "dsa_topks": sorted(set(dsa_topks)),
     }

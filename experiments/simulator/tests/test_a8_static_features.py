@@ -8,7 +8,7 @@ def test_modelc_static_check_reports_fixed_loop_and_host_engram():
     engram = SimpleNamespace(table=table)
     block = SimpleNamespace(engram=engram, attention=SimpleNamespace(top_k=4))
     model = SimpleNamespace(
-        config=SimpleNamespace(max_loops=2),
+        config=SimpleNamespace(think_loops=2),
         layers=[SimpleNamespace(block=block, capacity=0.5)],
     )
     result = check_a8_model(model, model_name="etd100t")

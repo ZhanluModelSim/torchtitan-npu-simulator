@@ -245,13 +245,13 @@ def omni100t_dsa(*, num_mtp_layers: int = 0) -> Trainer.Config:
 
 
 def omni100t_modelb(*, num_mtp_layers: int = 0) -> Trainer.Config:
-    """A8 ModelB config using the accepted Omni100T DSA block tree.
+    """Compatibility name for the single Omni100T implementation.
 
-    ModelB differs at the workload/config boundary only.  Keeping a named
-    factory gives it a stable config entry while all block, Engram, DSA and
-    FP8 adaptation code remains the already reviewed Omni implementation.
+    ModelB owns only a workload/config alias. Its model class, geometry,
+    parallelization, losses, and quantization path all come from this one
+    Omni factory so future model changes have one implementation site.
     """
-    return _tiny_trainer(Omni100TDsaGeometry.reference(), flavor="dsa", num_mtp_layers=num_mtp_layers)
+    return omni100t_dsa(num_mtp_layers=num_mtp_layers)
 
 
 def _tiny_trainer(geometry: TinyGeometry, *, flavor: str, num_mtp_layers: int) -> Trainer.Config:

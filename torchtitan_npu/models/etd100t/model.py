@@ -489,7 +489,7 @@ class ETD100TModel(BaseModel):
         lm_head: Linear.Config
         think_start: int
         think_end: int
-        max_loops: int = 2
+        think_loops: int = 2
         mod_capacity: float = 0.5
         dim: int = 0
         vocab_size: int = 0
@@ -528,8 +528,7 @@ class ETD100TModel(BaseModel):
         self.norm = config.norm.build()
         self.lm_head = config.lm_head.build()
         self.lm_head.weight = self.tok_embeddings.weight
-        self.loop_embedding = Embedding.Config(num_embeddings=config.max_loops, embedding_dim=config.dim).build()
-        self.halt_head = Linear.Config(in_features=config.dim, out_features=1, bias=True).build()
+        self.loop_embedding = Embedding.Config(num_embeddings=config.think_loops, embedding_dim=config.dim).build()
         modality_dims = config.modality_dims or {}
         self.modality_dims = dict(modality_dims)
         self.modality_projectors = ModuleDict(
@@ -541,8 +540,8 @@ class ETD100TModel(BaseModel):
         self.modality_embedding = Embedding.Config(
             num_embeddings=len(MODALITY_ORDER), embedding_dim=config.dim
         ).build()
-        if not 1 <= config.max_loops <= 3:
-            raise ValueError("ETD100T supports 1/2/3 Think loops")
+        if config.think_loops != 2:
+            raise ValueError("ETD100T production training requires exactly two Think loops")
         if not 0 < config.mod_capacity <= 1:
             raise ValueError("ETD100T MoD capacity must be in (0, 1]")
         if config.think_start < 0 or config.think_end <= config.think_start or config.think_end > len(config.layers):
@@ -649,8 +648,7 @@ class ETD100TModel(BaseModel):
         x = self._run_stage(self.layers[: self.config.think_start], x, tokens, attention_masks, positions)
         think_layers = self.layers[self.config.think_start : self.config.think_end]
         states = []
-        halt_probabilities = []
-        for loop in range(self.config.max_loops):
+        for loop in range(self.config.think_loops):
             loop_x = (x + self.loop_embedding.weight[loop].view(1, 1, -1)) * mask
             loop_x = self._run_stage(
                 think_layers,
@@ -662,20 +660,12 @@ class ETD100TModel(BaseModel):
             )
             x = loop_x  # The next pass consumes this state, not the encoder output.
             states.append(loop_x)
-            if loop < self.config.max_loops - 1:
-                pooled = (loop_x * attention_masks[:, :, None]).sum(1)
-                pooled = pooled / attention_masks.sum(1, keepdim=True).clamp_min(1)
-                halt_probabilities.append(torch.sigmoid(self.halt_head(pooled).squeeze(-1)))
-        weights = torch.ones(batch, self.config.max_loops, device=x.device, dtype=x.dtype)
-        if halt_probabilities:
-            h1 = halt_probabilities[0]
-            weights[:, 0] = h1
-            if len(halt_probabilities) >= 2:
-                h2 = halt_probabilities[1]
-                weights[:, 1] = (1 - h1) * h2
-                weights[:, 2] = (1 - h1) * (1 - h2)
-            else:
-                weights[:, 1] = 1 - h1
+        weights = torch.full(
+            (batch, self.config.think_loops),
+            1.0 / self.config.think_loops,
+            device=x.device,
+            dtype=x.dtype,
+        )
         output = sum(state * weights[:, index].view(batch, 1, 1) for index, state in enumerate(states))
         x = self._run_stage(self.layers[self.config.think_end :], output, tokens, attention_masks, positions)
         hidden = self.norm(x)

@@ -400,12 +400,7 @@ def omni100t_dsa_host(*, num_mtp_layers: int = 0):
 
 
 def modelb_omni100t_dsa(*, num_mtp_layers: int = 0):
-    """A8 ModelB config using the manually accepted Omni host-table recipe.
+    """ModelB workload alias using the single Omni host-table implementation."""
+    from torchtitan_npu.models.omni100t.config_registry import omni100t_dsa
 
-    ModelB has no distinct block implementation. Keeping this alias at the
-    preset boundary makes that reuse explicit and prevents future drift from
-    the accepted Omni Engram, DSA and fusion configuration.
-    """
-    from torchtitan_npu.models.omni100t.config_registry import omni100t_modelb
-
-    return _omni_host_trainer(omni100t_modelb(num_mtp_layers=num_mtp_layers))
+    return _omni_host_trainer(omni100t_dsa(num_mtp_layers=num_mtp_layers))
