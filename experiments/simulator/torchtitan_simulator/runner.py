@@ -643,7 +643,7 @@ def _simulate(simulation, timings: HostTimings):
                 from torchtitan_simulator.static_features.a8 import check_a8_model
 
                 annotations["static_features_check"] = check_a8_model(
-                    config.model_spec.model, model_name=config.model_spec.name
+                    model, model_name=config.model_spec.name
                 )
                 if annotations["static_features_check"]["status"] == "fail":
                     raise RuntimeError(f"A8 static feature check failed: {annotations['static_features_check']}")
