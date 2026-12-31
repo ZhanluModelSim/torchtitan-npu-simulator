@@ -75,18 +75,19 @@ def packed_projection_class(parent):
                 super()._init_param(name, param)
 
         @staticmethod
-        def decode_frozen_weight(packed, scales):
-            return dequantize_packed_expert(packed, scales, validate_scales=False)
+        def decode_frozen_weight(packed, scales, *, offsets=None):
+            return dequantize_packed_expert(packed, scales, validate_scales=False, offsets=offsets)
 
         def _grouped_mm(self, *, input_RI, weight_EOI, offsets_E):
             scales = self.weight_scale.flatten(1, -2)
+            offsets = offsets_E.to_local() if isinstance(offsets_E, DTensor) else offsets_E
             if isinstance(weight_EOI, DTensor):
                 if not isinstance(scales, DTensor):
                     raise ValueError("Packed weights and scales must share distributed placement")
-                base_local = self.decode_frozen_weight(weight_EOI.to_local(), scales.to_local())
+                base_local = self.decode_frozen_weight(weight_EOI.to_local(), scales.to_local(), offsets=offsets)
                 base = DTensor.from_local(base_local, weight_EOI.device_mesh, weight_EOI.placements)
             else:
-                base = self.decode_frozen_weight(weight_EOI, scales)
+                base = self.decode_frozen_weight(weight_EOI, scales, offsets=offsets)
             return super()._grouped_mm(input_RI=input_RI, weight_EOI=base, offsets_E=offsets_E)
 
         def frozen_packed_parameters(self):
