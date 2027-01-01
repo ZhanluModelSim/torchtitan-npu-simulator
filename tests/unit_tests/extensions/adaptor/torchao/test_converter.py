@@ -9,7 +9,7 @@ import importlib
 import logging
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -453,6 +453,101 @@ def test_quantized_experts_preserve_wrappers_through_forward(monkeypatch, conver
     torch.testing.assert_close(offsets, torch.tensor([1, 3], dtype=torch.int32))
     assert activation_config is quant_config.activation_config
     assert weight_config is quant_config.weight_config
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "case,expected_replay",
+    [
+        ("local", ["M"]),
+        ("score_after", ["K", "M", "routed"]),
+        ("postprocess", ["K", "M", "routed"]),
+        ("moonep", ["K", "M", "routed", "shared"]),
+        ("no_compile", ["M"]),
+        ("disabled", ["K", "M", "routed", "shared"]),
+    ],
+)
+def test_local_compile_w2_replay_and_gradients(converter_module, monkeypatch, case, expected_replay):
+    import torch_npu
+    import torch_remat as remat
+    from torchao_npu.ops import block_mx_ops as mx
+    from torchtitan.models.common.nn_modules import Identity
+
+    from torchtitan_npu_recipes.tests.models import deepseek_v4_1 as v41
+
+    monkeypatch.setattr(torch.utils.checkpoint.DefaultDeviceType, "_default_device_type", "cpu")
+    recipe = v41.deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile()
+    experts = recipe.model.layers[0].feed_forward.routed_experts
+    if case == "score_after":
+        experts.token_dispatcher = replace(experts.token_dispatcher, absorb_router_scores=False)
+    elif case == "postprocess":
+        experts.output_postprocess = Identity.Config()
+    elif case == "moonep":
+        recipe.override.imports = ["torchtitan_npu.override.common.token_dispatcher.asc_moonep"]
+    elif case == "no_compile":
+        recipe.model.local_compile_regions = []
+    elif case == "disabled":
+        recipe.extension.quantization.skip_w2_gemm_replay = False
+    model = converter_module.apply_quantization_converter(
+        recipe.model, recipe.extension.quantization, override_config=recipe.override
+    )
+    moe = model.layers[0].feed_forward
+    for projection in (moe.routed_experts.w13, moe.shared_experts.w13, model.layers[0].attention.wq_b):
+        assert projection._torchao_npu_config.weight_config.forward_only_region is None
+
+    dims = dict(in_features=32, out_features=32, sharding_config=None)
+    with torch.random.fork_rng(devices=[]):
+        routed = replace(moe.routed_experts.w2, group_size=1, **dims).build()
+        shared = replace(moe.shared_experts.w2, **dims).build()
+    for layer in (routed, shared):
+        layer.configure_remat_regions([])
+
+    # Unit-scale CPU kernels keep the real Block MX autograd saves and remat replay.
+    replay = []
+
+    def record(name, result):
+        if remat.is_recomputing():
+            replay.append(name)
+        return result
+
+    def grouped_mm(a, b, *, offs):
+        if b.ndim == 3:
+            return record("routed", a @ b[0])
+        return (a.qdata.float() @ b.qdata.float()).unsqueeze(0)
+
+    def grouped_quantize(x, offs, **kwargs):
+        scales = torch.ones((1, x.size(1), 2), dtype=torch.float8_e8m0fnu)
+        return record("M", (x.to(torch.float8_e4m3fn), scales))
+
+    def dense_saved(ctx):
+        a, b = ctx.saved_tensors
+        a.quant_config = None
+        return a, b
+
+    def dual(x, *args, **kwargs):
+        return SimpleNamespace(to_mx_tensor=lambda quant_axis: x)
+
+    monkeypatch.setattr(mx, "_maybe_quantize_weight_operand", lambda b, *args, **kw: (b.bfloat16(), b.bfloat16()))
+    monkeypatch.setattr(mx, "_retrieve_backward_operands_and_maybe_requantize", dense_saved)
+    monkeypatch.setattr(mx.DualAxisMXTensor, "from_hp", dual)
+    monkeypatch.setattr(mx.MXTensor, "from_hp", lambda x, config, axis: record("K", x))
+    monkeypatch.setattr(torch_npu, "npu_grouped_dynamic_mx_quant", grouped_quantize)
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", grouped_mm)
+    monkeypatch.setattr(torch, "mm", lambda a, b: record("shared", a @ b))
+
+    with torch.no_grad():
+        routed.weight.copy_(torch.eye(32).unsqueeze(0))
+        shared.weight.copy_(2 * torch.eye(32))
+    offsets = torch.tensor([4], dtype=torch.int32)
+    add = remat.region(torch.add, "shared_add", recompute=False)
+    x = (torch.arange(128).reshape(4, 32) % 5).bfloat16().requires_grad_()
+    dy = torch.arange(1, 5, dtype=x.dtype)[:, None].expand_as(x).contiguous()
+    out = remat.checkpoint()(lambda x: add(routed(x, offsets), shared(2 * x)))(x)
+    out.backward(dy)
+    dw = dy.float().T @ x.detach().float()
+    torch.testing.assert_close((out, x.grad), (5 * x, 5 * dy), rtol=0, atol=0)
+    torch.testing.assert_close((routed.weight.grad.float(), shared.weight.grad.float()), (dw[None], 2 * dw))
+    assert sorted(replay) == expected_replay
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])

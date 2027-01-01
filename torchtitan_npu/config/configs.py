@@ -129,6 +129,9 @@ class QuantizationExtensionConfig:
     save_block_ops_level: int = 0
     """Add attention/mHC/MoE-routing NPU ops to the selective-AC MUST_SAVE
     list (1-3, cumulative; recipe-independent). Off (0) by default."""
+    skip_w2_gemm_replay: bool = False
+    """Skip eligible V4.1 Block FP8 W2 projections during DeepEP checkpoint replay.
+    Backward still rebuilds the operands needed for input and weight gradients."""
     all_to_all_quant_format: AllToAllQuantFormat | None = None
     """Optional EP activation wire format; ``None`` preserves BF16 communication."""
 

@@ -232,7 +232,12 @@ class _BlockMXQuantMM(torch.autograd.Function):
             ctx, A.reshape(-1, A.shape[-1]), B, config_A, config_B, axis=-2
         )
 
-        Y = torch.mm(mx_A, mx_B)
+        mm = torch.mm
+        if not torch.compiler.is_compiling() and config_B.forward_only_region is not None:
+            import torch_remat as remat
+
+            mm = remat.region(torch.mm, name=config_B.forward_only_region, recompute=False)
+        Y = mm(mx_A, mx_B)
 
         if A.ndim != 2:
             Y = Y.reshape(*A.shape[:-1], *Y.shape[1:])
@@ -302,26 +307,13 @@ def _maybe_quantize_gmm_operands_then_save_for_backward(
     offs: torch.Tensor,
     config_A: MXQuantizeConfig,
     config_B: BlockMXQuantizeConfig,
-) -> tuple[MXTensor, MXTensor]:
-    """Quantize the grouped matmul's operands, return the forward forms and save the
-    backward forms.
+) -> MXTensor:
+    """Save the grouped backward operands and return the forward form of ``B``.
 
-    ``A`` is either high precision or a pre-quantized ``MXTensor`` quantized along its
-    last dim. A high-precision ``A`` is quantized along both axes here: along ``dim=-1``
-    (the contracting dim) for the forward, and along ``dim=-2`` with a group-aware quant
-    op for the wgrad. An ``MXTensor`` ``A`` is used as its ``dim=-1`` form; its
-    group-aware ``dim=-2`` form is rebuilt in
-    :func:`_retrieve_gmm_backward_operands_and_maybe_requantize`.
-
-    ``B`` goes through :func:`_maybe_quantize_weight_operand`.
-
-    Saves ``A``'s ``dim=-2`` form -- a group-aware
-    :class:`~torchao_npu.quantized_tensors.grouped_mx_tensor.GroupedMXTensor` for a
-    high-precision ``A``, or the ``MXTensor`` itself -- and ``B``'s ``dim=-1`` form,
-    plus the group offsets, for the backward.
-
-    Returns:
-        ``A``'s ``dim=-1`` and ``B``'s ``dim=-2`` form, for the forward grouped matmul.
+    Save the group-aware M-axis form of a high-precision ``A`` for wgrad. For a
+    pre-quantized ``MXTensor``, save ``A`` itself and rebuild its M-axis form in
+    :func:`_retrieve_gmm_backward_operands_and_maybe_requantize`. The K-axis
+    quantization belongs to :func:`_grouped_forward` so it can skip replay with the GEMM.
 
     Raises:
         AssertionError: If a pre-quantized ``A`` carries a different ``quant_config``,
@@ -339,13 +331,9 @@ def _maybe_quantize_gmm_operands_then_save_for_backward(
             f"got quant_axis={A.quant_axis} for a {A.ndim}D tensor."
         )
 
-        forward_a = A
         backward_a = A
 
     elif not isinstance(A, BaseQuantizedTensor):
-        # A's contracting-dim form, for the forward grouped matmul.
-        forward_a = MXTensor.from_hp(A, config_A, -1)
-
         # A's M-dim form, for the wgrad: a grouped quant with zero-boundary padding.
         # A [M, K] → A_s2 (M-dim scale) [M//64 + E, K, 2]
         # This wgrad-only wrapper inherits requires_grad from its input. Detach
@@ -359,7 +347,7 @@ def _maybe_quantize_gmm_operands_then_save_for_backward(
 
     ctx.save_for_backward(backward_a, backward_B, offs)
 
-    return forward_a, forward_B
+    return forward_B
 
 
 def _retrieve_gmm_backward_operands_and_maybe_requantize(ctx) -> tuple[GroupedMXTensor, MXTensor, torch.Tensor]:
@@ -384,6 +372,12 @@ def _retrieve_gmm_backward_operands_and_maybe_requantize(ctx) -> tuple[GroupedMX
         )
 
     return mx_a, mx_b, offs
+
+
+def _grouped_forward(a, mx_b, offs, config_a):
+    if not isinstance(a, MXTensor):
+        a = MXTensor.from_hp(a, config_a, -1)
+    return torch.nn.functional.grouped_mm(a, mx_b, offs=offs)
 
 
 class _BlockMXQuantGroupedMM(torch.autograd.Function):
@@ -440,9 +434,19 @@ class _BlockMXQuantGroupedMM(torch.autograd.Function):
         assert B.ndim == 3, f"B must be 3D, got {B.ndim}D"
         assert A.shape[-1] == B.shape[-2], f"contracting dim mismatch: A[-1]={A.shape[-1]} != B[-2]={B.shape[-2]}"
 
-        mx_a, mx_b = _maybe_quantize_gmm_operands_then_save_for_backward(ctx, A, B, group_list, config_A, config_B)
+        mx_b = _maybe_quantize_gmm_operands_then_save_for_backward(ctx, A, B, group_list, config_A, config_B)
+        grouped_forward = _grouped_forward
+        # Limit the skip to W2 inputs that rebuild a separate M-axis operand on replay.
+        # A pre-quantized input is itself saved for wgrad and keeps the usual GEMM replay policy.
+        if (
+            not torch.compiler.is_compiling()
+            and not isinstance(A, MXTensor)
+            and config_B.forward_only_region is not None
+        ):
+            import torch_remat as remat
 
-        return torch.nn.functional.grouped_mm(mx_a, mx_b, offs=group_list)
+            grouped_forward = remat.region(_grouped_forward, name=config_B.forward_only_region, recompute=False)
+        return grouped_forward(A, mx_b, group_list, config_A)
 
     @staticmethod
     def backward(ctx, dY: torch.Tensor):  # pyrefly: ignore [bad-override]

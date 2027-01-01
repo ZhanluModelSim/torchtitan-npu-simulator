@@ -5,6 +5,10 @@
 
 """Check the real grouped matmul autograd function with CPU unit-scale kernels."""
 
+import sys
+from unittest.mock import Mock
+
+import pytest
 import torch
 import torch_npu
 from torchao_npu.ops import block_mx_ops
@@ -44,3 +48,34 @@ def test_grouped_wgrad_save_is_detached_but_input_and_weight_receive_gradients(m
         torch.autograd.grad(actual, (x, weights), dy),
         torch.autograd.grad(expected, (x, weights), dy),
     )
+
+
+@pytest.mark.parametrize("compiling", [False, True])
+def test_block_mx_forward_without_remat(monkeypatch, compiling):
+    config = MXQuantizeConfig()
+    region = "w2.projection"
+    weight_config = BlockMXQuantizeConfig(forward_only_region=region if compiling else None)
+    x = torch.arange(128).reshape(2, 64).float() % 5
+    weight = torch.eye(64)
+    offsets = torch.tensor([2], dtype=torch.int32)
+    scales = torch.ones((2, 1, 2), dtype=torch.float8_e8m0fnu)
+    mx_x = MXTensor(x.to(config.elem_dtype), scales, x.dtype, -1, config)
+    quantize = Mock(return_value=mx_x)
+
+    monkeypatch.setitem(sys.modules, "torch_remat", None)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    monkeypatch.setattr(
+        block_mx_ops, "_maybe_quantize_operands_then_save_for_backward", lambda ctx, a, b, *args, **kw: (a, b)
+    )
+    monkeypatch.setattr(block_mx_ops, "_maybe_quantize_weight_operand", lambda b, *args, **kw: (b, b))
+    monkeypatch.setattr(GroupedMXTensor, "from_hp", lambda a, offs, config: a)
+    monkeypatch.setattr(MXTensor, "from_hp", quantize)
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", lambda a, b, *, offs: a.qdata.float() @ b[0])
+
+    dense = block_mx_ops.to_block_mx_then_mm(x, weight, config, weight_config)
+    grouped = block_mx_ops.to_block_mx_then_grouped_mm(x, weight[None], offsets, config, weight_config)
+    prequantized = block_mx_ops.to_block_mx_then_grouped_mm(
+        mx_x, weight[None], offsets, config, BlockMXQuantizeConfig(forward_only_region=region)
+    )
+    torch.testing.assert_close((dense, grouped, prequantized), (x, x, x))
+    quantize.assert_called_once_with(x, config, -1)

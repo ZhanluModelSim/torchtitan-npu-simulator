@@ -828,6 +828,7 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_local_compile() 
     """Use localcompile with the block recipe's round-robin routing and 40-step schedule."""
     config = _a5_block_fp8_round_robin()
     assert isinstance(config.model, DeepSeekV41Model.Config)
+    config.extension.quantization.skip_w2_gemm_replay = True
     config.model.local_compile_regions = [
         "deepseek_v41_engram",
         "deepseek_v41_qkv_projection",

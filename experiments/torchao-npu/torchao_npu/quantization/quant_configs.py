@@ -181,6 +181,10 @@ class BlockMXQuantizeConfig(MXQuantizeConfig):
     fsdp_prequantize: bool = field(default=False, compare=False)
     fsdp_prequantize_dtype: Literal["fp8", "mxfp4"] = field(default="fp8", compare=False)
 
+    # Name of a forward GEMM whose result is unused in checkpoint replay.
+    # This execution policy does not change the representation of the weight.
+    forward_only_region: str | None = field(default=None, compare=False)
+
     def __post_init__(self):
         if self.fsdp_prequantize_dtype not in ("fp8", "mxfp4"):
             raise ValueError("fsdp_prequantize_dtype must be fp8 or mxfp4")

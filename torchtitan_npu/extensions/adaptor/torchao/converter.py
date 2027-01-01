@@ -19,6 +19,8 @@ consumers in the same change.
 from __future__ import annotations
 
 import logging
+from copy import copy
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from torchao_npu.quantization.quant_configs import (  # noqa: F401  (re-exported)
@@ -45,7 +47,7 @@ from .configs import (
     _BERT_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     _DSV4_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     _DSV41_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
-    ModelType,  # noqa: F401  (re-exported for tests)
+    ModelType,
     _model_type_for_config,
 )
 from .configs.deepseek_v4 import (  # noqa: F401  (re-exported for tests)
@@ -194,6 +196,43 @@ def apply_quantization_converter(
         converter = converter_config.build()
         built_converters.append(converter)
         model_config = converter.convert(model_config)
+
+    # TrainerEx converts before applying overrides. DeepEP and MoonEP share a dispatcher
+    # config at this point, so require the CANN DeepEP backend explicitly.
+    if (
+        model_type is ModelType.V4_1
+        and quantization_config.recipe == "all_block_fp8"
+        and quantization_config.skip_w2_gemm_replay
+        and _override_kwargs(override_config, "torchtitan_npu.override.common.token_dispatcher.asc_deepep") is not None
+    ):
+        from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
+
+        for layer in getattr(model_config, "layers", ()):
+            moe = layer.feed_forward
+            routed = getattr(moe, "routed_experts", None)
+            dispatcher = getattr(routed, "token_dispatcher", None)
+            if not isinstance(dispatcher, DeepEPTokenDispatcher.Config):
+                continue
+            for name in ("routed_experts", "shared_experts"):
+                # Post-W2 weighting and output postprocessing read the routed output during replay.
+                if name == "routed_experts" and (
+                    not getattr(dispatcher, "absorb_router_scores", False)
+                    or getattr(routed, "output_postprocess", None) is not None
+                ):
+                    continue
+                w2 = getattr(getattr(moe, name, None), "w2", None)
+                if w2 is None or getattr(w2, "bias", False):
+                    continue
+                swap = getattr(w2, "_torchao_npu_config", None)
+                if swap is None or not isinstance(swap.weight_config, BlockMXQuantizeConfig):
+                    continue
+
+                # Preserve the resolved FSDP policy without changing W13 or attention sharing this config.
+                w2_swap = copy(swap)
+                w2_swap.weight_config = replace(
+                    swap.weight_config, forward_only_region=f"feed_forward.{name}.w2.projection"
+                )
+                w2._torchao_npu_config = w2_swap
 
     if quantization_config.enable_fsdp_prequantize:
         _log_prequantize_policy(
