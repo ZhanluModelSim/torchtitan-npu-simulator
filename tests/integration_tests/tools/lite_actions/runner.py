@@ -68,8 +68,9 @@ def prepare_launch(test: OverrideDefinitions, output_dir: Path) -> tuple[Overrid
     if any(output_dir.iterdir()):
         raise ValueError("output_dir must be empty")
     run_root = output_dir.resolve() / test.test_name / "test_run"
+    case_defaults = {key: value for key, value in (test.env_vars or {}).items() if key not in os.environ}
     case_env = {
-        **(test.env_vars or {}),
+        **case_defaults,
         "MODULE": RECIPE_MODULE,
         "CONFIG": test.test_name,
         **dispatcher_port_env(),
@@ -138,7 +139,7 @@ def verify(test: OverrideDefinitions, *, output_dir: Path) -> None:
 def _run_phases(test: OverrideDefinitions, run_root: Path) -> None:
     from tests.integration_tests.run_tests import _run_cmd
 
-    env = {**(test.env_vars or {}), **os.environ}
+    env = {**os.environ, **(test.env_vars or {})}
     # Append in-tree experiments/torchao-npu to PYTHONPATH when not installed editable.
     torchao_npu_dir = Path(__file__).resolve().parents[4] / "experiments" / "torchao-npu"
     if (torchao_npu_dir / "torchao_npu" / "__init__.py").is_file():

@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import os
+import sys
+import types
 from pathlib import Path
 
 import pytest
 
+from tests.integration_tests import OverrideDefinitions
 from tests.integration_tests.tools.lite_actions import entrypoint, runner
 from tests.integration_tests.training_cases.common import (
     DSV4_HF_ASSETS_ENV,
@@ -161,3 +164,102 @@ def test_recipes_prefer_model_specific_env_over_fallback(tmp_path, monkeypatch):
     assert recipes.dsv4_flash_a5_8p_cp2_ep8_eager().hf_assets_path == str(fallback_dir)
     assert recipes.dsv41_text_a5_8p_cp2_ep8_eager().hf_assets_path == str(fallback_dir)
     assert recipes.dsv41_flash_a5_8p_cp1_ep8_compile().hf_assets_path == str(fallback_dir)
+
+
+def test_run_phases_prefers_runner_and_dispatcher_env_while_keeping_site_asset_overrides(tmp_path, monkeypatch):
+    """Runner/dispatcher env vars override ambient shell vars without clobbering site DATASET_PATH."""
+    set_env = tmp_path / "set_env.sh"
+    set_env.write_text("#!/bin/sh\n", encoding="utf-8")
+    hf_dir = tmp_path / "dsv41_hf"
+    hf_dir.mkdir()
+    site_dataset = tmp_path / "site_cc12m"
+    site_dataset.mkdir()
+    shared_ckpt = tmp_path / "shared_ckpt"
+    shared_ckpt.mkdir()
+
+    captured_envs: list[dict[str, str]] = []
+    fake_run_tests = types.ModuleType("tests.integration_tests.run_tests")
+
+    def _fake_run_cmd(_cmd, *, env, timeout, prefix):
+        del timeout, prefix
+        captured_envs.append(dict(env))
+        return types.SimpleNamespace(returncode=0, stdout="")
+
+    fake_run_tests._run_cmd = _fake_run_cmd
+    monkeypatch.setitem(sys.modules, "tests.integration_tests.run_tests", fake_run_tests)
+
+    ambient = {
+        "ASCEND_SET_ENV_PATH": str(set_env),
+        DSV41_HF_ASSETS_ENV: str(hf_dir),
+        "DATASET_PATH": str(site_dataset),
+        "MODULE": "ambient.module",
+        "CONFIG": "ambient_config",
+        "NGPU": "2",
+        "LOG_RANK": "0",
+        "CKPT_SAVE_LOAD_PATH": str(tmp_path / "ambient_ckpt"),
+        "MASTER_PORT": "29500",
+        "HCCL_IF_BASE_PORT": "60000",
+        "HCCL_HOST_SOCKET_PORT_RANGE": "60000-60015",
+        "HCCL_NPU_SOCKET_PORT_RANGE": "61000-61015",
+        "LITE_CI_MASTER_PORT": "31234",
+        "LITE_CI_HCCL_IF_BASE_PORT": "62000",
+        "LITE_CI_HCCL_HOST_PORT_RANGE": "62100-62115",
+        "LITE_CI_HCCL_NPU_PORT_RANGE": "62200-62215",
+    }
+    for key, value in ambient.items():
+        monkeypatch.setenv(key, value)
+
+    single_case = OverrideDefinitions(
+        test_name="dsv41_flash_a5_8p_cp1_ep8_compile",
+        device="a5",
+        nnodes=1,
+        ngpu=8,
+        env_vars={"DATASET_PATH": "tests/assets/cc12m_test"},
+        required_env=("ASCEND_SET_ENV_PATH", DSV41_HF_ASSETS_ENV, "DATASET_PATH"),
+        expected_steps=((1,),),
+    )
+    prepared, run_root = runner.prepare_launch(single_case, tmp_path / "out_single")
+    runner._run_phases(prepared, run_root)
+
+    child_env = captured_envs[-1]
+    assert child_env["MODULE"] == runner.RECIPE_MODULE
+    assert child_env["CONFIG"] == single_case.test_name
+    assert child_env["NGPU"] == "8"
+    assert child_env["LOG_RANK"] == "0,1,2,3,4,5,6,7"
+    assert child_env["CKPT_SAVE_LOAD_PATH"] == str(run_root / "checkpoint")
+    assert child_env["MASTER_PORT"] == "31234"
+    assert child_env["HCCL_IF_BASE_PORT"] == "62000"
+    assert child_env["HCCL_HOST_SOCKET_PORT_RANGE"] == "62100-62115"
+    assert child_env["HCCL_NPU_SOCKET_PORT_RANGE"] == "62200-62215"
+    assert child_env["DATASET_PATH"] == str(site_dataset)
+
+    # Multi-node LITE_CI_SHARED_CHECKPOINT_DIR overrides ambient CKPT_SAVE_LOAD_PATH.
+    monkeypatch.setenv("LITE_CI_SHARED_CHECKPOINT_DIR", str(shared_ckpt))
+    multi_case = OverrideDefinitions(
+        test_name="dsv4_multi_case",
+        device="a5",
+        nnodes=2,
+        ngpu=8,
+        required_env=("ASCEND_SET_ENV_PATH", DSV41_HF_ASSETS_ENV),
+        expected_steps=((1,),),
+    )
+    prepared_multi, run_root_multi = runner.prepare_launch(multi_case, tmp_path / "out_multi")
+    runner._run_phases(prepared_multi, run_root_multi)
+    assert captured_envs[-1]["CKPT_SAVE_LOAD_PATH"] == str(shared_ckpt)
+
+    # Case default DATASET_PATH is still applied when unset in os.environ.
+    default_dataset = tmp_path / "default_cc12m"
+    default_dataset.mkdir()
+    monkeypatch.delenv("DATASET_PATH")
+    default_case = OverrideDefinitions(
+        test_name="dsv41_flash_a5_8p_cp1_ep8_compile",
+        device="a5",
+        nnodes=1,
+        ngpu=8,
+        env_vars={"DATASET_PATH": str(default_dataset)},
+        required_env=("ASCEND_SET_ENV_PATH", DSV41_HF_ASSETS_ENV, "DATASET_PATH"),
+        expected_steps=((1,),),
+    )
+    prepared_default, run_root_default = runner.prepare_launch(default_case, tmp_path / "out_default")
+    runner._run_phases(prepared_default, run_root_default)
+    assert captured_envs[-1]["DATASET_PATH"] == str(default_dataset)
