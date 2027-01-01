@@ -195,5 +195,5 @@ class LossSpikeDetector(Configurable):
         previous_level = self._level
         self._level = (1.0 - config.level_decay) * loss + config.level_decay * (self._level + self._trend)
         self._trend = (1.0 - config.trend_decay) * (self._level - previous_level) + config.trend_decay * self._trend
-        self._var = config.level_decay * (self._var + (1.0 - config.level_decay) * residual * residual)
+        self._var = config.level_decay * self._var + (1.0 - config.level_decay) * residual * residual
         self._count += 1

@@ -45,6 +45,32 @@ def test_constant_loss_roundoff_does_not_trigger():
     assert observe(detector, 102, 3.0) is not None
 
 
+def test_residual_variance_matches_normalized_ewma():
+    config = LossSpikeDetector.Config(warmup_steps=100_000, cooldown_steps=0)
+    detector = LossSpikeDetector(config)
+    losses = [10.0 + (1.0 if index % 2 else -1.0) for index in range(400)]
+    level = trend = var = 0.0
+    count = 0
+
+    for step, loss in enumerate(losses, 1):
+        assert observe(detector, step, loss) is None
+        if count == 0:
+            level, trend, var, count = loss, 0.0, 0.0, 1
+            continue
+        residual = loss - (level + trend)
+        previous_level = level
+        level = (1.0 - config.level_decay) * loss + config.level_decay * (level + trend)
+        trend = (
+            (1.0 - config.trend_decay) * (level - previous_level)
+            + config.trend_decay * trend
+        )
+        var = config.level_decay * var + (1.0 - config.level_decay) * residual * residual
+        count += 1
+
+    assert detector._var == pytest.approx(var, rel=1e-12)
+    assert detector.sigma == pytest.approx(var ** 0.5, rel=1e-12)
+
+
 def test_cooldown_counts_actual_updates_across_rollback_and_recovery():
     detector = LossSpikeDetector(LossSpikeDetector.Config(warmup_steps=2, cooldown_steps=5))
     observe(detector, 998, 2.5)
