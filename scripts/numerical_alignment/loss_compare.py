@@ -575,9 +575,13 @@ def compare_metric(
         baseline_value = baseline[step]
         test_value = test[step]
         finite = math.isfinite(baseline_value) and math.isfinite(test_value)
-        abs_diff = abs(test_value - baseline_value) if finite else math.inf
-        denominator = max(abs(baseline_value), RELATIVE_ERROR_FLOOR)
-        rel_diff = abs_diff / denominator
+        if finite:
+            abs_diff = abs(test_value - baseline_value)
+            denominator = max(abs(baseline_value), RELATIVE_ERROR_FLOOR)
+            rel_diff = abs_diff / denominator
+        else:
+            abs_diff = math.inf
+            rel_diff = math.inf
         errors.append((step, baseline_value, test_value, abs_diff, rel_diff))
 
         if (

@@ -7,6 +7,7 @@
 
 import argparse
 import json
+import math
 import os
 import shlex
 import signal
@@ -719,3 +720,55 @@ def test_native_comparison_rejects_seed_only_choices_during_training(option):
 
     assert result.returncode == 2
     assert "seed-only; choose a Python recipe" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_baseline",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "pos_inf", "neg_inf"],
+)
+def test_loss_compare_non_finite_baseline_reports_infinite_rel_diff(bad_baseline):
+    result = loss_compare.compare_metric(
+        "loss",
+        {1: 1.0, 2: bad_baseline},
+        {1: 1.0, 2: 1.0},
+        mode="close",
+        thresholds=loss_compare.DEFAULT_THRESHOLDS,
+        expected_steps=2,
+    )
+
+    assert not result.passed
+    assert result.mean_ae == math.inf
+    assert result.max_re == math.inf
+    assert result.mean_re == math.inf
+    assert result.failed_metrics == ("mean_ae", "max_re", "mean_re")
+    assert result.first_mismatch is not None
+    assert result.first_mismatch["step"] == 2
+    assert result.first_mismatch["abs_diff"] == math.inf
+    assert result.first_mismatch["rel_diff"] == math.inf
+
+    rel_only = loss_compare.compare_metric(
+        "loss",
+        {1: 1.0, 2: bad_baseline},
+        {1: 1.0, 2: 1.0},
+        mode="close",
+        thresholds=loss_compare.MetricThresholds(mean_ae=math.inf, max_re=0.005, mean_re=0.001),
+        expected_steps=2,
+    )
+    assert not rel_only.passed
+    assert rel_only.failed_metrics == ("max_re", "mean_re")
+
+    bitwise = loss_compare.compare_metric(
+        "loss",
+        {1: bad_baseline},
+        {1: bad_baseline},
+        mode="bitwise",
+        thresholds=loss_compare.DEFAULT_THRESHOLDS,
+        expected_steps=1,
+    )
+    assert not bitwise.passed
+    assert bitwise.max_re == math.inf
+    assert bitwise.mean_re == math.inf
+    assert bitwise.failed_metrics == ("mean_ae", "max_re", "mean_re")
+    assert bitwise.first_mismatch is not None
+    assert bitwise.first_mismatch["rel_diff"] == math.inf
