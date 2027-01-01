@@ -444,3 +444,34 @@ def test_accum_pipeline_close_cleans_staging_and_slabs_on_wait_error() -> None:
     assert closed == 1
     assert pipeline._batch_slots == {}
     assert pipeline._batch_next == {}
+
+
+@pytest.mark.cpu
+def test_finish_norm_records_ready_event_on_caller_stream(monkeypatch) -> None:
+    compute_stream = _FakeStream("clip-compute")
+    caller_stream = _FakeStream("caller")
+    entered_streams: list[object] = []
+
+    def _fake_stream_ctx(stream):
+        entered_streams.append(stream)
+        return nullcontext()
+
+    monkeypatch.setattr(grad_clip.torch_npu.npu, "Event", _FakeEvent)
+    monkeypatch.setattr(grad_clip.torch_npu.npu, "current_stream", lambda _dev: caller_stream)
+    monkeypatch.setattr(grad_clip.torch_npu.npu, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(grad_clip.dist, "is_initialized", lambda: False)
+
+    groups = {
+        (0, ()): grad_clip._NormGroup(
+            mesh=None,
+            reduce_dims=(),
+            value=torch.tensor(9.0, dtype=torch.float32),
+        )
+    }
+    total, ready = grad_clip._finish_norm(groups, torch.device("cpu"), 2.0, None, compute_stream)
+
+    assert total.item() == pytest.approx(3.0)
+    assert entered_streams == [caller_stream]
+    assert len(caller_stream.waited_events) == 1
+    assert caller_stream.waited_events[0].recorded_on == [compute_stream]
+    assert ready.recorded_on == [caller_stream]

@@ -191,7 +191,7 @@ def _finish_norm(
         else:
             total = total.clamp_min(0).pow(1.0 / norm_type)
         ready = torch_npu.npu.Event()
-        ready.record(stream)
+        ready.record(caller)
     return total, ready
 
 
