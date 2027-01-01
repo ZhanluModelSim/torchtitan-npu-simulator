@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | 顶层公开能力、模型/并行/算子支持范围 | `README.md` 的支持概览与项目结构 | 公开能力确有变化，并按下述声明类型核对依据；内部重构不扩写支持范围 |
 | 安装步骤与软件栈兼容 | `docs/user-guides/installation.md` | 用户安装命令、软件配套表或兼容承诺变化 |
-| 启动入口、`MODULE`/`CONFIG`/`NGPU`、数据、tokenizer 与环境变量 | `docs/user-guides/quickstart.md`、`scripts/run_train.sh`、`scripts/run_train_multinodes.sh`、`examples/AGENTS.md` 与 `examples/<model>/` 下的 wrapper 及 `readme.md` | 区分通用启动脚本、模型配置与包装脚本的默认值和参数透传，同步引用该参数或入口的说明 |
+| 启动入口、`MODULE`/`CONFIG`/`NGPU`、数据、tokenizer 与环境变量 | `docs/user-guides/quickstart.md`、`scripts/run_train.sh`、`scripts/run_train_multinodes.sh`、`examples/<model>/` 下的启动脚本及随附说明（如有） | 区分通用启动脚本、模型配置与包装脚本的默认值和参数透传，同步引用该参数或入口的说明 |
 | 某项特性的行为、启用方式与限制 | `docs/feature_guides/` 中对应指南，用 `rg -l <特性关键字> docs/feature_guides` 定位 | 启用方式、配置键、支持范围、shape/dtype/并行约束或验证结论变化 |
 | 开发者流程：配置扩展、checkpoint、指标与调试、lint、UT 架构、数值对齐 | `docs/developer_guides/` 中对应指南 | 开发者可见的 schema、流程、入口或判定标准变化 |
 | 目录职责、自动导入顺序与依赖方向 | `docs/architecture.md`，以及目标目录的 `AGENTS.md` | 包布局、导入顺序或分层边界变化 |
